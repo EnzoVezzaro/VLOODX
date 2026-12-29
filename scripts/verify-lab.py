@@ -76,7 +76,18 @@ try:
     for _ in range(6):
         s=cmd(op="step",cached=True)
         assert s["occupied"]==remaining
-    for invalid in ({"op":"step","steps":6},{"op":"erase","radius":4},{"op":"reset","scenario":16},{"op":"paint","material":255},{"op":"shell"}):
+    def roll():
+        start=cmd(op="reset",scenario=16)
+        assert len(start["bodies"])==4
+        for _ in range(20):
+            result=cmd(op="step",steps=5)
+        assert result["rigid_ticks"]==800
+        assert abs(result["bodies"][0]["angle"])>1
+        assert any(abs(b["x"]-11)>0.1 for b in result["bodies"][1:])
+        return result["bodies"]
+    assert roll()==roll()
+    print("PASS: repeatable rolling impact and stack displacement")
+    for invalid in ({"op":"step","steps":6},{"op":"erase","radius":4},{"op":"reset","scenario":17},{"op":"paint","material":255},{"op":"shell"}):
         try: lab.command(invalid)
         except ValueError: pass
         else: raise AssertionError(f"accepted invalid request {invalid}")

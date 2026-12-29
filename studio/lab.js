@@ -21,6 +21,7 @@ const scenarios=[
  ["14","River highlands","144 × 96 × 72","Dense native terrain with layered hills, river, forest, supported bridge and masonry buildings."],
  ["15","Calibrated cube workshop","48 × 36 × 32","Quarter-meter loose cubes, 30 Hz native gravity, controlled drop, slide and stacking."],
  ["16","Tidal archipelago","160 × 120 × 40","Three tropical islands with broad native wave fields, beaches, rock shelves, foliage and a lighthouse."],
+ ["17","Rolling & impacts","16 × 8 m","Planar disks · 240 Hz. A heavy wheel rolls down the incline into three lighter bodies. Step or play to see momentum transfer."],
 ];
 const baseColors=["#000000","#667787","#dfab53","#3bb9d4","#c37f59","#d8c0a0","#76b4c4","#4a5560","#647e57","#9b5044","#e2d6bd","#59875c","#8b6b4b"];
 let colors=baseColors;
@@ -141,6 +142,12 @@ function updateStats(result){
  $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.physical?" · 25 cm cells / 30 Hz":"");
  const active=s.effect_running??(s.effect_kind&&s.effect_age<s.effect_duration);
  $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.orb_state===3?"NO CONTACT / MISSED":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
+ if(s.bodies?.length){
+  $("effectState").textContent=s.bodies.length+" RIGID DISKS";
+  $("effectMoves").textContent=s.rigid_ticks+" substeps · 240 Hz";
+  $("inspector").textContent="Wheel 01 · "+s.bodies[0].vx.toFixed(2)+" m/s horizontal · "+s.bodies[0].spin.toFixed(2)+" rad/s";
+  return;
+ }
  $("effectMoves").textContent=s.assembly_state===2?fmt(s.assembly_fragments)+" original fragments":s.assembly_state===1?fmt(s.assembly_moves)+" grouped moves":fmt(s.effect_total||0)+" relocated";
 }
 function apply(result,force=false){
@@ -153,7 +160,7 @@ function apply(result,force=false){
  }else if(!s.orb_state)orbTrail=[];
  state=s;
  if(changed){grid=decode(s);decodeNativeSurfaces(s);lastRuns=s.runs}
- if(changed||waveChanged){decodeWater(s);lastWaterRuns=s.water_runs||[];render()}
+ if(changed||waveChanged||s.bodies?.length){decodeWater(s);lastWaterRuns=s.water_runs||[];render()}
  updateStats(result);refreshAtmosphere();
 }
 async function load(i){
@@ -234,6 +241,22 @@ function render2d(){
  transform={scale,ox,oy,flat:true};
  ctx.fillStyle="#17202a";ctx.fillRect(ox,oy,state.width*scale,state.height*scale);
  for(let z=0;z<state.height;z++)for(let x=0;x<state.width;x++){const m=cell(x,0,z);if(m){ctx.fillStyle=colors[m];ctx.fillRect(ox+x*scale,oy+(state.height-z-1)*scale,scale+.1,scale+.1);if(showGrid){ctx.strokeStyle="#17202c80";ctx.lineWidth=.45;ctx.strokeRect(ox+x*scale,oy+(state.height-z-1)*scale,scale,scale)}}}
+ if(state.bodies?.length){
+  ctx.save();ctx.translate(ox,oy+state.height*scale);ctx.scale(4*scale,-4*scale);
+  ctx.beginPath();ctx.rect(0,0,state.width/4,state.height/4);ctx.clip();
+  for(const {nx,ny,offset} of state.planes){
+   ctx.save();ctx.translate(nx*offset,ny*offset);ctx.rotate(Math.atan2(-nx,ny));
+   ctx.fillStyle="#45596c";ctx.fillRect(-24,-24,48,24);
+   ctx.fillStyle="#adc0cf";ctx.fillRect(-24,-.045,48,.045);ctx.restore();
+  }
+  for(const b of state.bodies){
+   ctx.save();ctx.translate(b.x,b.y);ctx.rotate(b.angle);
+   ctx.beginPath();ctx.arc(0,0,b.radius,0,2*Math.PI);ctx.fillStyle=b.id===1?"#ffb564":"#74caba";ctx.fill();
+   ctx.fillStyle="#182331";ctx.fillRect(0,-.04,b.radius,.08);
+   ctx.beginPath();ctx.arc(0,0,b.radius*.22,0,2*Math.PI);ctx.fill();ctx.restore();
+  }
+  ctx.restore();
+ }
  ctx.strokeStyle="#617180";ctx.lineWidth=1;ctx.strokeRect(ox,oy,state.width*scale,state.height*scale);
 }
 function waveCorner(x,y,z,du,dv,axisU,axisV){
@@ -395,7 +418,7 @@ function pick(px,py){
  return nearestFace(faces,px,py)
 }
 async function edit(px,py,openAir=false){
- if(busy||!state)return;
+ if(busy||!state||state.bodies?.length)return;
  const hit=pick(px,py);if(!hit){status("No voxel selected");return}
  const m=cell(hit.x,hit.y,hit.z);
  if((mode==="paint"||mode==="micro_open"&&openAir)&&m){hit.x+=hit.normal[0];hit.y+=hit.normal[1];hit.z+=hit.normal[2]}

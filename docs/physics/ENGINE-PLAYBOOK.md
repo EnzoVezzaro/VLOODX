@@ -82,3 +82,15 @@ a required gate.
 - Sparse occupancy and adaptive material chunks; real large-scene benchmarks
   with CPU/native/transport/browser GPU frame times separately.
 - GPU compute only after scalar conformance, visual and timing evidence.
+
+## Planar rigid backend
+
+Scenario 16 runs eight 240 Hz substeps per 30 Hz tick. Disks use SI units,
+solid-disk inertia, normal restitution, Coulomb-limited tangent impulses and
+24 ordered contact sweeps. A kinetic energy bound limits travel to a quarter
+of the smallest radius per subdivision. The solver rejects ticks requiring
+more than 128 subdivisions. This reduces crossing risk but does not guarantee
+continuous grazing contact. The plane normals must be unit length. The
+workshop is isolated from the voxel lattice and accepts step/reset, with no
+voxel editing. Arbitrary convex shapes, 3D inertia and voxel coupling remain
+open. Run the rigid benchmark in scripts/validate.sh for 2,400 native ticks.

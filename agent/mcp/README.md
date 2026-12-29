@@ -96,3 +96,7 @@ In the ephemeral lab, micro_open links fine storage to the world. Use micro_set
 in an empty coarse block followed by micro_activate with the same local x,y,z
 (0..99). Step the world and read micro_slice. Activation is bounded to 10,000
 tracked grains including sleepers. Coarse reset destroys the refinement.
+
+Scenario 16 is a planar rigid workshop. Read bodies (meters, kilograms,
+radians), planes (unit normals and offsets) and rigid_ticks (240 Hz) from
+snapshots. Step runs eight rigid ticks per world tick. Voxel edits are disabled.

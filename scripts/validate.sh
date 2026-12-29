@@ -24,3 +24,5 @@ node scripts/verify-depth.mjs
 python3 scripts/verify-micro-wave.py
 blood build vloodx.microcells.main --release -o build/vloodx-microcells
 ./build/vloodx-microcells
+blood build vloodx.rigid.main --release -o build/vloodx-rigid
+./build/vloodx-rigid
