@@ -4,6 +4,10 @@
 
 Vloodx is a reusable physical-pixel and voxel simulation engine. It is not a game, a game-specific framework, or a visual falling-sand toy. Keep physical world state, public SDK and agent integration independent and reusable.
 
+## Native implementation boundary
+
+All simulation, authoritative storage, contact/constraint solvers, thermal/material laws, native rasterization, public engine bindings, and local stdio MCP operations must be implemented in Blood. External adapters may forward requests, present or capture native pixels, and exercise public contracts, but must not compute an alternate simulation or modify physical state outside the native API. The physical clock and geometry are independent of framebuffer resolution and external recording cadence.
+
 ## Non-negotiable engineering rules
 
 1. Do not claim a feature, backend, platform, benchmark or toolchain works without executable evidence.
