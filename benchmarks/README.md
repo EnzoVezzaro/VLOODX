@@ -19,7 +19,7 @@ Observed on Apple M2, 16 GiB, macOS 26.6.2 arm64, Blood 0.0.26, release build:
 [Raw samples](results/m2-scalar-2026-12-29.json).
 This is one local run, not a comparative or GPU benchmark. No live FPS claim.
 
-## Matched Blood vs Rust sparse storage kernel
+## Matched Blood vs Rust sparse storage kernel\n\n[First CI measurement report](results/ci-linux-blood-rust-2026-12-29.md) records the initial five-sample Ubuntu comparison. Raw per-sample JSON is retained in the [workflow artifact](https://github.com/EnzoVezzaro/VLOODX/actions/runs/52521897748).
 
 The first cross-language benchmark is deliberately narrower than a full-engine
 shootout. It compares the same 16³ sparse-chunk storage design and the same
