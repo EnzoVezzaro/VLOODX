@@ -192,6 +192,30 @@ requests = [
     chunks(366,"checkpoint"),
     chunks(367,"restore_chunk",text="wrong packet"),
     chunks(368,"checkpoint"),
+    world(400,"create",width=8,depth=8,height=8),
+    world(401,"put",x=4,y=4,z=0,material=1),
+    world(402,"put",x=4,y=4,z=5,material=2),
+    world(403,"checkpoint"),
+    world(404,"clock_configure",max_steps=4),
+    world(405,"advance_time",elapsed_ns=16666666),
+    world(406,"advance_time",elapsed_ns=1),
+    world(407,"frame",fw=96,fh=96),
+    world(408,"advance_time",elapsed_ns=983333333),
+    *[world(410+i,"advance_time",elapsed_ns=0) for i in range(14)],
+    world(424,"clock_inspect"),
+    world(425,"checkpoint"),
+    world(426,"frame",fw=320,fh=240),
+    world(427,"clock_inspect"),
+    mixed(430,"create",bx=2,by=2,bz=2,spacing=0.2),
+    mixed(431,"clock_configure",max_steps=16),
+    mixed(432,"advance_time",elapsed_ns=100000000),
+    mixed(433,"clock_inspect"),
+    world(434,"create",width=8,depth=8,height=8),
+    world(435,"configure_grid",edge_dmm=2500,gravity_mm=9810),
+    world(436,"advance_time",elapsed_ns=100000000),
+    world(437,"clock_configure",max_steps=4),
+    world(438,"advance_time",elapsed_ns=100000000),
+
 
 
 
@@ -328,6 +352,20 @@ ret={r["id"]:r["result"] for r in map(json.loads,p.stdout.splitlines()) if r.get
 assert ret[371]["structuredContent"]["paged"] and ret[373]["isError"]
 assert ret[374]["structuredContent"]["id"]==2 and ret[375]["structuredContent"]["paged_chunks"]==0 and ret[375]["structuredContent"]["logical_cells"]==4
 print("PASS: native streamed chunk reservation, unavailable border, unchanged failed restore, exact host-owned page restored across new MCP process.")
+assert result(405)["plan"]["steps"]==0 and result(406)["world_tick"]==1
+assert result(408)["plan"]["backlog_ticks"]==55 and result(424)["world_tick"]==60
+assert result(424)["plan"]["committed_ticks"]==60 and result(424)["plan"]["backlog_ticks"]==0
+assert result(424)==result(427)
+assert result(432)["world_tick"]==12 and result(433)["native_rate_hz"]==120
+assert replies[436]["result"]["isError"] and result(438)["native_rate_hz"]==30 and result(438)["world_tick"]==3
+# Real external host clock partition versus explicit fixed native simulation ticks.
+extra=requests[:2]+[world(450,"restore_checkpoint",text=result(403)["text"]),
+    *[world(451+i,"step",steps=5) for i in range(12)],
+    world(463,"checkpoint"),world(464,"frame",fw=320,fh=240)]
+p=subprocess.run([server],input="\n".join(map(json.dumps,extra))+"\n",capture_output=True,text=True,check=True,timeout=30)
+ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in (463,464)}
+assert ret[463]==result(425) and ret[464]["pixels"]==result(426)["pixels"]
+print("PASS: exact rational model clock retains every outstanding tick; different frame sizes and wall-time partition equal explicit native ticks.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")

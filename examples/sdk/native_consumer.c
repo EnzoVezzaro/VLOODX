@@ -19,6 +19,7 @@ static void check_live_native_frame(const char *frame_path) {
     uint64_t a=vloodx_world_create(8,8,8), b=vloodx_world_create(8,8,8);
     assert(a && b && a!=b);
     assert(vloodx_world_configure_grid(b,2500,9810)==1);
+    assert(vloodx_world_model_hz(a)==60 && vloodx_world_model_hz(b)==30);
     assert(vloodx_world_tick(a)==0 && vloodx_world_tick(b)==0);
     assert(vloodx_world_configure_grid(b,0,9810)==0);
     for (int x=0;x<8;x++) for (int y=0;y<8;y++) {
