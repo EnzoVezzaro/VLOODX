@@ -1,0 +1,258 @@
+namespace vloodx.chunks
+
+// Sparse 16^3 storage blocks. Public coordinates are world-space voxel
+// coordinates; chunk and local indices never escape this module.
+pub const CHUNK_EDGE:u64=16
+pub const CHUNK_CELLS:u64=4096
+
+@derive(Copy,std.Json)
+pub struct Cell {
+    pub id:u64
+    pub material:u8
+}
+
+priv fn empty_cell()->Cell { Cell { id:0,material:0 } }
+
+priv struct Chunk {
+    priv cells:Vec<Cell>
+    priv occupied:u64
+    priv dirty_version:u64
+    priv state:u8
+    priv last_active_tick:u64
+}
+
+@derive(std.Json)
+pub struct Stats {
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+    pub allocated_chunks:u64
+    pub active_chunks:u64
+    pub occupied:u64
+    pub capacity:u64
+    pub dirty_version:u64
+    pub tick:u64
+    pub max_chunks:u64
+}
+
+pub struct World {
+    priv width:u64
+    priv depth:u64
+    priv height:u64
+    priv chunks_x:u64
+    priv chunks_y:u64
+    priv chunks_z:u64
+    priv chunks:Map<u64,Chunk>
+    priv max_chunks:u64
+    priv occupied:u64
+    priv active_chunks:u64
+    priv dirty_version:u64
+    priv tick:u64
+    priv next_id:u64
+}
+
+pub fn new(width:u64,depth:u64,height:u64,max_chunks:u64)->Option<World> {
+    if width<1 || depth<1 || height<1 || width>1048576 || depth>1048576 || height>1048576 { return .None }
+    // The product remains below u64::MAX under the per-axis bounds above.
+    let capacity=width*depth*height
+    if capacity>281474976710656 || max_chunks<1 || max_chunks>1048576 { return .None }
+    let cx=(width+15)/16
+    let cy=(depth+15)/16
+    let cz=(height+15)/16
+    if cx*cy*cz>281474976710656 { return .None }
+    .Some(World { width,depth,height,chunks_x:cx,chunks_y:cy,chunks_z:cz,chunks:Map.new(),
+        max_chunks,occupied:0,active_chunks:0,dirty_version:0,tick:0,next_id:1 })
+}
+
+priv fn in_bounds(w:World,x:u64,y:u64,z:u64)->bool {
+    x<w.width && y<w.depth && z<w.height
+}
+
+priv fn chunk_key(w:World,x:u64,y:u64,z:u64)->u64 {
+    ((z/16)*w.chunks_y+(y/16))*w.chunks_x+(x/16)
+}
+
+priv fn local_index(x:u64,y:u64,z:u64)->u64 {
+    ((z%16)*16+(y%16))*16+(x%16)
+}
+
+priv fn empty_chunk()->Chunk {
+    Chunk { cells:Vec.filled(4096,empty_cell()),occupied:0,dirty_version:0,state:1,last_active_tick:0 }
+}
+
+pub fn get(w:World,x:u64,y:u64,z:u64)->Option<Cell> {
+    if !in_bounds(w,x,y,z) { return .None }
+    let key=chunk_key(w,x,y,z)
+    if w.chunks.get_view(key) is .Some(chunk) {
+        return .Some(chunk.cells[local_index(x,y,z)])
+    }
+    .Some(empty_cell())
+}
+
+priv fn write_cell(mut w:World,x:u64,y:u64,z:u64,cell:Cell)->bool {
+    if !in_bounds(w,x,y,z) { return false }
+    if (cell.material==0 && cell.id!=0) || (cell.material!=0 && (cell.material>12 || cell.id==0)) { return false }
+    let key=chunk_key(w,x,y,z)
+    if !w.chunks.contains(key) {
+        if cell.material==0 { return true }
+        if w.chunks.len()>=w.max_chunks { return false }
+        w.chunks.insert(key,empty_chunk())
+        w.active_chunks+=1
+    }
+    let chunk=w.chunks.remove(key) ?? empty_chunk()
+    let index=local_index(x,y,z)
+    let old=chunk.cells[index]
+    if old.id==cell.id && old.material==cell.material {
+        w.chunks.insert(key,move chunk)
+        return true
+    }
+    if old.material==0 && cell.material!=0 {
+        chunk.occupied+=1
+        w.occupied+=1
+    }
+    if old.material!=0 && cell.material==0 {
+        chunk.occupied-=1
+        w.occupied-=1
+    }
+    w.dirty_version+=1
+    chunk.dirty_version=w.dirty_version
+    chunk.cells[index]=cell
+    if chunk.occupied==0 {
+        if chunk.state==1 { w.active_chunks-=1 }
+        // Empty chunks are reclaimed immediately; dirty_version remains a
+        // world-level monotonic sequence for change detection.
+    } else {
+        w.chunks.insert(key,move chunk)
+    }
+    true
+}
+
+pub fn put(mut w:World,x:u64,y:u64,z:u64,material:u8)->bool {
+    if material==0 || material>12 || w.next_id==std.u64.MAX { return false }
+    let cell=Cell { id:w.next_id,material }
+    if !write_cell(mut w,x,y,z,cell) { return false }
+    w.next_id+=1
+    true
+}
+
+pub fn erase(mut w:World,x:u64,y:u64,z:u64)->bool {
+    let .Some(old)=get(w,x,y,z) else { return false }
+    if old.material==0 { return false }
+    write_cell(mut w,x,y,z,empty_cell())
+}
+
+// Move a cell without changing its stable identity. Destination allocation
+// is attempted before source removal so a quota failure cannot lose matter.
+pub fn move_cell(mut w:World,sx:u64,sy:u64,sz:u64,dx:u64,dy:u64,dz:u64)->bool {
+    let .Some(source)=get(w,sx,sy,sz) else { return false }
+    let .Some(destination)=get(w,dx,dy,dz) else { return false }
+    if source.material==0 || destination.material!=0 || (sx==dx && sy==dy && sz==dz) { return false }
+    if !write_cell(mut w,dx,dy,dz,source) { return false }
+    if !write_cell(mut w,sx,sy,sz,empty_cell()) { return false }
+    true
+}
+
+pub fn wake(mut w:World,x:u64,y:u64,z:u64)->bool {
+    if !in_bounds(w,x,y,z) { return false }
+    let key=chunk_key(w,x,y,z)
+    if !w.chunks.contains(key) { return false }
+    let chunk=w.chunks.remove(key) ?? empty_chunk()
+    if chunk.state==0 { w.active_chunks+=1 }
+    chunk.state=1
+    chunk.last_active_tick=w.tick
+    w.chunks.insert(key,move chunk)
+    true
+}
+
+pub fn sleep(mut w:World,x:u64,y:u64,z:u64)->bool {
+    if !in_bounds(w,x,y,z) { return false }
+    let key=chunk_key(w,x,y,z)
+    if !w.chunks.contains(key) { return false }
+    let chunk=w.chunks.remove(key) ?? empty_chunk()
+    if chunk.state==1 { w.active_chunks-=1 }
+    chunk.state=0
+    w.chunks.insert(key,move chunk)
+    true
+}
+
+pub fn advance_tick(mut w:World)->bool {
+    if w.tick==std.u64.MAX { return false }
+    w.tick+=1
+    true
+}
+
+pub fn dirty_version(w:World,x:u64,y:u64,z:u64)->Option<u64> {
+    if !in_bounds(w,x,y,z) { return .None }
+    let key=chunk_key(w,x,y,z)
+    if w.chunks.get_view(key) is .Some(chunk) { return .Some(chunk.dirty_version) }
+    .Some(0)
+}
+
+pub fn stats(w:World)->Stats {
+    Stats { width:w.width,depth:w.depth,height:w.height,allocated_chunks:w.chunks.len(),
+        active_chunks:w.active_chunks,occupied:w.occupied,capacity:w.width*w.depth*w.height,
+        dirty_version:w.dirty_version,tick:w.tick,max_chunks:w.max_chunks }
+}
+
+test "sparse chunks allocate only touched blocks and address boundaries" {
+    let .Some(w)=new(33,17,19,8) else { assert false }
+    assert stats(w).allocated_chunks==0
+    assert put(mut w,15,15,15,4)
+    assert put(mut w,16,15,15,5)
+    assert put(mut w,32,16,18,6)
+    assert stats(w).allocated_chunks==3
+    assert stats(w).occupied==3
+    assert get(w,15,15,15)==.Some(Cell { id:1,material:4 })
+    assert get(w,16,15,15)==.Some(Cell { id:2,material:5 })
+    assert get(w,32,16,18)==.Some(Cell { id:3,material:6 })
+    assert get(w,33,16,18).is_none()
+}
+
+test "chunk quota rejects new allocation without mutating existing matter" {
+    let .Some(w)=new(64,16,16,1) else { assert false }
+    assert put(mut w,0,0,0,4)
+    let before=stats(w)
+    assert !put(mut w,16,0,0,5)
+    assert stats(w).occupied==before.occupied
+    assert stats(w).allocated_chunks==before.allocated_chunks
+    assert get(w,0,0,0)==.Some(Cell { id:1,material:4 })
+    assert get(w,16,0,0)==.Some(empty_cell())
+}
+
+test "cross chunk move preserves identity and updates dirty versions" {
+    let .Some(w)=new(48,16,16,3) else { assert false }
+    assert put(mut w,15,3,3,8)
+    let before=get(w,15,3,3) ?? empty_cell()
+    assert move_cell(mut w,15,3,3,16,3,3)
+    assert get(w,15,3,3)==.Some(empty_cell())
+    assert get(w,16,3,3)==.Some(before)
+    assert stats(w).occupied==1
+    assert stats(w).allocated_chunks==1
+    assert stats(w).dirty_version==3
+}
+
+test "empty chunks are reclaimed and active sleep state is counted" {
+    let .Some(w)=new(32,16,16,2) else { assert false }
+    assert put(mut w,1,1,1,2)
+    assert stats(w).active_chunks==1
+    assert sleep(mut w,1,1,1)
+    assert stats(w).active_chunks==0
+    assert wake(mut w,1,1,1)
+    assert stats(w).active_chunks==1
+    assert erase(mut w,1,1,1)
+    assert stats(w).allocated_chunks==0
+    assert stats(w).active_chunks==0
+    assert stats(w).occupied==0
+}
+
+test "invalid edits and tick overflow are rejected" {
+    let .Some(w)=new(2,2,2,1) else { assert false }
+    assert !put(mut w,2,0,0,1)
+    assert !put(mut w,0,0,0,0)
+    assert !put(mut w,0,0,0,13)
+    assert !erase(mut w,0,0,0)
+    assert !advance_tick(mut w) == false
+    assert stats(w).tick==1
+    assert new(0,1,1,1).is_none()
+    assert new(1,1,1,0).is_none()
+}
