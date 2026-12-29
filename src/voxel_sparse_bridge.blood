@@ -1,0 +1,220 @@
+namespace vloodx.voxel
+
+// Native authority move, never a shadow solver. The source remains owned by
+// the caller on rejection and is consumed only after a fully validated
+// continuous candidate exists with a working native checkpoint.
+@derive(std.Json)
+pub struct SparseMixedBridgeReport {
+    pub source_tick:u64
+    pub source_hz:u64
+    pub native_hz:u64
+    pub pitch_dmm:u64
+    pub preserved_ids:u64
+    pub representative_sensible_mj:i64
+    pub representative_heat_input_mj:i64
+    pub representative_heat_removed_mj:i64
+    pub physical_mass_kg:f64
+    pub physical_sensible_from_20c_j:f64
+    pub physical_enthalpy_j:f64
+    pub maximum_temperature_error_c:f64
+    pub mass_residual_kg:f64
+    pub energy_residual_j:f64
+}
+pub struct SparseMixedImported {
+    pub world:World
+    pub report:SparseMixedBridgeReport
+}
+@derive(Copy)
+priv struct BridgeExpected {
+    material:u8
+    center:vloodx.contact3d.Vec3
+    mass:f64
+    temperature:f64
+    enthalpy:f64
+}
+priv fn bridge_actual(e:BridgeExpected,material:u8,position:vloodx.particle_fluid.Vec3,velocity:vloodx.particle_fluid.Vec3,
+    mass:f64,temperature:f64,enthalpy:f64)->bool {
+    material==e.material && position.x==e.center.x && position.y==e.center.y && position.z==e.center.z &&
+        velocity.x==0.0 && velocity.y==0.0 && velocity.z==0.0 &&
+        std.f64.abs(mass-e.mass)<=0.000000001*std.num.max(1.0,e.mass) &&
+        std.f64.abs(temperature-e.temperature)<=0.000000001 &&
+        std.f64.abs(enthalpy-e.enthalpy)<=0.000000001*std.num.max(1.0,std.f64.abs(e.enthalpy))
+}
+priv fn build_sparse_mixed(p:vloodx.chunks.MixedBridgeRegion)->Option<SparseMixedImported> {
+    let pitch=p.pitch_dmm.to_f64()/10000.0
+    let .Some(m)=vloodx.mixed_world.new(vloodx.contact3d.v(p.width.to_f64()*pitch,p.depth.to_f64()*pitch,p.height.to_f64()*pitch),pitch) else {return .None}
+    let volume=pitch*pitch*pitch
+    let catalog=vloodx.materials.defaults()
+    let mass=0.0
+    let sensible=0.0
+    let enthalpy=0.0
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let by_id:Map<u64,BridgeExpected>=Map.new()
+    for c in p.cells {
+        let center=vloodx.contact3d.v((c.x.to_f64()+0.5)*pitch,(c.y.to_f64()+0.5)*pitch,(c.z.to_f64()+0.5)*pitch)
+        let .Some(mat)=catalog.get(c.material.to_u16()) else {return .None}
+        // Sparse cells provide no actual physical mass. Interpret the
+        // explicitly chosen cell volume at the same native bulk density used
+        // by the continuous solver. Preserve temperature, not the aggregate
+        // joules of the sparse reference's fictive representative 1g parcels.
+        let density=if c.material==3 {1000.0} else {solid_density(c.material)}
+        let cp=if c.material==3 {4184.0} else {mat.specific_heat_j_kg_k.to_f64()}
+        let physical_mass=density*volume
+        let h=if c.material==3 {334000.0+cp*c.temperature_c} else {cp*c.temperature_c}
+        let added=if c.material==3 {vloodx.mixed_world.add_water(mut m,c.id,center,zero)}
+            else {vloodx.mixed_world.add_solid(mut m,c.id,c.material,center,zero,pitch,density)}
+        if !added || !vloodx.mixed_world.seed_enthalpy(mut m,c.id,h) {return .None}
+        by_id.insert(c.id,BridgeExpected{material:c.material,center,mass:physical_mass,temperature:c.temperature_c,enthalpy:physical_mass*h})
+        mass+=physical_mass
+        sensible+=physical_mass*cp*(c.temperature_c-20.0)
+        enthalpy+=physical_mass*h
+    }
+    let q=vloodx.mixed_world.snapshot(m)
+    if q.solids.len()+q.water.len()!=p.cells.len() || q.ticks!=0 ||
+        std.f64.abs(q.solid_mass_kg+q.water_mass_kg-mass)>0.000000001*std.num.max(1.0,mass) ||
+        std.f64.abs(q.stored_energy_j-enthalpy)>0.000000001*std.num.max(1.0,std.f64.abs(enthalpy)) {return .None}
+    let temp_error=0.0
+    for c in q.solids {
+        let .Some(e)=by_id.get_view(c.id) else {return .None}
+        if c.edge_m!=pitch || !bridge_actual(e,c.material,c.position,c.velocity,c.mass_kg,c.temperature_c,c.enthalpy_j) {return .None}
+        temp_error=std.num.max(temp_error,std.f64.abs(c.temperature_c-e.temperature))
+    }
+    for c in q.water {
+        let .Some(e)=by_id.get_view(c.id) else {return .None}
+        if c.nominal_edge_m!=pitch || c.phase!="liquid" || !bridge_actual(e,3,c.position,c.velocity,c.mass_kg,c.temperature_c,c.enthalpy_j) {return .None}
+        temp_error=std.num.max(temp_error,std.f64.abs(c.temperature_c-e.temperature))
+    }
+    if temp_error>0.000000001 {return .None}
+    // Construct the owning World without allocating a dense lattice.
+    let .Some(w)=new_body_storage(p.width,p.depth,p.height) else {return .None}
+    w.mixed=move m
+    w.mixed_mode=true
+    w.physical=true
+    w.edge_dmm=p.pitch_dmm
+    w.next_id=p.next_id
+    w.tick=p.source_tick
+    w.mixed_origin_tick=p.source_tick
+    w.mixed_origin_hz=p.source_hz
+    w.live=p.cells.len()
+    // Checkpoint admission is part of the transaction, not a future promise.
+    if !can_checkpoint_mixed(w) {return .None}
+    let .Some(checkpoint)=save_world(w) else {return .None}
+    let .Some(restored)=load_world(checkpoint) else {return .None}
+    if save_world(restored)!=.Some(checkpoint) {return .None}
+    let report=SparseMixedBridgeReport{source_tick:p.source_tick,source_hz:p.source_hz,native_hz:120,pitch_dmm:p.pitch_dmm,
+        preserved_ids:p.cells.len(),representative_sensible_mj:p.source_heat_mj,representative_heat_input_mj:p.source_heat_input_mj,
+        representative_heat_removed_mj:p.source_heat_removed_mj,physical_mass_kg:mass,physical_sensible_from_20c_j:sensible,
+        physical_enthalpy_j:enthalpy,maximum_temperature_error_c:temp_error,mass_residual_kg:q.mass_residual_kg,energy_residual_j:q.energy_residual_j}
+    .Some(SparseMixedImported{world:move w,report})
+}
+
+pub fn consume_sparse_mixed(move source:vloodx.chunks.World,clock:vloodx.scheduler.Fixed,pitch_dmm:u64)->Result<SparseMixedImported,vloodx.chunks.World> {
+    let .Some(p)=vloodx.chunks.prepare_mixed_bridge(source,clock,pitch_dmm) else {return .Err(move source)}
+    let .Some(out)=build_sparse_mixed(p) else {return .Err(move source)}
+    .Ok(move out)
+}
+
+test "sparse owning mixed bridge consumes full resident region with exact IDs thermal state and clock" {
+    let .Some(source)=vloodx.chunks.new(32,16,16,2) else {assert false;return}
+    assert vloodx.chunks.put(mut source,2,2,1,1)
+    assert vloodx.chunks.put(mut source,4,4,1,1)
+    assert vloodx.chunks.erase(mut source,4,4,1)
+    assert vloodx.chunks.put(mut source,17,5,2,8)
+    assert vloodx.chunks.put(mut source,20,6,3,3)
+    assert vloodx.chunks.add_heat(mut source,2,2,1,7900)
+    assert vloodx.chunks.add_heat(mut source,17,5,2,-4000)
+    assert vloodx.chunks.add_heat(mut source,20,6,3,20910)
+    let bounds=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(plan)=vloodx.chunks.prepare_region(source,bounds) else {assert false;return}
+    assert vloodx.chunks.switch_region(mut source,bounds,plan.world_version,plan.tick,plan.token,[]).is_some()
+    let .Some(clock)=vloodx.scheduler.new(30,8) else {assert false;return}
+    let .Some(frame)=vloodx.scheduler.advance_granular(mut clock,mut source,99999999) else {assert false;return}
+    assert frame.steps==3 && vloodx.chunks.stats(source).tick==3
+    let .Ok(out)=consume_sparse_mixed(move source,clock,1000) else {assert false;return}
+    let r=out.report
+    let w=move out.world
+    assert r.source_tick==3 && r.source_hz==30 && r.native_hz==120 && r.preserved_ids==3
+    assert r.representative_sensible_mj==24810 && r.representative_heat_input_mj==24810 && r.representative_heat_removed_mj==0
+    assert std.f64.abs(r.physical_mass_kg-4.5)<0.000000001
+    assert std.f64.abs(r.physical_sensible_from_20c_j-33100.0)<0.000001
+    assert r.maximum_temperature_error_c<0.000000001 && std.f64.abs(r.mass_residual_kg)<0.000000001 && std.f64.abs(r.energy_residual_j)<0.000001
+    assert w.cells.len()==0 && w.supported.len()==0 && w.dynamic_ix.len()==0 && w.dynamic_slots.len()==0
+    assert w.mixed_mode && w.next_id==5 && w.live==3 && w.tick==3 && w.mixed_origin_tick==3 && w.mixed_origin_hz==30
+    let .Some(q)=mixed_snapshot(w) else {assert false;return}
+    assert q.solids.len()==2 && q.water.len()==1 && q.ticks==0
+    assert q.solids[0].id==1 && q.solids[0].material==1 && q.solids[1].id==3 && q.solids[1].material==8 && q.water[0].id==4
+    assert std.f64.abs(q.solids[0].position.x-0.25)<0.000000001 && std.f64.abs(q.solids[1].position.x-1.75)<0.000000001
+    assert std.f64.abs(q.water[0].position.x-2.05)<0.000000001 && std.f64.abs(q.water[0].position.z-0.35)<0.000000001
+    assert std.f64.abs(q.solids[0].temperature_c-30.0)<0.000000001 && std.f64.abs(q.solids[1].temperature_c-15.0)<0.000000001
+    assert std.f64.abs(q.water[0].temperature_c-25.0)<0.000000001 && q.water[0].phase=="liquid"
+    assert q.solids[0].edge_m==0.1 && q.water[0].nominal_edge_m==0.1
+    assert !host_grid_active(w) && !put(mut w,1,1,1,1)
+    let .Some(saved)=save_world(w) else {assert false;return}
+    let .Some(copy)=load_world(saved) else {assert false;return}
+    assert save_world(copy)==.Some(saved)
+    for _ in 0..4 {step(mut w,true);step(mut copy,true)}
+    let .Some(next)=mixed_snapshot(w) else {assert false;return}
+    assert next.ticks==4 && w.tick==7 && w.mixed_origin_tick==3
+    assert save_world(w)==save_world(copy)
+    assert mixed_add_water(mut w,vloodx.contact3d.v(0.8,1.2,1.0))==5
+    assert mixed_add_water(mut copy,vloodx.contact3d.v(0.8,1.2,1.0))==5
+    assert save_world(w)==save_world(copy)
+}
+
+test "sparse owning mixed bridge rejects paged and unavailable cells without changing source" {
+    let .Some(source)=vloodx.chunks.new(32,16,16,2) else {assert false;return}
+    assert vloodx.chunks.put(mut source,2,2,1,1) && vloodx.chunks.put(mut source,20,6,3,3)
+    let .Some(page)=vloodx.chunks.evict_chunk(mut source,vloodx.chunks.ChunkCoord{x:1,y:0,z:0}) else {assert false;return}
+    let .Some(saved)=vloodx.chunks.save_checkpoint(source) else {assert false;return}
+    let .Some(clock)=vloodx.scheduler.new(30,8) else {assert false;return}
+    let .Err(same)=consume_sparse_mixed(move source,clock,1000) else {assert false;return}
+    assert vloodx.chunks.save_checkpoint(same)==.Some(saved)
+    assert vloodx.chunks.restore_chunk(mut same,page)
+    assert vloodx.chunks.erase(mut same,20,6,3)
+    assert vloodx.chunks.put(mut same,3,3,2,3)
+    let one=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    let .Some(plan)=vloodx.chunks.prepare_region(same,one) else {assert false;return}
+    assert vloodx.chunks.switch_region(mut same,one,plan.world_version,plan.tick,plan.token,[]).is_some()
+    assert !vloodx.chunks.available(same,20,6,3) && !vloodx.chunks.is_paged(same,20,6,3)
+    let .Some(before)=vloodx.chunks.save_checkpoint(same) else {assert false;return}
+    let .Err(back)=consume_sparse_mixed(move same,clock,1000) else {assert false;return}
+    assert vloodx.chunks.save_checkpoint(back)==.Some(before)
+}
+
+test "sparse owning mixed bridge rejects retained moisture thermal-time mismatch and clock remainder" {
+    let .Some(source)=vloodx.chunks.new(16,16,16,1) else {assert false;return}
+    assert vloodx.chunks.put(mut source,2,2,1,8) && vloodx.chunks.put(mut source,6,6,3,3)
+    let .Some(clock)=vloodx.scheduler.new(30,8) else {assert false;return}
+    let .Some(original)=vloodx.chunks.save_checkpoint(source) else {assert false;return}
+    assert vloodx.chunks.add_moisture(mut source,2,2,1,100)
+    let .Some(wet)=vloodx.chunks.save_checkpoint(source) else {assert false;return}
+    let .Err(back)=consume_sparse_mixed(move source,clock,1000) else {assert false;return}
+    assert vloodx.chunks.save_checkpoint(back)==.Some(wet)
+    let .Some(a)=vloodx.chunks.load_checkpoint(original) else {assert false;return}
+    assert vloodx.chunks.step_heat(mut a,100)
+    let .Some(thermal)=vloodx.chunks.save_checkpoint(a) else {assert false;return}
+    let .Err(b)=consume_sparse_mixed(move a,clock,1000) else {assert false;return}
+    assert vloodx.chunks.save_checkpoint(b)==.Some(thermal)
+    let .Some(c)=vloodx.chunks.load_checkpoint(original) else {assert false;return}
+    let .Some(f)=vloodx.scheduler.advance(mut clock,1000) else {assert false;return}
+    assert f.steps==0
+    let .Err(d)=consume_sparse_mixed(move c,clock,1000) else {assert false;return}
+    assert vloodx.chunks.save_checkpoint(d)==.Some(original.clone())
+    let .Some(wrong)=vloodx.scheduler.new(60,8) else {assert false;return}
+    let .Err(e)=consume_sparse_mixed(move d,wrong,1000) else {assert false;return}
+    assert vloodx.chunks.save_checkpoint(e)==.Some(original)
+}
+
+test "sparse owning mixed bridge rejects unsupported matter and unmatched native committed tick" {
+    let .Some(a)=vloodx.chunks.new(16,16,16,1) else {assert false;return}
+    assert vloodx.chunks.put(mut a,2,2,1,4) && vloodx.chunks.put(mut a,6,6,3,3)
+    let .Some(clock)=vloodx.scheduler.new(30,8) else {assert false;return}
+    let .Some(bad)=vloodx.chunks.save_checkpoint(a) else {assert false;return}
+    let .Err(b)=consume_sparse_mixed(move a,clock,1000) else {assert false;return}
+    assert vloodx.chunks.save_checkpoint(b)==.Some(bad)
+    assert vloodx.chunks.erase(mut b,2,2,1) && vloodx.chunks.put(mut b,2,2,1,1)
+    assert vloodx.chunks.advance_tick(mut b)
+    let .Some(unmatched)=vloodx.chunks.save_checkpoint(b) else {assert false;return}
+    let .Err(c)=consume_sparse_mixed(move b,clock,1000) else {assert false;return}
+    assert vloodx.chunks.save_checkpoint(c)==.Some(unmatched)
+}

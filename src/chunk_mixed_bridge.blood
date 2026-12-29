@@ -1,0 +1,93 @@
+namespace vloodx.chunks
+
+// Read-only admission/extraction for a consuming native mixed-world bridge.
+// Sparse storage has no intrinsic physical pitch/mass/velocity or clock;
+// the caller must supply a compatible drained native fixed scheduler and
+// explicitly choose the SI size of each sparse cell.
+@derive(Copy,std.Json)
+pub struct MixedBridgeCell {
+    pub id:u64
+    pub x:u64
+    pub y:u64
+    pub z:u64
+    pub material:u8
+    pub sensible_mj:i64
+    pub temperature_c:f64
+}
+pub struct MixedBridgeRegion {
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+    pub pitch_dmm:u64
+    pub source_tick:u64
+    pub source_hz:u64
+    pub next_id:u64
+    pub source_heat_mj:i64
+    pub source_heat_input_mj:i64
+    pub source_heat_removed_mj:i64
+    pub cells:Vec<MixedBridgeCell>
+}
+
+// The entire finite domain must be available. An active smaller region does
+// not establish authority over the unavailable remainder, even if no pages
+// happen to be present. Never translate a nonzero regional origin silently.
+pub fn prepare_mixed_bridge(w:World,clock:vloodx.scheduler.Fixed,pitch_dmm:u64)->Option<MixedBridgeRegion> {
+    let s=vloodx.scheduler.stats(clock)
+    if pitch_dmm<200 || pitch_dmm>4000 || s.hz!=vloodx.microcells.rate(pitch_dmm) ||
+       s.tick!=w.tick || s.accumulator_ns!=0 || s.dropped_total_ns!=0 || w.tick>1000000000 {return .None}
+    if w.width<3 || w.depth<3 || w.height<3 || w.width>192 || w.depth>128 || w.height>96 ||
+       w.width*w.depth*w.height>1048576 || w.width*pitch_dmm>800000 || w.depth*pitch_dmm>800000 || w.height*pitch_dmm>800000 ||
+       w.chunks.len()>MAX_REGION_RESIDENT || w.paged.len()!=0 || w.paged_occupied!=0 ||
+       w.active_cells.len()!=0 || w.last_moves!=0 || w.next_id==0 || w.occupied==0 ||
+       w.occupied>vloodx.cube_broadphase.solid_capacity()+vloodx.particle_fluid.liquid_capacity() {return .None}
+    if w.window is .Some(b) {
+        if b.x0!=0 || b.y0!=0 || b.z0!=0 || b.x1+1!=w.chunks_x || b.y1+1!=w.chunks_y || b.z1+1!=w.chunks_z {return .None}
+    }
+    // Current sparse thermal parcels are representative 1g at reference
+    // 20 C, and their thermal elapsed time is a separate clock. Only
+    // current sensible heat edits (no independent thermal-time evolution,
+    // no retained moisture, no erased moisture history) are admitted.
+    let ledger=thermal_stats(w)
+    if ledger.residual_heat_mj!=0 || ledger.residual_moisture_mg!=0 || ledger.paged_heat_mj!=0 ||
+        ledger.total_moisture_mg!=0 || ledger.added_moisture_mg!=0 || ledger.removed_moisture_mg!=0 ||
+        ledger.steps!=0 || ledger.elapsed_ms!=0 {return .None}
+    let table=parcel_table()
+    let keys:Vec<u64>=[]
+    for k in w.chunks.keys() {keys.push(k)}
+    keys.sort()
+    let ids:Map<u64,bool>=Map.new()
+    let cells:Vec<MixedBridgeCell>=[]
+    let solids:u64=0
+    let liquids:u64=0
+    let heat:i64=0
+    for key in keys {
+        let .Some(chunk)=w.chunks.get_view(key) else {return .None}
+        let coord=coordinate_for_key(w,key)
+        let live:u64=0
+        for i in 0..chunk.cells.len() {
+            let c=chunk.cells[i]
+            if c.material==0 {continue}
+            let x=coord.x*CHUNK_EDGE+i%CHUNK_EDGE
+            let y=coord.y*CHUNK_EDGE+(i/CHUNK_EDGE)%CHUNK_EDGE
+            let z=coord.z*CHUNK_EDGE+i/(CHUNK_EDGE*CHUNK_EDGE)
+            // Bounded first bridge admits stone, soil and liquid water
+            // only; no unsupported material/shape or implicit phase claim.
+            if !in_bounds(w,x,y,z) || !available(w,x,y,z) || c.id==0 || c.id>=w.next_id ||
+                ids.contains(c.id) || c.moisture_mg!=0 || c.moved_tick>w.tick ||
+                (c.material!=1 && c.material!=3 && c.material!=8) || !valid_thermal_cell(c,table) {return .None}
+            ids.insert(c.id,true)
+            live+=1
+            heat+=c.heat_mj
+            if c.material==3 {liquids+=1} else {solids+=1}
+            if solids>vloodx.cube_broadphase.solid_capacity() || liquids>vloodx.particle_fluid.liquid_capacity() {return .None}
+            let cp=table[c.material.to_u64()].cp_mj_k.to_f64()
+            let temp=20.0+c.heat_mj.to_f64()/cp
+            if !std.f64.is_finite(temp) || temp<0.0 || temp>80.0 {return .None}
+            cells.push(MixedBridgeCell{id:c.id,x,y,z,material:c.material,sensible_mj:c.heat_mj,temperature_c:temp})
+        }
+        if live!=chunk.occupied {return .None}
+    }
+    if liquids==0 || cells.len()!=w.occupied || heat!=ledger.resident_heat_mj {return .None}
+    .Some(MixedBridgeRegion{width:w.width,depth:w.depth,height:w.height,pitch_dmm,source_tick:w.tick,
+        source_hz:s.hz,next_id:w.next_id,source_heat_mj:heat,source_heat_input_mj:ledger.input_heat_mj,source_heat_removed_mj:ledger.removed_heat_mj,cells:move cells})
+}

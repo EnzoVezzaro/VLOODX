@@ -36,6 +36,7 @@ python3 scripts/verify-mixed-wet-region.py
 python3 scripts/verify-oriented-raster.py
 python3 scripts/verify-owning-oriented.py
 python3 scripts/verify-api-atomicity.py
+python3 scripts/verify-sparse-mixed-bridge.py
 python3 scripts/verify-region-runtime.py
 python3 scripts/verify-region-durability.py
 python3 scripts/verify-world-constraints.py

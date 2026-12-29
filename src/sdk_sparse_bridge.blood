@@ -1,0 +1,38 @@
+namespace vloodx.sdk
+
+// Context-owned conversion. The staged native candidate is never published
+// before validated allocation and retirement of the original sparse handle.
+// Foreign sparse APIs only expose direct steps, so use explicit chosen Hz and
+// native committed tick (no hidden host wall-time accumulator).
+@export("vloodx_session_sparse_consume_mixed")
+pub fn session_sparse_consume_mixed(context:u64,source:u64,pitch_dmm:u32,hz:u32,mut report:[u8],mut written:[u64])->u64 {
+    if report.len()<4096 || written.len()<1 {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let handle:u64=0
+    let result:str=""
+    for i in 0..s.children.len() {
+        let c=s.children[i]
+        if c.handle!=source || c.kind!=2 {continue}
+        let packet=std.hot.try_with_box<vloodx.chunks.World,str>(source,|w| {vloodx.chunks.save_checkpoint(w) ?? ""}) ?? ""
+        if packet=="" {break}
+        let .Some(staged)=vloodx.chunks.load_checkpoint(packet) else {break}
+        let tick=vloodx.chunks.stats(staged).tick
+        let .Some(clock)=vloodx.scheduler.fixed_for_explicit_ticks(hz.to_u64(),tick) else {break}
+        let .Ok(out)=vloodx.voxel.consume_sparse_mixed(move staged,clock,pitch_dmm.to_u64()) else {break}
+        let units=vloodx.voxel.mixed_region_units(out.world)
+        let reserve=std.num.max(c.units,units)
+        let extra=reserve-c.units
+        if units==0 || extra>s.max_units-s.used_units {break}
+        let text=std.json.encode(out.report)
+        if std.bytes.of_str(text).len()>report.len() {break}
+        let .Ok(next)=std.hot.try_box_new<vloodx.voxel.World>(move out.world) else {break}
+        if !drop_child(c) {let _=std.hot.try_box_drop<vloodx.voxel.World>(next);break}
+        s.children[i]=Child{handle:next,kind:1,units:reserve}
+        s.used_units+=extra
+        handle=next;result=text
+        break
+    }
+    if !settle(context,move s) || handle==0 {return 0}
+    written[0]=write_text(result,mut report)
+    handle
+}
