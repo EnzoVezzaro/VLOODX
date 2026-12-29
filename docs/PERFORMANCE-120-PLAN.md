@@ -50,3 +50,17 @@ Use only compiler capabilities verified in the installed 0.0.26 guide:
 Use the same authorized machine, original comparable worlds, object count, render **and simulation** distance, resolution, stable visual settings, travel/build/load sequence, software/edition and temperature/power conditions. A measured vanilla/modded comparison is separate; the current published M2 estimate is not our own result. Benchmark cold and warmed-up cases, multiple repeated runs, uncapped headless/native throughput and actual high-refresh display where possible, unique frame IDs and timestamps, average/low FPS, p95≤8.33 ms (p99 and max disclosed), state correctness, active physical workload and peak RAM.
 
 Report competitiveness only with equal comparable visual/world load. Physically richer Vloodx-only mixed-material simulations are additional separate tests, not a justification for comparing unlike FPS numbers. Existing 1080p60 capture with 30 Hz simulated state, CPU benchmark passing at 16.67 ms, or a GPU/UI API's existence **cannot prove 120 FPS**, nor does lowering native LOD/quality or shrinking physical world scale.
+
+## Actual same-machine physical resize experiment (M2)
+
+Five fresh runs use the same 215,448 dry independent cubes, 60 Hz model clock, fixed camera, 1920×1080 and actual LOD8; only the physical edge and consequently physical settling/visible coverage differ. After one warmup, 60 native steps and renders were measured per size, sequentially on the same Mac14,7 Apple M2 16GB.
+
+| Edge | Solver p95 | Raster p95 | Combined p95 |
+|---:|---:|---:|---:|
+| 250 mm | 5.04 ms | 16.88 ms | 21.44 ms |
+| 125 mm | 4.63 ms | 8.79 ms | 12.98 ms |
+| 50 mm | 4.54 ms | 5.50 ms | 9.74 ms |
+| 2.5 mm | 4.41 ms | 3.37 ms | 7.63 ms |
+| 1 mm | 4.54 ms | 3.30 ms | 7.62 ms |
+
+The physical solver p95 spread is 14.46%, within the provisional 25% variance gate. Native raster time is not yet constant (5.11× ratio): actual projected coverage and contacts/occlusion differ markedly as cubes shrink. The 250 mm dense aligned case is the key remaining performance target; do not claim 120 FPS from the lowest-coverage cases or infer a matched comparison with Minecraft. All six ordinary landscape benchmark scenes passed the combined 60 Hz native budget in the latest fixed-size matrix; the separate 120 Hz target remains qualified only for the stated sparse-coverage cases, not for equivalent game workloads or the native display. See [raw resize results](../benchmarks/results/m2-native-resize-2026-12-29.json) and [parallel landscape results](../benchmarks/results/m2-native-parallel-landscapes-2026-12-29.json).
