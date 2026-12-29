@@ -193,7 +193,9 @@ scenarios.forEach((s,i)=>{
  body.append(label,dimensions);b.append(num,body);b.onclick=()=>load(i);$("scenes").append(b);
 });
 function status(text){$("status").textContent=text}
-function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?1000/Number($("tickRate").value):0}playing=value;$("play").textContent=value?"Ⅱ Pause":"▶ Play";$("play").classList.toggle("primary",!value);refreshAtmosphere()}
+function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?1000/Number($("tickRate").value):0}playing=value;$("play").querySelector("span").textContent=value?"Pause":"Play";
+ $("play").title=value?"Pause simulation":"Play simulation";
+ $("play").classList.toggle("playing",value);refreshAtmosphere()}
 async function call(args){
  const response=await fetch("/api/lab",{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)});
  const result=await response.json();
@@ -308,7 +310,8 @@ function tool(next){
  mode=next;
  const aiming=mode==="drop";
  $("throw").setAttribute("aria-pressed",String(aiming));
- $("throw").textContent=aiming?"Cancel aim":"Aim bomb";
+ $("throw").title=aiming?"Cancel aiming (Esc)":"Select a target in the world";
+ $("throw").querySelector("span").textContent=aiming?"Cancel aim":"Aim bomb";
  document.body.classList.toggle("aiming",aiming);
  document.querySelector(".hint").textContent=aiming?"Click a voxel to drop · Esc cancels":"Click a pixel · Shift-drag to pan · Wheel to zoom";
  for(const button of document.querySelectorAll("[data-mode]")){
@@ -334,6 +337,7 @@ async function resetScene(i){
   button.disabled=rigid||(flat&&button.dataset.mode==="ripple");
  }
  for(const id of ["effect","weather","stopFx","throw","bomb"])$(id).hidden=flat||s.assembly_state!==0;
+ document.querySelector(".powers").hidden=flat||s.assembly_state!==0;
  $("weather").value=String(i===7?2:i===8?3:i===17?6:1);
  $("tickRate").value=s.physical?"30":"60";
  $("inspector").textContent="No selection";apply(result,true);
