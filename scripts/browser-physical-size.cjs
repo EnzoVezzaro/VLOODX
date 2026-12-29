@@ -21,7 +21,7 @@ const {chromium}=require("playwright"),assert=require("node:assert/strict");
  await p.click('[data-filter="nature"]');await p.click('[data-scenario="13"]');await p.waitForFunction(()=>document.getElementById("sceneName").textContent==="River highlands");await ready();
  const oldEdge=await p.locator("#physicalCubeSize").innerText();
  await p.click("#physicalCubeSize");await p.locator("#physicalSizeInput").fill("100");await p.locator("#applyCubeSize").click();
- await p.waitForFunction(()=>document.getElementById("status").textContent.includes("bounded solid-only"));
+ await p.waitForFunction(()=>document.getElementById("status").textContent.includes("solid-only scene"));
  assert.equal(await p.locator("#physicalCubeSize").innerText(),oldEdge);assert.deepEqual(errors,[]);
  console.log(JSON.stringify({unsupportedSceneUnchanged:true,first:a.cube_size_mm,second:c.cube_size_mm,bodies:c.cube_count,firstTick:a.tick,secondTick:c.tick,frameCount:frames.length,zeroCameraZoomChanges:true,errors}));
 }finally{await b.close()}})().catch(e=>{console.error(e);process.exit(1)});

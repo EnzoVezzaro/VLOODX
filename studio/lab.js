@@ -21,7 +21,7 @@ const scenarios=[
  ["12","Gravity & contacts","48 × 40 × 32","Three loose voxels touch an intact column but must fall; authored beam constraints remain independent of contact."],
  ["13","Caribbean coastal plaza","192 × 128 × 40","Fine native geometry: colonial church, tiled roofs, market stalls, palms, fountain, seawall and pier."],
  ["14","River highlands","144 × 96 × 72","Dense native terrain with layered hills, river, forest, supported bridge and masonry buildings."],
- ["15","Calibrated cube workshop","48 × 36 × 32","Quarter-meter loose cubes, 30 Hz native gravity, controlled drop, slide and stacking."],
+ ["15","Calibrated cube workshop","48 × 36 × 32","Quarter-meter loose cubes, native gravity, controlled drop, slide and stacking."],
  ["16","Tidal archipelago","160 × 120 × 40","Three tropical islands with broad native wave fields, beaches, rock shelves, foliage and a lighthouse."],
  ["17","Rolling & impacts","16 × 8 m","Planar disks · 240 Hz. A heavy wheel rolls down the incline into three lighter bodies. Step or play to see momentum transfer."],
  ["18","Lake spillway","72 × 32 × 22","A raised lake drains through a notch into a stepped waterfall. Watch the dry plain flood, adjust resistance or release bank soil."],
@@ -153,7 +153,7 @@ function updateStats(result){
  const s=result.state;
  $("physicalCubeSize").textContent=s.bodies?.length?"Rigid workshop":"Cube "+metric(s.cube_size_mm||s.cell_mm||250)+" mm";
  $("physicalCubeSize").disabled=!!s.bodies?.length;
- $("physicalCubeSize").title=s.cube_resize_supported?"Edit physical cube edge (mm); center stays fixed":"Physical resize currently supported in bounded solid-only scenes. Click for available options.";
+ $("physicalCubeSize").title=s.cube_resize_supported?"Edit physical cube edge (mm); center stays fixed":"Physical resizing is available in solid-only scenes; large worlds support aligned shrinking.";
  if(s.cube_mode){
   $("environment").hidden=true;document.querySelector(".powers").hidden=true;
   for(const id of ["solver","grid","radius","material","viscosity","microDemoOpen","settings","detail"])$(id).disabled=true;
@@ -181,7 +181,7 @@ function updateStats(result){
  $("roundtrip").textContent=result.roundtrip_ms.toFixed(1)+" ms";
  $("releasedCells").textContent=fmt(s.released_total||0);$("looseCells").textContent=fmt(s.loose_cells||0);
  $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=(s.orb_hit_id||s.contact_id)?fmt(s.orb_hit_id||s.contact_id):"—";
- $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.cube_mode?" · "+metric(s.cube_size_mm)+" mm bodies / 30 Hz":s.bodies?.length?" · 240 Hz":s.physical?" · "+(s.cell_mm>=10?metric(s.cell_mm/10)+" cm":s.cell_mm+" mm")+" cells / "+s.physics_hz+" Hz":"");
+ $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.cube_mode?" · "+metric(s.cube_size_mm)+" mm bodies / 60 Hz":s.bodies?.length?" · 240 Hz":s.physical?" · "+(s.cell_mm>=10?metric(s.cell_mm/10)+" cm":s.cell_mm+" mm")+" cells / "+s.physics_hz+" Hz":"");
  const active=s.effect_running??(s.effect_kind&&s.effect_age<s.effect_duration);
  if(env?.weather_ticks>0){$("effectState").textContent=["","RAIN","WIND","RAINSTORM","LONG WAVE","EMBER SHOWER"][env.weather_mode]+" · NATIVE";$("effectMoves").textContent=(env.weather_ticks/env.weather_hz).toFixed(1)+" s remaining";return}
  $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.orb_state===3?"NO CONTACT / MISSED":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
@@ -604,7 +604,7 @@ function applyCubeSize(){
  closeCubeEditor();
  action(async()=>{
   const result=await call({op:"resize_blocks",edge_dmm:Math.round(mm*10)});
-  apply(result,true);$("tickRate").value="30";tool("hand");status("Centers preserved · native cube contact and gravity");resume();
+  apply(result,true);$("tickRate").value=String(result.state.physics_hz||60);tool("hand");status("Centers preserved · native cube contact and gravity");resume();
  });
 }
 $("applyCubeSize").onclick=applyCubeSize;
