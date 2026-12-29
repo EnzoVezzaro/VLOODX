@@ -30,3 +30,27 @@ Camera zoom changes projection only. The current native world stores one occupie
 ## Camera invariance
 
 Historical adaptive preview evidence (now superseded by fixed-quality rendering): an adaptive raster must never modify the apparent camera framing. The native View includes the reference viewport fit width and height; Blood calculates fit from that reference and scales only the sampling resolution. On the real browser, the highland view switched from 1920 to 768 render pixels during live native rain and returned to 1920 after pause, preserving the same requested zoom. The native half-resolution invariant test checks scale and translation exactly at matching aspect ratios. No physical size parameter changes on camera movement.
+
+## Engine physics versus external output (current candidate)
+
+Simulation operates in metric world coordinates with its own fixed model clock. Framebuffer size, camera, external display and external capture do not determine physics pitch, gravity, time, stable IDs or contact dimensions. `verify-engine-acceptance.py` verifies matching physical state at 320×180 and 1920×1080, including selected stable body IDs, exact poses, edge, gravity, native rate, and matched 20-tick continuation.
+
+Native dirty-screen-tile caching preserves complete RGB and owner packets across 300 matched natural-scene frames and 36 true FHD comparisons. In a matched native Highlands rain measurement, median LOD8 raster time fell from 92.60 ms to 9.00 ms, and direct step plus raster reached 15.12 ms median / 15.92 ms p95 in that run. Full two-request RPC remained 22.00 ms median. The atomic `step_frame` and exact material delta protocol halved actual Chrome requests (358→182), with 30.09 presented ticks/s on the native 30 Hz Highlands clock and p95 pacing 33.4 ms. No display-quality change is used to obtain those measurements.
+
+The diagnostic multi-landscape FHD native benchmark exposes remaining bottlenecks rather than claiming 60 unique native pictures per second. The initial run passed fountain and spillway; coast, Highlands, archipelago and the dry 215,448-body scenario exceeded 16.67 ms p95. Dry large-body rendering was about 35 ms median at that view versus roughly 5.8 ms median native solver time. The strict gate reports the failing scenes; run:
+
+```sh
+blood build vloodx.native_world_stress.main --release -o build/vloodx-world-stress
+python3 scripts/verify-performance-gate.py
+```
+
+### External capture is a separate acceptance gate
+
+`examples/sdk/external_capture.c` samples the latest already-rendered native RGB via the public SDK at a separate 60 Hz presentation clock. The encoder is not part of Vloodx physics or rendering. Actual hardware capture uses macOS VideoToolbox H.264; it does not implement a scene, modify simulation state or interpolate frames. The initial browser VP8 capture failed (52 decoded frames, 4.979 s according to timestamps). The hardware gate with **native 1920×1080 pixels** passed: 420 decoded frames, 7.000 seconds, 60/1 FPS, 60-frame warmup and 360 measured samples, 0 missed deadlines, worst recorded lateness 3.722 ms. Highlands simulation advanced at the native 30 Hz: 180 new physical states and 180 held-state samples in the measured six-second interval. There is no claim of 60 unique simulation states or independently redrawn frames in that scene.
+
+```sh
+./scripts/build-sdk.sh
+./scripts/verify-external-capture.sh 1920 1080 /tmp/vloodx-external-fullhd.mp4
+```
+
+The recorded output is independent of the simulation clock. The strict native-render budget and the separate browser playback/recording gates remain visible, even when external hardware playback succeeds.
