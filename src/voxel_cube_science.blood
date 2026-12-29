@@ -129,6 +129,9 @@ priv struct ScientificStack {
     priv floor_error_m:f64
     priv center_error_m:f64
     priv residual_velocity_mps:f64
+    priv normal_closing_mps:f64
+    priv median_step_ms:f64
+    priv p95_step_ms:f64
 }
 
 priv fn science_stack(large:bool,offgrid:bool)->Option<ScientificStack> {
@@ -140,8 +143,11 @@ priv fn science_stack(large:bool,offgrid:bool)->Option<ScientificStack> {
     // appears at the end of the z=0 plane, before the other seven bodies.
     let k=w.cube_bodies.len()-8
     if offgrid {for i in 0..8 {w.cube_bodies[k+i].body.position.x+=0.025}}
-    for _ in 0..180 {step(mut w,true)}
-    let report=ScientificStack{penetration_m:0.0,floor_error_m:0.0,center_error_m:0.0,residual_velocity_mps:0.0}
+    let times:Vec<u64>=[]
+    for i in 0..180 {step(mut w,true);if i>0 {times.push(w.step_ns)}}
+    times.sort()
+    let report=ScientificStack{penetration_m:0.0,floor_error_m:0.0,center_error_m:0.0,residual_velocity_mps:0.0,normal_closing_mps:0.0,
+        median_step_ms:times[89].to_f64()/1000000.0,p95_step_ms:times[169].to_f64()/1000000.0}
     report.floor_error_m=std.f64.abs(w.cube_bodies[k].body.position.z-0.0625)
     for i in 0..8 {
         let b=w.cube_bodies[k+i].body
@@ -153,6 +159,7 @@ priv fn science_stack(large:bool,offgrid:bool)->Option<ScientificStack> {
             report.penetration_m=std.num.max(report.penetration_m,0.125-(z-below))
         }
     }
+    if !large {report.normal_closing_mps=small_cube_residual(w).closing_mps}
     .Some(move report)
 }
 
@@ -196,6 +203,32 @@ test "SI science aligned small and large stacks have exact support with no overl
     }
 }
 
+test "SI science adaptive small off-grid stack meets declared engineering overlap and velocity gates" {
+    let .Some(r)=science_stack(false,true) else {assert false;return}
+    assert r.floor_error_m<0.000001
+    assert r.penetration_m<=0.00125
+    assert r.center_error_m<=0.00125
+    assert r.residual_velocity_mps<=0.001
+    assert r.normal_closing_mps<=0.001
+}
+
+test "SI science adaptive contact uses zero sweeps when separated and checks actual final residual" {
+    let .Some(w)=science_world(false) else {assert false;return}
+    assert put(mut w,3,3,10,4) && put(mut w,3,3,11,1)
+    assert resize_blocks(mut w,1250)
+    w.cube_bodies[0].body.position.x+=0.025
+    w.cube_bodies[1].body.position.x+=0.025
+    let initial=solve_small_cube_contacts(mut w,2.0,2.0)
+    assert initial.passes==0 && initial.residual.penetration_m==0.0 && initial.residual.closing_mps==0.0
+    w.cube_bodies[1].body.position.z=w.cube_bodies[0].body.position.z+0.12
+    w.cube_bodies[1].body.velocity.z= -0.4
+    let hit=solve_small_cube_contacts(mut w,2.0,2.0)
+    assert hit.passes>0 && hit.passes<=128
+    assert hit.residual.penetration_m<=0.000001 && hit.residual.closing_mps<=0.00001
+    let actual=small_cube_residual(w)
+    assert hit.residual.penetration_m==actual.penetration_m && hit.residual.closing_mps==actual.closing_mps
+}
+
 pub fn scientific_cube_benchmark()->u8 needs {std.sys.Stdio} {
     let pass=true
     for variant in 0..3 {
@@ -207,13 +240,30 @@ pub fn scientific_cube_benchmark()->u8 needs {std.sys.Stdio} {
         let name=if large {"large aligned"} else if offgrid {"small off-grid AABB"} else {"small aligned"}
         std.sys.Stdio.write_out("$name fall analytic_error_m=${f.max_analytic_m} discrete_error_m=${f.max_discrete_m} velocity_error_mps=${f.max_velocity_mps} floor_error_m=${f.floor_error_m} floor_velocity_mps=${f.floor_velocity_mps}\n") ?? ()
         std.sys.Stdio.write_out("$name contact momentum_error_kg_mps=${c.momentum_error_kg_mps} relative_v_mps=${c.relative_v_mps} gap_error_m=${c.gap_error_m} energy_loss_error_j=${c.energy_loss_error_j}\n") ?? ()
-        std.sys.Stdio.write_out("$name stack3s floor_error_m=${s.floor_error_m} max_overlap_m=${s.penetration_m} max_center_error_m=${s.center_error_m} max_velocity_mps=${s.residual_velocity_mps}\n") ?? ()
+        std.sys.Stdio.write_out("$name stack3s floor_error_m=${s.floor_error_m} max_overlap_m=${s.penetration_m} max_center_error_m=${s.center_error_m} max_velocity_mps=${s.residual_velocity_mps} normal_closing_mps=${s.normal_closing_mps} median_step_ms=${s.median_step_ms} p95_step_ms=${s.p95_step_ms}\n") ?? ()
         // Declared engineering gate: ≤1% of one 125mm edge penetration
         // and accumulated center/stack-height error, ≤1mm/s residual.
-        if s.penetration_m>0.00125 || s.center_error_m>0.00125 || s.residual_velocity_mps>0.001 {pass=false}
+        if s.penetration_m>0.00125 || s.center_error_m>0.00125 || s.residual_velocity_mps>0.001 || s.normal_closing_mps>0.001 {pass=false}
     }
     let .Some(r)=science_resize() else {return 2}
     std.sys.Stdio.write_out("resize mass_before_kg=${r.mass_before_kg} mass_after_kg=${r.mass_after_kg} mass_error_kg=${r.mass_error_kg} inertia_error_kg_m2=${r.inertia_error_kg_m2} center_error_m=${r.center_error_m} velocity_error_mps=${r.velocity_error_mps} editor_mechanical_delta_j=${r.mechanical_delta_j} delta_error_j=${r.mechanical_delta_error_j}\n") ?? ()
+    let .Some(w)=scenario(14) else {return 2}
+    if !resize_blocks(mut w,1250) {return 2}
+    let bodies=w.cube_bodies.len()
+    let times:Vec<u64>=[]
+    for i in 0..61 {step(mut w,true);if i>0 {times.push(w.step_ns)}}
+    times.sort()
+    let median=times[30].to_f64()/1000000.0
+    let p95=times[56].to_f64()/1000000.0
+    // Digest the complete ordered independent body state after the same
+    // number of native ticks; wall clock metrics are deliberately excluded.
+    let body_state=""
+    for c in w.cube_bodies {
+        let b=c.body
+        body_state.push("${c.id},${c.material},${c.density},${b.position.x},${b.position.y},${b.position.z},${b.velocity.x},${b.velocity.y},${b.velocity.z},${b.omega.x},${b.omega.y},${b.omega.z},${b.inv_mass},${b.inv_inertia},${b.radius};")
+    }
+    let hash=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body_state)))
+    std.sys.Stdio.write_out("workshop bodies=$bodies median_step_ms=$median p95_step_ms=$p95 body_sha256=$hash\n") ?? ()
     std.sys.Stdio.write_out("engineering stack gate pass=$pass\n") ?? ()
     if pass {0} else {1}
 }

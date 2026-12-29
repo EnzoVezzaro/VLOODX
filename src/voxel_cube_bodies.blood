@@ -209,11 +209,125 @@ priv fn step_cube_columns(mut w:World,layout:CubeColumnLayout) {
     w.last_moves=moved
 }
 
+@derive(Copy)
+priv struct CubeContactResidual {
+    priv penetration_m:f64
+    priv closing_mps:f64
+}
+@derive(Copy)
+priv struct SmallContactResult {
+    priv passes:u64
+    priv residual:CubeContactResidual
+}
+
+// Measure the same AABB separating axis and overlap centroid as the
+// contact solver. Normal velocity includes angular contact-point motion,
+// not merely center velocity, so a moving contact is not called settled.
+priv fn cube_pair_residual(a:vloodx.contact3d.CubeBody,b:vloodx.contact3d.CubeBody)->CubeContactResidual {
+    let d=vloodx.contact3d.sub(b.body.position,a.body.position)
+    let reach=a.body.radius+b.body.radius
+    let x=reach-std.f64.abs(d.x)
+    let y=reach-std.f64.abs(d.y)
+    let z=reach-std.f64.abs(d.z)
+    if x<0.0 || y<0.0 || z<0.0 {return CubeContactResidual{penetration_m:0.0,closing_mps:0.0}}
+    let depth=std.num.min(x,std.num.min(y,z))
+    let n=if z==depth {vloodx.contact3d.v(0.0,0.0,if d.z>=0.0 {1.0} else {-1.0})}
+        else if y==depth {vloodx.contact3d.v(0.0,if d.y>=0.0 {1.0} else {-1.0},0.0)}
+        else {vloodx.contact3d.v(if d.x>=0.0 {1.0} else {-1.0},0.0,0.0)}
+    let ar=a.body.radius
+    let br=b.body.radius
+    let p=vloodx.contact3d.v(
+        (std.num.max(a.body.position.x-ar,b.body.position.x-br)+std.num.min(a.body.position.x+ar,b.body.position.x+br))*0.5,
+        (std.num.max(a.body.position.y-ar,b.body.position.y-br)+std.num.min(a.body.position.y+ar,b.body.position.y+br))*0.5,
+        (std.num.max(a.body.position.z-ar,b.body.position.z-br)+std.num.min(a.body.position.z+ar,b.body.position.z+br))*0.5)
+    let va=vloodx.contact3d.add(a.body.velocity,vloodx.contact3d.cross(a.body.omega,vloodx.contact3d.sub(p,a.body.position)))
+    let vb=vloodx.contact3d.add(b.body.velocity,vloodx.contact3d.cross(b.body.omega,vloodx.contact3d.sub(p,b.body.position)))
+    let closing=std.num.max(0.0,-vloodx.contact3d.dot(vloodx.contact3d.sub(vb,va),n))
+    CubeContactResidual{penetration_m:depth,closing_mps:closing}
+}
+
+priv fn small_cube_residual(w:World)->CubeContactResidual {
+    let r=CubeContactResidual{penetration_m:0.0,closing_mps:0.0}
+    let count=w.cube_bodies.len()
+    for i in 0..count {
+        for j in i+1..count {
+            let p=cube_pair_residual(w.cube_bodies[i],w.cube_bodies[j])
+            r.penetration_m=std.num.max(r.penetration_m,p.penetration_m)
+            r.closing_mps=std.num.max(r.closing_mps,p.closing_mps)
+        }
+    }
+    r
+}
+
+priv fn constrain_small_cube(mut c:vloodx.contact3d.CubeBody,xmax:f64,ymax:f64) {
+    constrain_cube(mut c,xmax,ymax)
+    let r=c.body.radius
+    if c.body.position.z<=r {c.body.velocity.z=std.num.max(0.0,c.body.velocity.z)}
+    if c.body.position.x<=r {c.body.velocity.x=std.num.max(0.0,c.body.velocity.x)}
+    if c.body.position.x>=xmax-r {c.body.velocity.x=std.num.min(0.0,c.body.velocity.x)}
+    if c.body.position.y<=r {c.body.velocity.y=std.num.max(0.0,c.body.velocity.y)}
+    if c.body.position.y>=ymax-r {c.body.velocity.y=std.num.min(0.0,c.body.velocity.y)}
+}
+
+// At most 128 bodies are eligible; deterministic all-pairs traversal
+// avoids rebuilding a hash for every sweep. Every convergence decision uses
+// a fresh read-only residual over the post-sweep state. The cap is a hard
+// iteration limit, not a guarantee of convergence in arbitrary geometry.
+priv fn solve_small_cube_contacts(mut w:World,xmax:f64,ymax:f64)->SmallContactResult {
+    let count=w.cube_bodies.len()
+    for i in 0..count {constrain_small_cube(mut w.cube_bodies[i],xmax,ymax)}
+    let r=small_cube_residual(w)
+    let passes:u64=0
+    while passes<128 && (r.penetration_m>0.000001 || r.closing_mps>0.00001) {
+        for i in 0..count {
+            for j in i+1..count {
+                let .Some(hit)=vloodx.contact3d.cube_contact(w.cube_bodies[i],w.cube_bodies[j],0.0,0.25) else {continue}
+                w.cube_bodies[i]=move hit.a
+                w.cube_bodies[j]=move hit.b
+                constrain_small_cube(mut w.cube_bodies[i],xmax,ymax)
+                constrain_small_cube(mut w.cube_bodies[j],xmax,ymax)
+            }
+        }
+        passes+=1
+        r=small_cube_residual(w)
+    }
+    SmallContactResult{passes,residual:r}
+}
+
+priv fn step_small_cube_bodies(mut w:World) {
+    let dt=1.0/120.0
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let xmax=w.width.to_f64()*pitch
+    let ymax=w.depth.to_f64()*pitch
+    let count=w.cube_bodies.len()
+    let start:Vec<vloodx.contact3d.Vec3>=[]
+    for c in w.cube_bodies {start.push(c.body.position)}
+    for _ in 0..2 {
+        for i in 0..count {
+            let c=vloodx.contact3d.copy_cube(w.cube_bodies[i])
+            c.body.velocity.z-=w.gravity_mm.to_f64()/1000.0*dt
+            c.body.position=vloodx.contact3d.add(c.body.position,vloodx.contact3d.mul(c.body.velocity,dt))
+            constrain_small_cube(mut c,xmax,ymax)
+            w.cube_bodies[i]=move c
+        }
+        let _=solve_small_cube_contacts(mut w,xmax,ymax)
+    }
+    let moved:u64=0
+    for i in 0..count {if vloodx.contact3d.norm(vloodx.contact3d.sub(w.cube_bodies[i].body.position,start[i]))>0.00001 {moved+=1}}
+    w.scanned=count
+    w.last_moves=moved
+}
+
 priv fn step_cube_bodies(mut w:World) {
     // Favor the exact separated-column contact subspace at any body count.
     // Lateral motion, off-grid XY or an overlapping horizontal extent still
     // takes the general AABB contact path.
     if cube_column_layout(w) is .Some(layout) {step_cube_columns(mut w,layout);return}
+    if w.cube_bodies.len()<=128 {step_small_cube_bodies(mut w);return}
+    step_larger_cube_bodies(mut w)
+}
+
+priv fn step_larger_cube_bodies(mut w:World) {
     let dt=1.0/120.0
     let edge=w.cube_edge_dmm.to_f64()/10000.0
     let pitch=w.edge_dmm.to_f64()/10000.0
@@ -230,7 +344,9 @@ priv fn step_cube_bodies(mut w:World) {
             constrain_cube(mut c,xmax,ymax)
             w.cube_bodies[i]=move c
         }
+        // Preserve the existing larger-body two-pass spatial budget.
         for _ in 0..2 {
+            let contact_found=false
             let buckets:Map<(i64,i64,i64),Vec<u64>>=Map.new()
             for i in 0..count {
                 let key=cube_bucket(w.cube_bodies[i],edge)
@@ -247,6 +363,7 @@ priv fn step_cube_bodies(mut w:World) {
                             for j in bucket {
                                 if j<=i {continue}
                                 let .Some(hit)=vloodx.contact3d.cube_contact(w.cube_bodies[i],w.cube_bodies[j],0.0,0.25) else {continue}
+                                contact_found=true
                                 w.cube_bodies[i]=move hit.a
                                 w.cube_bodies[j]=move hit.b
                                 constrain_cube(mut w.cube_bodies[i],xmax,ymax)
@@ -256,6 +373,10 @@ priv fn step_cube_bodies(mut w:World) {
                     }
                 }
             }
+            // No contact means no mutation; another identical pass cannot
+            // discover a new pair. The larger active-contact budget is
+            // still at most two passes, exactly as before.
+            if !contact_found {break}
         }
     }
     let moved:u64=0
