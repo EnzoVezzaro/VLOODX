@@ -3,8 +3,8 @@
 import json, platform, statistics, sys
 from pathlib import Path
 
-if len(sys.argv) != 3:
-    raise SystemExit("usage: compare_sparse_benchmarks.py BLOOD_JSON RUST_JSON")
+if len(sys.argv) not in (3,5):
+    raise SystemExit("usage: compare_sparse_benchmarks.py BLOOD_JSON RUST_JSON [BLOOD_RSS_KB RUST_RSS_KB]")
 blood = json.loads(Path(sys.argv[1]).read_text())
 rust = json.loads(Path(sys.argv[2]).read_text())
 if len(blood) < 5 or len(rust) < 5 or len(blood) != len(rust):
@@ -26,7 +26,12 @@ for key in timings:
         "rust_median_ns": rm,
         "rust_over_blood": round(rm / bm, 4) if bm else None,
     }
+rss = None
+if len(sys.argv) == 5:
+    rss = {"blood_max_rss_kb": int(Path(sys.argv[3]).read_text().strip()),
+           "rust_max_rss_kb": int(Path(sys.argv[4]).read_text().strip())}
 result = {
+    "peak_rss": rss,
     "benchmark": "sparse-voxel-storage-v1",
     "environment": {"system": platform.platform(), "machine": platform.machine(), "python": platform.python_version()},
     "samples": len(blood),
