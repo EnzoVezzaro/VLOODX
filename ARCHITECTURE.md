@@ -49,7 +49,9 @@ These are behavioral modes, not separate asset formats. A connected structure ca
 
 ## World storage
 
-A chunked, data-oriented world is the leading design. Candidate techniques include structure-of-arrays storage, compact material tables, stable handles, sparse chunk allocation, dirty-region tracking, and sleeping chunks.
+A chunked, data-oriented world remains the target direction. Candidate techniques include structure-of-arrays storage, compact material tables, stable handles, sparse chunk allocation, dirty-region tracking, and sleeping chunks.
+
+The current implementation is an append-only, dense structure-of-arrays prototype. It stores pixel IDs, material IDs, position components, velocity components, and mode in parallel vectors. Stable IDs are monotonic and independent of vector indices. Lookup by ID is currently linear. The prototype has no deletion, compaction, chunk map, or spatial index; no final storage-layout decision should be inferred from it.
 
 Do not commit prematurely to:
 - a fixed chunk dimension;
@@ -61,6 +63,8 @@ Do not commit prematurely to:
 Measure memory overhead, iteration cost, mutation cost, cache behavior, and worst-case fragmentation before locking layouts.
 
 ## Simulation scheduling
+
+The initial scalar world step advances only free pixels under a uniform acceleration vector using semi-implicit Euler integration. Other modes are retained unchanged. This is a reference kernel, not yet a complete force, collision, or world-step pipeline.
 
 The runtime should expose an explicit step boundary. A future step pipeline may include command application, broad-phase updates, motion, collision, constraints, material interactions, structural updates, and event publication. Exact ordering must be specified by tests because order affects behavior and determinism.
 
@@ -76,6 +80,8 @@ Each subsystem must document:
 - deterministic guarantees and nondeterministic sources;
 - conservation expectations and intentional losses;
 - overflow, saturation, and invalid-state behavior.
+
+The initial kernel uses world units, seconds, and world units per second for position, timestep, and velocity respectively. Gravity is in world units per second squared. The caller currently owns the fixed-timestep policy and must provide a non-negative timestep. Validation and numerical-stability limits remain to be added.
 
 A visually plausible result is not sufficient evidence of physically correct behavior. Define domain-appropriate invariants and test them.
 
@@ -97,7 +103,7 @@ Bindings for other languages can be generated or maintained on top of the C ABI.
 
 ## Agent-native layer
 
-MCP is a first-class integration surface, alongside the SDK and CLI. MCP operations must call the same validated application services as other clients. See [agent/mcp/README.md](agent/mcp/README.md).
+MCP is a first-class integration surface, alongside the SDK and CLI. MCP operations must call the same validated application services as other clients. See agent/mcp/README.md.
 
 Agent workflows must be observable and verifiable: inspect state, apply an authorized change, run deterministic scenarios, assert expected outcomes, profile, and return structured diagnostics.
 
@@ -115,7 +121,6 @@ The architecture requires:
 
 ## Open decisions
 
-- Blood version and build workflow supported by the current toolchain.
 - Native host/FFI capabilities and supported target platforms.
 - Coordinate representation, units, and fixed/variable timestep policy.
 - Chunk dimensions and element identity/compaction strategy.

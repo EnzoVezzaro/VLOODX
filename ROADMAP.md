@@ -9,7 +9,7 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 - [x] Verify current Blood compiler/toolchain release and supported version from upstream documentation.
 - [x] Pin the initial Blood compiler version in the root package manifest.
 - [x] Add CI for type-checking, tests, and linting using the pinned compiler.
-- [ ] Confirm the initial CI run passes on a clean checkout.
+- [x] Confirm the initial CI run passes on a clean checkout.
 - [ ] Record minimal compile, test, format, and package workflows using verified commands.
 - [ ] Decide license with repository owner.
 - [ ] Define coordinate units, timestep vocabulary, error conventions, and test organization.
@@ -20,11 +20,14 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 
 **Goal:** represent and inspect a physical-pixel world.
 
-- [ ] World lifecycle and explicit configuration.
-- [ ] Chunk addressing and sparse allocation prototype.
+- [x] World creation and append-only pixel storage.
+- [x] Dense structure-of-arrays storage prototype.
+- [x] Monotonic stable pixel IDs and lookup by ID.
+- [x] Basic world inspection and pixel count.
+- [ ] Chunk addressing and sparse allocation.
 - [ ] Material registry and compact material identifiers.
-- [ ] Physical element storage with documented identity semantics.
-- [ ] Deterministic command application and world inspection.
+- [ ] Safe removal, compaction, and documented ID lifetime semantics.
+- [ ] Snapshot/restore and deterministic command application.
 - [ ] Headless test harness and structured failure output.
 
 **Exit criteria:** tests create, mutate, inspect, snapshot, and destroy worlds; storage invariants and memory accounting are tested.
@@ -34,11 +37,11 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 **Goal:** make free physical elements behave as matter.
 
 - [x] Minimal free-pixel semi-implicit Euler integration kernel.
-- [ ] Gravity and force integration in a world-step pipeline.
+- [x] Scalar world-step operation for free pixels under uniform acceleration.
 - [ ] Collision and boundary handling.
 - [ ] Movement, sliding, resting, and wake/sleep behavior.
 - [ ] Material-dependent physical parameters.
-- [ ] Deterministic reference scenarios.
+- [ ] Deterministic reference scenarios for collision and contact.
 
 **Exit criteria:** scenario tests verify trajectories and collision outcomes within declared tolerances; no performance claims without benchmark results.
 
