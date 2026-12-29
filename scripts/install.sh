@@ -2,7 +2,7 @@
 # Fetch only official versioned release assets, verify the published checksum,
 # and install into a user-owned versioned directory. Never register MCP silently.
 set -euo pipefail
-version="${VLOODX_VERSION:-v0.7.3}"
+version="${VLOODX_VERSION:-v0.7.4}"
 [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version" >&2; exit 2; }
 prefix="${VLOODX_PREFIX:-$HOME/.local}"
 case "$(uname -s)-$(uname -m)" in Darwin-arm64) target=macos-arm64;; Linux-x86_64) target=linux-x64;; *) echo "No verified binary for this platform; build from source." >&2; exit 2;; esac
