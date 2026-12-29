@@ -16,6 +16,8 @@ python3 scripts/verify-mcp.py
 blood build vloodx.lab.main --release -o build/vloodx-lab
 python3 scripts/verify-lab.py
 python3 scripts/verify-engine-acceptance.py --binary build/vloodx-lab
+python3 scripts/verify-step-frame.py
+python3 scripts/verify-adapter-bounds.py
 python3 scripts/verify-raster-transport.py
 python3 scripts/verify-weather-duration.py
 python3 scripts/verify-unified-world.py
