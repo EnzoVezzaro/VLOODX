@@ -366,6 +366,7 @@ pub fn execute_capabilities(call:mcp.Tool.Call)->mcp.Tool.Result {
         Capability{tool:"vloodx_materials",state_scope:"read-only",native_module:"materials",limit:"built-in names and ordinary physical metadata"},
         Capability{tool:"vloodx_chunks",state_scope:"separate native sparse world",native_module:"chunks, chunk_halo, scheduler",limit:"bounded resident chunks/pages and unavailable halo flag; sparse granular, sensible heat/retained moisture and checkpoints; no fluid phase or unified wet landscape"},
         Capability{tool:"vloodx_cuboid",state_scope:"separate bounded oriented-body references",native_module:"cuboid",limit:"native oriented inertia, free rotation, stationary floor contact and OBB query; no multi-body world solver"},
+        Capability{tool:"vloodx_xpbd",state_scope:"separate bounded native elastic assembly",native_module:"xpbd",limit:"pinned nodes, distance/bend elasticity, actual residual/energy, no unified world constraints"},
         Capability{tool:"vloodx_capabilities",state_scope:"read-only",native_module:"product MCP manifest",limit:"tool coverage, not arbitrary native symbol execution"}
     ]
     let result=Capabilities{physical_authority:"Native world motion and material state are independent of display dimensions and camera; a raster call never advances physics.",tools:move list,
@@ -510,4 +511,121 @@ pub fn execute_cuboid(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result 
     let bodies:Vec<CuboidView>=[]
     for i in 0..state.cuboids.len() {bodies.push(cuboid_view(state.cuboids[i],i))}
     mcp.Tool.Result.structured(CuboidSnapshot{bodies:move bodies}) ?? mcp.Tool.Result.error("cuboid_encoding_failed")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AssemblyArgs {
+    pub op:str
+    pub id:u64=0
+    pub a:u64=0
+    pub b:u64=0
+    pub c:u64=0
+    pub x:f64=0.0
+    pub y:f64=0.0
+    pub z:f64=0.0
+    pub vx:f64=0.0
+    pub vy:f64=0.0
+    pub vz:f64=0.0
+    pub mass_kg:f64=1.0
+    pub pinned:bool=false
+    pub rest:f64=1.0
+    pub compliance:f64=0.0
+    pub dt_s:f64=0.008333333333333333
+    pub gravity:f64=9.81
+    pub iterations:u64=16
+    pub steps:u64=1
+}
+@derive(std.Json)
+pub struct AssemblyDigest {
+    pub sha256:str
+    pub nodes:u64
+    pub constraints:u64
+}
+@derive(std.Json)
+pub struct NodeView {
+    pub id:u64
+    pub position:CuboidVec
+    pub velocity:CuboidVec
+    pub mass_kg:f64
+    pub pinned:bool
+}
+@derive(std.Json)
+pub struct ConstraintView {
+    pub id:u64
+    pub kind:u8
+    pub a:u64
+    pub b:u64
+    pub c:u64
+    pub rest:f64
+    pub compliance:f64
+    pub lambda:f64
+}
+@derive(std.Json)
+pub struct AssemblyReport {
+    pub tick:u64
+    pub nodes:u64
+    pub constraints:u64
+    pub iterations:u64
+    pub singular:u64
+    pub max_distance_error_m:f64
+    pub max_bend_error_rad:f64
+    pub max_distance_residual_m:f64
+    pub max_bend_residual_rad:f64
+    pub kinetic_j:f64
+    pub gravity_j:f64
+    pub elastic_j:f64
+}
+priv fn assembly_report(r:vloodx.xpbd.StepReport)->AssemblyReport {
+    AssemblyReport{tick:r.tick,nodes:r.nodes,constraints:r.constraints,iterations:r.iterations,singular:r.singular,
+        max_distance_error_m:r.max_distance_error_m,max_bend_error_rad:r.max_bend_error_rad,max_distance_residual_m:r.max_distance_residual_m,
+        max_bend_residual_rad:r.max_bend_residual_rad,kinetic_j:r.kinetic_j,gravity_j:r.gravity_j,elastic_j:r.elastic_j}
+}
+
+pub fn execute_assembly(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<AssemblyArgs>() else {return mcp.Tool.Result.error("invalid_assembly_arguments")}
+    match a.op {
+        "create" => {
+            state.assembly=vloodx.xpbd.new()
+            state.assembly_nodes=0
+            state.assembly_constraints=0
+        },
+        "add_node" => {
+            if state.assembly_nodes>=256 || !(a.x>= -20.0 && a.x<=20.0 && a.y>= -20.0 && a.y<=20.0 && a.z>= -20.0 && a.z<=20.0
+                && a.vx>= -2.0 && a.vx<=2.0 && a.vy>= -2.0 && a.vy<=2.0 && a.vz>= -2.0 && a.vz<=2.0 && a.mass_kg>=0.01 && a.mass_kg<=100.0)
+                || !vloodx.xpbd.add_node(mut state.assembly,a.id,vloodx.contact3d.v(a.x,a.y,a.z),vloodx.contact3d.v(a.vx,a.vy,a.vz),a.mass_kg,a.pinned) {return mcp.Tool.Result.error("ordinary assembly node rejected")}
+            state.assembly_nodes+=1
+        },
+        "add_distance" | "add_bend" => {
+            if state.assembly_constraints>=1024 || !(a.compliance>=0.0 && a.compliance<=1.0) {return mcp.Tool.Result.error("assembly constraint quota or compliance exceeded")}
+            let ok=if a.op=="add_distance" {
+                a.rest>=0.001 && a.rest<=40.0 && vloodx.xpbd.add_distance(mut state.assembly,a.id,a.a,a.b,a.rest,a.compliance)
+            } else {
+                a.rest>0.0 && a.rest<3.141592653589793 && vloodx.xpbd.add_bend(mut state.assembly,a.id,a.a,a.b,a.c,a.rest,a.compliance)
+            }
+            if !ok {return mcp.Tool.Result.error("native constraint rejected")}
+            state.assembly_constraints+=1
+        },
+        "node" => {
+            let .Some(n)=vloodx.xpbd.node(state.assembly,a.id) else {return mcp.Tool.Result.error("unknown assembly node ID")}
+            return mcp.Tool.Result.structured(NodeView{id:n.id,position:cvec(n.position),velocity:cvec(n.velocity),mass_kg:n.mass_kg,pinned:n.pinned}) ?? mcp.Tool.Result.error("assembly_encoding_failed")
+        },
+        "constraint" => {
+            let .Some(c)=vloodx.xpbd.constraint(state.assembly,a.id) else {return mcp.Tool.Result.error("unknown assembly constraint ID")}
+            return mcp.Tool.Result.structured(ConstraintView{id:c.id,kind:c.kind,a:c.a,b:c.b,c:c.c,rest:c.rest,compliance:c.compliance,lambda:c.lambda}) ?? mcp.Tool.Result.error("assembly_encoding_failed")
+        },
+        "step" => {
+            if a.steps<1 || a.steps>5 || a.iterations<1 || a.iterations>64 || !(a.dt_s>=0.0001 && a.dt_s<=1.0/60.0 && a.gravity>=0.0 && a.gravity<=25.0) {return mcp.Tool.Result.error("assembly step bounds exceeded")}
+            let .Some(first)=vloodx.xpbd.step(mut state.assembly,a.dt_s,vloodx.contact3d.v(0.0,0.0,-a.gravity),a.iterations) else {return mcp.Tool.Result.error("native assembly step rejected")}
+            let report=first
+            for _ in 1..a.steps {
+                let .Some(next)=vloodx.xpbd.step(mut state.assembly,a.dt_s,vloodx.contact3d.v(0.0,0.0,-a.gravity),a.iterations) else {return mcp.Tool.Result.error("native assembly step failed after partial advancement")}
+                report=next
+            }
+            return mcp.Tool.Result.structured(assembly_report(report)) ?? mcp.Tool.Result.error("assembly_encoding_failed")
+        },
+        "digest" => (),
+        _ => return mcp.Tool.Result.error("unsupported assembly operation")
+    }
+    mcp.Tool.Result.structured(AssemblyDigest{sha256:vloodx.xpbd.state_digest(state.assembly),nodes:state.assembly_nodes,constraints:state.assembly_constraints}) ?? mcp.Tool.Result.error("assembly_encoding_failed")
 }

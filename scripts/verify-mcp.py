@@ -32,6 +32,8 @@ def chunks(i,op,**arguments):
     return message(i,"tools/call",{"name":"vloodx_chunks","arguments":{"op":op,**arguments}})
 def cuboid(i,op,**arguments):
     return message(i,"tools/call",{"name":"vloodx_cuboid","arguments":{"op":op,**arguments}})
+def xpbd(i,op,**arguments):
+    return message(i,"tools/call",{"name":"vloodx_xpbd","arguments":{"op":op,**arguments}})
 
 args = {"width": 48, "height": 32, "steps": 120}
 requests = [
@@ -269,6 +271,20 @@ requests = [
     world(724,"resize_blocks",edge_dmm=1000),
     world(725,"geometry_query",origin_x_m=0.5,origin_y_m=0.5,origin_z_m=1.5,direction_z=-1,limit_m=2),
     world(726,"snapshot"),
+    xpbd(730,"create"),
+    xpbd(731,"add_node",id=1,x=-1,y=0,z=0,pinned=True),
+    xpbd(732,"add_node",id=2,x=0,y=0,z=0,pinned=True),
+    xpbd(733,"add_node",id=3,x=0.5,y=0.8660254037844386,z=0,pinned=False),
+    xpbd(734,"add_distance",id=12,a=2,b=3,rest=1,compliance=0),
+    xpbd(735,"add_bend",id=23,a=1,b=2,c=3,rest=1.5707963267948966,compliance=0),
+    xpbd(736,"digest"),
+    xpbd(737,"add_distance",id=12,a=1,b=3,rest=1,compliance=0),
+    xpbd(738,"digest"),
+    xpbd(739,"step",steps=3,iterations=32,gravity=0),
+    xpbd(740,"node",id=3),
+    xpbd(741,"constraint",id=23),
+    xpbd(742,"digest"),
+
 
 
 
@@ -288,7 +304,7 @@ result = subprocess.run([server], input="\n".join(map(json.dumps,requests))+"\n"
 replies = {r["id"]:r for r in map(json.loads,result.stdout.splitlines()) if "id" in r}
 assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {"tools","resources","prompts"} <= replies[1]["result"]["capabilities"].keys()
-assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks","vloodx_cuboid"}
+assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks","vloodx_cuboid","vloodx_xpbd"}
 a,b,c = [replies[i]["result"]["structuredContent"] for i in (3,4,5)]
 assert a == b
 assert a["pixels"] != c["pixels"]
@@ -479,6 +495,20 @@ extra=requests[:2]+[mixed(480,"create",bx=2,by=2,bz=2,spacing=0.1),
     world(724,"resize_blocks",edge_dmm=1000),
     world(725,"geometry_query",origin_x_m=0.5,origin_y_m=0.5,origin_z_m=1.5,direction_z=-1,limit_m=2),
     world(726,"snapshot"),
+    xpbd(730,"create"),
+    xpbd(731,"add_node",id=1,x=-1,y=0,z=0,pinned=True),
+    xpbd(732,"add_node",id=2,x=0,y=0,z=0,pinned=True),
+    xpbd(733,"add_node",id=3,x=0.5,y=0.8660254037844386,z=0,pinned=False),
+    xpbd(734,"add_distance",id=12,a=2,b=3,rest=1,compliance=0),
+    xpbd(735,"add_bend",id=23,a=1,b=2,c=3,rest=1.5707963267948966,compliance=0),
+    xpbd(736,"digest"),
+    xpbd(737,"add_distance",id=12,a=1,b=3,rest=1,compliance=0),
+    xpbd(738,"digest"),
+    xpbd(739,"step",steps=3,iterations=32,gravity=0),
+    xpbd(740,"node",id=3),
+    xpbd(741,"constraint",id=23),
+    xpbd(742,"digest"),
+
 
 
     mixed(482,"heat",id=72,delta_j=freeze),mixed(483,"step",steps=1),
@@ -518,6 +548,12 @@ assert not result(717)["supported"] and replies[718]["result"]["isError"]
 assert result(723)["hit"]["id"]==result(725)["hit"]["id"]==1
 assert abs(result(725)["hit"]["distance_m"]-1.15)<1e-9 and result(726)["tick"]==0
 print("PASS: same active native World migrates once to mixed 120Hz authority, stable IDs/heat/physical resizing, stale grid/query rejected and read-only native geometry follows actual cube size.")
+assert result(736)==result(738) and replies[737]["result"]["isError"]
+assert result(739)["tick"]==3 and result(739)["max_distance_error_m"]<1e-8 and result(739)["max_bend_error_rad"]<1e-8
+assert result(740)["id"]==3 and abs(result(740)["position"]["x"])<1e-8
+assert (result(741)["a"],result(741)["b"],result(741)["c"])==(1,2,3)
+assert result(742)["sha256"]!=result(736)["sha256"]
+print("PASS: native XPBD pinned assembly achieves exact ordinary distance/bending constraints, stable IDs, actual residuals and unchanged rejected edit.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")
