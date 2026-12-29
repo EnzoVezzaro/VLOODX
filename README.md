@@ -57,7 +57,7 @@ GitHub Actions runs the same checks on pushes and pull requests. See [the toolch
 
 ## Interactive Matter Lab
 
-Run `./scripts/validate.sh` then `python3 studio/serve.py --port 4193`. Open http://127.0.0.1:4193/. Six live scenarios, pixel-by-pixel edits, support collapse, camera controls and native timing. See [technical contract](docs/VOXEL-LAB.md) and [measured benchmarks](benchmarks/README.md).
+Run `./scripts/validate.sh` then `python3 studio/serve.py --port 4193`. Open http://127.0.0.1:4193/. Eleven live scenarios, pixel-by-pixel edits, support collapse, cinematic prism burst / tornado / fountain, throwable fictional orb, 1-device-pixel view, moving glass and ceramic micro-assemblies, camera controls and native timing. See [technical contract](docs/VOXEL-LAB.md) and [measured benchmarks](benchmarks/README.md).
 
 ## Inspect a recorded simulation
 

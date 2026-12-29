@@ -23,16 +23,16 @@ tool, not an authenticated hosted service.
 
 ## Controls
 
-- Six scenarios, increasing grid volume: granular sandbox (2D), fluid barrier
-  (2D), hollow voxel structures, support bridge, isometric city, city stress.
+- Eleven scenarios: granular sandbox (2D), fluid barrier
+  (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase.
 - Play/pause, single-step, reset, 1/2/5 steps per request.
 - Dense reference solver or active-cell optimized solver.
 - WebGL2 batched visible faces or Canvas reference; the optional voxel grid
-  uses Canvas for individual edge overlays. Rotate, fit, zoom, pan.
+  uses Canvas for individual edge overlays. Rotate, fit, zoom, pan; Focus expands the viewport. The 1 px control sets one device pixel of projected cell width, not world scale.
 - Erase exactly one cell by default, or select a bounded spherical brush.
   Paint adjacent cells of any supported material. Inspect stable identity.
 
-Every occupied voxel, including roads, ground, walls, windows, roofs, leaves
+Every occupied voxel, including assembly glass/ceramic, roads, ground, walls, windows, roofs, leaves
 and internal floors, is individually stored, removable and replaceable.
 Occluded cells become selectable once exposed. Removing support can detach
 structures and trigger actual cell movement; the boundary at z=0 is the floor.
@@ -40,7 +40,7 @@ No building is a rigid sprite or a baked image.
 
 ## Physical contract
 
-Grid coordinates are x/y horizontal, z up, integer positions.
+Grid coordinates are x/y horizontal, z up, integer positions. Worlds are bounded to 192×128×96 and at most 1,048,576 cells.
 Materials: 0 empty, 1 stone, 2 sand, 3 water-like material, 4 brick, 5 stucco,
 6 glass, 7 asphalt, 8 grass, 9 roof, 10 trim, 11 leaves, 12 wood.
 
@@ -69,8 +69,8 @@ exposed faces in a batch; the solver remains native CPU. No GPU physics claim.
 
 `blood build vloodx.lab.main --release -o build/vloodx-lab`
 runs the native MCP server standalone. It exposes one tool
-`vloodx_lab` with op reset/step/erase/paint/inspect/snapshot. Reset requires
-scenario 0..5; step 1..5; erase radius 0..3; coords bounded by world; material
+`vloodx_lab` with op reset/step/erase/paint/inspect/snapshot/effect/stop_effect/throw. Reset requires
+scenario 0..10; step 1..5; erase radius 0..3; coords bounded by world; material
 1..12. Changes affect only the ephemeral world, never project files.
 The original read-only `vloodx-mcp` server remains available for isolated
 2D scenario calls.
@@ -83,3 +83,41 @@ and new stable ID, removing support from a voxel bridge, and input rejection.
 The bridge fixture records 1,734 voxel transfers on its first unsupported
 step after 70 individual editable cells are removed, with no spontaneous
 loss of remaining material.
+
+
+## Native animated effects and micro-pixel objects
+
+Matter Lab 0.2 adds five scenes. They exercise actual native cell transfers,
+not pre-rendered video. The three effects are deliberately dimensionless,
+stylized artistic choreography, not meteorological, pressure, energy or
+real-world fracture models:
+
+- **Prism burst** disperses decorative glass/trim cells out of a crystalline
+  sculpture. Use Burst for a centered effect, or **Throw orb**, then click a
+  visible voxel. The native marker travels along a fixed stylized grid arc,
+  checks occupancy, and starts the visual burst at contact. It is not an
+  engineered projectile or explosive simulation.
+- **Storm vortex** moves the center of a spiral of loose grains, water and
+  decorative foliage/roof cells; the same occupancy rules govern transfers.
+- **Living fountain** recirculates water cells, creating a continuously
+  animated material column.
+- **Micro glass workshop** and **Micro ceramic vase** store the intact object
+  as a group of original identifiable cells. An atomic grid translation moves
+  the whole assembly, then a blocked translation releases the originals as
+  independently moving fragments. A bounded artistic drift varies each
+  cell's motion before the regular granular settle behavior. No cell is
+  replaced, duplicated, or converted to a different material.
+  Voxel modes are 0 normal, 1 intact assembly, 2 loose fragment.
+
+The 1 px control changes display scale, not the physics; zoom and Fit permit
+inspection of individual cells. A 2D cell spans one device pixel in that mode;
+an isometric top face has one device pixel of projected horizontal width.
+Atmospheric wisps, trails, glows and sparks are cosmetic browser layers keyed
+to native event state; they do not participate in collision and are not counted
+as simulated voxels. Renderer selection, Focus and grid controls are explicit.
+
+Tests can be repeated using `scripts/validate.sh`: 27 Blood tests,
+252 original lab comparison steps and 760 additional effects/assembly/throw
+steps. Native cached and dense traces are identical for all compared states,
+including material conservation and object IDs. See
+[effects measurement data](../benchmarks/results/m2-effects-2026-12-29.json).

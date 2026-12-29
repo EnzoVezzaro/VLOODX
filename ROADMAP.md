@@ -128,3 +128,6 @@ A milestone is complete only when its exit criteria are met, tests are reproduci
 
 - [x] Native 3D voxel world, six live scenarios, editable isometric city, connectivity collapse, dense and active-cell exact parity, and WebGL2/Canvas presentation.
 - [ ] Spatial chunked storage, chunk-local render updates, structural stress, more realistic fluids, C ABI and hardware-accelerated simulation.
+
+- [x] Live artistic native material effects, clickable fictional throw marker, two original-identity micro-pixel assembly/fragment fixtures and one-device-pixel inspection.
+- [ ] General rigid-body/fracture stress model, adaptive micro-pixel chunk storage, production atmospheric renderer and GPU simulation.

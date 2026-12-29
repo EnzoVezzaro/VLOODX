@@ -44,3 +44,13 @@ change): Canvas CPU draw submission [124,117.4,125.6,105.7,115,133.3] ms;
 WebGL2 CPU mesh build/submission [64.6,57.6,38.7,33.3,71.7,80.8] ms.
 These are isolated interactive observations, not GPU execution measurements,
 frame-pacing measurements, or a cross-browser FPS claim.
+
+## Animated effects and micro-pixel objects (Matter Lab 0.2)
+
+[Raw native measurements](results/m2-effects-2026-12-29.json), Apple M2, Blood
+0.0.26 release build, every effect tick recorded independently (not render FPS).
+The 24/72/56-tick effects preserve each material count. The two micro assemblies
+release 1,034 and 4,499 independently moving original pixels at contact,
+respectively; no cell deletion or duplication. All 744 compared effect/assembly
+steps match exactly across dense and active solvers. The additional 16 native
+throw-marker steps exercise the contact-triggered fictional visual event.

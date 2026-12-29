@@ -1,7 +1,7 @@
 "use strict";
 const $=id=>document.getElementById(id);
 const canvas=$("view"), ctx=canvas.getContext("2d",{alpha:true});
-const gpuCanvas=$("gpu");
+const gpuCanvas=$("gpu"),fxCanvas=$("fx"),fx=fxCanvas.getContext("2d");
 const token=document.querySelector('meta[name="vloodx-token"]').content;
 const scenarios=[
  ["01","Granular sandbox","72 × 1 × 40","Small 2D grid. Granular matter settles around a solid obstacle."],
@@ -10,12 +10,30 @@ const scenarios=[
  ["04","Bridge & support","52 × 24 × 26","A connected bridge and load. Remove structural cells; disconnected material falls."],
  ["05","Isometric city","64 × 64 × 32","A voxel district with buildings, glass, parks and streets. Every occupied cell is editable."],
  ["06","City stress test","96 × 96 × 40","The larger district increases world volume, occupancy and rendering work."],
+ ["07","Prism burst","64 × 64 × 36","A luminous crystal sculpture disperses into its individual native material voxels."],
+ ["08","Storm vortex","72 × 72 × 40","A stylized rotating funnel carries loose matter and decorative voxels through a town."],
+ ["09","Living fountain","56 × 56 × 32","A recirculating water-cell fountain with luminous spray and reflections."],
+ ["10","Micro glass workshop","192 × 1 × 96","A kinematic glass object made from small pixels translates intact and releases each pixel on contact."],
+ ["11","Micro ceramic vase","144 × 56 × 56","A detailed hollow ceramic assembly moves as a unit until blocked, then its original voxels settle independently."],
 ];
-const colors=["#000000","#667787","#dfab53","#3bb9d4","#c37f59","#d8c0a0","#76b4c4","#4a5560","#647e57","#9b5044","#e2d6bd","#59875c","#8b6b4b"];
+const baseColors=["#000000","#667787","#dfab53","#3bb9d4","#c37f59","#d8c0a0","#76b4c4","#4a5560","#647e57","#9b5044","#e2d6bd","#59875c","#8b6b4b"];
+let colors=baseColors;
 const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Grass","Roof","Trim","Leaves","Wood"];
 const shade=(hex,f)=>"#"+[1,3,5].map(i=>Math.round(Math.min(255,parseInt(hex.substring(i,i+2),16)*f)).toString(16).padStart(2,"0")).join("");
-const palette=colors.map(h=>[shade(h,1.13),shade(h,.82),shade(h,.62)]);
-const rgb=new Map(palette.flat().map(h=>[h,[1,3,5].map(i=>parseInt(h.substring(i,i+2),16)/255)]));
+let palette=[],rgb=new Map();
+const themes={
+  6:["#000000","#343957","#ffaa55","#58caff","#d18c72","#bfafd8","#75e8ff","#252941","#425566","#bc66df","#ffd58c","#6084aa","#8d76a0"],
+  7:["#000000","#758b9b","#bdcbd2","#559bc8","#aa907b","#d5c8ac","#81b2c8","#3d4854","#51664e","#715557","#d0d2bd","#597b66","#877665"],
+  8:["#000000","#395b75","#d3ae77","#2ac4ed","#b47958","#c2cbd2","#72e6f8","#253f54","#527e56","#867ca1","#cbe2ea","#65aa78","#847255"],
+  9:["#000000","#596777","#d3ac67","#3cb8d6","#df8e4f","#a9d9df","#56c9d9","#283b46","#557956","#be6d63","#f6e4b6","#78ae7c","#956c52"],
+ 10:["#000000","#596675","#e3bb85","#3bb9d4","#ce9b6e","#6bc4dc","#8de7ed","#394451","#68835d","#2c73a4","#ffe5b2","#59875c","#8b6b4b"]
+};
+function setPalette(id){
+ colors=themes[id]||baseColors;
+ palette=colors.map(h=>Array.from({length:4},(_,v)=>[shade(h,1.12+(v-1.5)*.023),shade(h,.84+(v-1.5)*.02),shade(h,.64+(v-1.5)*.018)]));
+ rgb=new Map(palette.flat(2).map(h=>[h,[1,3,5].map(i=>parseInt(h.substring(i,i+2),16)/255)]));
+}
+setPalette(6);
 let gl=null,gpuProgram=null,gpuBuffer=null,gpuResolution=null,gpuVertices=new Float32Array(0),gpuCount=0,useGPU=false,gpuName="Canvas 2D";
 function initGPU(){
  try{
@@ -46,9 +64,9 @@ function flushGPU(){
  gl.bindBuffer(gl.ARRAY_BUFFER,gpuBuffer);gl.bufferData(gl.ARRAY_BUFFER,gpuVertices.subarray(0,gpuCount),gl.DYNAMIC_DRAW);
  gl.drawArrays(gl.TRIANGLES,0,gpuCount/5)
 }
-let state=null,grid=null,faces=[],lastRuns=null,scene=4,rotation=0,zoom=1,panX=0,panY=0;
+let state=null,grid=null,faces=[],lastRuns=null,scene=6,rotation=0,zoom=1,panX=0,panY=0;
 let busy=false,playing=false,mode="erase",width=0,height=0,transform=null,drag=null,renderMs=0;
-let requestCount=0,showGrid=false;
+let requestCount=0,showGrid=false,effectStamp=performance.now(),breakTick=-1,orbTrail=[],loopToken=0;
 const fmt=n=>Number(n).toLocaleString("en-US");
 scenarios.forEach((s,i)=>{
  const b=document.createElement("button");b.className="scene";b.dataset.scenario=i;
@@ -57,7 +75,7 @@ scenarios.forEach((s,i)=>{
  body.append(label,dimensions);b.append(num,body);b.onclick=()=>load(i);$("scenes").append(b);
 });
 function status(text){$("status").textContent=text}
-function setPlaying(value){playing=value;$("play").textContent=value?"Ⅱ Pause":"▶ Play";$("play").classList.toggle("primary",!value)}
+function setPlaying(value){if(playing!==value)loopToken++;playing=value;$("play").textContent=value?"Ⅱ Pause":"▶ Play";$("play").classList.toggle("primary",!value);refreshAtmosphere()}
 async function call(args){
  const response=await fetch("/api/lab",{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)});
  const result=await response.json();
@@ -80,20 +98,31 @@ function updateStats(result){
  $("tick").textContent=fmt(s.tick);$("nativeMs").textContent=(s.step_ns/1e6).toFixed(3)+" ms";
  $("scanned").textContent=fmt(s.scanned);$("drawMs").textContent=renderMs.toFixed(1)+" ms";
  $("roundtrip").textContent=result.roundtrip_ms.toFixed(1)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick";
+ const active=s.effect_kind&&s.effect_age<s.effect_duration;
+ $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
+ $("effectMoves").textContent=s.assembly_state===2?fmt(s.assembly_fragments)+" original fragments":s.assembly_state===1?fmt(s.assembly_moves)+" grouped moves":fmt(s.effect_total||0)+" relocated";
 }
 function apply(result,force=false){
  const s=result.state;const changed=force||!state||state.width!==s.width||state.depth!==s.depth||state.height!==s.height||!lastRuns||lastRuns.length!==s.runs.length||s.runs.some((v,i)=>v!==lastRuns[i]);
+ if(s.effect_age!==state?.effect_age)effectStamp=performance.now();
+ if(s.assembly_state===2&&state?.assembly_state===1)breakTick=s.tick;
+ if(s.orb_state===1 && (s.orb_age!==state?.orb_age||state?.orb_state!==1)){
+  if(s.orb_age===0)orbTrail=[];
+  orbTrail.push([s.orb_x,s.orb_y,s.orb_z]);orbTrail=orbTrail.slice(-12)
+ }else if(!s.orb_state)orbTrail=[];
  state=s;
  if(changed){grid=decode(s);lastRuns=s.runs;render()}
- updateStats(result);
+ updateStats(result);refreshAtmosphere();
 }
 async function load(i){
  if(busy)return;setPlaying(false);busy=true;status("Building scenario in native engine…");
  try{
-  const result=await call({op:"reset",scenario:i});scene=i;rotation=0;zoom=1;panX=panY=0;
+  const result=await call({op:"reset",scenario:i});scene=i;rotation=0;zoom=1;panX=panY=0;breakTick=-1;orbTrail=[];mode="erase";$("throw").setAttribute("aria-pressed","false");document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode==="erase"));setPalette(i);
   document.querySelectorAll(".scene").forEach(b=>b.classList.toggle("active",Number(b.dataset.scenario)===i));
   $("sceneName").textContent=scenarios[i][1];$("description").textContent=scenarios[i][3];
-  $("viewBadge").textContent=i<2?"ORTHOGRAPHIC 2D":"ISOMETRIC 3D";$("rotate").disabled=i<2;
+  $("viewBadge").textContent=result.state.depth===1?"ORTHOGRAPHIC 2D":"ISOMETRIC 3D";$("rotate").disabled=result.state.depth===1;
+  $("effect").hidden=i<6||i>8;$("stopFx").hidden=result.state.depth===1||i>=9;$("throw").hidden=result.state.depth===1||i>=9;
+  $("effect").textContent=i===6?"✦ Burst":i===7?"◉ Vortex":"✦ Fountain";
   $("inspector").textContent="No selection";apply(result,true);status("Native engine ready · click a voxel to edit");
  }catch(e){status(e.message)}finally{busy=false}
 }
@@ -102,17 +131,24 @@ async function advance(){
  try{apply(await call({op:"step",steps:Number($("batch").value),cached:$("solver").value==="cached"}));status("Native simulation active")}
  catch(e){setPlaying(false);status(e.message)}finally{busy=false}
 }
-async function loop(){
- if(!playing)return;
+async function loop(generation=loopToken){
+ if(!playing||generation!==loopToken)return;
  await advance();
- if(playing)setTimeout(loop,36);
+ if(playing&&generation===loopToken)setTimeout(()=>loop(generation),16);
 }
 $("play").onclick=()=>{if(playing)setPlaying(false);else if(!busy){setPlaying(true);loop()}};
 $("step").onclick=()=>{setPlaying(false);advance()};
 $("reset").onclick=()=>load(scene);
+$("effect").onclick=async()=>{if(busy||scene<6||scene>8)return;setPlaying(false);busy=true;
+ try{apply(await call({op:"effect",kind:scene-5}),true);status("Native choreography active · all voxel identities preserved")}
+ catch(e){status(e.message)}finally{busy=false}
+ if(state?.effect_kind){setPlaying(true);loop()}
+};
+$("stopFx").onclick=async()=>{if(busy)return;setPlaying(false);busy=true;try{apply(await call({op:"stop_effect"}));status("Effect stopped; world preserved")}catch(e){status(e.message)}finally{busy=false}};
+$("throw").onclick=()=>{if(!state||state.depth===1||scene>=9)return;mode=mode==="throw"?"erase":"throw";$("throw").setAttribute("aria-pressed",String(mode==="throw"));document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));status(mode==="throw"?"Click a visible voxel to throw the fictional orb":"Tool: erase")};
 $("renderer").onchange=()=>render();
 $("solver").onchange=()=>status($("solver").value==="cached"?"Support cached; only active granular/liquid cells are traversed when structures are grounded.":"Reference full scan; same movement rules.");
-$("tools").onclick=e=>{const b=e.target.closest("button[data-mode]");if(!b)return;mode=b.dataset.mode;document.querySelectorAll("[data-mode]").forEach(el=>el.classList.toggle("active",el===b));status("Tool: "+mode)};
+$("tools").onclick=e=>{const b=e.target.closest("button[data-mode]");if(!b)return;mode=b.dataset.mode;$("throw").setAttribute("aria-pressed","false");document.querySelectorAll("[data-mode]").forEach(el=>el.classList.toggle("active",el===b));status("Tool: "+mode)};
 function cell(x,y,z){return x<0||y<0||z<0||x>=state.width||y>=state.depth||z>=state.height?0:grid[(z*state.depth+y)*state.width+x]}
 function orient(x,y){switch(rotation){case 1:return[y,state.width-1-x];case 2:return[state.width-1-x,state.depth-1-y];case 3:return[state.depth-1-y,x];default:return[x,y]}}
 function axes(){switch(rotation){case 1:return [[0,1],[-1,0]];case 2:return[[-1,0],[0,-1]];case 3:return[[0,-1],[1,0]];default:return[[1,0],[0,1]]}}
@@ -120,7 +156,7 @@ function resize(){
  const rect=canvas.getBoundingClientRect();width=rect.width;height=rect.height;
  const dpr=Math.min(devicePixelRatio||1,2);
  canvas.width=Math.max(1,Math.round(width*dpr));canvas.height=Math.max(1,Math.round(height*dpr));
- gpuCanvas.width=canvas.width;gpuCanvas.height=canvas.height;
+ gpuCanvas.width=canvas.width;gpuCanvas.height=canvas.height;fxCanvas.width=canvas.width;fxCanvas.height=canvas.height;fx.setTransform(dpr,0,0,dpr,0,0);
  ctx.setTransform(dpr,0,0,dpr,0,0);if(state)render();
 }
 new ResizeObserver(resize).observe(canvas);
@@ -163,10 +199,10 @@ function renderIso(){
  // Cast a subtle ground-plane outline; all colored faces are actual occupied voxels.
  if(!useGPU){ctx.strokeStyle="#516471";ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(...P(0,0,0));ctx.lineTo(...P(uw,0,0));ctx.lineTo(...P(uw,vd,0));ctx.lineTo(...P(0,vd,0));ctx.closePath();ctx.stroke()}
  for(const bucket of buckets)for(const c of bucket){
-  const {u,v,z,x,y,m}=c;const hit={x,y,z};
-  if(c.sideU)polygon([P(u+1,v,z),P(u+1,v+1,z),P(u+1,v+1,z+1),P(u+1,v,z+1)],palette[m][1],{...hit,normal:[...axisU,0]});
-  if(c.sideV)polygon([P(u,v+1,z),P(u+1,v+1,z),P(u+1,v+1,z+1),P(u,v+1,z+1)],palette[m][2],{...hit,normal:[...axisV,0]});
-  if(c.top)polygon([P(u,v,z+1),P(u+1,v,z+1),P(u+1,v+1,z+1),P(u,v+1,z+1)],palette[m][0],{...hit,normal:[0,0,1]});
+  const {u,v,z,x,y,m}=c;const hit={x,y,z};const pal=palette[m][(x*17+y*13+z*7)%4];
+  if(c.sideU)polygon([P(u+1,v,z),P(u+1,v+1,z),P(u+1,v+1,z+1),P(u+1,v,z+1)],pal[1],{...hit,normal:[...axisU,0]});
+  if(c.sideV)polygon([P(u,v+1,z),P(u+1,v+1,z),P(u+1,v+1,z+1),P(u,v+1,z+1)],pal[2],{...hit,normal:[...axisV,0]});
+  if(c.top)polygon([P(u,v,z+1),P(u+1,v,z+1),P(u+1,v+1,z+1),P(u,v+1,z+1)],pal[0],{...hit,normal:[0,0,1]});
  }
 }
 function render(){
@@ -178,8 +214,113 @@ function render(){
  if(state.depth===1)render2d();else renderIso();
  if(useGPU)flushGPU();
  $("viewBadge").textContent=state.depth===1?"2D · CANVAS":(useGPU?"ISO · WEBGL2":"ISO · CANVAS");
- renderMs=performance.now()-started;$("drawMs").textContent=renderMs.toFixed(1)+" ms";
+ renderMs=performance.now()-started;$("drawMs").textContent=renderMs.toFixed(1)+" ms";$("pixelScale").textContent=(transform.scale*(transform.flat?1:2)*(canvas.width/width)).toFixed(1)+" device px / cell width";refreshAtmosphere();
 }
+// Cosmetic atmospheric rendering reads native effect phase and position.
+// It never writes pixels, velocities, occupancy or any native solver state.
+function worldPoint(x,y,z){
+ if(transform.flat)return[transform.ox+(x+.5)*transform.scale,transform.oy+(state.height-z-.5)*transform.scale];
+ const [u,v]=orient(x,y);return[transform.ox+(u-v)*transform.scale,transform.oy+(u+v)*transform.scale*.49-z*transform.scale*.94]
+}
+function rand(i){const n=Math.sin(i*127.1+311.7)*43758.5453;return n-Math.floor(n)}
+function glow(x,y,r,color,alpha){
+ if(r<=0.1)return;fx.globalAlpha=alpha;let g=fx.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,color);g.addColorStop(.2,color);g.addColorStop(1,color+"00");fx.fillStyle=g;fx.fillRect(x-r,y-r,r*2,r*2);fx.globalAlpha=1;
+}
+function ring(cx,cy,z,r,phase,color,opacity,thickness=1){
+ fx.save();fx.globalAlpha=opacity;fx.strokeStyle=color;fx.lineWidth=thickness;fx.beginPath();
+ for(let j=0;j<=64;j++){const a=j/64*Math.PI*2+phase;const q=worldPoint(cx+Math.cos(a)*r,cy+Math.sin(a)*r,z);if(j===0)fx.moveTo(...q);else fx.lineTo(...q)}
+ fx.stroke();fx.restore()
+}
+function prismAtmosphere(progress,age){
+ const x=state.effect_x,y=state.effect_y,z=state.effect_z,s=transform.scale;
+ const [px,py]=worldPoint(x,y,z+2);
+ const alpha=Math.max(0,1-progress);
+ fx.save();fx.globalCompositeOperation="screen";
+ glow(px,py,s*(4+progress*12),"#6fe2ff",alpha*.54);
+ glow(px,py,s*(2+progress*5),"#ffe2a4",alpha*.38);
+ for(let i=0;i<3;i++)ring(x,y,2+i*.4,2+progress*23+i*2.2,age*.1,["#a4f9ff","#ffdd9e","#6da9ed"][i],alpha*(.95-i*.2),Math.max(.8,s*.16));
+ for(let i=0;i<90;i++){
+  const a=rand(i+1)*Math.PI*2,r=(2+rand(i+3)*4)+progress*(7+rand(i+11)*18);
+  const zoff=3+Math.sin(progress*Math.PI)*(rand(i+27)*13);
+  const p=worldPoint(x+Math.cos(a)*r,y+Math.sin(a)*r,z+zoff),q=worldPoint(x+Math.cos(a)*(r-.9),y+Math.sin(a)*(r-.9),z+zoff-1);
+  fx.globalAlpha=alpha*(.36+rand(i+73)*.55);fx.strokeStyle=i%4===0?"#ffce97":"#80eaff";fx.lineWidth=Math.max(.5,s*.17);fx.beginPath();fx.moveTo(...q);fx.lineTo(...p);fx.stroke();
+  if(i%5===0)glow(p[0],p[1],s*.75,"#9bf2ff",alpha*.5)
+ }
+ fx.restore()
+}
+function stormAtmosphere(progress,age){
+ const x=state.effect_x,y=state.effect_y,s=transform.scale;
+ const p=worldPoint(x,y,0);
+ fx.save();
+ const radius=s*14;
+ const shadow=fx.createRadialGradient(p[0],p[1],0,p[0],p[1],radius);
+ shadow.addColorStop(0,"#080f1bb0");shadow.addColorStop(1,"#080f1b00");fx.fillStyle=shadow;fx.fillRect(p[0]-radius,p[1]-radius,radius*2,radius*2);
+ const fade=Math.min(1,(1-progress)*6+.1);
+ // Layered helical wisps projected from the same native vortex center.
+ for(let i=0;i<20;i++){
+  const z=i*1.65+1.5,r=2.8+z*.23+Math.sin(i*.38)*.8;
+  const phase=age*.38+i*.42;
+  for(let j=0;j<16;j++){
+   const a=phase+j/16*Math.PI*2;
+   const noise=(rand(i*31+j+2)-.5)*2;
+   const q=worldPoint(x+Math.cos(a)*(r+noise),y+Math.sin(a)*(r+noise),z+Math.sin(a+i)*.8);
+   const puff=(1.3+z*.033+rand(i*11+j)*.8)*s;
+   const color=j%5===0?"#c4dce9":j%3===0?"#7894a4":"#a8beca";
+   glow(q[0],q[1],puff,color,fade*(.055+rand(i*19+j)*.07))
+  }
+  ring(x,y,z,r,phase,i%5===0?"#dbeaf0":"#adc4d1",fade*(.037+Math.sin(i*.4+.1)*.016),Math.max(.8,s*.12));
+ }
+ fx.globalCompositeOperation="screen";
+ for(let i=0;i<45;i++){
+  let z=1+rand(i+110)*30;const a=age*.47+i*.61+z*.18,r=2.5+z*.27;
+  const a1=a-.14;const p=worldPoint(x+Math.cos(a)*r,y+Math.sin(a)*r,z),q=worldPoint(x+Math.cos(a1)*r,y+Math.sin(a1)*r,z-.4);
+  fx.strokeStyle=i%4===0?"#d1e7ec":"#a6bac2";fx.globalAlpha=fade*(.11+rand(i)*.35);fx.lineWidth=Math.max(.55,s*.12);fx.beginPath();fx.moveTo(...q);fx.lineTo(...p);fx.stroke()
+ }
+ for(let i=0;i<16;i++){
+  const a=i/16*Math.PI*2+age*.16,r=9+rand(i+78)*4;
+  const p=worldPoint(x+Math.cos(a)*r,y+Math.sin(a)*r,1+rand(i+21)*2);
+  glow(p[0],p[1],s*2.7,"#b5a990",fade*.15)
+ }
+ fx.restore()
+}
+function fountainAtmosphere(progress,age){
+ const x=state.effect_x,y=state.effect_y,s=transform.scale;
+ fx.save();fx.globalCompositeOperation="screen";
+ for(let i=0;i<5;i++)ring(x,y,1,4+((age*.6+i*2)%12),0,"#7fe6ff",.25*(1-progress),Math.max(.8,s*.1));
+ for(let i=0;i<42;i++){
+  const a=i*2.399,phase=((age*.12+rand(i+81))%1),r=2+phase*10,z=2+Math.sin(phase*Math.PI)*18;
+  const p=worldPoint(x+Math.cos(a)*r,y+Math.sin(a)*r,z),q=worldPoint(x+Math.cos(a)*(r-.65),y+Math.sin(a)*(r-.65),z+1.1);
+  fx.globalAlpha=.45*(1-progress*.6);fx.strokeStyle="#a2f7ff";fx.lineWidth=Math.max(.5,s*.14);fx.beginPath();fx.moveTo(...q);fx.lineTo(...p);fx.stroke()
+ }
+ fx.restore()
+}
+let fxFrame=0;
+function drawAtmosphere(now){
+ fxFrame=0;fx.clearRect(0,0,width,height);if(!state||!transform)return;
+ const active=state.effect_kind&&state.effect_age<state.effect_duration;
+ if(state.orb_state===1){
+  fx.save();fx.globalCompositeOperation="screen";const s=transform.scale;
+  for(let i=1;i<orbTrail.length;i++){
+   const a=worldPoint(...orbTrail[i-1]),b=worldPoint(...orbTrail[i]);fx.globalAlpha=i/orbTrail.length*.65;fx.strokeStyle="#ffcf82";fx.lineWidth=Math.max(.9,s*.35);fx.beginPath();fx.moveTo(...a);fx.lineTo(...b);fx.stroke()
+  }
+  const p=worldPoint(state.orb_x,state.orb_y,state.orb_z);glow(p[0],p[1],s*2.7,"#ff9748",.8);glow(p[0],p[1],s*.65,"#fff2b7",1);fx.restore()
+ }
+ if(active){
+  const phase=state.effect_age+(playing?Math.min(.92,Math.max(0,(now-effectStamp)/80)):0);
+  const progress=phase/state.effect_duration;
+  if(state.effect_kind===1)prismAtmosphere(progress,phase);
+  else if(state.effect_kind===2)stormAtmosphere(progress,phase);
+  else if(state.effect_kind===3)fountainAtmosphere(progress,phase)
+ }
+ if(breakTick>=0&&state.assembly_state===2&&state.tick-breakTick<12){
+  const age=state.tick-breakTick;const q=worldPoint(scene===9?118:107,scene===9?0:28,scene===9?47:24);
+  fx.save();fx.globalCompositeOperation="screen";glow(q[0],q[1],(3+age*.2)*transform.scale,"#c9f0ff",.55*(1-age/12));
+  fx.restore()
+ }
+ if(playing&&(active||state.orb_state===1))fxFrame=requestAnimationFrame(drawAtmosphere)
+}
+function refreshAtmosphere(){if(fxFrame)cancelAnimationFrame(fxFrame);fxFrame=requestAnimationFrame(drawAtmosphere)}
+
 function pick(px,py){
  if(!transform)return null;
  if(transform.flat){let x=Math.floor((px-transform.ox)/transform.scale),z=state.height-1-Math.floor((py-transform.oy)/transform.scale);if(x>=0&&x<state.width&&z>=0&&z<state.height)return{x,y:0,z,normal:[0,0,1]};return null}
@@ -200,17 +341,20 @@ async function edit(px,py){
   const result=await call(args);
   if(mode==="inspect")$("inspector").textContent=`(${hit.x},${hit.y},${hit.z}) · ${names[result.state.material]} · ID ${result.state.id}`;
   else{apply(result,true);$("inspector").textContent=`(${hit.x},${hit.y},${hit.z}) · ${mode}`}
-  status(mode==="inspect"?"Native cell identity inspected":mode==="erase"?"Native world edited. Press Step or Play to simulate collapse.":"Voxel inserted in native world.")
+  status(mode==="inspect"?"Native cell identity inspected":mode==="erase"?"Native world edited. Press Step or Play to simulate collapse.":mode==="throw"?"Fictional orb launched in the native lab.":"Voxel inserted in native world.")
  }catch(e){status(e.message)}finally{busy=false}
+ if(mode==="throw"&&state?.orb_state===1){setPlaying(true);loop()}
 }
 canvas.addEventListener("pointerdown",e=>{if(e.shiftKey||e.button===1||e.button===2){drag={x:e.clientX,y:e.clientY,panX,panY};canvas.setPointerCapture(e.pointerId);e.preventDefault()}});
 canvas.addEventListener("pointermove",e=>{if(drag){panX=drag.panX+e.clientX-drag.x;panY=drag.panY+e.clientY-drag.y;render()}});
 canvas.addEventListener("pointerup",e=>{if(drag){drag=null;return}if(e.button===0){let r=canvas.getBoundingClientRect();edit(e.clientX-r.left,e.clientY-r.top)}});
 canvas.addEventListener("contextmenu",e=>e.preventDefault());
-canvas.addEventListener("wheel",e=>{e.preventDefault();zoom=Math.min(5,Math.max(.55,zoom*Math.exp(-e.deltaY*.001)));render()},{passive:false});
+canvas.addEventListener("wheel",e=>{e.preventDefault();zoom=Math.min(5,Math.max(.02,zoom*Math.exp(-e.deltaY*.001)));render()},{passive:false});
 $("zoomIn").onclick=()=>{zoom=Math.min(5,zoom*1.23);render()};
-$("zoomOut").onclick=()=>{zoom=Math.max(.55,zoom/1.23);render()};
+$("zoomOut").onclick=()=>{zoom=Math.max(.02,zoom/1.23);render()};
 $("fit").onclick=()=>{zoom=1;panX=panY=0;render()};
+$("pixel").onclick=()=>{if(!transform)return;const target=1/(canvas.width/width)/(transform.flat?1:2);zoom*=target/transform.scale;panX=panY=0;render();status("Exact one-device-pixel projected cell width. Fit restores overview.")};
 $("rotate").onclick=()=>{rotation=(rotation+1)%4;render()};
+$("focus").onclick=()=>{const active=document.body.classList.toggle("focus-lab");$("focus").setAttribute("aria-pressed",String(active));resize()};
 $("grid").onclick=()=>{showGrid=!showGrid;$("grid").setAttribute("aria-pressed",String(showGrid));$("grid").classList.toggle("active",showGrid);render()};
 load(scene);

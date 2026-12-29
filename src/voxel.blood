@@ -5,6 +5,7 @@ pub struct Voxel {
     pub id: u64
     pub material: u8
     pub moved: u64
+    pub mode: u8
 }
 
 pub struct World {
@@ -25,21 +26,48 @@ pub struct World {
     priv last_moves: u64
     priv scanned: u64
     priv step_ns: u64
+    priv effect_kind: u64
+    priv effect_age: u64
+    priv effect_duration: u64
+    priv effect_x: i64
+    priv effect_y: i64
+    priv effect_z: i64
+    priv effect_moves: u64
+    priv effect_total: u64
+    priv assembly: Vec<u64>
+    priv assembly_state: u64
+    priv assembly_fragments: u64
+    priv assembly_moves: u64
+    priv fracture_tick: u64
+    priv orb_state: u64
+    priv orb_age: u64
+    priv orb_x: i64
+    priv orb_y: i64
+    priv orb_z: i64
+    priv orb_target_x: i64
+    priv orb_target_y: i64
+    priv orb_target_z: i64
 }
 
-priv fn empty() -> Voxel { Voxel { id: 0, material: 0, moved: 0 } }
+priv fn empty() -> Voxel { Voxel { id: 0, material: 0, moved: 0, mode: 0 } }
 
 pub fn new(width: u64, depth: u64, height: u64) -> Option<World> {
-    if width < 1 || depth < 1 || height < 1 || width > 100 || depth > 100 || height > 48 {
+    if width < 1 || depth < 1 || height < 1 || width > 192 || depth > 128 || height > 96 {
         return .None
     }
     let size = width * depth * height
+    if size>1048576 { return .None }
     .Some(World {
         width, depth, height,
         cells: Vec.filled(size, empty()), supported: Vec.filled(size, 0),
         dynamic_ix: [], dynamic_slots: Vec.filled(size, 0),
         dirty: true, unsupported: 0, dynamic: 0, live: 0, next_id: 1,
-        tick: 0, removed: 0, last_moves: 0, scanned: 0, step_ns: 0
+        tick: 0, removed: 0, last_moves: 0, scanned: 0, step_ns: 0,
+        effect_kind: 0, effect_age: 0, effect_duration: 0, effect_x: 0, effect_y: 0,
+        effect_z: 0, effect_moves: 0, effect_total: 0,
+        assembly: [], assembly_state: 0, assembly_fragments: 0, assembly_moves: 0, fracture_tick: 0,
+        orb_state: 0, orb_age: 0, orb_x: 0, orb_y: 0, orb_z: 0,
+        orb_target_x: 0, orb_target_y: 0, orb_target_z: 0
     })
 }
 
@@ -52,6 +80,7 @@ priv fn ix(w: World, x: i64, y: i64, z: i64) -> u64 {
 }
 
 priv fn solid(m: u8) -> bool { m != 0 && m != 2 && m != 3 }
+priv fn structural(c: Voxel) -> bool { solid(c.material) && c.mode!=2 }
 
 pub fn at(w: World, x: i64, y: i64, z: i64) -> Option<Voxel> {
     if !in_bounds(w, x, y, z) { return .None }
@@ -62,7 +91,7 @@ pub fn put(mut w: World, x: i64, y: i64, z: i64, material: u8) -> bool {
     if !in_bounds(w,x,y,z) || material == 0 || material > 12 || w.next_id == std.u64.MAX { return false }
     let i = ix(w,x,y,z)
     if w.cells[i].material != 0 { return false }
-    w.cells[i] = Voxel { id: w.next_id, material, moved: w.tick }
+    w.cells[i] = Voxel { id: w.next_id, material, moved: w.tick, mode: 0 }
     w.next_id += 1
     w.live += 1
     if solid(material) { w.dirty = true } else {
@@ -78,10 +107,12 @@ pub fn erase(mut w: World, x: i64, y: i64, z: i64) -> bool {
     let i = ix(w,x,y,z)
     let material = w.cells[i].material
     if material == 0 { return false }
+    if w.cells[i].mode==1 { fracture_assembly(mut w) }
+    let was_structural=structural(w.cells[i])
     w.cells[i] = empty()
     w.live -= 1
     w.removed += 1
-    if solid(material) { w.dirty = true } else {
+    if was_structural { w.dirty = true } else {
         let slot=w.dynamic_slots[i]-1
         let last=w.dynamic_ix[w.dynamic-1]
         w.dynamic_ix[slot]=last
@@ -96,7 +127,7 @@ pub fn erase(mut w: World, x: i64, y: i64, z: i64) -> bool {
 priv fn mark(mut w: World, mut queue: Vec<u64>, x: i64, y: i64, z: i64) {
     if !in_bounds(w,x,y,z) { return }
     let i = ix(w,x,y,z)
-    if w.supported[i] == 0 && solid(w.cells[i].material) {
+    if w.supported[i] == 0 && structural(w.cells[i]) {
         w.supported[i] = 1
         queue.push(i)
     }
@@ -132,10 +163,10 @@ priv fn transfer(mut w: World, i: u64, x: i64, y: i64, z: i64) -> bool {
     let dst = ix(w,x,y,z)
     if w.cells[dst].material != 0 { return false }
     let c = w.cells[i]
-    w.cells[dst] = Voxel { id: c.id, material: c.material, moved: w.tick }
+    w.cells[dst] = Voxel { id: c.id, material: c.material, moved: w.tick, mode: c.mode }
     w.cells[i] = empty()
     w.last_moves += 1
-    if solid(c.material) { w.dirty = true } else {
+    if structural(c) { w.dirty = true } else {
         let slot=w.dynamic_slots[i]
         w.dynamic_ix[slot-1]=dst
         w.dynamic_slots[dst]=slot
@@ -145,6 +176,7 @@ priv fn transfer(mut w: World, i: u64, x: i64, y: i64, z: i64) -> bool {
 }
 
 priv fn dynamic_move(mut w: World, i: u64, x: i64, y: i64, z: i64, sign: i64, liquid: bool) {
+    if w.cells[i].mode==2 && fragment_drift(mut w,i,x,y,z) { return }
     if transfer(mut w,i,x,y,z-1) { return }
     if transfer(mut w,i,x+sign,y,z-1) { return }
     if transfer(mut w,i,x-sign,y,z-1) { return }
@@ -164,6 +196,9 @@ pub fn step(mut w: World, cached: bool) {
     w.tick += 1
     w.last_moves = 0
     w.scanned = 0
+    advance_assembly(mut w)
+    advance_orb(mut w)
+    affect(mut w)
     if w.dirty || !cached { support(mut w) }
     let sign:i64=if w.tick%2==0 { -1 } else { 1 }
     if !cached || w.unsupported > 0 {
@@ -174,8 +209,8 @@ pub fn step(mut w: World, cached: bool) {
                     let x = (if sign == 1 { col } else { w.width - 1 - col }).to_i64()
                     let i = ix(w,x,y,z.to_i64())
                     let c = w.cells[i]
-                    if c.material != 0 && c.moved != w.tick {
-                        if solid(c.material) {
+                    if c.material != 0 && c.moved != w.tick && c.mode!=1 {
+                        if structural(c) {
                             if w.supported[i] == 0 {
                                 let _ = transfer(mut w,i,x,y,z.to_i64()-1)
                             }
@@ -203,7 +238,7 @@ pub fn step(mut w: World, cached: bool) {
             let xy=rank%plane
             let i=z*plane+(if sign==1 { xy } else { plane-1-xy })
             let c=w.cells[i]
-            if c.material==2 || c.material==3 {
+            if c.material!=0 && !structural(c) {
                 if c.moved!=w.tick {
                     dynamic_move(mut w,i,(i%w.width).to_i64(),((i/w.width)%w.depth).to_i64(),z.to_i64(),sign,c.material==3)
                 }
@@ -225,6 +260,23 @@ pub struct Snapshot {
     pub moves: u64
     pub scanned: u64
     pub step_ns: u64
+    pub effect_kind: u64
+    pub effect_age: u64
+    pub effect_duration: u64
+    pub effect_x: i64
+    pub effect_y: i64
+    pub effect_z: i64
+    pub effect_moves: u64
+    pub effect_total: u64
+    pub assembly_state: u64
+    pub assembly_fragments: u64
+    pub assembly_moves: u64
+    pub fracture_tick: u64
+    pub orb_state: u64
+    pub orb_age: u64
+    pub orb_x: i64
+    pub orb_y: i64
+    pub orb_z: i64
     pub runs: Vec<u64>
 }
 
@@ -246,7 +298,12 @@ pub fn snapshot(w: World) -> Snapshot {
     Snapshot {
         width: w.width, depth: w.depth, height: w.height, tick: w.tick,
         occupied: w.live, removed: w.removed, moves: w.last_moves, scanned: w.scanned,
-        step_ns: w.step_ns, runs: move runs
+        step_ns: w.step_ns, effect_kind: w.effect_kind, effect_age: w.effect_age,
+        effect_duration: w.effect_duration, effect_x: w.effect_x, effect_y: w.effect_y,
+        effect_z: w.effect_z, effect_moves: w.effect_moves, effect_total: w.effect_total,
+        assembly_state: w.assembly_state, assembly_fragments: w.assembly_fragments, assembly_moves: w.assembly_moves, fracture_tick: w.fracture_tick,
+        orb_state: w.orb_state, orb_age: w.orb_age, orb_x: w.orb_x, orb_y: w.orb_y, orb_z: w.orb_z,
+        runs: move runs
     }
 }
 

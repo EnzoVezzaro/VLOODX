@@ -76,7 +76,7 @@ try:
     for _ in range(6):
         s=cmd(op="step",cached=True)
         assert s["occupied"]==remaining
-    for invalid in ({"op":"step","steps":6},{"op":"erase","radius":4},{"op":"reset","scenario":6},{"op":"paint","material":255},{"op":"shell"}):
+    for invalid in ({"op":"step","steps":6},{"op":"erase","radius":4},{"op":"reset","scenario":11},{"op":"paint","material":255},{"op":"shell"}):
         try: lab.command(invalid)
         except ValueError: pass
         else: raise AssertionError(f"accepted invalid request {invalid}")
