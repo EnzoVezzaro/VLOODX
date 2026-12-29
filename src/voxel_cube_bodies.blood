@@ -1,0 +1,144 @@
+namespace vloodx.voxel
+
+// Native independent body mode. Only bounded solid scenes are admitted
+// until the sparse world, thermal and liquid coupling contracts are unified.
+// The original lattice is retained for non-resized worlds and never used as
+// the motion authority while independent bodies are active.
+pub fn independent_cubes(w:World)->bool {w.cube_mode}
+
+pub fn can_resize_blocks(w:World)->bool {
+    if w.cube_mode {return true}
+    if w.depth<2 || w.live==0 || w.live>4096 || w.linked || rigid_scene(w) || w.assembly_state!=0 || w.effect_running || w.env.report.weather_ticks>0 {return false}
+    for c in w.cells {
+        if c.material==3 || c.mode==1 || c.mode==3 || c.mode==4 {return false}
+    }
+    true
+}
+
+priv fn solid_density(m:u8)->f64 {
+    if m==12 {650.0}
+    else if m==11 {350.0}
+    else if m==2 {1600.0}
+    else if m==6 {2500.0}
+    else if m==4 || m==9 {1900.0}
+    else if m==8 {1300.0}
+    else {2200.0}
+}
+
+pub fn resize_blocks(mut w:World,edge_dmm:u64)->bool {
+    if edge_dmm<10 || edge_dmm>10000 || !can_resize_blocks(w) {return false}
+    let edge=edge_dmm.to_f64()/10000.0
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    if edge>w.width.to_f64()*pitch || edge>w.depth.to_f64()*pitch || edge>w.height.to_f64()*pitch {return false}
+    let replacement:Vec<vloodx.contact3d.CubeBody>=[]
+    if w.cube_mode {
+        for c in w.cube_bodies {
+            let .Some(next)=vloodx.contact3d.resize_cube(c,edge) else {return false}
+            replacement.push(move next)
+        }
+    } else {
+        let hz=if w.physical {vloodx.microcells.rate(w.edge_dmm).to_f64()} else {60.0}
+        for i in 0..w.cells.len() {
+            let c=w.cells[i]
+            if c.material==0 {continue}
+            let px=(i%w.width).to_f64()
+            let py=(i/w.width%w.depth).to_f64()
+            let pz=(i/(w.width*w.depth)).to_f64()
+            let center=vloodx.contact3d.v((px+0.5)*pitch,(py+0.5)*pitch,(pz+0.5)*pitch)
+            let vel=vloodx.contact3d.v(c.vx.to_f64()*pitch*hz/256.0,c.vy.to_f64()*pitch*hz/256.0,c.vz.to_f64()*pitch*hz/256.0)
+            let .Some(body)=vloodx.contact3d.cube_body(c.id,c.material,center,vel,edge,solid_density(c.material)) else {return false}
+            replacement.push(move body)
+        }
+    }
+    if replacement.len()!=w.live {return false}
+    w.cube_bodies=move replacement
+    w.cube_mode=true
+    w.cube_edge_dmm=edge_dmm
+    w.resting=false
+    invalidate_packet(mut w)
+    true
+}
+
+// Real fixed-step motion of independent axis-aligned cubes. The existing
+// native contact resolver handles AABB contacts. A bounded sparse broadphase
+// avoids an all-pairs scan and is rebuilt from current world-space centers.
+priv fn constrain_cube(mut c:vloodx.contact3d.CubeBody,xmax:f64,ymax:f64) {
+    let r=vloodx.contact3d.cube_edge(c)*0.5
+    if c.body.position.x<r {c.body.position.x=r;c.body.velocity.x=0.0}
+    if c.body.position.x>xmax-r {c.body.position.x=xmax-r;c.body.velocity.x=0.0}
+    if c.body.position.y<r {c.body.position.y=r;c.body.velocity.y=0.0}
+    if c.body.position.y>ymax-r {c.body.position.y=ymax-r;c.body.velocity.y=0.0}
+    if c.body.position.z<r {c.body.position.z=r;c.body.velocity.z=std.num.max(0.0,c.body.velocity.z)}
+}
+
+priv fn cube_bucket(c:vloodx.contact3d.CubeBody,edge:f64)->(i64,i64,i64) {
+    ((c.body.position.x/edge).floor().to_i64(),(c.body.position.y/edge).floor().to_i64(),(c.body.position.z/edge).floor().to_i64())
+}
+
+priv fn step_cube_bodies(mut w:World) {
+    let dt=1.0/120.0
+    let edge=w.cube_edge_dmm.to_f64()/10000.0
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let xmax=w.width.to_f64()*pitch
+    let ymax=w.depth.to_f64()*pitch
+    let count=w.cube_bodies.len()
+    let start:Vec<vloodx.contact3d.Vec3>=[]
+    for c in w.cube_bodies { start.push(c.body.position) }
+    for _ in 0..4 {
+        for i in 0..count {
+            let c=vloodx.contact3d.copy_cube(w.cube_bodies[i])
+            c.body.velocity.z-=w.gravity_mm.to_f64()/1000.0*dt
+            c.body.position=vloodx.contact3d.add(c.body.position,vloodx.contact3d.mul(c.body.velocity,dt))
+            constrain_cube(mut c,xmax,ymax)
+            w.cube_bodies[i]=move c
+        }
+        for _ in 0..2 {
+            let buckets:Map<(i64,i64,i64),Vec<u64>>=Map.new()
+            for i in 0..count {
+                let key=cube_bucket(w.cube_bodies[i],edge)
+                let bucket:Vec<u64>=buckets.remove(key) ?? []
+                bucket.push(i)
+                buckets.insert(key,move bucket)
+            }
+            for i in 0..count {
+                let (x,y,z)=cube_bucket(w.cube_bodies[i],edge)
+                for dx in 0..3 {
+                    for dy in 0..3 {
+                        for dz in 0..3 {
+                            let .Some(bucket)=buckets.get_view((x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)) else {continue}
+                            for j in bucket {
+                                if j<=i {continue}
+                                let .Some(hit)=vloodx.contact3d.cube_contact(w.cube_bodies[i],w.cube_bodies[j],0.0,0.25) else {continue}
+                                w.cube_bodies[i]=move hit.a
+                                w.cube_bodies[j]=move hit.b
+                                constrain_cube(mut w.cube_bodies[i],xmax,ymax)
+                                constrain_cube(mut w.cube_bodies[j],xmax,ymax)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let moved:u64=0
+    for i in 0..count { if vloodx.contact3d.norm(vloodx.contact3d.sub(w.cube_bodies[i].body.position,start[i]))>0.00001 { moved+=1 } }
+    w.scanned=count
+    w.last_moves=moved
+}
+
+test "native voxel body resize retains every stable ID and exact center before gravity" {
+    let .Some(w)=new(8,8,8) else {assert false; return}
+    assert configure(mut w,250,9810)
+    assert put(mut w,2,2,2,4) && put(mut w,2,2,3,1)
+    let old_id=w.cells[ix(w,2,2,2)].id
+    assert resize_blocks(mut w,1000)
+    assert w.cube_bodies.len()==2 && w.cube_bodies[0].id==old_id
+    assert std.f64.abs(w.cube_bodies[0].body.position.z-0.625)<0.000001
+    assert std.f64.abs(vloodx.contact3d.cube_edge(w.cube_bodies[0])-0.1)<0.000001
+    for _ in 0..60 {step(mut w,true)}
+    assert w.cube_bodies[0].body.position.z<0.1
+    let p=w.cube_bodies[0].body.position
+    assert resize_blocks(mut w,1500)
+    assert std.f64.abs(w.cube_bodies[0].body.position.z-p.z)<0.000001
+    assert w.cube_bodies[0].id==old_id
+}

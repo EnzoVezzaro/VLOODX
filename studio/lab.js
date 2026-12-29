@@ -27,32 +27,21 @@ const scenarios=[
  ["18","Lake spillway","72 × 32 × 22","A raised lake drains through a notch into a stepped waterfall. Watch the dry plain flood, adjust resistance or release bank soil."],
 ];
 const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Grass","Roof","Trim","Leaves","Wood"];
-let frameSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null,liveTier=1,liveFast=0,liveSlow=0;
+let frameSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null;
 function cameraMotion(){
  if(!nativeView()){render();return}
  cameraMoving=true;clearTimeout(cameraTimer);render();
  cameraTimer=setTimeout(()=>{cameraMoving=false;render()},170);
 }
 function nativeView(){return true}
-// The simulation is never changed to meet the interactive rendering budget.
-// Only the native raster resolution and uniform surface LOD are adaptive.
+// Fixed quality: neither playback state nor an active gesture can change
+// the selected native framebuffer sampling or material LOD.
 function frameRequest(){
- const live=playing, moving=cameraMoving;
- const maxW=moving?672:live?(liveTier===1?768:960):1920;
- const maxH=moving?400:live?(liveTier===1?432:540):1280;
- const fullFactor=Math.min(devicePixelRatio||1,1920/width,1280/height,Math.sqrt(2073600/(width*height)));
- const factor=Math.min(fullFactor,maxW/width,maxH/height);
- const requested=Number($("detail").value);
- const limit=moving?2:live?liveTier:16;
- return {op:"frame",fw:Math.max(96,Math.floor(width*factor)),fh:Math.max(96,Math.floor(height*factor)),fit_width:Math.max(96,Math.floor(width*fullFactor)),fit_height:Math.max(96,Math.floor(height*fullFactor)),
-  pan_x:Math.round(panX*factor),pan_y:Math.round(panY*factor),turn:rotation,
-  zoom:Math.max(1,Math.min(16000,Math.round(zoom*1000))),grid:showGrid,shadows:prefs.shadows,detail:(live||moving)?Math.min(limit,requested||limit):requested};
-}
-function trackLiveBudget(ms){
- if(!playing||cameraMoving)return;
- if(ms>22){liveSlow++;liveFast=0;if(liveSlow>=2){liveTier=1;liveSlow=0}}
- else if(ms<12){liveFast++;liveSlow=0;if(liveFast>=18){liveTier=2;liveFast=0}}
- else{liveFast=0;liveSlow=0}
+ const factor=Math.min(devicePixelRatio||1,1920/width,1280/height,Math.sqrt(2073600/(width*height)));
+ const fw=Math.max(96,Math.floor(width*factor)),fh=Math.max(96,Math.floor(height*factor));
+ return {op:"frame",fw,fh,fit_width:fw,fit_height:fh,
+   pan_x:Math.round(panX*factor),pan_y:Math.round(panY*factor),turn:rotation,
+   zoom:1000,grid:showGrid,shadows:prefs.shadows,detail:Number($("detail").value)};
 }
 function requestFrame(){
  frameSerial++;
@@ -74,7 +63,7 @@ function requestFrame(){
    transform={flat:state.depth===1,scale:f.scale*width/f.width,ox:f.ox*width/f.width,oy:f.oy*height/f.height};
    // Retain a visible top-face selection for existing center-target controls.
    faces=[];
-   for(let r=0;!state.bodies?.length&&r<Math.max(f.width,f.height)&&faces.length===0;r+=2){
+   for(let r=0;!state.bodies?.length&&!state.cube_mode&&r<Math.max(f.width,f.height)&&faces.length===0;r+=2){
     for(const sign of [-1,1]){
      const row=Math.floor(f.height/2)+r*sign;if(row<0||row>=f.height)continue;
      for(let col=0;col<f.width;col++){
@@ -84,14 +73,14 @@ function requestFrame(){
      }
     }
    }
-   nativeFaceCells=f.cells;renderMs=performance.now()-started;trackLiveBudget(renderMs);
+   nativeFaceCells=f.cells;renderMs=performance.now()-started;
    $("nativeSurfaceCells").textContent=fmt(f.cells);$("submitted").textContent=fmt(f.faces);
-   $("viewBadge").textContent="BLOOD CPU · "+f.width+" × "+f.height+(playing?" · LIVE AUTO":"");
+   $("viewBadge").textContent="BLOOD CPU · "+f.width+" × "+f.height;
    $("gpuMs").textContent="—";$("drawMs").textContent=(f.raster_ns/1e6).toFixed(2)+" ms";
    $("pixelScale").textContent=(f.scale*(transform.flat?1:2)).toFixed(1)+" buffer px / cell · "+renderMs.toFixed(1)+" ms frame";
-   const pitch=state.cell_mm?metric(state.cell_mm/f.detail)+" mm surface pitch · "+metric(state.width*state.cell_mm/1000)+" m wide":"";
-   $("frameReport").textContent=["Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px",f.detail+"× surface LOD · "+fmt(f.fine_faces)+" detail faces",pitch,(f.reused?"Solid layer reused":"Fresh raster")+" · "+(f.delta?"Δ ":"")+fmt(f.pixels.length)+" B",
-    f.fine_axis?metric((state.cell_mm||250)/f.fine_axis)+" mm fine · "+fmt(f.edited_blocks)+"/"+fmt(f.fine_chunks)+" edited blocks drawn · "+fmt(f.fine_grains)+" active grains":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
+   const pitch=state.cube_mode?metric(state.cube_size_mm)+" mm physical edge":state.cell_mm?metric(state.cell_mm/f.detail)+" mm surface pitch · "+metric(state.width*state.cell_mm/1000)+" m wide":"";
+   $("frameReport").textContent=["Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px",state.cube_mode?"Independent native body faces":f.detail+"× surface LOD · "+fmt(f.fine_faces)+" detail faces",pitch,(f.reused?"Solid layer reused":"Fresh raster")+" · "+(f.delta?"Δ ":"")+fmt(f.pixels.length)+" B",
+    state.cube_mode?"Axis-aligned contacts · 120 Hz substeps":f.fine_axis?metric((state.cell_mm||250)/f.fine_axis)+" mm fine · "+fmt(f.edited_blocks)+"/"+fmt(f.fine_chunks)+" edited blocks drawn · "+fmt(f.fine_grains)+" active grains":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
    canvas.dataset.lod=f.detail;canvas.dataset.tick=f.tick;canvas.dataset.renderer="native";
    canvas.dataset.cameraPreview=String(cameraMoving);canvas.dataset.livePreview=String(playing);
 
@@ -103,7 +92,7 @@ function requestFrame(){
  });
 }
 
-let state=null,grid=null,nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,zoom=1,panX=0,panY=0;
+let state=null,grid=null,nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,panX=0,panY=0;
 let playing=false,mode="hand",width=0,height=0,transform=null,drag=null,renderMs=0;
 let requestCount=0,showGrid=false,loopToken=0,clockLast=0,clockDebt=0,autoSettling=false,quietTicks=0;
 const fmt=n=>typeof n==="string"&&/^\d{16,}$/.test(n)?BigInt(n).toLocaleString("en-US"):Number(n).toLocaleString("en-US");
@@ -162,9 +151,17 @@ function decode(s){
 }
 function updateStats(result){
  const s=result.state;
- $("physicalCubeSize").textContent=s.physical?"Cube "+metric(s.cell_mm)+" mm":"Cube "+(s.bodies?.length?"rigid":"1 grid unit");
+ $("physicalCubeSize").textContent=s.bodies?.length?"Rigid workshop":"Cube "+metric(s.cube_size_mm||s.cell_mm||250)+" mm";
+ $("physicalCubeSize").disabled=!!s.bodies?.length;
+ $("physicalCubeSize").title=s.cube_resize_supported?"Edit physical cube edge (mm); center stays fixed":"Physical resize currently supported in bounded solid-only scenes. Click for available options.";
+ if(s.cube_mode){
+  $("environment").hidden=true;document.querySelector(".powers").hidden=true;
+  for(const id of ["solver","grid","radius","material","viscosity","microDemoOpen","settings","detail"])$(id).disabled=true;
+  for(const el of document.querySelectorAll("[data-mode]"))el.disabled=el.dataset.mode!=="pan";
+  $("effectState").textContent="INDEPENDENT NATIVE CUBES";$("effectMoves").textContent=fmt(s.cube_count)+" bodies · "+metric(s.cube_size_mm)+" mm edge";
+ }
  const env=s.environment;
- $("environment").hidden=s.depth===1||!env;
+ $("environment").hidden=s.cube_mode||s.depth===1||!env;
  if(env){
   const flow=env.projected?"CFD · 8 × 8":env.detailed?"CFD waiting for open water":env.flow?"Shallow water · 8 × 8":"";
   const lines=[];
@@ -175,7 +172,7 @@ function updateStats(result){
   $("climateReport").textContent=lines.join("\n");
  }
  $("viscosity").value=String(s.water_resistance||0);
- $("viscosity").disabled=!!s.bodies?.length;
+ $("viscosity").disabled=s.cube_mode||!!s.bodies?.length;
  $("tiles").textContent=fmt(s.mesh_tiles||0);
  $("occupied").textContent=fmt(s.occupied);$("capacity").textContent=fmt(s.width*s.depth*s.height);
 
@@ -184,10 +181,11 @@ function updateStats(result){
  $("roundtrip").textContent=result.roundtrip_ms.toFixed(1)+" ms";
  $("releasedCells").textContent=fmt(s.released_total||0);$("looseCells").textContent=fmt(s.loose_cells||0);
  $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=(s.orb_hit_id||s.contact_id)?fmt(s.orb_hit_id||s.contact_id):"—";
- $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.bodies?.length?" · 240 Hz":s.physical?" · "+(s.cell_mm>=10?metric(s.cell_mm/10)+" cm":s.cell_mm+" mm")+" cells / "+s.physics_hz+" Hz":"");
+ $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.cube_mode?" · "+metric(s.cube_size_mm)+" mm bodies / 30 Hz":s.bodies?.length?" · 240 Hz":s.physical?" · "+(s.cell_mm>=10?metric(s.cell_mm/10)+" cm":s.cell_mm+" mm")+" cells / "+s.physics_hz+" Hz":"");
  const active=s.effect_running??(s.effect_kind&&s.effect_age<s.effect_duration);
- if(env?.weather_ticks>0){$("effectState").textContent=["","RAIN","WIND","RAINSTORM"][env.weather_mode]+" · NATIVE";$("effectMoves").textContent=(env.weather_ticks/env.weather_hz).toFixed(1)+" s remaining";return}
+ if(env?.weather_ticks>0){$("effectState").textContent=["","RAIN","WIND","RAINSTORM","LONG WAVE","EMBER SHOWER"][env.weather_mode]+" · NATIVE";$("effectMoves").textContent=(env.weather_ticks/env.weather_hz).toFixed(1)+" s remaining";return}
  $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.orb_state===3?"NO CONTACT / MISSED":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
+ if(s.cube_mode){$("effectState").textContent="INDEPENDENT NATIVE CUBES";$("effectMoves").textContent=fmt(s.cube_count)+" bodies · "+metric(s.cube_size_mm)+" mm edge";return}
  if(s.bodies?.length){
   $("effectState").textContent=s.bodies.length+" RIGID DISKS";
   $("effectMoves").textContent=s.rigid_ticks+" substeps · 240 Hz";
@@ -200,6 +198,7 @@ function apply(result,force=false){
  const s=result.state;
  const changed=force||!state||state.width!==s.width||state.depth!==s.depth||state.height!==s.height||!lastRuns||lastRuns.length!==s.runs.length||s.runs.some((v,i)=>v!==lastRuns[i]);
  state=s;
+ if(s.cube_mode){grid=new Uint8Array(1);lastRuns=[];updateStats(result);render();return}
  if(changed){grid=decode(s);lastRuns=s.runs}
  updateStats(result);render();
 }
@@ -217,13 +216,13 @@ function action(fn){
  return enqueue(fn);
 }
 function resume(auto=true){
- if(!playing&&pending<=1){autoSettling=auto;quietTicks=0;liveTier=1;liveFast=liveSlow=0;setPlaying(true);loop()}
+ if(!playing&&pending<=1){autoSettling=auto;quietTicks=0;setPlaying(true);loop()}
 }
 // Automatic settling is bounded by native activity, not by a browser animation.
 // Explicit Play remains continuous, and Pause sends no further step requests.
 function settled(s,steps){
  if(!autoSettling||!s)return false;
- const active=s.effect_running||s.scanned>0||s.moves>0||s.airborne_loose>0||s.assembly_state===1||s.drops?.length>0||s.environment?.rain_ticks>0||s.environment?.weather_ticks>0;
+ const active=s.cube_mode?s.moves>0:s.effect_running||s.scanned>0||s.moves>0||s.airborne_loose>0||s.assembly_state===1||s.drops?.length>0||s.environment?.rain_ticks>0||s.environment?.weather_ticks>0;
  quietTicks=active?0:quietTicks+steps;
  return quietTicks>=12;
 }
@@ -247,7 +246,7 @@ function tool(next){
  $("throw").querySelector("span").textContent=aiming?"Cancel aim":"Aim bomb";
  document.body.classList.toggle("aiming",aiming);
  const hints={paint:"Place "+$("material").selectedOptions[0].text+" on a face",erase:"Erase · "+$("radius").selectedOptions[0].text,inspect:"Click to inspect material and identity",ripple:"Click water to send a ripple",micro_open:"Select a block · Shift for adjacent air",cut_column:"Click to remove a vertical column"};
- document.querySelector(".hint").textContent=hints[mode]||climateTips[mode]||(aiming?"Click a voxel to drop · Esc cancels":mode==="hand"?"Drag to lift · Wheel while holding for depth · Esc cancels":mode==="pan"?"Drag to move the camera · Wheel to zoom":"Click a pixel · Shift-drag to pan · Wheel to zoom");
+ document.querySelector(".hint").textContent=hints[mode]||climateTips[mode]||(aiming?"Click a voxel to drop · Esc cancels":mode==="hand"?"Drag to lift · Wheel while holding for depth · Esc cancels":mode==="pan"?"Drag to move the camera":"Click a pixel · Shift-drag to pan");
  for(const button of document.querySelectorAll("[data-mode]")){
   const selected=button.dataset.mode===mode;
   button.classList.toggle("active",selected);button.setAttribute("aria-pressed",String(selected));
@@ -269,14 +268,14 @@ async function resetScene(i){
  const result=await call({op:"reset",scenario:i,divisions:prefs.divisions,...profile});
  const s=result.state,flat=s.depth===1,rigid=!!s.bodies?.length;
   document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
- clearTimeout(cameraTimer);cameraMoving=false;nativeImage=null;scene=i;rotation=0;zoom=prefs.zoom;panX=panY=0;tool(rigid?"pan":"hand");
+ clearTimeout(cameraTimer);cameraMoving=false;nativeImage=null;scene=i;rotation=0;panX=panY=0;tool(rigid?"pan":"hand");
  for(const b of document.querySelectorAll(".scene")){
   const selected=Number(b.dataset.scenario)===i;
   b.classList.toggle("active",selected);b.setAttribute("aria-current",String(selected));
   b.setAttribute("aria-pressed",String(b.classList.contains("active")));
  }
  $("sceneName").textContent=scenarios[i][1];$("description").textContent=scenarios[i][3];
- $("rotate").disabled=flat;$("renderer").disabled=rigid;
+ $("rotate").disabled=flat;$("renderer").disabled=rigid;$("microDemoOpen").disabled=false;$("settings").disabled=false;$("detail").disabled=false;closeCubeEditor();
  for(const id of ["solver","grid","radius","material"])$(id).disabled=rigid;
  for(const button of document.querySelectorAll("[data-mode]")){
   button.disabled=(rigid&&button.id!=="pan")||(flat&&(button.dataset.mode==="ripple"||Object.hasOwn(climateTips,button.dataset.mode)));
@@ -301,13 +300,13 @@ async function loop(generation=loopToken){
  const quantum=1000/(state?.environment?.weather_ticks>0?state.environment.weather_hz:Number($("tickRate").value)),now=performance.now();
  clockDebt=Math.min(quantum*5,clockDebt+Math.max(0,now-clockLast));clockLast=now;
  const steps=Math.min(nativeView()?Math.max(2,Number($("batch").value)):Number($("batch").value),Math.floor(clockDebt/quantum));
- if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps));if(playing&&settled(state,steps)){setPlaying(false);status("World settled · paused automatically");render()}}
+ if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps));if(playing&&settled(state,steps)){setPlaying(false);status("World settled · paused automatically")}}
  if(playing&&generation===loopToken)setTimeout(()=>loop(generation),Math.max(0,quantum-clockDebt-(performance.now()-clockLast)))
 }
 for(const id of ["radius","material"])$(id).addEventListener("change",()=>{
  if(mode==="paint"||mode==="erase")tool(mode);
 });
-$("play").onclick=()=>{if(playing){setPlaying(false);enqueue(()=>render())}else enqueue(()=>resume(false))};
+$("play").onclick=()=>{if(playing)setPlaying(false);else enqueue(()=>resume(false))};
 $("step").onclick=()=>action(()=>advance());
 $("reset").onclick=()=>load(scene);
 function startWeather(kind){
@@ -356,13 +355,13 @@ for(const id of ["tools","climateTools","belt"])$(id).onclick=e=>{
  const b=e.target.closest("button[data-mode]");if(!b||b.disabled)return;
  tool(b.dataset.mode);status("Tool · "+(b.querySelector("span")?.textContent||b.textContent));
 };
-const defaults={divisions:100,edge:0,gravity:9810,zoom:1,shadows:true,auto:true};
+const defaults={divisions:100,edge:0,gravity:9810,shadows:true,auto:true};
 const prefKey="vloodx.settings.v1";
 function readPrefs(){
  try{
   const p=JSON.parse(localStorage.getItem(prefKey));
   if(p&&Number.isInteger(p.divisions??100)&&(p.divisions??100)>=1&&(p.divisions??100)<=10000&&Number.isInteger(p.edge*10)&&p.edge>=0&&p.edge<=1000&&[1620,3710,9810,19620].includes(p.gravity)&&
-   [.75,1,1.25,1.5,2].includes(p.zoom)&&typeof p.shadows==="boolean"&&typeof p.auto==="boolean")return {...p,divisions:p.divisions??100};
+   typeof p.shadows==="boolean"&&typeof p.auto==="boolean")return {...p,divisions:p.divisions??100};
  }catch{}
  return {...defaults};
 }
@@ -370,7 +369,7 @@ let prefs=readPrefs();
 function draft(){
  const divisions=Number($("divisions").value==="custom"?$("customDivisions").value:$("divisions").value);
  const edge=$("cubeSize").value==="custom"?Math.round(Number($("customEdge").value)*10000)/10:Number($("cubeSize").value);
- return {divisions,edge,gravity:Number($("gravity").value),zoom:Number($("startZoom").value),shadows:$("shadows").checked,auto:$("autoPlay").checked};
+ return {divisions,edge,gravity:Number($("gravity").value),shadows:$("shadows").checked,auto:$("autoPlay").checked};
 }
 function needsReset(p){
  return scene!==16&&(prefs.edge!==p.edge||p.edge&&p.gravity!==prefs.gravity);
@@ -395,7 +394,7 @@ function fillPrefs(p){
  $("customDivisions").value=p.divisions;
  $("cubeSize").value=[0,.1,10,50,100,125,250,500,1000].includes(p.edge)?String(p.edge):"custom";
  $("customEdge").value=metric((p.edge||10)/1000);
- $("gravity").value=String(p.gravity);$("startZoom").value=String(p.zoom);
+ $("gravity").value=String(p.gravity);
  $("shadows").checked=p.shadows;$("autoPlay").checked=p.auto;describeSettings();
 }
 let resumeSettings=false;
@@ -423,7 +422,7 @@ $("settingsForm").onsubmit=e=>{
      document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
      if([4,8,16].includes(prefs.divisions))$("detail").value=String(prefs.divisions);
     }
-    if(previous.zoom!==prefs.zoom){zoom=prefs.zoom;panX=panY=0}
+
     render();
    }
   }catch(error){prefs=previous;$("settingsNotice").textContent=error.message;return}
@@ -445,14 +444,14 @@ function render(){
  requestFrame();
 }
 function pick(px,py){
- if(state?.bodies?.length)return null;
+ if(state?.bodies?.length||state?.cube_mode)return null;
  const f=nativeImage;if(!f||px<0||py<0||px>=width||py>=height)return null;
  const hit=faceAt(f.owners[Math.floor(py*f.height/height)*f.width+Math.floor(px*f.width/width)],state,f.turn);
  if(hit)hit.material=cell(hit.x,hit.y,hit.z);
  return hit;
 }
 function edit(px,py,openAir=false){
- if(!state||state.bodies?.length)return;
+ if(!state||state.bodies?.length||state.cube_mode)return;
  const hit=pick(px,py);
  if(!hit){status("Click a visible voxel");return}
  editHit(hit,mode,openAir);
@@ -575,10 +574,28 @@ canvas.addEventListener("contextmenu",e=>e.preventDefault());
 canvas.addEventListener("wheel",e=>{e.preventDefault();if(drag?.hit){
  if(drag.air){drag.reach=Math.max(-192,Math.min(192,drag.reach-Math.sign(e.deltaY)));status("Grip depth offset · "+drag.reach+" cells")}
  return;
-}zoom=Math.min(nativeView()?16:5,Math.max(.02,zoom*Math.exp(-e.deltaY*.001)));cameraMotion()},{passive:false});
-$("zoomIn").onclick=()=>{zoom=Math.min(nativeView()?16:5,zoom*1.23);cameraMotion()};
-$("zoomOut").onclick=()=>{zoom=Math.max(.02,zoom/1.23);cameraMotion()};
-$("fit").onclick=()=>{zoom=1;panX=panY=0;render()};
+}},{passive:false});
+function closeCubeEditor(){
+ $("cubeSizeEditor").hidden=true;$("physicalCubeSize").hidden=false;
+}
+$("physicalCubeSize").onclick=()=>{
+ if(!state)return;
+ $("physicalSizeInput").value=String(state.cube_size_mm||state.cell_mm||250);
+ $("physicalCubeSize").hidden=true;$("cubeSizeEditor").hidden=false;
+ $("physicalSizeInput").focus();$("physicalSizeInput").select();
+};
+function applyCubeSize(){
+ const mm=Number($("physicalSizeInput").value);
+ if(!Number.isFinite(mm)||mm<1||mm>1000){status("Physical cube edge must be between 1 and 1000 mm.");return}
+ closeCubeEditor();
+ action(async()=>{
+  const result=await call({op:"resize_blocks",edge_dmm:Math.round(mm*10)});
+  apply(result,true);$("tickRate").value="30";tool("pan");status("Centers preserved · native cube contact and gravity");resume();
+ });
+}
+$("applyCubeSize").onclick=applyCubeSize;
+$("physicalSizeInput").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();applyCubeSize()}else if(e.key==="Escape"){e.preventDefault();closeCubeEditor()}});
+$("fit").onclick=()=>{panX=panY=0;render()};
 $("rotate").onclick=()=>{rotation=(rotation+1)%4;render()};
 $("focus").onclick=()=>{const active=document.body.classList.toggle("focus-lab");$("focus").setAttribute("aria-pressed",String(active));resize()};
 $("grid").onclick=()=>{showGrid=!showGrid;$("grid").setAttribute("aria-pressed",String(showGrid));$("grid").classList.toggle("active",showGrid);render()};

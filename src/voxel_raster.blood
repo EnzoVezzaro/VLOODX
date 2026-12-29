@@ -250,7 +250,9 @@ priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
         return
     }
     if f.view.detail>1 && !liquid_cell(c) {
-        exposed_tiles(mut f,c,x,y,z,u,v,mask,owner,light)
+        if !f.view.grid && f.view.detail>=4 && f.scale/f.view.detail.to_f64()<=2.0 && c.material!=6 && c.material!=8 && c.material!=9 && c.material!=11 {
+            planar_detail(mut f,c,x,y,z,u,v,mask,owner,light)
+        } else { exposed_tiles(mut f,c,x,y,z,u,v,mask,owner,light) }
     } else { cube(mut f,u,v,top,1.0,1.0,mask,owner,color,light) }
 }
 
@@ -424,22 +426,44 @@ priv fn rigid_film(w:World,v:View)->Film {
     move f
 }
 
-pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> {
+// Direct native renderer output. RGB24 and face-owner24 use the same
+// layout as the existing frame transport, but without JSON/RLE serialization.
+pub struct NativeRaster {
+    pub width:u64
+    pub height:u64
+    pub tick:u64
+    pub detail:u64
+    pub faces:u64
+    pub raster_ns:u64
+    pub pixels:Vec<u64>
+}
+// Independent body poses use the same native depth-tested cube raster.
+priv fn independent_body_film(w:World,v:View)->Film {
+    let f=camera(w,v)
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    for k in 0..w.cube_bodies.len() {
+        let b=w.cube_bodies[k]
+        let size=vloodx.contact3d.cube_edge(b)/pitch
+        let x=b.body.position.x/pitch-size*0.5
+        let y=b.body.position.y/pitch-size*0.5
+        let top=b.body.position.z/pitch+size*0.5
+        let u=if v.turn==0 {x} else if v.turn==1 {y} else if v.turn==2 {w.width.to_f64()-x-size} else {w.depth.to_f64()-y-size}
+        let vv=if v.turn==0 {y} else if v.turn==1 {w.width.to_f64()-x-size} else if v.turn==2 {w.depth.to_f64()-y-size} else {x}
+        let c=empty()
+        c.material=b.material
+        cube(mut f,u,vv,top,size,size,7,(k+1)*4,pigment(c),270)
+        f.cells+=1
+    }
+    move f
+}
+
+priv fn draw_native_film(mut w:World,v:View)->Option<Film> {
     if v.detail!=0 && v.detail!=1 && v.detail!=2 && v.detail!=4 && v.detail!=8 && v.detail!=16 { return .None }
     if v.width<96 || v.height<96 || v.width>1920 || v.height>1280 || v.width*v.height>2073600 || v.turn>3 ||
         (v.fit_width!=0 && (v.fit_width<96 || v.fit_width>1920)) || (v.fit_height!=0 && (v.fit_height<96 || v.fit_height>1280)) ||
         v.zoom<1 || v.zoom>16000 || v.pan_x< -100000 || v.pan_x>100000 || v.pan_y< -100000 || v.pan_y>100000 { return .None }
-    let start=std.perf.now_ns()
-    if rigid_scene(w) {
-        let f=rigid_film(w,v)
-        let result=pack_film(f,start,history,base)
-        history.serial=result.serial
-        history.width=v.width
-        history.height=v.height
-        history.previous=move f.pixels
-        result.tick=w.tick
-        return .Some(move result)
-    }
+    if w.cube_mode { return .Some(independent_body_film(w,v)) }
+    if rigid_scene(w) { return .Some(rigid_film(w,v)) }
     let _=rebuild(mut w)
     let _=water_refresh(mut w)
     let f=base_layer(mut w,v)
@@ -449,7 +473,28 @@ pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<
     }
     for k in 0..w.env.rain_hits.len()/3 { streak(w,mut f,w.env.rain_hits[k*3],w.env.rain_hits[k*3+1],true) }
     for k in 0..w.env.wind.len()/2 { streak(w,mut f,w.env.wind[k*2],w.env.wind[k*2+1],false) }
+    // Native warm-colored markers are sampled only from cells receiving heat.
+    // They do not stand in for thermal state changes or represent impact forces.
+    for k in 0..w.env.heat_hits.len()/2 {
+        let col=w.env.heat_hits[k*2]
+        let z=w.env.heat_hits[k*2+1]
+        let u=screen_u(w,col%w.width,col/w.width,f.view.turn)
+        let v_=screen_v(w,col%w.width,col/w.width,f.view.turn)
+        let px=(f.ox+(u-v_)*f.scale).to_i64()
+        let py=(f.oy+((u+v_+1.0)*0.49-z.to_f64()*0.94)*f.scale).to_i64()
+        transient_glyph(mut f,px,py,2)
+    }
     transient_objects(w,mut f)
+    .Some(move f)
+}
+pub fn raster_buffer(mut w:World,v:View)->Option<NativeRaster> {
+    let start=std.perf.now_ns()
+    let .Some(f)=draw_native_film(mut w,v) else {return .None}
+    .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,pixels:move f.pixels})
+}
+pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> {
+    let start=std.perf.now_ns()
+    let .Some(f)=draw_native_film(mut w,v) else { return .None }
     let result=pack_film(f,start,history,base)
     history.serial=result.serial
     history.width=v.width
@@ -465,7 +510,14 @@ pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<
     result.tick=w.tick
     .Some(move result)
 }
-
+test "direct native framebuffer equals the transported native framebuffer" {
+    let .Some(w)=scenario(13) else {assert false;return}
+    let v=View {width:512,height:320,turn:1,zoom:1250,pan_x:0,pan_y:0,grid:false,shadows:true,detail:4}
+    let .Some(raw)=raster_buffer(mut w,v) else {assert false;return}
+    let history=empty_history()
+    let .Some(frame)=next_frame(mut w,v,mut history,0) else {assert false;return}
+    assert raw.tick==frame.tick && raw.pixels==history.previous
+}
 test "native depth, clipping and camera turns retain closest owner" {
     let .Some(w)=new(9,9,8) else { assert false }
     assert put(mut w,4,4,3,4) && put(mut w,4,4,4,12)

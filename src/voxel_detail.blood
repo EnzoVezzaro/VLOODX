@@ -33,6 +33,118 @@ priv fn tile_y(a:u64,b:u64,t:u64,n:u64)->u64 {
     if t==0 { b } else if t==1 { a } else if t==2 { n-1-b } else { n-1-a }
 }
 
+priv fn at_half(v:f64)->bool { std.f64.abs(v-v.floor()-0.5)<0.0000001 }
+
+// Native planar surface raster: sample the same tile material function
+// at each projected pixel instead of emitting n^2 coplanar micro quads.
+priv fn planar_detail(mut f:Film,c:Voxel,x:u64,y:u64,z:u64,u:f64,v:f64,mask:u64,owner:u64,light:u64) {
+    let n=f.view.detail
+    let s=f.scale
+    let cx=f.ox+(u-v)*s
+    let cy=f.oy+((u+v)*0.49-(z+1).to_f64()*0.94)*s
+    let width=f.view.width
+    let height=f.view.height
+    if cx+s<0.0 || cx-s>=width.to_f64() || cy>=height.to_f64() || cy+2.0*s<0.0 { return }
+    let left=std.num.max(0,(cx-s).to_i64()).to_u64()
+    let right=std.num.min(width,(cx+s+1.0).to_u64())
+    // On exact pixel-center boundaries the original micro-face evaluation
+    // determines tie order; retain it to preserve pixel ownership.
+    if at_half(cx-s) || at_half(cx+s) {
+        exposed_tiles(mut f,c,x,y,z,u,v,mask,owner,light)
+        return
+    }
+    for px in left..right {
+        let rr=std.f64.abs((px.to_f64()+0.5-cx)/s)
+        if rr>=1.0 {continue}
+        let st=cy+rr*0.49*s
+        let seam=cy+(2.0-rr)*0.49*s
+        if at_half(st) || at_half(seam) || at_half(seam+0.94*s) {
+            exposed_tiles(mut f,c,x,y,z,u,v,mask,owner,light)
+            return
+        }
+    }
+    let t=f.view.turn
+    let pig=pigment(c)
+    let paint=owner<<24
+    let faces=(if (mask&1)!=0 {1u64} else {0u64})+(if (mask&2)!=0 {1u64} else {0u64})+(if (mask&4)!=0 {1u64} else {0u64})
+    f.faces+=faces
+    f.fine_faces+=faces*n*n
+    for px in left..right {
+        let q=(px.to_f64()+0.5-cx)/s
+        let abs=std.f64.abs(q)
+        if abs>=1.0 {continue}
+        let start=cy+abs*0.49*s
+        let seam=cy+(2.0-abs)*0.49*s
+        let end=seam+0.94*s
+        let side=if q>=0.0 {2u64} else {4u64}
+        let low=if (mask&1)!=0 {start} else {seam}
+        let limit=if (mask&side)!=0 {end} else {seam}
+        if limit<=0.0 || low>=height.to_f64() {continue}
+        let y0=std.num.max(0,low.to_i64()).to_u64()
+        let y1=std.num.min(height,(limit+1.0).to_u64())
+        for py in y0..y1 {
+            let sample=py.to_f64()+0.5
+            if sample<low || sample>=limit {continue}
+            let d:f64=0.0
+            let rgb:u64=0
+            let tag=paint
+            if sample<seam {
+                let sum=(sample-cy)/(0.49*s)
+                let a=std.num.min(n-1,std.num.max(0,((sum+q)*0.5*n.to_f64()).to_i64()).to_u64())
+                let b=std.num.min(n-1,std.num.max(0,((sum-q)*0.5*n.to_f64()).to_i64()).to_u64())
+                let local=detail_light(c.material,x*n+tile_x(a,b,t,n),y*n+tile_y(a,b,t,n),z*n+n-1,1,n)
+                rgb=tint(pig,light*local/256)
+                let unit=1.0/n.to_f64()
+                let du=u+a.to_f64()*unit
+                let dv=v+b.to_f64()*unit
+                let top=(z+1).to_f64()
+                let tilecy=f.oy+((du+dv)*0.49-top*0.94)*s
+                let tilecx=f.ox+(du-dv)*s
+                let tileS=s*unit
+                let rr=std.f64.abs((px.to_f64()+0.5-tilecx)/tileS)
+                // Identical floating evaluation and clipping to the original micro-face.
+                let lo=tilecy+rr*0.49*tileS
+                let hi=tilecy+(2.0-rr)*0.49*tileS
+                if rr>=1.0 || sample<lo || sample>=hi {
+                    f.faces-=faces
+                    f.fine_faces-=faces*n*n
+                    exposed_tiles(mut f,c,x,y,z,u,v,mask,owner,light)
+                    return
+                }
+                d=du+dv+top*0.98/0.94+(sample-tilecy)/(0.49*s)
+            } else {
+                let a=std.num.min(n-1,std.num.max(0,((1.0-abs)*n.to_f64()).to_i64()).to_u64())
+                let b=std.num.min(n-1,std.num.max(0,((1.0-(sample-seam)/(0.94*s))*n.to_f64()).to_i64()).to_u64())
+                let da=if side==2 {n-1} else {a}
+                let db=if side==4 {n-1} else {a}
+                let face=if t%2==0 {side} else {6-side}
+                let local=detail_light(c.material,x*n+tile_x(da,db,t,n),y*n+tile_y(da,db,t,n),z*n+b,face,n)
+                rgb=tint(pig,(light*local/256)*(if side==2 {64u64} else {83u64})/100)
+                tag+=(if side==2 {1u64} else {2u64})<<24
+                let unit=1.0/n.to_f64()
+                let du=u+da.to_f64()*unit
+                let dv=v+db.to_f64()*unit
+                let top=z.to_f64()+(b+1).to_f64()*unit
+                let tilecy=f.oy+((du+dv)*0.49-top*0.94)*s
+                let tilecx=f.ox+(du-dv)*s
+                let tileS=s*unit
+                let tileq=(px.to_f64()+0.5-tilecx)/tileS
+                let rr=std.f64.abs(tileq)
+                let tileSide=if tileq>=0.0 {2u64} else {4u64}
+                let tileSeam=tilecy+(2.0-rr)*0.49*tileS
+                if rr>=1.0 || tileSide!=side || sample<tileSeam || sample>=tileSeam+unit*0.94*s {
+                    f.faces-=faces
+                    f.fine_faces-=faces*n*n
+                    exposed_tiles(mut f,c,x,y,z,u,v,mask,owner,light)
+                    return
+                }
+                d=du+dv+top*0.98/0.94+(2.0-rr)*unit-(sample-tileSeam)*0.98/(0.94*0.94*s)
+            }
+            write_pixel(mut f,py*width+px,d,tag+rgb)
+        }
+    }
+}
+
 priv fn exposed_tiles(mut f:Film,c:Voxel,x:u64,y:u64,z:u64,u:f64,v:f64,mask:u64,owner:u64,light:u64) {
     let n=f.view.detail
     let q=1.0/n.to_f64()
