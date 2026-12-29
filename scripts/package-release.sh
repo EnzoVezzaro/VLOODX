@@ -12,6 +12,7 @@ mkdir -p build dist
 BLOOD="$BLOOD" ./scripts/build-sdk.sh
 "$BLOOD" build vloodx.lab.main --release -o build/vloodx-lab
 python3 scripts/verify-mcp.py
+python3 scripts/verify-sdk-runtime.py
 base="vloodx-v$ver"; stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 root="$stage/$base"

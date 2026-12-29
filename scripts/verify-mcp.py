@@ -44,6 +44,18 @@ requests = [
     world(37,"snapshot",path="/tmp/forbidden"),
     world(38,"erase",x=3,y=3,z=1),
     world(39,"inspect",x=3,y=3,z=1),
+    world(40,"frame",fw=320,fh=240,turn=1,detail=1),
+    world(41,"frame",fw=320,fh=240,turn=1,detail=1),
+    world(42,"frame",fw=321,fh=240),
+    world(43,"weather_start",mode=1),
+    world(44,"step",steps=5),
+    world(45,"weather_stop"),
+    world(46,"weather_start",mode=4),
+    world(47,"create",width=8,depth=8,height=8),
+    world(48,"configure_grid",edge_dmm=2500,gravity_mm=9810),
+    world(49,"put",material=1,x=2,y=2,z=0),
+    world(50,"configure_grid",edge_dmm=1250,gravity_mm=9810),
+
 ]
 result = subprocess.run([server], input="\n".join(map(json.dumps,requests))+"\n",
                         capture_output=True, text=True, check=True, timeout=30)
@@ -72,6 +84,20 @@ assert replies[32]["result"]["structuredContent"]["tick"]==5
 for i in (34,35,36,37):assert replies[i]["result"]["isError"]
 assert replies[39]["result"]["structuredContent"]["material"]==0
 print("PASS: bounded 3D agent scratch world, editable matter, stable native ID, invalid operations rejected.")
+def result(i):
+    return replies[i]["result"]["structuredContent"]
+a,b=result(40),result(41)
+assert a["width"]==320 and a["height"]==240 and a["tick"]==5
+assert a["visible_pixels"]>0 and a["pixels"]==b["pixels"]
+assert replies[42]["result"]["isError"]
+assert result(43)["environment"]["weather_ticks"]==600
+assert result(44)["environment"]["weather_ticks"]==595
+assert result(44)["environment"]["supply_nl"]>0
+assert result(45)["environment"]["weather_ticks"]==0
+assert replies[46]["result"]["isError"]
+assert result(48)["physical"] and result(48)["cell_mm"]==250
+assert result(49)["tick"]==0 and replies[50]["result"]["isError"]
+print("PASS: native MCP frame parity, bounded frame and weather inputs, actual rainfall and fresh metric grid.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")
