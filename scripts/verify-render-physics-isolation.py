@@ -25,6 +25,7 @@ put=bind('vloodx_world_put',u32,u64,i32,i32,i32,u32)
 resize=bind('vloodx_world_resize_blocks',u32,u64,u32)
 move=bind('vloodx_world_cube_move',u32,u64,u64,u64,f64,f64,f64)
 inspect=bind('vloodx_world_cube_inspect',u32,u64,u64,C.POINTER(u64),C.c_size_t,C.POINTER(f64),C.c_size_t)
+physics=bind('vloodx_world_cube_physics',u32,u64,u64,C.POINTER(u64),C.c_size_t,C.POINTER(f64),C.c_size_t)
 step=bind('vloodx_world_step',u32,u64,u32)
 tick=bind('vloodx_world_tick',u64,u64)
 count=bind('vloodx_world_cube_count',u64,u64)
@@ -43,6 +44,10 @@ def packet(fn,h):
 
 def cube(h,i):
     m=(u64*2)();p=(f64*4)();assert inspect(h,i,m,2,p,4)==1
+    return tuple(m),tuple(p)
+
+def properties(h,i):
+    m=(u64*2)();p=(f64*10)();assert physics(h,i,m,2,p,10)==1
     return tuple(m),tuple(p)
 
 def render(h,idx,large=False):
@@ -70,6 +75,13 @@ try:
     a,b=worlds
     original=[cube(a,i)[0] for i in range(3)]
     assert original==[(1,1),(2,4),(3,2)]
+    original_properties=[properties(a,i) for i in range(3)]
+    for i,expected_density in enumerate((2200,1900,1600)):
+        meta,p=original_properties[i]
+        assert meta==original[i] and p[0]==expected_density
+        assert abs(p[1]-expected_density*0.125**3)<1e-9 and abs(p[2]-p[1]*0.125**2/6)<1e-9
+    sentinel=(f64*2)(12,34);meta=(u64*2)(11,22)
+    assert physics(a,0,meta,2,sentinel,2)==0 and list(sentinel)==[12,34] and list(meta)==[11,22]
     frames=0
     for i in range(24):
         render(a,i,large=(i==0 or i==12));frames+=1
@@ -82,6 +94,11 @@ try:
     edge=physical[0][3]
     assert abs(floor[0]-edge/2)<0.0001 and all(abs((y-x)-edge)<0.0001 for x,y in zip(floor,floor[1:])),physical
     assert all(abs(p[3]-100)<1e-8 for p in physical)
+    for i,(meta0,p0) in enumerate(original_properties):
+        meta,p=properties(a,i)
+        assert meta==meta0 and abs(p[0]-p0[0])<1e-9 and abs(p[1]-p[0]*0.1**3)<1e-9 and abs(p[2]-p[1]*0.1**2/6)<1e-9
+        assert properties(a,i)==properties(b,i)
+
     print(f'PASS dry collision/material state: ticks={tick(a)}, render_calls={frames*2}, exact floor/contact positions_mm={floor}, identities/materials={original}, checkpoint_sha256={hashlib.sha256(packet(save,a)).hexdigest()}')
 finally:
     for h in worlds:assert destroy(h)==1

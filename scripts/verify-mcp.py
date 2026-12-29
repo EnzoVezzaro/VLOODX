@@ -342,6 +342,8 @@ assert result(49)["tick"]==0 and replies[50]["result"]["isError"]
 print("PASS: native MCP frame parity, bounded frame and weather inputs, actual rainfall and fresh metric grid.")
 assert result(54)["cube_mode"] and result(54)["cube_count"]==1
 assert result(55)["id"]==result(53)["id"] and result(55)["edge_mm"]==125
+assert result(55)["density_kg_m3"]==1900 and abs(result(55)["mass_kg"]-1900*0.125**3)<1e-9
+assert abs(result(55)["inertia_kg_m2"]-result(55)["mass_kg"]*0.125**2/6)<1e-9
 assert replies[56]["result"]["isError"] and result(57)["id"]==result(55)["id"]
 assert result(57)["z_mm"]==875 and replies[58]["result"]["isError"] and replies[59]["result"]["isError"]
 assert result(61)["z_mm"]<875 and result(61)["id"]==result(55)["id"]

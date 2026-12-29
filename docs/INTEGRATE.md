@@ -87,7 +87,7 @@ cc -Iinclude examples/sdk/native_consumer.c -Llib -lvloodx \
 | ABI 1 function | Contract |
 |---|---|
 | `vloodx_sdk_version()` | 1, experimental ABI revision |
-| `vloodx_sdk_capabilities()` | 65535: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission, bit 12 native dry cube constraints, bit 13 atomic sparse region transitions, bit 14 bounded native oriented multi-body world, bit 15 native foreign-thread pooled framebuffer; additive ABI 1 exports |
+| `vloodx_sdk_capabilities()` | 131071: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission, bit 12 native dry cube constraints, bit 13 atomic sparse region transitions, bit 14 bounded native oriented multi-body world, bit 15 native foreign-thread pooled framebuffer, bit 16 actual cube material state; additive ABI 1 exports |
 | `vloodx_world_create(w,d,h)` | uint64 handle or 0; bounded by native core |
 | `vloodx_world_destroy(handle)` | 1 success, 0 invalid/retired/wrong-thread |
 | `vloodx_world_put/erase(...)` | 1 success; 0 rejected; single voxel |
@@ -264,3 +264,7 @@ threads, wrong-thread rejection, scalar fallback and lifetime. Optional
 `--benchmark` alternates the same immutable rendered state and view between
 the two C entry points, measuring native readback and caller-buffer copy, not
 simulation, presentation or delivered unique FPS.
+
+### Material audit: actual cube solver values (ABI 1, bit 16)
+
+`vloodx_world_cube_physics(handle,index,metadata,meta_len,state,state_len)` returns 1 and writes ID/material plus ten SI doubles: effective density kg/m³, mass kg, principal inertia kg·m², edge m, velocity xyz m/s, angular xyz rad/s. Short/invalid inputs leave the caller buffers unchanged. MCP `cube_inspect` includes the same actual density, mass, inertia and velocities. The built-in catalogue is intrinsic reference material data; the voxel-cell bulk density profile is the actual existing solver parameter (e.g. stone 2200, brick 1900, sand 1600 kg/m³). Do not substitute intrinsic catalogue density silently or infer calibrated mechanical properties from the palette. A physical edge change preserves density, recomputes mass and inertia, and maintains the stable material ID.
