@@ -53,7 +53,7 @@ python3 scripts/verify-performance-gate.py
 ./scripts/verify-external-capture.sh 1920 1080 /tmp/vloodx-external-fullhd.mp4
 ```
 
-The recorded output is independent of the simulation clock. The strict native-render budget and the separate browser playback/recording gates remain visible, even when external hardware playback succeeds.
+The strict harness requires a native 1920×1080 source (no scaling), 420 decoded frames and exact 60 Hz PTS spacing; it checks source RGB transitions and model ticks separately from compressed frame hashes. Captured frames may legitimately repeat a physical state. The strengthened test passed on the M2: 420 decoded frames / 7.000 s, exact native FHD, 181 consecutive distinct source RGB states and 179 held samples during six measured seconds, zero missed deadlines, worst lateness 7.001 ms. Decoded compressed hashes differed in 417 frames; this is not evidence of 417 unique native states. The recorded output is independent of the simulation clock. The strict native-render budget and the separate browser playback/recording gates remain visible, even when external hardware playback succeeds.
 
 ### Final local sprint stress matrix (60 measured ticks per scene)
 
