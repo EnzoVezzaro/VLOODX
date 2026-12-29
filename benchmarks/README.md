@@ -145,3 +145,31 @@ The spillway has continuous topology changes and overlapping measurement
 ranges. The environment fixture also drops 64 bricks into 12,288 parcels,
 checks each final material, zero net surface displacement and 16,448
 occupied voxels, and times 60 entry steps followed by 60 resting steps.
+
+### Encoded terrain reuse and hydraulic traversal
+
+Second paired run on the same M2 and compiler against b270452. Ten pairs
+of fresh executables in alternating order, same 60-step landscape fixture.
+Optimized traversal now avoids building a wet index for the continuously
+changing hydraulic solver. Times are medians in microseconds per native
+step. The spillway is still slightly slower on this run.
+
+| Scene | b270452 | With hydraulic traversal change | Encoded cache bytes |
+| --- | ---: | ---: | ---: |
+| Coastal plaza | 732.84 | 158.12 | 892704 |
+| River highlands | 240.45 | 117.32 | 974320 |
+| Archipelago | 1099.42 | 166.83 | 891232 |
+| Spillway | 329.64 | 333.68 | 0 |
+
+The landscape fixture reports unchanged_packet_ns for packing a second
+snapshot without stepping. encoded_cache_bytes counts the retained material,
+mesh and phase vectors separately from mask and tile bytes. At most 524288
+u64 elements are retained per world, excluding allocation overhead.
+
+For transport, two persistent native processes ran 45 single-step requests
+on each scene through studio.serve.NativeLab, switching request order on
+each tick. Compared to 0250b55, median roundtrip_ms after five warm-up steps
+changed from 11.14 to 8.55 on the plaza, 11.13 to 8.41 on the highlands,
+10.55 to 8.50 on the archipelago and 1.13 to 1.14 on the spillway.
+All 180 snapshot pairs matched after removing step_ns and surface_ns.
+These timings include stdio and JSON decoding, excluding HTTP and drawing.

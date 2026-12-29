@@ -47,6 +47,12 @@ priv fn encode_mesh(w:World,cached:bool)->Vec<u64> {
 // Keep a byte per lattice address for face visibility. The cache is lazy.
 // Dirty flags are 8³ tiles; changing a boundary also affects the adjacent tile.
 priv struct MeshCache {
+    priv reusable:bool
+    priv materials:Vec<u64>
+    priv surfaces:Vec<u64>
+    priv marks:Vec<u64>
+    priv loose:u64
+    priv airborne:u64
     priv masks:Vec<u8>
     priv dirty:Vec<u8>
     priv nx:u64
@@ -58,7 +64,7 @@ priv fn mesh_new(width:u64,depth:u64,height:u64)->MeshCache {
     let nx=(width+7)/8
     let ny=(depth+7)/8
     let n=nx*ny*((height+7)/8)
-    MeshCache { masks:[],dirty:Vec.filled(n,1),nx,ny,count:n }
+    MeshCache { reusable:false,materials:[],surfaces:[],marks:[],loose:0,airborne:0,masks:[],dirty:Vec.filled(n,1),nx,ny,count:n }
 }
 
 priv fn mark_tile(mut c:MeshCache,k:u64) {
@@ -66,6 +72,7 @@ priv fn mark_tile(mut c:MeshCache,k:u64) {
 }
 
 priv fn invalidate(mut w:World,i:u64) {
+    w.mesh.reusable=false
     w.resting=false
     w.water.stale=true
     if w.mesh.masks.len()==0 { return }
@@ -113,6 +120,18 @@ pub fn cached_snapshot(mut w:World)->Snapshot {
     let tiles=rebuild(mut w)
     let elapsed=std.perf.now_ns()-start
     let packet=pack_snapshot(w,true)
+    // Cache only stationary scenes; continuously changing scenes should
+    // never pay for retaining a duplicate of every frame. Limit to 4 MiB
+    // of encoded elements, excluding vector capacity and allocation headers.
+    if !w.mesh.reusable && w.depth>1 && (w.resting || w.dynamic==0) &&
+        packet.runs.len()+packet.surface_runs.len()+packet.phase_marks.len()<=524288 {
+        w.mesh.materials=packet.runs.clone()
+        w.mesh.surfaces=packet.surface_runs.clone()
+        w.mesh.marks=packet.phase_marks.clone()
+        w.mesh.loose=packet.loose_cells
+        w.mesh.airborne=packet.airborne_loose
+        w.mesh.reusable=true
+    }
     packet.mesh_tiles=tiles
     packet.surface_ns+=elapsed
     move packet
@@ -137,5 +156,36 @@ test "moving water invalidates both endpoints with exact surface parity" {
         let packet=cached_snapshot(mut w)
         assert packet.surface_runs==surface_runs(w)
         step(mut w,true)
+    }
+}
+
+pub fn encoded_cache_bytes(w:World)->u64 {
+    (w.mesh.materials.len()+w.mesh.surfaces.len()+w.mesh.marks.len())*8
+}
+
+test "cached terrain stays exact across waves, phase and occupancy edits" {
+    let .Some(w)=new(12,12,8) else { assert false }
+    floor(mut w,1)
+    box_fill(mut w,0,0,1,12,12,1,3)
+    step(mut w,true)
+    let before=cached_snapshot(mut w)
+    assert w.mesh.reusable && encoded_cache_bytes(w)>0
+    assert water_ripple(mut w,5,5)
+    let wave=cached_snapshot(mut w)
+    assert before.water_runs!=wave.water_runs && before.runs==wave.runs
+    assert climate_brush(mut w,4,4,1,1) && !w.mesh.reusable
+    let ice=cached_snapshot(mut w)
+    assert ice.phase_marks.len()==2 && ice.phase_marks==snapshot(w).phase_marks
+    assert put(mut w,4,4,2,4)
+    step(mut w,true)
+    let settled=cached_snapshot(mut w)
+    assert settled.loose_cells==1
+    assert erase(mut w,4,4,1)
+    for _ in 0..12 {
+        step(mut w,true)
+        let a=cached_snapshot(mut w)
+        let b=snapshot(w)
+        assert a.runs==b.runs && a.surface_runs==b.surface_runs && a.phase_marks==b.phase_marks
+        assert a.airborne_loose==b.airborne_loose && a.loose_cells==b.loose_cells
     }
 }
