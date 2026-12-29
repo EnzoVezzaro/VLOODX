@@ -71,7 +71,27 @@ try:
     s=w('mixed_snapshot');body=s['water'][0];ident=body['id']
     w('mixed_heat',id=ident,delta_j=3050000*body['mass_kg']-body['enthalpy_j']);w('step',steps=1)
     gas=w('mixed_vapor_snapshot');assert gas['parcels'][0]['id']==ident
-    print('PASS active voxel world native vapor query',gas['parcels'][0]['phase'],gas['mass_kg'])
+    wc=bind('vloodx_world_create',u64,u32,u32,u32)
+    cfg=bind('vloodx_world_configure_grid',u32,u64,u32,u32)
+    put=bind('vloodx_world_put',u32,u64,i32,i32,i32,u32)
+    migrate=bind('vloodx_world_migrate_mixed',u32,u64,u32)
+    wh=bind('vloodx_world_mixed_heat',u32,u64,u64,f64)
+    ws=bind('vloodx_world_step',u32,u64,u32)
+    wv=bind('vloodx_world_vapor_snapshot',u64,u64,buf,C.c_size_t)
+    wd=bind('vloodx_world_destroy',u32,u64)
+    render=bind('vloodx_world_render_pixels',u64,u64,u32,u32,u32,u32,u32,i32,i32,u32,C.POINTER(u64),C.c_size_t)
+    world=wc(8,8,8);assert world
+    try:
+        assert cfg(world,2500,9810)==1 and put(world,3,3,2,3)==1 and migrate(world,1000)==1
+        assert wh(world,ident,3050000*body['mass_kg']-body['enthalpy_j'])==1 and ws(world,1)==1
+        assert packet(wv,world)==gas
+        pixels=(u64*(320*240))()
+        assert render(world,320,240,0,1,1000,0,0,1,pixels,len(pixels))==len(pixels)
+        assert any(px>>24 for px in pixels), 'actual vapor marker has no native owned pixels'
+        assert packet(wv,world)==gas, 'render must not mutate vapor'
+    finally:assert wd(world)==1
+    print('PASS active voxel world native C/MCP vapor query and visible immutable native marker',gas['mass_kg'])
+
 
 finally:
     if h:assert destroy(h)==1
