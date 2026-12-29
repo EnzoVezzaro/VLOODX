@@ -27,10 +27,10 @@ Vloodx is a reusable physical-pixel engine written in [Blood](https://github.com
 
 Vloodx is an **agent-first engine SDK**, with native CLI, MCP and verified skills included in the distribution. Matter Lab is an optional developer testing interface, not part of the product runtime.
 
-Download the [v0.7.4 pre-alpha distribution](https://github.com/EnzoVezzaro/vloodx/releases/tag/v0.7.4) for macOS ARM64 or Linux x64, or use the versioned checksum-verifying user-local installer:
+Download the [v0.7.5 pre-alpha distribution](https://github.com/EnzoVezzaro/vloodx/releases/tag/v0.7.5) for macOS ARM64 or Linux x64, or use the versioned checksum-verifying user-local installer:
 
 ```sh
-curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.7.4/install.sh
+curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.7.5/install.sh
 bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 vloodx doctor
@@ -57,7 +57,7 @@ Link the experimental native ABI 1 via the generated `include/vloodx-sdk.h` and 
 
 ## Optional developer playground: Matter Lab
 
-Launch the bundled testing interface with `vloodx-agent lab` or pair the [hosted Matter Lab](https://enzovezzaro.github.io/vloodx/lab/) using `vloodx-agent lab --allow-pages`. The hosted UI opens directly in a native-frame preview; choose Connect engine inside the lab to connect to your local native Blood process; it is not a browser physics reimplementation. From source:
+Launch the bundled testing interface with `vloodx-agent lab` or pair the [hosted Matter Lab](https://enzovezzaro.github.io/vloodx/lab/) using `vloodx-agent lab --allow-pages`. Both first update an installed engine to the latest published release (skip with `--no-update`). The hosted UI opens directly in a native-frame preview; choose Connect engine inside the lab to connect to your local native Blood process; it is not a browser physics reimplementation. From source:
 
 
 ```sh
