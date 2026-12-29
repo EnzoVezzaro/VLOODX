@@ -46,3 +46,5 @@ The previous audit rows describe the historical source baseline, not the current
 | Final reusable runtime | Native reusable SDK/MCP and local showcase, not a desktop game application. | Once the unified engine is ready, build the original voxel sandbox in `examples/voxel-sandbox/` using Vloodx only, then compare to licensed Minecraft with the same M2, resolution, visible and simulated workloads, memory and frame pacing. |
 
 **Release decision: not production-ready yet.** Preserve the verified draft and keep the public stability claim gated by the remaining integrated and reproducible acceptance evidence. No metric above substitutes for the final matched sandbox benchmark.
+
+The eventual merge, documentation, distribution and release sequence is recorded in [Production release gate](RELEASE-GATE.md).
