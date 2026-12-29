@@ -180,8 +180,11 @@ function setPlaying(value){
 const parseReply=(args,text)=>JSON.parse((args.op.startsWith("micro_")||args.op==="resolution")?text.replace(/("(?:occupied|logical_capacity)"\s*:\s*)(\d{16,})/g,'$1"$2"'):text);
 async function call(args){
  if(hosted){
+  const started=performance.now();
   const result=parseReply(args,await engineCall(args));
   if(result.error)throw new Error(result.error);
+  // The local server reports its round trip; report the worker's here.
+  result.roundtrip_ms=performance.now()-started;
   requestCount++; return result;
  }
  const response=await fetch(labEndpoint,{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)});
@@ -234,7 +237,7 @@ function updateStats(result){
 
  $("tick").textContent=fmt(s.tick);$("nativeMs").textContent=(s.step_ns/1e6).toFixed(3)+" ms";
  $("scanned").textContent=fmt(s.scanned);$("drawMs").textContent=renderMs.toFixed(1)+" ms";
- $("roundtrip").textContent=result.roundtrip_ms.toFixed(1)+" ms";
+ $("roundtrip").textContent=Number.isFinite(result.roundtrip_ms)?result.roundtrip_ms.toFixed(1)+" ms":"—";
  $("releasedCells").textContent=fmt(s.released_total||0);$("looseCells").textContent=fmt(s.loose_cells||0);
  $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=(s.orb_hit_id||s.contact_id)?fmt(s.orb_hit_id||s.contact_id):"—";
  $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.cube_mode?" · "+metric(s.cube_size_mm)+" mm bodies / 60 Hz":s.bodies?.length?" · 240 Hz":s.physical?" · "+(s.cell_mm>=10?metric(s.cell_mm/10)+" cm":s.cell_mm+" mm")+" cells / "+s.physics_hz+" Hz":"");
