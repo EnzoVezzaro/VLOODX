@@ -7,10 +7,27 @@ namespace vloodx.cube_broadphase
 // preserve the original narrow-phase order. The index is disposable and
 // rebuilt from live authoritative poses before every contact pass; it is
 // never a second body store.
+// Dense cells are a transient index of the same original cube indices.
+// Two empty cells of padding cover a query one cell outside the body range.
+priv struct DenseIndex {
+    priv lx:i64
+    priv ly:i64
+    priv lz:i64
+    priv nx:u64
+    priv ny:u64
+    priv nz:u64
+    priv head:Vec<u64>
+    priv next:Vec<u64>
+    priv cache:Vec<u64>
+    priv rows:Vec<Vec<u64>>
+}
+priv fn dense_empty()->DenseIndex {DenseIndex{lx:0,ly:0,lz:0,nx:0,ny:0,nz:0,head:[],next:[],cache:[],rows:[]}}
+
 pub struct Index {
     priv pitch:f64
     priv bins:Map<(i64,i64,i64),Vec<u64>>
     priv cache:Map<(i64,i64,i64),Vec<u64>>
+    priv dense:DenseIndex
     priv low:vloodx.contact3d.Vec3
     priv high:vloodx.contact3d.Vec3
     priv count:u64
@@ -24,25 +41,72 @@ priv fn key(p:vloodx.contact3d.Vec3,pitch:f64)->(i64,i64,i64) {
     ((p.x/pitch).floor().to_i64(),(p.y/pitch).floor().to_i64(),(p.z/pitch).floor().to_i64())
 }
 
+priv fn dense_build(cubes:Vec<vloodx.contact3d.CubeBody>,pitch:f64,low:vloodx.contact3d.Vec3,high:vloodx.contact3d.Vec3)->DenseIndex {
+    let n=cubes.len()
+    if n<48 {return dense_empty()}
+    let (lx,ly,lz)=key(low,pitch)
+    let (hx,hy,hz)=key(high,pitch)
+    let nx=(hx-lx+5).to_u64()
+    let ny=(hy-ly+5).to_u64()
+    let nz=(hz-lz+5).to_u64()
+    // Avoid overflow for very dispersed geometry, and bound scratch memory.
+    if nx>32768 || ny>32768 || nz>32768 {return dense_empty()}
+    let area=nx*ny*nz
+    if area>32768 || area>n*12 {return dense_empty()}
+    let head:Vec<u64>=Vec.filled(area,n)
+    let tail:Vec<u64>=Vec.filled(area,n)
+    let next:Vec<u64>=Vec.filled(n,n)
+    for i in 0..n {
+        let (x,y,z)=key(cubes[i].body.position,pitch)
+        let a=(x-lx+2).to_u64()+nx*((y-ly+2).to_u64()+ny*(z-lz+2).to_u64())
+        if head[a]==n {head[a]=i} else {next[tail[a]]=i}
+        tail[a]=i
+    }
+    DenseIndex{lx:lx-2,ly:ly-2,lz:lz-2,nx,ny,nz,head:move head,next:move next,cache:Vec.filled(area,area),rows:[]}
+}
+
 pub fn build(cubes:Vec<vloodx.contact3d.CubeBody>,query_radius:f64,tolerance:f64)->Index {
     let pitch=0.001
+    let low=vloodx.contact3d.v(1000000.0,1000000.0,1000000.0)
+    let high=vloodx.contact3d.v(-1000000.0,-1000000.0,-1000000.0)
     for c in cubes {
         let edge=vloodx.contact3d.cube_edge(c)
         pitch=std.num.max(pitch,std.num.max(edge+tolerance,c.body.radius+query_radius+tolerance))
-    }
-    let bins:Map<(i64,i64,i64),Vec<u64>>=Map.new()
-    let low=vloodx.contact3d.v(1000000.0,1000000.0,1000000.0)
-    let high=vloodx.contact3d.v(-1000000.0,-1000000.0,-1000000.0)
-    for i in 0..cubes.len() {
-        let p=cubes[i].body.position
+        let p=c.body.position
         low=vloodx.contact3d.v(std.num.min(low.x,p.x),std.num.min(low.y,p.y),std.num.min(low.z,p.z))
         high=vloodx.contact3d.v(std.num.max(high.x,p.x),std.num.max(high.y,p.y),std.num.max(high.z,p.z))
-        let k=key(p,pitch)
-        let ids=bins.remove(k) ?? []
-        ids.push(i)
-        bins.insert(k,move ids)
     }
-    Index {pitch,bins:move bins,cache:Map.new(),low,high,count:cubes.len()}
+    let dense=dense_build(cubes,pitch,low,high)
+    let bins:Map<(i64,i64,i64),Vec<u64>>=Map.new()
+    if dense.head.len()==0 {
+        for i in 0..cubes.len() {
+            let k=key(cubes[i].body.position,pitch)
+            let ids=bins.remove(k) ?? []
+            ids.push(i)
+            bins.insert(k,move ids)
+        }
+    }
+    Index {pitch,bins:move bins,cache:Map.new(),dense:move dense,low,high,count:cubes.len()}
+}
+priv fn dense_candidates(mut d:DenseIndex,k0:(i64,i64,i64),count:u64)->Vec<u64> {
+    let out:Vec<u64>=[]
+    let (x,y,z)=k0
+    let nx=d.nx;let ny=d.ny
+    let xx=x-d.lx;let yy=y-d.ly;let zz=z-d.lz
+    if xx<=0 || yy<=0 || zz<=0 || xx>=nx.to_i64()-1 || yy>=ny.to_i64()-1 || zz>=d.nz.to_i64()-1 {return move out}
+    let cell=xx.to_u64()+nx*(yy.to_u64()+ny*zz.to_u64())
+    let area=d.head.len()
+    if d.cache[cell]!=area {return d.rows[d.cache[cell]].clone()}
+    let start=cell-nx*ny-nx-1
+    for dz in 0..3 {for dy in 0..3 {for dx in 0..3 {
+        let a=start+dz*nx*ny+dy*nx+dx
+        let j=d.head[a]
+        while j!=count {out.push(j);j=d.next[j]}
+    }}}
+    out.sort()
+    d.cache[cell]=d.rows.len()
+    d.rows.push(out.clone())
+    move out
 }
 
 pub fn candidates(mut index:Index,center:vloodx.contact3d.Vec3)->Vec<u64> {
@@ -51,6 +115,7 @@ pub fn candidates(mut index:Index,center:vloodx.contact3d.Vec3)->Vec<u64> {
     if index.count==0 || center.x<index.low.x-pitch || center.x>index.high.x+pitch ||
         center.y<index.low.y-pitch || center.y>index.high.y+pitch || center.z<index.low.z-pitch || center.z>index.high.z+pitch {return move out}
     let k0=key(center,pitch)
+    if index.dense.head.len()>0 {return dense_candidates(mut index.dense,k0,index.count)}
     if index.cache.get_view(k0) is .Some(prior) {return prior.to_owned()}
     let (x,y,z)=k0
     for dz in 0..3 {
@@ -113,6 +178,54 @@ test "sparse cube broadphase contains every exact touching pair and rounded liqu
                 for k in liquid_near {if k==j {found=true;break}}
                 assert found
             }
+        }
+    }
+}
+
+priv fn reference_candidates(cubes:Vec<vloodx.contact3d.CubeBody>,index:Index,p:vloodx.contact3d.Vec3)->Vec<u64> {
+    let out:Vec<u64>=[]
+    let pitch=index.pitch
+    if index.count==0 || p.x<index.low.x-pitch || p.x>index.high.x+pitch ||
+        p.y<index.low.y-pitch || p.y>index.high.y+pitch || p.z<index.low.z-pitch || p.z>index.high.z+pitch {return move out}
+    let (x,y,z)=key(p,pitch)
+    for i in 0..cubes.len() {
+        let (a,b,c)=key(cubes[i].body.position,pitch)
+        if a>=x-1 && a<=x+1 && b>=y-1 && b<=y+1 && c>=z-1 && c<=z+1 {out.push(i)}
+    }
+    move out
+}
+test "compact cube contact index preserves exact ordered sparse candidates across padded edges and separated domains" {
+    for sparse in [false,true] {
+        let cubes:Vec<vloodx.contact3d.CubeBody>=[]
+        let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+        for z in 0..4 {for y in 0..6 {for x in 0..6 {
+            let i=cubes.len()
+            let shift=if sparse && x>2 {40.0} else {0.0}
+            let p=vloodx.contact3d.v(0.025+x.to_f64()*0.09+shift,0.03+y.to_f64()*0.11+shift,0.035+z.to_f64()*0.07+shift)
+            let edge=if i%5==0 {0.11} else {0.08}
+            let .Some(c)=vloodx.contact3d.cube_body(i+1,4,p,zero,edge,1600.0) else {assert false;return}
+            cubes.push(move c)
+        }}}
+        let index=build(cubes,0.035,0.0005)
+        assert (index.dense.head.len()==0)==sparse
+        let pitch=index.pitch
+        for c in cubes {
+            let p=c.body.position
+            for dx in [-1.0f64,-0.5,0.0,0.5,1.0] {
+                let query=vloodx.contact3d.v(p.x+dx*pitch,p.y-dx*pitch,p.z+dx*pitch)
+                let expected=reference_candidates(cubes,index,query)
+                assert candidates(mut index,query)==expected
+                assert candidates(mut index,query)==expected
+            }
+        }
+        for dx in [-1.0f64,-1.000001,0.0,1.0,1.000001] {
+            let lo=index.low
+            let hi=index.high
+            let query_lo=vloodx.contact3d.v(lo.x+dx*pitch,lo.y+dx*pitch,lo.z+dx*pitch)
+            let query_hi=vloodx.contact3d.v(hi.x+dx*pitch,hi.y+dx*pitch,hi.z+dx*pitch)
+            let a=reference_candidates(cubes,index,query_lo)
+            let b=reference_candidates(cubes,index,query_hi)
+            assert candidates(mut index,query_lo)==a && candidates(mut index,query_hi)==b
         }
     }
 }
