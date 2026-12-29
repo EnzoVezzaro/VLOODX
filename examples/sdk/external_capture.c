@@ -58,6 +58,13 @@ int main(int argc,char **argv){
     if(!latest||!frame)return 2;
     pthread_t worker;if(pthread_create(&worker,NULL,world_worker,NULL))return 2;
     pthread_mutex_lock(&lock);while(!ready&&!failed)pthread_cond_wait(&started,&lock);pthread_mutex_unlock(&lock);
+    /* Warm the external input/filter/encoder before timing steady-state. */
+    unsigned warm=0;const double pre_start=now();
+    if(!failed)for(;warm<60;warm++){
+      wait_until(pre_start+warm/60.0);
+      pthread_mutex_lock(&lock);memcpy(frame,latest,bytes);int error=failed;pthread_mutex_unlock(&lock);
+      if(error||fwrite(frame,1,bytes,stdout)!=bytes||fflush(stdout))break;
+    }
     const double start=now();uint64_t previous=UINT64_MAX,unique=0,number=0,late=0,first=0,last=0;double worst=0;
     if(!failed)for(unsigned i=0;i<360;i++){
       const double due=start+i/60.0;wait_until(due);
@@ -71,7 +78,7 @@ int main(int argc,char **argv){
       number++;
     }
     const double elapsed=now()-start;atomic_store(&done,1);pthread_join(worker,NULL);
-    fprintf(stderr,"External samples=%llu unique_native_ticks=%llu repeat_samples=%llu native_draws=%llu first_tick=%llu last_tick=%llu wall_seconds=%.6f late_deadlines=%llu worst_lateness_ms=%.3f\n",
-      (unsigned long long)number,(unsigned long long)unique,(unsigned long long)(number-unique),(unsigned long long)native_draws,(unsigned long long)first,(unsigned long long)last,elapsed,(unsigned long long)late,worst*1000);
-    free(frame);free(latest);return !failed&&number==360&&elapsed<6.2&&late==0?0:1;
+    fprintf(stderr,"External warmup=%u measured_samples=%llu unique_native_ticks=%llu repeat_samples=%llu native_draws=%llu first_tick=%llu last_tick=%llu wall_seconds=%.6f late_deadlines=%llu worst_lateness_ms=%.3f\n",
+      warm,(unsigned long long)number,(unsigned long long)unique,(unsigned long long)(number-unique),(unsigned long long)native_draws,(unsigned long long)first,(unsigned long long)last,elapsed,(unsigned long long)late,worst*1000);
+    free(frame);free(latest);return !failed&&warm==60&&number==360&&elapsed<6.2&&late==0?0:1;
 }
