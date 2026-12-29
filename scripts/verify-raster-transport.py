@@ -14,6 +14,8 @@ try:
         assert packet["surface_runs"]==[] and full["surface_runs"]
         for k in ("tick","occupied","runs","phase_marks","water_balance_q","moves","scanned","loose_cells","airborne_loose","environment"):
             assert packet[k]==full[k],k
+    fhd=lab.command({"op":"frame","fw":1920,"fh":1080,"zoom":1000,"detail":1,"base":0})["state"]
+    assert fhd["width"]==1920 and fhd["height"]==1080 and fhd["visible_pixels"]>0
     lab.command({"op":"reset","scenario":16})
     f=lab.command({"op":"frame","fw":960,"fh":540,"zoom":1000,"detail":1,"base":0})["state"]
     assert f["visible_pixels"]>0

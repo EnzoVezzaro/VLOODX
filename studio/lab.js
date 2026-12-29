@@ -27,18 +27,31 @@ const scenarios=[
  ["18","Lake spillway","72 × 32 × 22","A raised lake drains through a notch into a stepped waterfall. Watch the dry plain flood, adjust resistance or release bank soil."],
 ];
 const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Grass","Roof","Trim","Leaves","Wood"];
-let frameSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null;
+let frameSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null,liveTier=1,liveFast=0,liveSlow=0;
 function cameraMotion(){
  if(!nativeView()){render();return}
  cameraMoving=true;clearTimeout(cameraTimer);render();
  cameraTimer=setTimeout(()=>{cameraMoving=false;render()},170);
 }
 function nativeView(){return true}
+// The simulation is never changed to meet the interactive rendering budget.
+// Only the native raster resolution and uniform surface LOD are adaptive.
 function frameRequest(){
- const factor=Math.min(devicePixelRatio||1,1920/width,1280/height,Math.sqrt(1200000/(width*height)),cameraMoving?672/width:Infinity,cameraMoving?400/height:Infinity);
+ const live=playing, moving=cameraMoving;
+ const maxW=moving?672:live?(liveTier===1?768:960):1920;
+ const maxH=moving?400:live?(liveTier===1?432:540):1280;
+ const factor=Math.min(devicePixelRatio||1,maxW/width,maxH/height,Math.sqrt(2073600/(width*height)));
+ const requested=Number($("detail").value);
+ const limit=moving?2:live?liveTier:16;
  return {op:"frame",fw:Math.max(96,Math.floor(width*factor)),fh:Math.max(96,Math.floor(height*factor)),
   pan_x:Math.round(panX*factor),pan_y:Math.round(panY*factor),turn:rotation,
-  zoom:Math.max(1,Math.min(16000,Math.round(zoom*1000))),grid:showGrid,shadows:prefs.shadows,detail:cameraMoving?Math.min(2,Number($("detail").value)||2):Number($("detail").value)};
+  zoom:Math.max(1,Math.min(16000,Math.round(zoom*1000))),grid:showGrid,shadows:prefs.shadows,detail:(live||moving)?Math.min(limit,requested||limit):requested};
+}
+function trackLiveBudget(ms){
+ if(!playing||cameraMoving)return;
+ if(ms>22){liveSlow++;liveFast=0;if(liveSlow>=2){liveTier=1;liveSlow=0}}
+ else if(ms<12){liveFast++;liveSlow=0;if(liveFast>=18){liveTier=2;liveFast=0}}
+ else{liveFast=0;liveSlow=0}
 }
 function requestFrame(){
  frameSerial++;
@@ -70,16 +83,17 @@ function requestFrame(){
      }
     }
    }
-   nativeFaceCells=f.cells;renderMs=performance.now()-started;
+   nativeFaceCells=f.cells;renderMs=performance.now()-started;trackLiveBudget(renderMs);
    $("nativeSurfaceCells").textContent=fmt(f.cells);$("submitted").textContent=fmt(f.faces);
-   $("viewBadge").textContent="BLOOD CPU · "+f.width+" × "+f.height;
+   $("viewBadge").textContent="BLOOD CPU · "+f.width+" × "+f.height+(playing?" · LIVE AUTO":"");
    $("gpuMs").textContent="—";$("drawMs").textContent=(f.raster_ns/1e6).toFixed(2)+" ms";
    $("pixelScale").textContent=(f.scale*(transform.flat?1:2)).toFixed(1)+" buffer px / cell · "+renderMs.toFixed(1)+" ms frame";
    const pitch=state.cell_mm?metric(state.cell_mm/f.detail)+" mm surface pitch · "+metric(state.width*state.cell_mm/1000)+" m wide":"";
    $("frameReport").textContent=["Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px",f.detail+"× surface LOD · "+fmt(f.fine_faces)+" detail faces",pitch,(f.reused?"Solid layer reused":"Fresh raster")+" · "+(f.delta?"Δ ":"")+fmt(f.pixels.length)+" B",
     f.fine_axis?metric((state.cell_mm||250)/f.fine_axis)+" mm fine · "+fmt(f.edited_blocks)+"/"+fmt(f.fine_chunks)+" edited blocks drawn · "+fmt(f.fine_grains)+" active grains":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
    canvas.dataset.lod=f.detail;canvas.dataset.tick=f.tick;canvas.dataset.renderer="native";
-   canvas.dataset.cameraPreview=String(cameraMoving);
+   canvas.dataset.cameraPreview=String(cameraMoving);canvas.dataset.livePreview=String(playing);
+   if($("pixelEditor").hidden)$("pixel").querySelector("span").textContent=projectedPixelWidth().toFixed(1)+" px";
    if(serial!==frameSerial)continue;
    break;
   }
@@ -200,7 +214,7 @@ function action(fn){
  return enqueue(fn);
 }
 function resume(auto=true){
- if(!playing&&pending<=1){autoSettling=auto;quietTicks=0;setPlaying(true);loop()}
+ if(!playing&&pending<=1){autoSettling=auto;quietTicks=0;liveTier=1;liveFast=liveSlow=0;setPlaying(true);loop()}
 }
 // Automatic settling is bounded by native activity, not by a browser animation.
 // Explicit Play remains continuous, and Pause sends no further step requests.
@@ -284,13 +298,13 @@ async function loop(generation=loopToken){
  const quantum=1000/Number($("tickRate").value),now=performance.now();
  clockDebt=Math.min(quantum*5,clockDebt+Math.max(0,now-clockLast));clockLast=now;
  const steps=Math.min(nativeView()?Math.max(2,Number($("batch").value)):Number($("batch").value),Math.floor(clockDebt/quantum));
- if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps));if(playing&&settled(state,steps)){setPlaying(false);status("World settled · paused automatically")}}
+ if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps));if(playing&&settled(state,steps)){setPlaying(false);status("World settled · paused automatically");render()}}
  if(playing&&generation===loopToken)setTimeout(()=>loop(generation),Math.max(0,quantum-clockDebt-(performance.now()-clockLast)))
 }
 for(const id of ["radius","material"])$(id).addEventListener("change",()=>{
  if(mode==="paint"||mode==="erase")tool(mode);
 });
-$("play").onclick=()=>{if(playing)setPlaying(false);else enqueue(()=>resume(false))};
+$("play").onclick=()=>{if(playing){setPlaying(false);enqueue(()=>render())}else enqueue(()=>resume(false))};
 $("step").onclick=()=>action(()=>advance());
 $("reset").onclick=()=>load(scene);
 $("breeze").onclick=()=>action(async()=>{apply(await call({op:"breeze"}));resume()});
@@ -567,7 +581,22 @@ canvas.addEventListener("wheel",e=>{e.preventDefault();if(drag?.hit){
 $("zoomIn").onclick=()=>{zoom=Math.min(nativeView()?16:5,zoom*1.23);cameraMotion()};
 $("zoomOut").onclick=()=>{zoom=Math.max(.02,zoom/1.23);cameraMotion()};
 $("fit").onclick=()=>{zoom=1;panX=panY=0;render()};
-$("pixel").onclick=()=>{if(!transform)return;const target=1/(canvas.width/width)/(transform.flat?1:2);zoom*=target/transform.scale;panX=panY=0;render();status("Exact one-device-pixel projected cell width. Fit restores overview.")};
+function projectedPixelWidth(){return transform?transform.scale*(transform.flat?1:2)*(devicePixelRatio||1):1}
+let pixelBaseZoom=1,pixelTyping=null;
+function applyPixelWidth(){
+ const n=Number($("pixelInput").value);if(!Number.isFinite(n)||n<0.1||n>128||!transform)return false;
+ zoom=Math.min(16,Math.max(.02,pixelBaseZoom*n/Number($("pixelInput").dataset.basePx)));
+ cameraMotion();return true;
+}
+function closePixelEditor(cancel=false){
+ clearTimeout(pixelTyping);if(cancel){zoom=pixelBaseZoom;cameraMotion()}else applyPixelWidth();
+ $("pixelEditor").hidden=true;$("pixel").hidden=false;
+ // The next actual Blood frame supplies the final projected size.
+}
+$("pixel").onclick=()=>{if(!transform)return;const value=projectedPixelWidth();pixelBaseZoom=zoom;$("pixelInput").dataset.basePx=String(value);$("pixelInput").value=value.toFixed(1);$("pixel").hidden=true;$("pixelEditor").hidden=false;$("pixelInput").focus();$("pixelInput").select()};
+$("pixelInput").addEventListener("input",()=>{clearTimeout(pixelTyping);pixelTyping=setTimeout(applyPixelWidth,170)});
+$("pixelInput").addEventListener("keydown",e=>{if(e.key==="Enter"||e.key==="Escape"){e.preventDefault();closePixelEditor(e.key==="Escape")}});
+$("pixelInput").addEventListener("blur",()=>{if(!$("pixelEditor").hidden)closePixelEditor()});
 $("rotate").onclick=()=>{rotation=(rotation+1)%4;render()};
 $("focus").onclick=()=>{const active=document.body.classList.toggle("focus-lab");$("focus").setAttribute("aria-pressed",String(active));resize()};
 $("grid").onclick=()=>{showGrid=!showGrid;$("grid").setAttribute("aria-pressed",String(showGrid));$("grid").classList.toggle("active",showGrid);render()};

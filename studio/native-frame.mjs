@@ -8,7 +8,7 @@ function word(s,i){return digit(s,i)|(digit(s,i+1)<<6)|(digit(s,i+2)<<12)|(digit
 export function unpackFrame(frame,previous=null){
  const {width,height,pixels}=frame;
  if(!Number.isInteger(width)||!Number.isInteger(height)||width<96||height<96||
-    width*height>1200000||typeof pixels!=="string"||(!frame.delta&&pixels.length%9))throw Error("Invalid native frame");
+    width*height>2073600||typeof pixels!=="string"||(!frame.delta&&pixels.length%9))throw Error("Invalid native frame");
  if(frame.delta&&(!previous||previous.serial!==frame.base||previous.width!==width||previous.height!==height))throw Error("Missing native frame base");
  const rgba=frame.delta?previous.rgba.slice():new Uint8ClampedArray(width*height*4);
  const owners=frame.delta?previous.owners.slice():new Uint32Array(width*height);

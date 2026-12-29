@@ -31,7 +31,7 @@ tool, not an authenticated hosted service.
 - Dense reference solver or active-cell optimized solver.
 - The Blood CPU view has a depth-tested grid option, rotation, fit, zoom,
   pan and focus. The 1 px control targets a projected base cell one buffer
-  pixel wide. Camera motion uses a lower-resolution native raster, then restores the selected full quality when motion ends. Automatic settling pauses after native activity stops; explicit Play continues.
+  pixel wide; click the pixel width to edit it numerically, without resetting matter or changing the physical pitch. Camera motion and live playback use a bounded lower-resolution native raster, then restore selected full quality once paused. True 1920×1080 native frame requests are supported, but sustained 1080p60 is not yet qualified. Automatic settling pauses after native activity stops; explicit Play continues.
 - Erase exactly one cell by default, or select a bounded spherical brush.
   Paint adjacent cells of any supported material. Inspect stable identity.
 
