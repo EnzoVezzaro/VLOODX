@@ -49,7 +49,7 @@ impl World {
         if self.get(x,y,z).material==0{return false}self.write(x,y,z,Cell::default())
     }
     fn checksum(&self)->u64{
-        let mut h=0xcbf29ce484222325u64;
+        let mut h=2166136261u64;
         for z in 0..self.dims[2]{for y in 0..self.dims[1]{for x in 0..self.dims[0]{
             let c=self.get(x,y,z);h=(h*65599+c.id*257+c.material as u64)%2147483647;
         }}}h
