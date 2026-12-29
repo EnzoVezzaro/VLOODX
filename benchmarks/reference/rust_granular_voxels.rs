@@ -110,9 +110,9 @@ impl World{
 }
 struct Sample{median:u64,p95:u64,p99:u64,total:u64,moves:u64,scanned:u64,occupied:usize,active:usize,chunks:usize,checksum:u64}
 fn measure()->Sample{
- let mut w=World::new(32,32,32,8);
+ let mut w=World::new(32,32,128,32);
  for y in 0..32{for x in 0..32{let _=w.put(x,y,0,1);}}
- for z in 12..20{for y in 8..24{for x in 8..24{let _=w.put(x,y,z,2);}}}
+ for z in 112..120{for y in 8..24{for x in 8..24{let _=w.put(x,y,z,2);}}}
  let _=w.step();let mut times=Vec::new();let mut moves=w.last_moves as u64;let mut scanned=w.scanned as u64;let mut total=0u64;
  for _ in 0..100{let t=Instant::now();let _=w.step();let ns=t.elapsed().as_nanos()as u64;times.push(ns);total+=ns;moves+=w.last_moves as u64;scanned+=w.scanned as u64;}
  times.sort_unstable();
