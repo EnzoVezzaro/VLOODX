@@ -45,7 +45,24 @@ pub struct Frame {
     pub pixels:str
 }
 
+@derive(Copy)
+priv struct RasterFragment { k:u64
+    depth:f64
+    pixel:u64
+    tile:u64=0
+}
+priv struct CellFragments { key:u64
+    faces:u64
+    fine_faces:u64
+    samples:Vec<RasterFragment>
+    tx0:u64
+    tx1:u64
+    ty0:u64
+    ty1:u64
+}
 priv struct Film {
+    recording:bool
+    fragments:Vec<RasterFragment>
     water:Vec<u64>
     reused:bool
     requested:u64
@@ -63,7 +80,7 @@ priv struct Film {
     fine_faces:u64
 }
 
-priv fn camera(w:World,v:View)->Film {
+priv fn camera_geometry(w:World,v:View)->Film {
     let u=(if v.turn%2==0 { w.width } else { w.depth }).to_f64()
     let d=(if v.turn%2==0 { w.depth } else { w.width }).to_f64()
     let width=v.width.to_f64()
@@ -88,8 +105,18 @@ priv fn camera(w:World,v:View)->Film {
     if view.detail>4 { view.detail=std.num.min(view.detail,if s>=8.0 { 16 } else if s>=4.0 { 8 } else { 4 }) }
     let stats=vloodx.microcells.stats(w.fine)
     let linked_detail=w.linked && !flat && stats.cells_per_axis<=16 && stats.edited_chunks>0
-    Film { fine_revision:vloodx.microcells.revision(w.fine),water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:Vec.filled(v.width*v.height,-10000.0),
-        pixels:Vec.filled(v.width*v.height,0x101b28),cells:0,faces:0,fine_faces:0 }
+    Film { recording:false,fragments:[],fine_revision:vloodx.microcells.revision(w.fine),water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:[],
+        pixels:[],cells:0,faces:0,fine_faces:0 }
+}
+
+priv fn allocate_film(mut f:Film) {
+    f.depth=Vec.filled(f.view.width*f.view.height,-10000.0)
+    f.pixels=Vec.filled(f.view.width*f.view.height,0x101b28)
+}
+priv fn camera(w:World,v:View)->Film {
+    let f=camera_geometry(w,v)
+    allocate_film(mut f)
+    move f
 }
 
 priv fn tint(rgb:u64,light:u64)->u64 {
@@ -125,6 +152,7 @@ priv fn screen_v(w:World,x:u64,y:u64,t:u64)->f64 {
 }
 
 priv fn write_pixel(mut f:Film,k:u64,d:f64,p:u64) {
+    if f.recording {f.fragments.push(RasterFragment {k,depth:d,pixel:p})}
     if d>f.depth[k] || (d==f.depth[k] && p>f.pixels[k]) {
         f.depth[k]=d
         f.pixels[k]=p
@@ -280,6 +308,142 @@ priv fn draw_world(w:World,mut f:Film,defer_water:bool) {
     }
 }
 
+// Raster tiles are dirty only when an exact geometry/material fingerprint
+// changes. Each cached fragment retains its original floating depth and owner.
+priv fn mark_fragment_tiles(mut dirty:Vec<u8>,cols:u64,entry:CellFragments) {
+    if entry.samples.len()==0 {return}
+    for y in entry.ty0..entry.ty1+1 {
+        for x in entry.tx0..entry.tx1+1 {dirty[y*cols+x]=1}
+    }
+}
+priv fn fragment_record(key:u64,faces:u64,fine:u64,move samples:Vec<RasterFragment>,width:u64)->CellFragments {
+    let tx0:u64=width
+    let tx1:u64=0
+    let ty0:u64=std.u64.MAX
+    let ty1:u64=0
+    let cols=(width+31)/32
+    for i in 0..samples.len() {
+        let q=samples[i]
+        let tx=q.k%width/32
+        let ty=q.k/width/32
+        samples[i].tile=ty*cols+tx
+        tx0=std.num.min(tx0,tx)
+        tx1=std.num.max(tx1,tx)
+        ty0=std.num.min(ty0,ty)
+        ty1=std.num.max(ty1,ty)
+    }
+    CellFragments {key,faces,fine_faces:fine,samples:move samples,tx0,tx1,ty0,ty1}
+}
+priv fn fragment_dirty(entry:CellFragments,dirty:Vec<u8>,cols:u64)->bool {
+    if entry.samples.len()==0 {return false}
+    for y in entry.ty0..entry.ty1+1 {
+        for x in entry.tx0..entry.tx1+1 {if dirty[y*cols+x]!=0 {return true}}
+    }
+    false
+}
+priv fn draw_cached_world(mut w:World,mut f:Film)->bool {
+    let width=f.view.width
+    let height=f.view.height
+    let cols=(width+31)/32
+    let rows=(height+31)/32
+    let reset=!equal_view(w.mesh.fragment_view,f.view) || w.mesh.fragment_depth.len()!=width*height
+    if reset {
+        allocate_film(mut f)
+        w.mesh.fragment_entries=Map.new()
+        w.mesh.fragment_total=0
+        w.mesh.fragment_view=f.view
+        w.mesh.fragment_depth=[]
+        w.mesh.fragment_pixels=[]
+    } else {
+        f.depth=move w.mesh.fragment_depth
+        f.pixels=move w.mesh.fragment_pixels
+        w.mesh.fragment_depth=[]
+        w.mesh.fragment_pixels=[]
+    }
+    let dirty:Vec<u8>=Vec.filled(cols*rows,if reset {1} else {0})
+    let t=f.view.turn
+    let ub=[2u64,8u64,4u64,16u64]
+    let vb=[8u64,4u64,16u64,2u64]
+    // Remove stale visible solids (including liquid phase transitions).
+    let gone:Vec<u64>=[]
+    for i in w.mesh.fragment_entries.keys() {
+        let raw=w.mesh.masks[i].to_u64()
+        if (raw&(1+ub[t]+vb[t]))==0 || liquid_cell(w.cells[i]) {gone.push(i)}
+    }
+    for i in gone {
+        if w.mesh.fragment_entries.remove(i) is .Some(old) {
+            mark_fragment_tiles(mut dirty,cols,old)
+            w.mesh.fragment_total-=old.samples.len()
+        }
+    }
+    for i in 0..w.cells.len() {
+        let raw=w.mesh.masks[i].to_u64()
+        if raw==0 {continue}
+        let mask=(raw&1)+(if (raw&ub[t])!=0 {2} else {0})+(if (raw&vb[t])!=0 {4} else {0})
+        if mask==0 {continue}
+        f.cells+=1
+        let c=w.cells[i]
+        if liquid_cell(c) {f.water.push(i*8+mask);continue}
+        let shadow=f.view.shadows && occluded(w,i%w.width,i/w.width%w.depth,i/(w.width*w.depth))
+        let key=pigment(c)+(c.material.to_u64()<<24)+(mask<<32)+(if shadow {1u64<<40} else {0})
+        if w.mesh.fragment_entries.get_view(i) is .Some(entry) {
+            if entry.key==key {
+                f.faces+=entry.faces
+                f.fine_faces+=entry.fine_faces
+                continue
+            }
+        }
+        if w.mesh.fragment_entries.remove(i) is .Some(old) {
+            mark_fragment_tiles(mut dirty,cols,old)
+            w.mesh.fragment_total-=old.samples.len()
+        }
+        let before=f.faces
+        let fine=f.fine_faces
+        f.recording=true
+        draw_cell(w,mut f,i,mask)
+        f.recording=false
+        let samples=move f.fragments
+        f.fragments=[]
+        w.mesh.fragment_total+=samples.len()
+        // Bound all retained fragments. The caller falls back to original
+        // rasterization if this scene exceeds the cache budget.
+        if w.mesh.fragment_total>4194304 {
+            w.mesh.fragment_entries=Map.new()
+            w.mesh.fragment_total=0
+            w.mesh.fragment_depth=[]
+            w.mesh.fragment_pixels=[]
+            return false
+        }
+        let entry=fragment_record(key,f.faces-before,f.fine_faces-fine,move samples,width)
+        mark_fragment_tiles(mut dirty,cols,entry)
+        w.mesh.fragment_entries.insert(i,move entry)
+    }
+    for ty in 0..rows {
+        for tx in 0..cols {
+            if dirty[ty*cols+tx]==0 {continue}
+            for y in ty*32..std.num.min(height,(ty+1)*32) {
+                for x in tx*32..std.num.min(width,(tx+1)*32) {
+                    let k=y*width+x
+                    f.depth[k]=-10000.0
+                    f.pixels[k]=0x101b28
+                }
+            }
+        }
+    }
+    for i in w.mesh.fragment_entries.keys() {
+        let .Some(entry)=w.mesh.fragment_entries.get_view(i) else {continue}
+        if !fragment_dirty(entry,dirty,cols) {continue}
+        let contained=entry.tx0==entry.tx1 && entry.ty0==entry.ty1
+        for q in entry.samples {
+            if contained || dirty[q.tile]!=0 {
+                write_pixel(mut f,q.k,q.depth,q.pixel)
+            }
+        }
+    }
+    w.mesh.fragment_depth=f.depth.clone()
+    w.mesh.fragment_pixels=f.pixels.clone()
+    true
+}
 priv fn streak(w:World,mut f:Film,col:u64,z:u64,rain:bool) {
     let x=col%w.width
     let y=col/w.width
@@ -548,6 +712,10 @@ test "native depth, clipping and camera turns retain closest owner" {
 // Keep at most one native color/depth layer per world. Its invalidation
 // follows structural, material, moisture and phase changes. Liquid is
 // depth-tested against the retained solid image on every frame.
+priv fn equal_view(a:View,v:View)->bool {
+    a.width==v.width && a.height==v.height && a.fit_width==v.fit_width && a.fit_height==v.fit_height && a.turn==v.turn && a.zoom==v.zoom &&
+        a.pan_x==v.pan_x && a.pan_y==v.pan_y && a.grid==v.grid && a.shadows==v.shadows && a.detail==v.detail
+}
 priv fn same_camera(f:Film,v:View)->bool {
     let a=f.view
     a.width==v.width && a.height==v.height && a.fit_width==v.fit_width && a.fit_height==v.fit_height && a.turn==v.turn && a.zoom==v.zoom &&
@@ -555,7 +723,7 @@ priv fn same_camera(f:Film,v:View)->bool {
 }
 
 priv fn clone_layer(f:Film,reused:bool)->Film {
-    Film { fine_revision:f.fine_revision,view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
+    Film { recording:false,fragments:[],fine_revision:f.fine_revision,view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
         edited_blocks:f.edited_blocks,linked_detail:f.linked_detail,requested:f.requested,reused,
         water:f.water.clone(),depth:f.depth.clone(),pixels:f.pixels.clone() }
 }
@@ -568,7 +736,15 @@ priv fn base_layer(mut w:World,v:View)->Film {
         }
     }
     w.mesh.layer=.None
-    let f=camera(w,v)
+    let f=camera_geometry(w,v)
+    if w.depth>1 && !f.linked_detail && f.scale<=16.0 {
+        if draw_cached_world(mut w,mut f) {
+            if retain {w.mesh.layer=.Some(clone_layer(f,false))}
+            return move f
+        }
+        f=camera_geometry(w,v)
+    }
+    allocate_film(mut f)
     draw_world(w,mut f,retain)
     if retain { w.mesh.layer=.Some(clone_layer(f,false)) }
     move f
@@ -637,4 +813,30 @@ test "native camera fit is invariant across identical viewport and different ras
     assert std.f64.abs(a.scale-2.0*b.scale)<0.0000001
     assert std.f64.abs(a.ox-2.0*b.ox)<0.0000001
     assert std.f64.abs(a.oy-2.0*b.oy)<0.0000001
+}
+
+test "native dirty raster tiles preserve exact full depth and owner after natural rain and ordinary edits" {
+    let .Some(w)=new(24,22,16) else {assert false;return}
+    floor(mut w,8)
+    box_fill(mut w,2,2,1,10,10,2,3)
+    box_fill(mut w,13,7,1,4,5,7,9)
+    box_fill(mut w,17,12,1,3,3,6,4)
+    assert start_weather(mut w,3)
+    for t in 0..4 {
+        let v=View {width:256,height:192,turn:t,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:8}
+        for frame in 0..6 {
+            step(mut w,true)
+            if frame==2 {
+                let _=erase(mut w,14,8,7)
+                let _=put(mut w,21,5,1,11)
+            }
+            let .Some(actual)=draw_native_film(mut w,v) else {assert false;return}
+            let reference=camera(w,v)
+            draw_world(w,mut reference,false)
+            for k in 0..w.env.rain_hits.len()/3 {streak(w,mut reference,w.env.rain_hits[k*3],w.env.rain_hits[k*3+1],true)}
+            for k in 0..w.env.wind.len()/2 {streak(w,mut reference,w.env.wind[k*2],w.env.wind[k*2+1],false)}
+            assert actual.pixels==reference.pixels && actual.depth==reference.depth
+            assert actual.faces==reference.faces && actual.fine_faces==reference.fine_faces
+        }
+    }
 }
