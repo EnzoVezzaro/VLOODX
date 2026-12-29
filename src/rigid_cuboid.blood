@@ -1,0 +1,481 @@
+namespace vloodx.cuboid
+
+// Native SI rigid-cuboid reference. Orientation, body-space inertia and
+// world angular momentum are authoritative. This module does not yet
+// replace the independent axis-aligned voxel world or its renderer.
+@derive(Copy)
+pub struct Rotation {pub w:f64
+    pub x:f64
+    pub y:f64
+    pub z:f64
+}
+
+pub struct RigidCuboid {
+    pub position:vloodx.contact3d.Vec3
+    pub velocity:vloodx.contact3d.Vec3
+    pub orientation:Rotation
+    pub angular_momentum:vloodx.contact3d.Vec3
+    pub half:vloodx.contact3d.Vec3
+    pub mass:f64
+    pub inertia:vloodx.contact3d.Vec3
+}
+
+@derive(Copy)
+pub struct PlaneContact {
+    pub count:u64
+    pub iterations:u64
+    pub maximum_penetration_m:f64
+    pub final_penetration_m:f64
+    pub closing_velocity_mps:f64
+    pub normal_impulse_ns:f64
+    pub tangent_impulse_ns:f64
+}
+
+pub struct PlaneStep {
+    pub body:RigidCuboid
+    pub contact:PlaneContact
+}
+
+@derive(Copy)
+pub struct BoxOverlap {
+    pub normal:vloodx.contact3d.Vec3
+    pub penetration_m:f64
+}
+
+@derive(Copy)
+priv struct Contact {
+    priv r:vloodx.contact3d.Vec3
+    priv target:f64
+    priv normal_lambda:f64
+    priv tangent_lambda:vloodx.contact3d.Vec3
+}
+
+priv fn v(x:f64,y:f64,z:f64)->vloodx.contact3d.Vec3 {vloodx.contact3d.v(x,y,z)}
+priv fn add(a:vloodx.contact3d.Vec3,b:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {vloodx.contact3d.add(a,b)}
+priv fn sub(a:vloodx.contact3d.Vec3,b:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {vloodx.contact3d.sub(a,b)}
+priv fn mul(a:vloodx.contact3d.Vec3,s:f64)->vloodx.contact3d.Vec3 {vloodx.contact3d.mul(a,s)}
+priv fn dot(a:vloodx.contact3d.Vec3,b:vloodx.contact3d.Vec3)->f64 {vloodx.contact3d.dot(a,b)}
+priv fn cross(a:vloodx.contact3d.Vec3,b:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {vloodx.contact3d.cross(a,b)}
+priv fn norm(a:vloodx.contact3d.Vec3)->f64 {vloodx.contact3d.norm(a)}
+priv fn valid(x:f64)->bool {x>=-1000000.0 && x<=1000000.0}
+priv fn valid_vec(a:vloodx.contact3d.Vec3)->bool {valid(a.x)&&valid(a.y)&&valid(a.z)}
+priv fn comp(a:vloodx.contact3d.Vec3,b:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {v(a.x*b.x,a.y*b.y,a.z*b.z)}
+
+pub fn identity()->Rotation {Rotation{w:1.0,x:0.0,y:0.0,z:0.0}}
+pub fn orientation_norm(q:Rotation)->f64 {(q.w*q.w+q.x*q.x+q.y*q.y+q.z*q.z).sqrt()}
+priv fn normalized(q:Rotation)->Option<Rotation> {
+    let n=orientation_norm(q)
+    if !(n>0.00000001 && n<1000000.0) {return .None}
+    .Some(Rotation{w:q.w/n,x:q.x/n,y:q.y/n,z:q.z/n})
+}
+pub fn axis_angle(axis:vloodx.contact3d.Vec3,angle:f64)->Option<Rotation> {
+    let n=norm(axis)
+    if !valid(angle) || !(n>0.00000001 && n<1000000.0) {return .None}
+    let a=angle*0.5
+    let s=std.f64.sin(a)/n
+    .Some(Rotation{w:std.f64.cos(a),x:axis.x*s,y:axis.y*s,z:axis.z*s})
+}
+priv fn compose(a:Rotation,b:Rotation)->Rotation {
+    Rotation{w:a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z,
+        x:a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,
+        y:a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,
+        z:a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w}
+}
+pub fn rotate(q:Rotation,p:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {
+    let u=v(q.x,q.y,q.z)
+    let t=mul(cross(u,p),2.0)
+    add(p,add(mul(t,q.w),cross(u,t)))
+}
+priv fn unrotate(q:Rotation,p:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {
+    rotate(Rotation{w:q.w,x: -q.x,y: -q.y,z: -q.z},p)
+}
+priv fn world_tensor(q:Rotation,diagonal:vloodx.contact3d.Vec3,p:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {
+    rotate(q,comp(diagonal,unrotate(q,p)))
+}
+priv fn inverse_diagonal(i:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {v(1.0/i.x,1.0/i.y,1.0/i.z)}
+
+pub fn create(position:vloodx.contact3d.Vec3,velocity:vloodx.contact3d.Vec3,half:vloodx.contact3d.Vec3,
+    density:f64,orientation:Rotation,omega:vloodx.contact3d.Vec3)->Option<RigidCuboid> {
+    if !valid_vec(position)||!valid_vec(velocity)||!valid_vec(omega)||
+        !(half.x>=0.0005&&half.x<=10.0&&half.y>=0.0005&&half.y<=10.0&&half.z>=0.0005&&half.z<=10.0)||
+        !(density>=1.0&&density<=22000.0) {return .None}
+    let .Some(q)=normalized(orientation) else {return .None}
+    let mass=8.0*half.x*half.y*half.z*density
+    if !(mass>=0.000000001&&mass<=1000000.0) {return .None}
+    // Physical rectangular cuboid principal inertias, expressed in terms
+    // of half extents: I_x = m (hy² + hz²) / 3.
+    let inertia=mul(v(half.y*half.y+half.z*half.z,half.x*half.x+half.z*half.z,half.x*half.x+half.y*half.y),mass/3.0)
+    .Some(RigidCuboid{position,velocity,orientation:q,angular_momentum:world_tensor(q,inertia,omega),half,mass,inertia})
+}
+pub fn copy_body(b:RigidCuboid)->RigidCuboid {
+    RigidCuboid{position:b.position,velocity:b.velocity,orientation:b.orientation,angular_momentum:b.angular_momentum,
+        half:b.half,mass:b.mass,inertia:b.inertia}
+}
+pub fn angular_velocity(b:RigidCuboid)->vloodx.contact3d.Vec3 {
+    world_tensor(b.orientation,inverse_diagonal(b.inertia),b.angular_momentum)
+}
+pub fn rotational_energy(b:RigidCuboid)->f64 {0.5*dot(b.angular_momentum,angular_velocity(b))}
+pub fn kinetic_energy(b:RigidCuboid)->f64 {0.5*b.mass*dot(b.velocity,b.velocity)+rotational_energy(b)}
+
+priv fn rotate_by(q:Rotation,omega:vloodx.contact3d.Vec3,dt:f64)->Option<Rotation> {
+    let speed=norm(omega)
+    if speed<0.0000000001 {return .Some(q)}
+    let .Some(delta)=axis_angle(omega,speed*dt) else {return .None}
+    normalized(compose(delta,q))
+}
+
+// World angular momentum changes only by an external torque impulse.
+// The midpoint quaternion update handles anisotropy without replacing
+// body-frame inertia by an isotropic scalar.
+pub fn free_step(b:RigidCuboid,dt:f64,gravity:vloodx.contact3d.Vec3,torque:vloodx.contact3d.Vec3)->Option<RigidCuboid> {
+    if !(dt>0.0&&dt<=1.0/60.0)||!valid_vec(gravity)||!valid_vec(torque) {return .None}
+    let out=copy_body(b)
+    let lm=add(b.angular_momentum,mul(torque,dt*0.5))
+    let inv=inverse_diagonal(b.inertia)
+    let .Some(mid)=rotate_by(b.orientation,world_tensor(b.orientation,inv,lm),dt*0.5) else {return .None}
+    let .Some(q)=rotate_by(b.orientation,world_tensor(mid,inv,lm),dt) else {return .None}
+    out.orientation=q
+    out.angular_momentum=add(b.angular_momentum,mul(torque,dt))
+    out.velocity=add(b.velocity,mul(gravity,dt))
+    out.position=add(b.position,mul(out.velocity,dt))
+    if !valid_vec(out.position)||!valid_vec(out.velocity)||!valid_vec(out.angular_momentum) {return .None}
+    .Some(move out)
+}
+
+// Native impulse at an actual world point: Δlinear momentum = J,
+// Δangular momentum about center = (point-center) × J.
+priv fn apply_point_impulse(mut b:RigidCuboid,r:vloodx.contact3d.Vec3,j:vloodx.contact3d.Vec3) {
+    b.velocity=add(b.velocity,mul(j,1.0/b.mass))
+    b.angular_momentum=add(b.angular_momentum,cross(r,j))
+}
+pub fn point_impulse(b:RigidCuboid,point:vloodx.contact3d.Vec3,j:vloodx.contact3d.Vec3)->Option<RigidCuboid> {
+    if !valid_vec(point)||!valid_vec(j) {return .None}
+    let out=copy_body(b)
+    apply_point_impulse(mut out,sub(point,b.position),j)
+    if !valid_vec(out.velocity)||!valid_vec(out.angular_momentum){return .None}
+    .Some(move out)
+}
+priv fn at_contact(b:RigidCuboid,r:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {
+    add(b.velocity,cross(angular_velocity(b),r))
+}
+priv fn effective_mass(b:RigidCuboid,r:vloodx.contact3d.Vec3,n:vloodx.contact3d.Vec3)->f64 {
+    let rx=cross(r,n)
+    1.0/b.mass+dot(rx,world_tensor(b.orientation,inverse_diagonal(b.inertia),rx))
+}
+pub fn corner_offset(b:RigidCuboid,i:u64)->vloodx.contact3d.Vec3 {
+    let h=b.half
+    rotate(b.orientation,v(if i&1==0 { -h.x } else { h.x },if i&2==0 { -h.y } else { h.y },if i&4==0 { -h.z } else { h.z }))
+}
+pub fn minimum_plane_distance(b:RigidCuboid,n:vloodx.contact3d.Vec3,offset:f64)->f64 {
+    let d:f64=1000000.0
+    for i in 0..8 {d=std.num.min(d,dot(add(b.position,corner_offset(b,i)),n)-offset)}
+    d
+}
+
+// Contact manifold for all rotated box vertices touching a static plane.
+// The correction is geometric translation out of the plane. Normal
+// impulses accumulate nonnegative; tangential vector sums are bounded
+// by μ λ_n in the actual contact plane. Restitution target is fixed from
+// the pre-impulse velocity, avoiding repeated bounces in solver iterations.
+pub fn plane_step(b:RigidCuboid,dt:f64,gravity:vloodx.contact3d.Vec3,n:vloodx.contact3d.Vec3,
+    offset:f64,restitution:f64,friction:f64)->Option<PlaneStep> {
+    if !valid(offset)||!valid_vec(n)||!(norm(n)>0.999999&&norm(n)<1.000001)||
+        !(restitution>=0.0&&restitution<=1.0&&friction>=0.0&&friction<=2.0) {return .None}
+    let .Some(out)=free_step(b,dt,gravity,v(0.0,0.0,0.0)) else {return .None}
+    let penetration=std.num.max(0.0,-minimum_plane_distance(out,n,offset))
+    out.position=add(out.position,mul(n,penetration))
+    let contacts:Vec<Contact>=[]
+    for i in 0..8 {
+        let r=corner_offset(out,i)
+        let distance=dot(add(out.position,r),n)-offset
+        if distance>0.00001 {continue}
+        let vn=dot(at_contact(out,r),n)
+        let target=if vn<-0.1 { -restitution*vn } else {0.0}
+        contacts.push(Contact{r,target,normal_lambda:0.0,tangent_lambda:v(0.0,0.0,0.0)})
+    }
+    let iterations:u64=0
+    for _ in 0..32 {
+        let max_residual:f64=0.0
+        for k in 0..contacts.len() {
+            let c=contacts[k]
+            let vn=dot(at_contact(out,c.r),n)
+            let delta=(c.target-vn)/effective_mass(out,c.r,n)
+            let next=std.num.max(0.0,c.normal_lambda+delta)
+            apply_point_impulse(mut out,c.r,mul(n,next-c.normal_lambda))
+            c.normal_lambda=next
+            let rv=at_contact(out,c.r)
+            let tangent=sub(rv,mul(n,dot(rv,n)))
+            let speed=norm(tangent)
+            let tangential=c.tangent_lambda
+            if speed>0.000000001 {
+                let t=mul(tangent,1.0/speed)
+                tangential=sub(tangential,mul(t,speed/effective_mass(out,c.r,t)))
+            }
+            let cap=friction*c.normal_lambda
+            let length=norm(tangential)
+            if length>cap && length>0.0 {tangential=mul(tangential,cap/length)}
+            apply_point_impulse(mut out,c.r,sub(tangential,c.tangent_lambda))
+            c.tangent_lambda=tangential
+            contacts[k]=c
+        }
+        iterations+=1
+        for c in contacts {
+            let vn=dot(at_contact(out,c.r),n)
+            let residual=if c.normal_lambda>0.0000000001 {std.f64.abs(vn-c.target)} else {std.num.max(0.0,c.target-vn)}
+            max_residual=std.num.max(max_residual,residual)
+        }
+        if max_residual<0.000001 {break}
+    }
+    let normal_total:f64=0.0
+    let tangent_total:f64=0.0
+    let closing:f64=0.0
+    for c in contacts {
+        normal_total+=c.normal_lambda
+        tangent_total+=norm(c.tangent_lambda)
+        closing=std.num.max(closing,-dot(at_contact(out,c.r),n))
+    }
+    let report=PlaneContact{count:contacts.len(),iterations:if contacts.len()==0 {0} else {iterations},
+        maximum_penetration_m:penetration,final_penetration_m:std.num.max(0.0,-minimum_plane_distance(out,n,offset)),
+        closing_velocity_mps:closing,normal_impulse_ns:normal_total,tangent_impulse_ns:tangent_total}
+    if !valid_vec(out.position)||!valid_vec(out.velocity)||!valid_vec(out.angular_momentum) {return .None}
+    .Some(PlaneStep{body:move out,contact:report})
+}
+
+priv fn basis(q:Rotation,i:u64)->vloodx.contact3d.Vec3 {
+    rotate(q,if i==0 {v(1.0,0.0,0.0)} else if i==1 {v(0.0,1.0,0.0)} else {v(0.0,0.0,1.0)})
+}
+priv fn projected_radius(b:RigidCuboid,n:vloodx.contact3d.Vec3)->f64 {
+    let u=unrotate(b.orientation,n)
+    b.half.x*std.f64.abs(u.x)+b.half.y*std.f64.abs(u.y)+b.half.z*std.f64.abs(u.z)
+}
+// Complete 15 candidate axes for two oriented boxes: three face normals
+// per box plus each cross product of edge directions. This is the
+// narrow-phase overlap only, not a fabricated box-box contact manifold.
+pub fn overlap(a:RigidCuboid,b:RigidCuboid)->Option<BoxOverlap> {
+    let d=sub(b.position,a.position)
+    let best:f64=1000000.0
+    let axis=v(1.0,0.0,0.0)
+    for k in 0..15 {
+        let n=if k<3 {basis(a.orientation,k)}
+            else if k<6 {basis(b.orientation,k-3)}
+            else {cross(basis(a.orientation,(k-6)/3),basis(b.orientation,(k-6)%3))}
+        let length=norm(n)
+        if length<0.00000001 {continue}
+        n=mul(n,1.0/length)
+        let center=dot(d,n)
+        let depth=projected_radius(a,n)+projected_radius(b,n)-std.f64.abs(center)
+        if depth< -0.000000001 {return .None}
+        if depth<best {best=depth;axis=if center<0.0 {mul(n,-1.0)} else {n}}
+    }
+    .Some(BoxOverlap{normal:axis,penetration_m:std.num.max(0.0,best)})
+}
+
+pub struct PointPair {
+    pub a:RigidCuboid
+    pub b:RigidCuboid
+    pub geometry:BoxOverlap
+    pub normal_impulse_ns:f64
+    pub tangent_impulse_ns:f64
+}
+
+priv fn contains_point(b:RigidCuboid,p:vloodx.contact3d.Vec3)->bool {
+    let local=unrotate(b.orientation,sub(p,b.position))
+    let h=b.half
+    std.f64.abs(local.x)<=h.x+0.000001 &&
+        std.f64.abs(local.y)<=h.y+0.000001 && std.f64.abs(local.z)<=h.z+0.000001
+}
+
+// Resolve one supplied genuine overlap point. A paired impulse at the
+// same world location conserves total linear and angular momentum. It
+// does not invent a midpoint contact or claim a full face/edge manifold.
+// Geometric overlap is reported; position correction is left to the
+// eventual multi-contact world constraint solver.
+pub fn shared_point_contact(a:RigidCuboid,b:RigidCuboid,point:vloodx.contact3d.Vec3,
+    restitution:f64,friction:f64)->Option<PointPair> {
+    if !valid_vec(point)||!(restitution>=0.0&&restitution<=1.0&&friction>=0.0&&friction<=2.0)||
+        !contains_point(a,point)||!contains_point(b,point) {return .None}
+    let .Some(geometry)=overlap(a,b) else {return .None}
+    let n=geometry.normal
+    let aa=copy_body(a)
+    let bb=copy_body(b)
+    let ra=sub(point,aa.position)
+    let rb=sub(point,bb.position)
+    let closing=dot(sub(at_contact(bb,rb),at_contact(aa,ra)),n)
+    let normal_impulse:f64=0.0
+    let tangent_impulse:f64=0.0
+    if closing<0.0 {
+        normal_impulse=-(1.0+restitution)*closing/(effective_mass(aa,ra,n)+effective_mass(bb,rb,n))
+        let j=mul(n,normal_impulse)
+        apply_point_impulse(mut aa,ra,mul(j,-1.0))
+        apply_point_impulse(mut bb,rb,j)
+        let rv=sub(at_contact(bb,rb),at_contact(aa,ra))
+        let tangent=sub(rv,mul(n,dot(rv,n)))
+        let speed=norm(tangent)
+        if speed>0.000000001 {
+            let t=mul(tangent,1.0/speed)
+            tangent_impulse=std.num.min(friction*normal_impulse,speed/(effective_mass(aa,ra,t)+effective_mass(bb,rb,t)))
+            let jt=mul(t,-tangent_impulse)
+            apply_point_impulse(mut aa,ra,mul(jt,-1.0))
+            apply_point_impulse(mut bb,rb,jt)
+        }
+    }
+    .Some(PointPair{a:move aa,b:move bb,geometry,normal_impulse_ns:normal_impulse,tangent_impulse_ns:tangent_impulse})
+}
+
+priv fn total_angular_momentum(b:RigidCuboid)->vloodx.contact3d.Vec3 {
+    add(b.angular_momentum,cross(b.position,mul(b.velocity,b.mass)))
+}
+
+priv fn near(a:f64,b:f64,e:f64)->bool {std.f64.abs(a-b)<=e}
+
+test "oriented cuboid SI mass tensor and analytic principal-axis quaternion spin" {
+    let .Some(b)=create(v(0.0,0.0,1.0),v(0.0,0.0,0.0),v(0.2,0.1,0.05),1000.0,identity(),v(0.0,0.0,2.0)) else {assert false;return}
+    assert near(b.mass,8.0,0.00000001)
+    assert near(b.inertia.x,8.0*(0.1*0.1+0.05*0.05)/3.0,0.00000001)
+    assert near(b.inertia.z,8.0*(0.2*0.2+0.1*0.1)/3.0,0.00000001)
+    let e=rotational_energy(b)
+    let l=b.angular_momentum
+    for _ in 0..240 {
+        let .Some(next)=free_step(b,1.0/240.0,v(0.0,0.0,0.0),v(0.0,0.0,0.0)) else {assert false;return}
+        b=move next
+    }
+    let x=rotate(b.orientation,v(1.0,0.0,0.0))
+    assert norm(sub(x,v(std.f64.cos(2.0),std.f64.sin(2.0),0.0)))<0.00000001
+    assert near(orientation_norm(b.orientation),1.0,0.000000001)
+    assert norm(sub(b.angular_momentum,l))<0.000000001
+    assert near(rotational_energy(b),e,0.000000001)
+}
+
+test "oriented cuboid off-center ordinary point impulse conserves prescribed momentum jump" {
+    let .Some(b)=create(v(0.0,0.0,1.0),v(0.0,0.0,0.0),v(0.125,0.125,0.125),1000.0,identity(),v(0.0,0.0,0.0)) else {assert false;return}
+    let point=add(b.position,v(0.125,0.0,0.0))
+    let j=v(0.0,1.0,0.0)
+    let .Some(out)=point_impulse(b,point,j) else {assert false;return}
+    assert norm(sub(mul(out.velocity,b.mass),j))<0.00000001
+    assert norm(sub(out.angular_momentum,v(0.0,0.0,0.125)))<0.00000001
+    assert norm(sub(angular_velocity(out),v(0.0,0.0,0.125/b.inertia.z)))<0.00000001
+}
+
+test "oriented cuboid rotated tabletop drop settles without penetration or phantom angular momentum" {
+    let .Some(q)=axis_angle(v(1.0,0.3,0.0),0.35) else {assert false;return}
+    let .Some(b)=create(v(0.0,0.0,0.8),v(0.0,0.0,0.0),v(0.125,0.125,0.125),1000.0,q,v(0.0,0.0,0.0)) else {assert false;return}
+    let turned=false
+    let max_after:f64=0.0
+    for _ in 0..1440 {
+        let .Some(next)=plane_step(b,1.0/240.0,v(0.0,0.0,-9.81),v(0.0,0.0,1.0),0.0,0.0,0.7) else {assert false;return}
+        if norm(next.body.angular_momentum)>0.001 {turned=true}
+        max_after=std.num.max(max_after,next.contact.final_penetration_m)
+        assert next.contact.tangent_impulse_ns<=0.7*next.contact.normal_impulse_ns+0.000000001
+        b=move next.body
+    }
+    assert turned && max_after<0.000000001
+    assert norm(b.velocity)<0.005 && norm(angular_velocity(b))<0.03
+    assert near(b.position.z,0.125,0.002)
+    assert near(orientation_norm(b.orientation),1.0,0.000000001)
+}
+
+test "oriented cuboid SAT detects rotated overlap and separated boxes" {
+    let .Some(q)=axis_angle(v(0.0,0.0,1.0),0.7853981633974483) else {assert false;return}
+    let .Some(a)=create(v(0.0,0.0,0.5),v(0.0,0.0,0.0),v(0.5,0.2,0.2),1000.0,identity(),v(0.0,0.0,0.0)) else {assert false;return}
+    let .Some(b)=create(v(0.5,0.0,0.5),v(0.0,0.0,0.0),v(0.5,0.2,0.2),1000.0,q,v(0.0,0.0,0.0)) else {assert false;return}
+    let .Some(hit)=overlap(a,b) else {assert false;return}
+    assert hit.penetration_m>0.0 && near(norm(hit.normal),1.0,0.000000001)
+    b.position=v(2.0,0.0,0.5)
+    assert overlap(a,b).is_none()
+}
+
+test "oriented cuboid shared-point elastic contact conserves linear angular momentum and energy" {
+    let .Some(a)=create(v(-0.125,0.0,0.5),v(0.3,0.0,0.0),v(0.125,0.125,0.125),1000.0,identity(),v(0.0,0.0,0.0)) else {assert false;return}
+    let .Some(b)=create(v(0.125,0.0,0.5),v(-0.1,0.0,0.0),v(0.125,0.125,0.125),2000.0,identity(),v(0.0,0.0,0.0)) else {assert false;return}
+    let p=add(mul(a.velocity,a.mass),mul(b.velocity,b.mass))
+    let l=add(total_angular_momentum(a),total_angular_momentum(b))
+    let e=kinetic_energy(a)+kinetic_energy(b)
+    let point=v(0.0,0.05,0.5)
+    let .Some(hit)=shared_point_contact(a,b,point,1.0,0.0) else {assert false;return}
+    assert hit.normal_impulse_ns>0.0 && hit.geometry.penetration_m==0.0
+    assert norm(angular_velocity(hit.a))>0.0 && norm(angular_velocity(hit.b))>0.0
+    assert norm(sub(add(mul(hit.a.velocity,hit.a.mass),mul(hit.b.velocity,hit.b.mass)),p))<0.000000001
+    assert norm(sub(add(total_angular_momentum(hit.a),total_angular_momentum(hit.b)),l))<0.000000001
+    assert near(kinetic_energy(hit.a)+kinetic_energy(hit.b),e,0.000000001)
+    assert shared_point_contact(a,b,v(0.0,0.3,0.5),1.0,0.0).is_none()
+}
+
+@derive(Copy)
+priv struct SpinEvidence {
+    priv energy_relative_error:f64
+    priv momentum_error:f64
+    priv quaternion_error:f64
+}
+
+priv fn anisotropic_spin()->Option<SpinEvidence> {
+    let .Some(b)=create(v(0.0,0.0,1.0),v(0.0,0.0,0.0),v(0.2,0.1,0.05),1000.0,identity(),v(1.3,2.1,0.7)) else {return .None}
+    let e=rotational_energy(b)
+    let l=b.angular_momentum
+    let report=SpinEvidence{energy_relative_error:0.0,momentum_error:0.0,quaternion_error:0.0}
+    for _ in 0..2400 {
+        let .Some(next)=free_step(b,1.0/240.0,v(0.0,0.0,0.0),v(0.0,0.0,0.0)) else {return .None}
+        b=move next
+        report.energy_relative_error=std.num.max(report.energy_relative_error,std.f64.abs(rotational_energy(b)-e)/e)
+        report.momentum_error=std.num.max(report.momentum_error,norm(sub(b.angular_momentum,l)))
+        report.quaternion_error=std.num.max(report.quaternion_error,std.f64.abs(orientation_norm(b.orientation)-1.0))
+    }
+    .Some(report)
+}
+
+test "oriented cuboid anisotropic torque-free motion retains angular momentum and bounded energy drift" {
+    let .Some(r)=anisotropic_spin() else {assert false;return}
+    assert r.momentum_error<0.000000001
+    assert r.quaternion_error<0.000000001
+    // Energy is a measured integration error, not clamped or normalized.
+    assert r.energy_relative_error<0.0005
+}
+
+pub fn benchmark()->u8 needs {std.sys.Stdio} {
+    let .Some(r)=anisotropic_spin() else {return 1}
+    std.sys.Stdio.write_out("anisotropic free-rotation 10s max_relative_energy_error=${r.energy_relative_error} max_angular_momentum_error_kg_m2_s=${r.momentum_error} max_quaternion_norm_error=${r.quaternion_error}\n") ?? ()
+    let .Some(q)=axis_angle(v(1.0,0.3,0.0),0.35) else {return 1}
+    let .Some(b)=create(v(0.0,0.0,0.8),v(0.0,0.0,0.0),v(0.125,0.125,0.125),1000.0,q,v(0.0,0.0,0.0)) else {return 1}
+    let max_before:f64=0.0
+    let max_after:f64=0.0
+    let max_friction_violation:f64=0.0
+    let final_closing:f64=0.0
+    let max_omega:f64=0.0
+    let iterations:u64=0
+    let times:Vec<u64>=[]
+    for _ in 0..1440 {
+        let time=std.perf.now_ns()
+        let .Some(next)=plane_step(b,1.0/240.0,v(0.0,0.0,-9.81),v(0.0,0.0,1.0),0.0,0.0,0.7) else {return 1}
+        times.push(std.perf.now_ns()-time)
+        max_before=std.num.max(max_before,next.contact.maximum_penetration_m)
+        max_after=std.num.max(max_after,next.contact.final_penetration_m)
+        max_friction_violation=std.num.max(max_friction_violation,next.contact.tangent_impulse_ns-0.7*next.contact.normal_impulse_ns)
+        max_omega=std.num.max(max_omega,norm(angular_velocity(next.body)))
+        final_closing=next.contact.closing_velocity_mps
+        iterations=std.num.max(iterations,next.contact.iterations)
+        b=move next.body
+    }
+    times.sort()
+    let median=times[720].to_f64()/1000.0
+    let p95=times[1368].to_f64()/1000.0
+    let z=b.position.z
+    let linear=norm(b.velocity)
+    let angular=norm(angular_velocity(b))
+    std.sys.Stdio.write_out("rotated tabletop cube 6s max_before_m=$max_before max_after_m=$max_after max_friction_violation_ns=$max_friction_violation max_omega_rad_s=$max_omega final_z_m=$z final_linear_mps=$linear final_angular_rad_s=$angular final_closing_mps=$final_closing max_sweeps=$iterations median_step_us=$median p95_step_us=$p95\n") ?? ()
+    if r.energy_relative_error>=0.0005 || max_after>=0.000000001 || max_friction_violation>0.000000001 || linear>=0.005 || angular>=0.03 {1} else {0}
+}
+
+test "oriented cuboid SAT requires the edge cross-product axes, not merely face normals" {
+    let .Some(qa)=axis_angle(v(0.9706176875594519,-0.4695938836556961,0.5681412038971387),1.9913031100361562) else {assert false;return}
+    let .Some(qb)=axis_angle(v(-0.08998326532171341,-0.15398502801967417,0.9146352817193464),1.1559598144706746) else {assert false;return}
+    let .Some(a)=create(v(0.0,0.0,0.0),v(0.0,0.0,0.0),v(0.5,0.2,0.15),1000.0,qa,v(0.0,0.0,0.0)) else {assert false;return}
+    let .Some(b)=create(v(0.2839307578852238,-0.4487641271437166,-0.2642798268570665),v(0.0,0.0,0.0),v(0.4,0.18,0.12),1000.0,qb,v(0.0,0.0,0.0)) else {assert false;return}
+    let d=sub(b.position,a.position)
+    for k in 0..6 {
+        let n=if k<3 {basis(qa,k)} else {basis(qb,k-3)}
+        assert projected_radius(a,n)+projected_radius(b,n)-std.f64.abs(dot(d,n))>0.079
+    }
+    let axis=cross(basis(qa,0),basis(qb,0))
+    let n=mul(axis,1.0/norm(axis))
+    assert near(std.f64.abs(dot(d,n))-projected_radius(a,n)-projected_radius(b,n),0.03769572001790891,0.000000001)
+    assert overlap(a,b).is_none()
+}
