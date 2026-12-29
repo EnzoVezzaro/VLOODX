@@ -1,0 +1,60 @@
+namespace vloodx.lab
+
+// In-browser Matter Lab engine. The same native lab command handler as the
+// stdio MCP server, compiled to WebAssembly and driven through three
+// exports, so the hosted lab needs no local process, network or pairing.
+// The host passes one JSON command; the reply is kept until it is read.
+priv struct WasmLab {
+    state:State
+    reply:Vec<u8>
+}
+
+pub fn wasm_main()->u8 { 0 }
+
+@export("vloodx_lab_open")
+pub fn wasm_open()->u64 {
+    let .Some(world)=vloodx.voxel.scenario(0) else { return 0 }
+    let .Some(demo)=vloodx.microcells.new(1,1,1,1,1) else { return 0 }
+    let state=State { history:vloodx.voxel.empty_history(),material_prior:[],material_serial:0,world:move world,micro_demo:move demo,divisions:100,micro_opened:false,micro_x:0,micro_y:0,micro_z:0 }
+    match std.hot.try_box_new<WasmLab>(WasmLab{state:move state,reply:[]}) {
+        .Ok(handle)=>handle,
+        .Err(_)=>0
+    }
+}
+
+priv fn wasm_error(message:str)->str {"{\"error\":${std.json.encode(message)}}"}
+
+priv fn wasm_reply_text(mut state:State,request:[u8])->str needs {std.tasks.Tasks} {
+    let text=match try std.text.from_utf8_slice(request) {.Ok(t)=>t,.Err(_)=>{return wasm_error("request is not UTF-8")}}
+    let args=match try std.json.decode<Args>(text) {.Ok(a)=>a,.Err(_)=>{return wasm_error("invalid lab command")}}
+    let result=run(mut state,args)
+    if result.structured is .Some(object) {return "{\"state\":${object.as_str()}}"}
+    for item in result.content {
+        if item is .Text { text } {return wasm_error(text)}
+    }
+    wasm_error("lab command failed")
+}
+
+// Runs one command and returns the byte length of its JSON reply (0 if the
+// handle is unknown). Read the reply with vloodx_lab_reply.
+@export("vloodx_lab_call")
+pub fn wasm_call(handle:u64,request:[u8])->u64 {
+    // Lease the lab out of its box so the task provider runs outside a
+    // hot callback, exactly as the parallel SDK renderer does.
+    let .Some(lab)=std.hot.try_box_take<WasmLab>(handle) else {return 0}
+    let text=provide {std.tasks.PoolTasks} {wasm_reply_text(mut lab.state,request)}
+    lab.reply=std.bytes.of_str(text)
+    let n=lab.reply.len()
+    if std.hot.try_box_put<WasmLab>(handle,move lab).is_some() {return 0}
+    n
+}
+
+// Copies the pending reply into out and returns the bytes copied.
+@export("vloodx_lab_reply")
+pub fn wasm_reply(handle:u64,mut out:[u8])->u64 {
+    std.hot.try_with_box<WasmLab,u64>(handle,|lab| {
+        let n=std.num.min(out.len(),lab.reply.len())
+        for i in 0..n {out[i]=lab.reply[i]}
+        n
+    }) ?? 0
+}

@@ -57,7 +57,7 @@ Link the experimental native ABI 1 via the generated `include/vloodx-sdk.h` and 
 
 ## Optional developer playground: Matter Lab
 
-Launch the bundled testing interface with `vloodx-agent lab` or pair the [hosted Matter Lab](https://enzovezzaro.github.io/vloodx/lab/) using `vloodx-agent lab --allow-pages`. Both first update an installed engine to the latest published release (skip with `--no-update`). The hosted UI opens directly in a native-frame preview; choose Connect engine inside the lab to connect to your local native Blood process; it is not a browser physics reimplementation. From source:
+Open the [hosted Matter Lab](https://enzovezzaro.github.io/vloodx/lab/): it runs the Blood engine itself in the page, compiled to WebAssembly (`scripts/build-web-engine.sh`), so there is nothing to install or connect. The page only loads the module; it is not a browser physics reimplementation. WebAssembly runs on one thread. For the multi-threaded native engine, launch the bundled testing interface with `vloodx-agent lab`, which first updates an installed engine to the latest published release (skip with `--no-update`). From source:
 
 
 ```sh
