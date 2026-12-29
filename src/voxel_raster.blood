@@ -699,6 +699,7 @@ priv struct BodyStrip {
     y1:u64
     scale:f64
     grid:bool
+    dense:bool
     cubes:Vec<StripCube>
 }
 priv struct RenderedStrip {
@@ -711,12 +712,44 @@ priv fn body_strip_draw(s:BodyStrip)->RenderedStrip {
     let n=width*(s.y1-s.y0)
     let depth:Vec<f64>=Vec.filled(n,-10000.0)
     let pixels:Vec<u64>=Vec.filled(n,0x101b28)
-    for c in s.cubes {
+    let tile:u64=8
+    let tiles=(width+tile-1)/tile
+    let tile_rows=(s.y1-s.y0+tile-1)/tile
+    let mins:Vec<f64>=[]
+    for i in 0..s.cubes.len() {
+        let c=s.cubes[i]
+        if s.dense && (i==s.cubes.len()/3 || i==s.cubes.len()*2/3) {
+            // Conservative depth hierarchy from completed samples. A
+            // stale tile minimum cannot falsely occlude a later body:
+            // per-pixel depth only increases throughout this strip.
+            mins=Vec.filled(tiles*tile_rows,1000000.0)
+            for y in 0..s.y1-s.y0 {
+                for x in 0..width {
+                    let t=(y/tile)*tiles+x/tile
+                    mins[t]=std.num.min(mins[t],depth[y*width+x])
+                }
+            }
+        }
         let size=c.size
         let span=scale*size
         let left=std.num.max(0,(c.cx-span).to_i64()).to_u64()
         let right=std.num.min(width,(c.cx+span+1.0).to_u64())
         let grid=s.grid && span>4.0
+        if mins.len()>0 && left<right {
+            let top=std.num.max(s.y0.to_i64(),c.cy.to_i64()).to_u64()
+            let bottom=std.num.min(s.y1,(c.cy+span+size*scale+1.0).to_u64())
+            if top<bottom {
+                let max_depth=c.base+2.0*size+0.00000001
+                let hidden=true
+                for ty in (top-s.y0)/tile..(bottom-s.y0-1)/tile+1 {
+                    for tx in left/tile..(right-1)/tile+1 {
+                        if mins[ty*tiles+tx]<=max_depth {hidden=false;break}
+                    }
+                    if !hidden {break}
+                }
+                if hidden {continue}
+            }
+        }
         for x in left..right {
             let q=(x.to_f64()+0.5-c.cx)/span
             let r=if q<0.0 {-q} else {q}
@@ -748,11 +781,11 @@ priv fn independent_body_strips(w:World,v:View)->Film needs {std.tasks.Tasks} {
     let f=camera_geometry(w,v)
     let count=w.cube_bodies.len()
     let strips:Vec<BodyStrip>=[]
-    let rows=(v.height+7)/8
+    let rows=(v.height+15)/16
     let n=(v.height+rows-1)/rows
     for i in 0..n {
         strips.push(BodyStrip {width:v.width,height:v.height,y0:i*rows,y1:std.num.min(v.height,(i+1)*rows),
-            scale:f.scale,grid:v.grid,cubes:Vec.with_capacity(count/n*2)})
+            scale:f.scale,grid:v.grid,dense:w.cube_edge_dmm==w.edge_dmm,cubes:Vec.with_capacity(count/n*2)})
     }
     let pitch=w.edge_dmm.to_f64()/10000.0
     let roof:Vec<u64>=Vec.filled(13,0)
@@ -1156,7 +1189,7 @@ test "independent cube fast raster exactly preserves natural terrain pixels dept
 test "native parallel independent body strips match exact full frame and depth across turns and sizes" {
     provide {std.tasks.PoolTasks} {
         let .Some(w)=scenario(18) else {assert false;return}
-        for edge in [1000u64,1250u64,1750u64] {
+        for edge in [2500u64,1000u64,1250u64,1750u64,2500u64] {
             assert resize_blocks(mut w,edge)
             for _ in 0..2 {step(mut w,true)}
             for turn in 0..4 {
