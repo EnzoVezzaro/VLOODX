@@ -1,0 +1,108 @@
+namespace vloodx.scheduler
+
+// Exact rational model clock independent of frame rate. Credit is elapsed
+// nanoseconds multiplied by Hertz; each committed tick consumes 1e9 units.
+// Catch-up work is bounded but outstanding time is retained, never hidden.
+@derive(Copy)
+pub struct ExactClock {
+    priv hz:u64
+    priv max_steps:u64
+    priv credit:u64
+    priv committed:u64
+}
+
+@derive(Copy,std.Json)
+pub struct ExactPlan {
+    pub steps:u64
+    pub committed_ticks:u64
+    pub backlog_ticks:u64
+    pub interpolation_permille:u64
+    pub rate_hz:u64
+}
+
+pub fn exact_clock(hz:u64,max_steps:u64)->Option<ExactClock> {
+    if hz<1 || hz>1000 || max_steps<1 || max_steps>32 {return .None}
+    .Some(ExactClock{hz,max_steps,credit:0,committed:0})
+}
+
+pub fn exact_stats(c:ExactClock)->ExactPlan {
+    ExactPlan{steps:0,committed_ticks:c.committed,backlog_ticks:c.credit/1000000000,interpolation_permille:(c.credit%1000000000)*1000/1000000000,rate_hz:c.hz}
+}
+
+pub fn advance_exact(mut c:ExactClock,elapsed_ns:u64)->Option<ExactPlan> {
+    // A caller may drain backlog with zero elapsed time. Reject a huge or
+    // overflowing request atomically, instead of silently deleting model time.
+    if elapsed_ns>10000000000 {return .None}
+    let addition=elapsed_ns*c.hz
+    if addition>std.u64.MAX-c.credit {return .None}
+    let credit=c.credit+addition
+    let steps=std.num.min(c.max_steps,credit/1000000000)
+    if steps>std.u64.MAX-c.committed {return .None}
+    c.credit=credit-steps*1000000000
+    c.committed+=steps
+    let p=exact_stats(c)
+    .Some(ExactPlan{steps,committed_ticks:p.committed_ticks,backlog_ticks:p.backlog_ticks,interpolation_permille:p.interpolation_permille,rate_hz:p.rate_hz})
+}
+
+pub fn advance_voxel(mut c:ExactClock,mut w:vloodx.voxel.World,elapsed_ns:u64,cached:bool)->Option<ExactPlan> {
+    if c.hz!=vloodx.voxel.model_hz(w) {return .None}
+    let next=c
+    let .Some(plan)=advance_exact(mut next,elapsed_ns) else {return .None}
+    for _ in 0..plan.steps {vloodx.voxel.step(mut w,cached)}
+    c=next
+    .Some(plan)
+}
+
+pub fn advance_mixed(mut c:ExactClock,mut w:vloodx.mixed_world.World,elapsed_ns:u64)->Option<ExactPlan> {
+    if c.hz!=120 {return .None}
+    let next=c
+    let .Some(plan)=advance_exact(mut next,elapsed_ns) else {return .None}
+    if plan.steps>0 && !vloodx.mixed_world.step(mut w,plan.steps) {return .None}
+    c=next
+    .Some(plan)
+}
+
+test "exact model clock preserves fractional phase and every outstanding tick" {
+    let .Some(c)=exact_clock(60,4) else {assert false;return}
+    let .Some(a)=advance_exact(mut c,16666666) else {assert false;return}
+    assert a.steps==0
+    let .Some(b)=advance_exact(mut c,1) else {assert false;return}
+    assert b.steps==1 && b.committed_ticks==1
+    let .Some(p)=advance_exact(mut c,983333333) else {assert false;return}
+    assert p.steps==4 && p.backlog_ticks==55
+    for _ in 0..14 {let _=advance_exact(mut c,0)}
+    let s=exact_stats(c)
+    assert s.committed_ticks==60 && s.backlog_ticks==0 && s.interpolation_permille==0
+    assert advance_exact(mut c,10000000001).is_none()
+    assert exact_stats(c).committed_ticks==60
+}
+
+test "native voxel wall-clock partitioning produces the same physical state as explicit ticks" {
+    let .Some(a)=vloodx.voxel.new(8,8,8) else {assert false;return}
+    let .Some(b)=vloodx.voxel.new(8,8,8) else {assert false;return}
+    assert vloodx.voxel.configure(mut a,250,9810)
+    assert vloodx.voxel.configure(mut b,250,9810)
+    assert vloodx.voxel.put(mut a,3,3,5,4) && vloodx.voxel.put(mut b,3,3,5,4)
+    assert vloodx.voxel.resize_blocks(mut a,1250) && vloodx.voxel.resize_blocks(mut b,1250)
+    let .Some(c)=exact_clock(60,8) else {assert false;return}
+    let .Some(wrong)=exact_clock(30,8) else {assert false;return}
+    assert advance_voxel(mut wrong,mut a,1000000000,true).is_none()
+    for _ in 0..10 {
+        let .Some(p)=advance_voxel(mut c,mut a,100000000,true) else {assert false;return}
+        assert p.steps==6
+    }
+    for _ in 0..60 {vloodx.voxel.step(mut b,true)}
+    assert exact_stats(c).committed_ticks==60
+    let .Some(ia)=vloodx.voxel.inspect_cube(a,0) else {assert false;return}
+    let .Some(ib)=vloodx.voxel.inspect_cube(b,0) else {assert false;return}
+    assert ia.id==ib.id && ia.x_mm==ib.x_mm && ia.y_mm==ib.y_mm && ia.z_mm==ib.z_mm
+    assert vloodx.voxel.raster_snapshot(a).tick==vloodx.voxel.raster_snapshot(b).tick
+}
+
+test "native mixed-world model clock is 120 Hz and ignores presentation cadence" {
+    let .Some(w)=vloodx.mixed_world.new(vloodx.contact3d.v(2.0,2.0,2.0),0.1) else {assert false;return}
+    let .Some(c)=exact_clock(120,16) else {assert false;return}
+    for _ in 0..10 {let .Some(p)=advance_mixed(mut c,mut w,100000000) else {assert false;return};assert p.steps==12}
+    assert exact_stats(c).committed_ticks==120
+    assert vloodx.mixed_world.snapshot(w).ticks==120
+}
