@@ -50,6 +50,15 @@ priv struct MixedVaporSave {
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct MixedMoistureSave {
+    version:u64
+    base:MixedVaporSave
+    retained:Vec<MoistureParcel>
+    absorbed:u64
+    transfers:u64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct MixedEnvelope {payload:str,sha256:str}
 
 priv fn digest(s:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))}
@@ -68,7 +77,13 @@ priv fn capture(w:World)->MixedSave {
 priv fn restore(p:MixedSave)->Option<World> {restore_with_vapor(p,[],0,0,0.0)}
 
 priv fn restore_with_vapor(p:MixedSave,gases:Vec<VaporParcel>,evaporated:u64,condensed:u64,ambient:f64)->Option<World> {
-    if gases.len()+p.water_ids.len()>vloodx.particle_fluid.liquid_capacity() ||
+    restore_with_materials(p,gases,evaporated,condensed,ambient,[],0,0)
+}
+
+priv fn restore_with_materials(p:MixedSave,gases:Vec<VaporParcel>,evaporated:u64,condensed:u64,ambient:f64,retained:Vec<MoistureParcel>,absorbed:u64,transfers:u64)->Option<World> {
+    if retained.len()>256 || absorbed!=retained.len() || transfers>1000000000000000000 ||
+        (retained.len()>0 && (!p.thermal_active || p.ticks==0)) ||
+        gases.len()+p.water_ids.len()+retained.len()>vloodx.particle_fluid.liquid_capacity() ||
         condensed>evaporated || evaporated-condensed!=gases.len() || evaporated>1000000000000000000 ||
         !std.f64.is_finite(ambient) || ambient>0.0 || (gases.len()>0 && !p.thermal_active) {return .None}
     if p.version!=1 || p.ticks!=p.fluid.tick || p.water_ids.len()!=p.fluid.positions.len() || p.water_energy.len()!=p.water_ids.len() || p.solids.len()>vloodx.cube_broadphase.solid_capacity() {return .None}
@@ -103,9 +118,7 @@ priv fn restore_with_vapor(p:MixedSave,gases:Vec<VaporParcel>,evaporated:u64,con
         } else {if s.edge>0.4 || !cube_inside(w,c) {return .None}}
         c.body.omega=cv(s.omega)
         w.solids.push(move c);w.solid_energy.push(s.energy);index_identity(mut w,s.id,false,i)
-        let a=solid_sample(w,i)
-        let (lo,hi)=energy_limits(a)
-        if a.energy<lo-0.000001 || a.energy>hi+0.000001 {return .None}
+        if s.material==8 {w.max_soil_edge=std.num.max(w.max_soil_edge,s.edge)}
     }
     for i in 0..gases.len() {
         let g=gases[i]
@@ -117,6 +130,32 @@ priv fn restore_with_vapor(p:MixedSave,gases:Vec<VaporParcel>,evaporated:u64,con
         w.vapor.push(g)
         index_vapor(mut w,g.id,i)
     }
+    for i in 0..retained.len() {
+        let g=retained[i]
+        let .Some(host)=identity_slot(w,g.host_id) else {return .None}
+        if host.liquid || host.vapor || host.moisture || w.solids[host.index].material!=8 ||
+            contains_id(w,g.id) || !std.f64.is_finite(g.dry_density) || g.dry_density<1.0 || g.dry_density>22000.0 ||
+            !std.f64.is_finite(g.energy) {return .None}
+        let mass=vloodx.particle_fluid.parcel_mass(w.water)
+        if g.energy<334000.0*mass-0.000001 || g.energy>752400.0*mass+0.000001 {return .None}
+        if host_retained_count(w,g.host_id)>0 && host_dry_density(w,host.index)!=g.dry_density {return .None}
+        w.moisture.push(g);index_moisture(mut w,g.id,i)
+    }
+    for i in 0..w.solids.len() {
+        let c=w.solids[i]
+        let count=host_retained_count(w,c.id)
+        if count>0 {
+            let edge=vloodx.contact3d.cube_edge(c)
+            let mass=vloodx.particle_fluid.parcel_mass(w.water)
+            if count.to_f64()*mass>pore_mass(edge) ||
+                c.density!=wet_density(edge,host_dry_density(w,i),count,mass) {return .None}
+        }
+        let a=solid_sample(w,i)
+        let (lo,hi)=energy_limits(a)
+        if a.energy<lo-0.000001 || a.energy>hi+0.000001 {return .None}
+    }
+    w.absorbed_count=absorbed
+    w.moisture_transfers=transfers
     w.vaporized_count=evaporated
     w.condensed_count=condensed
     w.ambient_heat_j=ambient
@@ -135,8 +174,11 @@ priv fn restore_with_vapor(p:MixedSave,gases:Vec<VaporParcel>,evaporated:u64,con
 pub fn save_checkpoint(w:World)->Option<str> {
     let p=capture(w)
     let has_vapor=w.vaporized_count!=0
-    if !restore_with_vapor(p,w.vapor,w.vaporized_count,w.condensed_count,w.ambient_heat_j).is_some() {return .None}
-    let payload=if has_vapor {std.json.encode(MixedVaporSave{version:2,base:move p,vapor:w.vapor.clone(),evaporated:w.vaporized_count,condensed:w.condensed_count,ambient_heat_j:w.ambient_heat_j})} else {std.json.encode(p)}
+    if !restore_with_materials(p,w.vapor,w.vaporized_count,w.condensed_count,w.ambient_heat_j,w.moisture,w.absorbed_count,w.moisture_transfers).is_some() {return .None}
+    let payload=if w.moisture.len()>0 {
+        let base=MixedVaporSave{version:2,base:move p,vapor:w.vapor.clone(),evaporated:w.vaporized_count,condensed:w.condensed_count,ambient_heat_j:w.ambient_heat_j}
+        std.json.encode(MixedMoistureSave{version:3,base:move base,retained:w.moisture.clone(),absorbed:w.absorbed_count,transfers:w.moisture_transfers})
+    } else if has_vapor {std.json.encode(MixedVaporSave{version:2,base:move p,vapor:w.vapor.clone(),evaporated:w.vaporized_count,condensed:w.condensed_count,ambient_heat_j:w.ambient_heat_j})} else {std.json.encode(p)}
     .Some(std.json.encode(MixedEnvelope{sha256:digest(payload),payload:move payload}))
 }
 
@@ -145,7 +187,11 @@ pub fn load_checkpoint(text:str)->Option<World> {
     let e=try {std.json.decode<MixedEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
     if e.sha256!=digest(e.payload) {return .None}
     let p=try {std.json.decode<MixedSave>(e.payload)?} catch {std.json.Bad{..}=>{
-        let extended=try {std.json.decode<MixedVaporSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+        let extended=try {std.json.decode<MixedVaporSave>(e.payload)?} catch {std.json.Bad{..}=>{
+            let wet=try {std.json.decode<MixedMoistureSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+            if wet.version!=3 || wet.base.version!=2 || wet.retained.len()==0 {return .None}
+            return restore_with_materials(wet.base.base,wet.base.vapor,wet.base.evaporated,wet.base.condensed,wet.base.ambient_heat_j,wet.retained,wet.absorbed,wet.transfers)
+        }}
         if extended.version!=2 || extended.evaporated==0 {return .None}
         return restore_with_vapor(extended.base,extended.vapor,extended.evaporated,extended.condensed,extended.ambient_heat_j)
     }}

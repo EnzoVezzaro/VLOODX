@@ -1,0 +1,82 @@
+namespace vloodx.voxel
+
+@derive(std.Json)
+pub struct MixedRegionPlan {
+    pub schema_version:u64
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+    pub native:vloodx.mixed_world.RegionPlan
+    pub token:str
+}
+
+// Logical dimensions are metadata for the one mixed authority. The physical
+// grid pitch does not change and no new coarse cells are allocated.
+priv fn mixed_region_target(w:World,width:u64,depth:u64,height:u64)->Option<vloodx.contact3d.Vec3> {
+    if !can_checkpoint_mixed(w) || width<1 || width>192 || depth<2 || depth>128 || height<1 || height>96 ||
+       width*depth*height>1048576 || w.live>width*depth*height {return .None}
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    .Some(vloodx.contact3d.v(width.to_f64()*pitch,depth.to_f64()*pitch,height.to_f64()*pitch))
+}
+
+pub fn prepare_mixed_region(w:World,width:u64,depth:u64,height:u64)->Option<MixedRegionPlan> {
+    let .Some(bounds)=mixed_region_target(w,width,depth,height) else {return .None}
+    let .Some(native)=vloodx.mixed_world.prepare_region(w.mixed,bounds) else {return .None}
+    let .Some(state)=save_world(w) else {return .None}
+    let state_hash=grid_digest(state)
+    let native_token=native.token
+    let token=grid_digest("vloodx-owning-region-1:${state_hash}:${native_token}")
+    .Some(MixedRegionPlan{schema_version:1,width,depth,height,native:move native,token:move token})
+}
+
+pub fn switch_mixed_region(mut w:World,width:u64,depth:u64,height:u64,schema_version:u64,token:str)->bool {
+    if schema_version!=1 {return false}
+    let .Some(plan)=prepare_mixed_region(w,width,depth,height) else {return false}
+    if token!=plan.token {return false}
+    let .Some(bounds)=mixed_region_target(w,width,depth,height) else {return false}
+    // Allocate only empty derived metadata before committing the live
+    // continuous world. No additional physics state or lattice is created.
+    let .Some(fine)=vloodx.microcells.new(width,depth,height,width*depth*height,1048576) else {return false}
+    let mesh=mesh_new(width,depth,height)
+    let water=water_new(width,depth)
+    if !vloodx.mixed_world.switch_region(mut w.mixed,bounds,1,plan.native.token) {return false}
+    w.width=width;w.depth=depth;w.height=height
+    w.fine=move fine;w.last_fine_revision=0
+    w.mesh=move mesh;w.water=move water
+    true
+}
+
+test "owning native mixed region changes only bounds and persists exact clock and identities" {
+    let .Some(a)=new(20,20,20) else {assert false;return}
+    assert configure_edge(mut a,1000,9810)
+    assert put(mut a,4,4,4,25) && put(mut a,9,9,8,3)
+    assert migrate_mixed(mut a,1000)
+    for _ in 0..3 {step(mut a,true)}
+    let .Some(before)=save_world(a) else {assert false;return}
+    let id=a.next_id
+    assert prepare_mixed_region(a,8,8,20).is_none()
+    assert save_world(a)==.Some(before.clone())
+    let .Some(plan)=prepare_mixed_region(a,24,24,24) else {assert false;return}
+    assert !switch_mixed_region(mut a,24,25,24,1,plan.token)
+    assert save_world(a)==.Some(before.clone())
+    assert switch_mixed_region(mut a,24,24,24,1,plan.token)
+    assert a.tick==3 && a.next_id==id && a.live==2 && a.cells.len()==0 && a.width==24
+    let .Some(checkpoint)=save_world(a) else {assert false;return}
+    let .Some(b)=load_world(checkpoint) else {assert false;return}
+    assert b.cells.len()==0 && save_world(b)==.Some(checkpoint.clone())
+    let .Some(reverse)=prepare_mixed_region(b,20,20,20) else {assert false;return}
+    assert switch_mixed_region(mut b,20,20,20,1,reverse.token)
+    assert save_world(b)==.Some(before.clone())
+    let .Some(forward)=prepare_mixed_region(b,24,24,24) else {assert false;return}
+    assert switch_mixed_region(mut b,24,24,24,1,forward.token) && save_world(b)==.Some(checkpoint.clone())
+    for _ in 0..20 {step(mut a,true);step(mut b,true)}
+    assert save_world(a)==save_world(b)
+    let view=View{width:320,height:240,turn:0,zoom:1000,pan_x:0,pan_y:0,shadows:true,grid:false,detail:1}
+    let .Some(fa)=raster_buffer(mut a,view) else {assert false;return}
+    let .Some(fb)=raster_buffer(mut b,view) else {assert false;return}
+    assert fa.pixels==fb.pixels && fa.faces>0
+}
+
+pub fn mixed_region_units(w:World)->u64 {
+    if w.mixed_mode {w.width*w.depth*w.height} else {0}
+}

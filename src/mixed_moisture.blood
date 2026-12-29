@@ -1,0 +1,283 @@
+namespace vloodx.mixed_world
+
+// A retained water parcel has one identity, its liquid enthalpy and an
+// owning soil collider. Its motion is that actual host, not a second pose.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MoistureParcel {
+    id:u64
+    host_id:u64
+    dry_density:f64
+    energy:f64
+}
+
+@derive(std.Json)
+pub struct MoistureView {
+    pub id:u64
+    pub material:u8
+    pub phase:str
+    pub host_id:u64
+    pub position:vloodx.particle_fluid.Vec3
+    pub velocity:vloodx.particle_fluid.Vec3
+    pub mass_kg:f64
+    pub enthalpy_j:f64
+    pub temperature_c:f64
+}
+@derive(std.Json)
+pub struct SoilMoistureView {
+    pub host_id:u64
+    pub porosity:f64
+    pub capacity_kg:f64
+    pub retained_kg:f64
+    pub saturation:f64
+    pub dry_mass_kg:f64
+    pub wet_mass_kg:f64
+}
+@derive(std.Json)
+pub struct MoistureSnapshot {
+    pub parcels:Vec<MoistureView>
+    pub soils:Vec<SoilMoistureView>
+    pub mass_kg:f64
+    pub energy_j:f64
+    pub absorbed:u64
+    pub transfers:u64
+}
+priv fn pore_mass(edge:f64)->f64 {0.35*(edge*edge*edge)*1000.0}
+priv fn moisture_mass(w:World)->f64 {w.moisture.len().to_f64()*vloodx.particle_fluid.parcel_mass(w.water)}
+priv fn host_retained_count(w:World,id:u64)->u64 {
+    let count:u64=0
+    for p in w.moisture {if p.host_id==id {count+=1}}
+    count
+}
+priv fn host_dry_density(w:World,i:u64)->f64 {
+    let c=w.solids[i]
+    if c.material==8 && w.moisture.len()>0 {
+        for p in w.moisture {if p.host_id==c.id {return p.dry_density}}
+    }
+    c.density
+}
+priv fn dry_solid_mass(w:World,i:u64)->f64 {
+    let c=w.solids[i]
+    if c.material!=8 || w.moisture.len()==0 {return 1.0/c.body.inv_mass}
+    let n=host_retained_count(w,c.id)
+    if n==0 {return 1.0/c.body.inv_mass}
+    let edge=vloodx.contact3d.cube_edge(c)
+    let d=host_dry_density(w,i)
+    d*edge*edge*edge
+}
+priv fn wet_density(edge:f64,dry:f64,count:u64,water_mass:f64)->f64 {
+    if count==0 {return dry}
+    (dry*edge*edge*edge+count.to_f64()*water_mass)/(edge*edge*edge)
+}
+priv fn moisture_sample(w:World,i:u64)->ThermalSample {
+    ThermalSample{energy:w.moisture[i].energy,mass:vloodx.particle_fluid.parcel_mass(w.water),cp:4184.0,conductivity:0.6,water:true}
+}
+priv fn index_moisture(mut w:World,id:u64,index:u64) {
+    w.identity_slots.insert(id,IdentitySlot{liquid:false,vapor:false,moisture:true,index})
+}
+priv fn soil_has_room(w:World,i:u64)->bool {
+    let c=w.solids[i]
+    c.material==8 && (host_retained_count(w,c.id)+1).to_f64()*vloodx.particle_fluid.parcel_mass(w.water)<=pore_mass(vloodx.contact3d.cube_edge(c))
+}
+priv fn rebuild_wet_body(w:World,i:u64,dry:f64,count:u64,velocity:vloodx.contact3d.Vec3)->Option<vloodx.contact3d.CubeBody> {
+    let c=w.solids[i]
+    let edge=vloodx.contact3d.cube_edge(c)
+    let density=wet_density(edge,dry,count,vloodx.particle_fluid.parcel_mass(w.water))
+    let .Some(new_body)=mixed_cube_body(c.id,c.material,c.body.position,velocity,edge,density) else {return .None}
+    new_body.body.omega=c.body.omega
+    .Some(move new_body)
+}
+priv fn absorb_parcel(mut w:World,i:u64,j:u64)->bool {
+    if w.moisture.len()>=256 || !soil_has_room(w,j) {return false}
+    let heat=water_sample(w,i)
+    if heat.energy<334000.0*heat.mass || heat.energy>752400.0*heat.mass {return false}
+    let .Some(p)=vloodx.particle_fluid.position_at(w.water,i) else {return false}
+    if !occupied_water(w.solids[j],p,nominal_edge(w)*0.35+0.0005) {return false}
+    let .Some(v)=vloodx.particle_fluid.velocity_at(w.water,i) else {return false}
+    let c=w.solids[j]
+    let dry=host_dry_density(w,j)
+    let mass=1.0/c.body.inv_mass
+    let velocity=vloodx.contact3d.mul(vloodx.contact3d.add(vloodx.contact3d.mul(c.body.velocity,mass),vloodx.contact3d.mul(cv(v),heat.mass)),1.0/(mass+heat.mass))
+    let .Some(replacement)=rebuild_wet_body(w,j,dry,host_retained_count(w,c.id)+1,velocity) else {return false}
+    let host=c.id
+    let id=w.water_ids[i]
+    let .Some(_pose)=vloodx.particle_fluid.take_at(mut w.water,i) else {return false}
+    let last=w.water_ids.len()-1
+    w.water_ids[i]=w.water_ids[last];w.water_energy[i]=w.water_energy[last]
+    if i!=last {index_identity(mut w,w.water_ids[i],true,i)}
+    let _=w.water_ids.pop() ?? 0
+    let _=w.water_energy.pop() ?? 0.0
+    let at=w.moisture.len()
+    w.moisture.push(MoistureParcel{id,host_id:host,dry_density:dry,energy:heat.energy})
+    index_moisture(mut w,id,at)
+    w.solids[j]=move replacement
+    w.thermal_active=true
+    if w.absorbed_count<std.u64.MAX {w.absorbed_count+=1}
+    true
+}
+priv fn soil_face_contact(a:vloodx.contact3d.CubeBody,b:vloodx.contact3d.CubeBody)->bool {
+    let d=vloodx.contact3d.sub(a.body.position,b.body.position)
+    let reach=a.body.radius+b.body.radius
+    let tol=0.0005
+    let x=std.f64.abs(d.x);let y=std.f64.abs(d.y);let z=std.f64.abs(d.z)
+    if x>reach+tol || y>reach+tol || z>reach+tol {return false}
+    (x>=reach-tol && y<reach-tol && z<reach-tol) ||
+    (y>=reach-tol && x<reach-tol && z<reach-tol) ||
+    (z>=reach-tol && x<reach-tol && y<reach-tol)
+}
+priv fn transfer_moisture(mut w:World,k:u64,dest:u64)->bool {
+    let p=w.moisture[k]
+    let .Some(origin)=identity_slot(w,p.host_id) else {return false}
+    let i=origin.index
+    if i==dest || !soil_has_room(w,dest) || !soil_face_contact(w.solids[i],w.solids[dest]) {return false}
+    let from=w.solids[i];let to=w.solids[dest]
+    let n=host_retained_count(w,from.id)
+    let m=host_retained_count(w,to.id)
+    let cap_a=pore_mass(vloodx.contact3d.cube_edge(from))
+    let cap_b=pore_mass(vloodx.contact3d.cube_edge(to))
+    // A whole-parcel conservative redistribution must not reverse saturation.
+    if n==0 || (n-1).to_f64()/cap_a<(m+1).to_f64()/cap_b {return false}
+    let mass=vloodx.particle_fluid.parcel_mass(w.water)
+    let to_mass=1.0/to.body.inv_mass
+    let velocity=vloodx.contact3d.mul(vloodx.contact3d.add(vloodx.contact3d.mul(to.body.velocity,to_mass),vloodx.contact3d.mul(from.body.velocity,mass)),1.0/(to_mass+mass))
+    let dry=host_dry_density(w,dest)
+    let .Some(a)=rebuild_wet_body(w,i,p.dry_density,n-1,from.body.velocity) else {return false}
+    let .Some(b)=rebuild_wet_body(w,dest,dry,m+1,velocity) else {return false}
+    w.moisture[k].host_id=to.id
+    w.moisture[k].dry_density=dry
+    w.solids[i]=move a;w.solids[dest]=move b
+    if w.moisture_transfers<std.u64.MAX {w.moisture_transfers+=1}
+    true
+}
+priv fn conduct_moisture(mut w:World) {
+    for i in 0..w.moisture.len() {
+        let .Some(host)=identity_slot(w,w.moisture[i].host_id) else {continue}
+        let a=moisture_sample(w,i)
+        let b=solid_sample(w,host.index)
+        let q=exchange(a,b,nominal_edge(w))
+        // In-pore freezing/vaporization is not represented. Hold liquid at
+        // its explicit phase boundary rather than silently changing phase.
+        let flux=std.num.max(a.energy-752400.0*a.mass,std.num.min(a.energy-334000.0*a.mass,q))
+        if flux!=0.0 {w.moisture[i].energy-=flux;w.solid_energy[host.index]+=flux;thermal_count(mut w)}
+    }
+}
+
+priv fn moisture_step(mut w:World)->bool {
+    let changed=false
+    if pore_mass(w.max_soil_edge)>=vloodx.particle_fluid.parcel_mass(w.water) && w.moisture.len()<256 && w.water_ids.len()>0 {
+        let index=vloodx.cube_broadphase.build(w.solids,nominal_edge(w)*0.35+0.0005,0.0005)
+        let i:u64=0
+        while i<w.water_ids.len() {
+            let .Some(p)=vloodx.particle_fluid.position_at(w.water,i) else {break}
+            let found=false
+            let near=vloodx.cube_broadphase.candidates(mut index,cv(p))
+            for j in near {if absorb_parcel(mut w,i,j) {found=true;changed=true;break}}
+            if !found {i+=1}
+        }
+    }
+    if w.moisture.len()>0 {
+        // Finite deterministic redistribution interval. Every retained parcel
+        // can move at most once per interval across an actual soil contact.
+        if (w.ticks+1)%120==0 {
+            for k in 0..w.moisture.len() {
+                for j in 0..w.solids.len() {if transfer_moisture(mut w,k,j) {break}}
+            }
+        }
+        conduct_moisture(mut w)
+    }
+    changed
+}
+
+pub fn moisture_snapshot(w:World)->MoistureSnapshot {
+    let parcels:Vec<MoistureView>=[]
+    let soils:Vec<SoilMoistureView>=[]
+    let energy=0.0
+    for i in 0..w.moisture.len() {
+        let p=w.moisture[i]
+        let .Some(host)=identity_slot(w,p.host_id) else {continue}
+        let c=w.solids[host.index]
+        let a=moisture_sample(w,i)
+        energy+=p.energy
+        parcels.push(MoistureView{id:p.id,material:3,phase:"retained_liquid",host_id:p.host_id,position:pvec(c.body.position),velocity:pvec(c.body.velocity),mass_kg:a.mass,enthalpy_j:p.energy,temperature_c:temperature(a)})
+    }
+    for i in 0..w.solids.len() {
+        let c=w.solids[i]
+        if c.material!=8 {continue}
+        let cap=pore_mass(vloodx.contact3d.cube_edge(c))
+        let retained=host_retained_count(w,c.id).to_f64()*vloodx.particle_fluid.parcel_mass(w.water)
+        soils.push(SoilMoistureView{host_id:c.id,porosity:0.35,capacity_kg:cap,retained_kg:retained,saturation:retained/cap,dry_mass_kg:dry_solid_mass(w,i),wet_mass_kg:1.0/c.body.inv_mass})
+    }
+    MoistureSnapshot{parcels:move parcels,soils:move soils,mass_kg:moisture_mass(w),energy_j:energy,absorbed:w.absorbed_count,transfers:w.moisture_transfers}
+}
+
+priv fn wet_soil_fixture()->Option<World> {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.05) else {return .None}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    if !add_solid(mut w,101,8,vloodx.contact3d.v(0.7,0.7,0.1),zero,0.2,1300.0) ||
+       !add_solid(mut w,102,8,vloodx.contact3d.v(0.9,0.7,0.1),zero,0.2,1300.0) ||
+       !add_solid(mut w,201,20,vloodx.contact3d.v(1.3,0.7,0.1),zero,0.2,7850.0) ||
+       !add_solid(mut w,202,25,vloodx.contact3d.v(1.6,0.7,0.1),zero,0.2,2650.0) ||
+       !add_water(mut w,301,vloodx.contact3d.v(0.65,0.65,0.31),zero) ||
+       !add_water(mut w,302,vloodx.contact3d.v(0.75,0.75,0.31),zero) ||
+       !add_water(mut w,303,vloodx.contact3d.v(1.3,0.7,0.31),zero) {return .None}
+    .Some(move w)
+}
+
+test "ordinary rain into porous soil preserves water identity wet collider mass heat and neighboring transfer" {
+    let .Some(a)=wet_soil_fixture() else {assert false;return}
+    let initial=snapshot(a)
+    let mass=initial.total_water_mass_kg
+    assert a.max_soil_edge==0.2 && a.moisture.len()==0
+    assert step(mut a,60)
+    let wet=moisture_snapshot(a)
+    assert wet.parcels.len()==2 && wet.absorbed==2 && wet.transfers==0
+    assert wet.parcels[0].host_id==101 && wet.parcels[1].host_id==101
+    assert wet.soils.len()==2 && wet.soils[0].saturation>0.0 && wet.soils[1].saturation==0.0
+    assert std.f64.abs(wet.soils[0].wet_mass_kg-wet.soils[0].dry_mass_kg-wet.mass_kg)<0.000000001
+    let q=snapshot(a)
+    assert q.water.len()==1 && q.water[0].id==303 && q.solids.len()==4
+    assert std.f64.abs(q.total_water_mass_kg-mass)<0.000000001
+    assert std.f64.abs(q.mass_residual_kg)<0.000000001 && std.f64.abs(q.energy_residual_j)<0.000001
+    let .Some(saved)=save_checkpoint(a) else {assert false;return}
+    let .Some(b)=load_checkpoint(saved) else {assert false;return}
+    assert save_checkpoint(b)==.Some(saved.clone())
+    assert !resize_all(mut a,0.1) && save_checkpoint(a)==.Some(saved)
+    assert apply_heat(mut a,301,1000.0) && apply_heat(mut b,301,1000.0)
+    assert step(mut a,60) && step(mut b,60)
+    let after=moisture_snapshot(a)
+    assert after.transfers==1 && after.soils[0].retained_kg==after.soils[1].retained_kg
+    assert after.parcels.len()==2 && snapshot(a).thermal_contacts>0
+    let .Some(sa)=save_checkpoint(a) else {assert false;return}
+    let .Some(sb)=save_checkpoint(b) else {assert false;return}
+    assert sa==sb
+    assert std.f64.abs(snapshot(a).mass_residual_kg)<0.000000001
+    assert std.f64.abs(snapshot(a).energy_residual_j)<0.000001
+}
+
+test "porosity never absorbs a whole parcel beyond capacity or in nonporous quartz steel" {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_solid(mut w,10,8,vloodx.contact3d.v(0.6,0.6,0.05),zero,0.1,1300.0)
+    assert add_solid(mut w,11,25,vloodx.contact3d.v(1.0,0.6,0.1),zero,0.2,2650.0)
+    assert add_water(mut w,20,vloodx.contact3d.v(0.6,0.6,0.3),zero)
+    assert add_water(mut w,21,vloodx.contact3d.v(1.0,0.6,0.4),zero)
+    assert step(mut w,120)
+    assert moisture_count(w)==0 && liquid_count(w)==2 && entity_count(w)==4
+    assert std.f64.abs(snapshot(w).mass_residual_kg)<0.000000001
+}
+
+test "wet soil checkpoint validates retained ownership and duplicate identities" {
+    let .Some(w)=wet_soil_fixture() else {assert false;return}
+    assert step(mut w,60)
+    let p=capture(w)
+    assert w.moisture.len()==2
+    let bad=w.moisture.clone()
+    bad[0].host_id=201
+    assert !restore_with_materials(p,[],0,0,0.0,bad,w.absorbed_count,w.moisture_transfers).is_some()
+    bad[0]=w.moisture[0]
+    bad[0].id=303
+    assert !restore_with_materials(p,[],0,0,0.0,bad,w.absorbed_count,w.moisture_transfers).is_some()
+    bad[0]=w.moisture[0]
+    bad[0].dry_density=1000.0
+    assert !restore_with_materials(p,[],0,0,0.0,bad,w.absorbed_count,w.moisture_transfers).is_some()
+}

@@ -24,7 +24,7 @@ export PATH="$HOME/.local/bin:$PATH"
 vloodx doctor
 ```
 
-The installer downloads only the named platform archive, compares its SHA-256 against the release manifest, extracts into `~/.local/share/vloodx/v0.7.4`, and adds the three executable links to `~/.local/bin`. It refuses to replace unrelated files. Set `VLOODX_PREFIX` to choose another user-owned location. It does not modify shell startup files, register MCP, install dependencies or start a server. macOS binaries are unsigned developer builds. The binary archive does not require the Blood compiler to run; Python 3 is used for the optional configuration and lab helper.
+The installer downloads only the named platform archive, compares its SHA-256 against the release manifest, validates safe regular-file/directory extraction, stages the native CLI and verifies its reported version before publishing into `~/.local/share/vloodx/v0.7.4`, then adds the three executable links to `~/.local/bin`. It refuses to replace unrelated files. Set `VLOODX_PREFIX` to choose another user-owned location. It does not modify shell startup files, register MCP, install dependencies or start a server. macOS binaries are unsigned developer builds. The binary archive does not require the Blood compiler to run; Python 3 is required by the verified installer and optional configuration/lab helper; Codex automatic registration requires Python 3.11+ for its TOML configuration guard.
 
 ## 2. Make an agent ready
 
@@ -36,7 +36,7 @@ vloodx-agent setup codex # opt-in: register stdio MCP and install integration sk
 vloodx-agent setup claude
 ```
 
-For other MCP-capable clients, use the emitted command path and the bundled `agent/skills/vloodx-integrate/SKILL.md`. The setup helper only modifies the selected agent's configuration when explicitly invoked; it preserves an existing skill. 
+For other MCP-capable clients, use the emitted command path and the bundled `agent/skills/vloodx-integrate/SKILL.md`. The setup helper only modifies the selected agent's configuration when explicitly invoked; it refuses an existing registration and preserves an existing skill. The helper records only a fingerprint of the registration it created. `vloodx-agent teardown codex|claude` removes only that unchanged local user-scope registration; edited, unrelated, missing or previous-version registrations are refused. Skills and installed runtime remain intact. Use the originating version’s helper to remove its registration before registering another version. Do not delete whole client configuration files.
 The product MCP exposes fourteen implemented tools:
 - `vloodx_simulate`: isolated deterministic 2D CPU scenario (12–128 per side, 0–600 steps).
 - `vloodx_world`: one isolated 3D scratch world per process. Create (1–64 per axis), put/erase one valid voxel, inspect, snapshot, step 1–5 ticks, configure an empty metric grid, start or stop ordinary weather, or request a bounded native framebuffer (`frame` up to 320×240, opt-in `frame_full` up to 1920×1080); also load ordinary scenario fixtures, move grid cells by stable ID, resize independent dry cube bodies, inspect/move their metric centers, and configure ordinary water/temperature. It calls the same native voxel core. Direct checkpoint/restore is available for supported ordinary dense grid state without prior history. No project file writes or arbitrary shell execution.
@@ -63,10 +63,16 @@ Link the generated header and dynamic library, not Matter Lab. For a C or C++ ho
 
 ```c
 #include "vloodx-sdk.h"
-uint64_t world = vloodx_world_create(8, 8, 8);
-vloodx_world_put(world, 3, 3, 5, 2);  /* material 2 is ordinary sand */
-vloodx_world_step(world, 5);
-vloodx_world_destroy(world);
+if (blood_thread_enter() == 0) {
+    uint64_t world = vloodx_world_create(8, 8, 8);
+    if (world != 0) {
+        if (vloodx_world_put(world, 3, 3, 5, 2) == 1) {
+            (void)vloodx_world_step(world, 5);
+        }
+        (void)vloodx_world_destroy(world);
+    }
+    blood_thread_leave();
+}
 ```
 
 In a real host, register the calling thread with `blood_thread_enter()` (0 = success), check each return value, and end it with `blood_thread_leave()` after releasing owned handles. The [tested consumer](../examples/sdk/native_consumer.c) contains an ordinary supported-floor example, material buffer transfer, independent world handles, physical-grid setup, natural weather, native framebuffer and retired-handle checks.
@@ -87,12 +93,12 @@ cc -Iinclude examples/sdk/native_consumer.c -Llib -lvloodx \
 | ABI 1 function | Contract |
 |---|---|
 | `vloodx_sdk_version()` | 1, experimental ABI revision |
-| `vloodx_sdk_capabilities()` | 2097151: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission, bit 12 native dry cube constraints, bit 13 atomic sparse region transitions, bit 14 bounded native oriented multi-body world, bit 15 native foreign-thread pooled framebuffer, bit 16 actual cube material state, bit 17 per-world capability contract, bit 18 measured medium dry contact residual, bit 19 native vapor inspection, bit 20 native material catalogue and admission profiles; additive ABI 1 exports |
+| `vloodx_sdk_capabilities()` | 33554431: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission, bit 12 native dry cube constraints, bit 13 atomic sparse region transitions, bit 14 bounded native oriented multi-body world, bit 15 native foreign-thread pooled framebuffer, bit 16 actual cube material state, bit 17 per-world capability contract, bit 18 measured medium dry contact residual, bit 19 native vapor inspection, bit 20 native material catalogue and admission profiles, bit 21 native oriented raster, bit 22 closed mixed domain transition, bit 23 owning mixed matter edits, bit 24 native retained soil moisture; additive ABI 1 exports |
 | `vloodx_world_create(w,d,h)` | uint64 handle or 0; bounded by native core |
 | `vloodx_world_destroy(handle)` | 1 success, 0 invalid/retired/wrong-thread |
 | `vloodx_world_put/erase(...)` | 1 success; 0 rejected; single voxel |
-| `vloodx_world_step(handle,steps)` | 1 success; 1–5 fixed ticks per call |
-| `vloodx_world_material(handle,x,y,z)` | 0 empty, 1–12 materials; 255 invalid |
+| `vloodx_world_step(handle,steps)` | 1 success only when all requested 1–5 fixed ticks complete; inspect actual tick after a rejected/partial call |
+| `vloodx_world_material(handle,x,y,z)` | 0 empty, admitted material IDs (1–12, 20, 25–28); 255 invalid |
 | `vloodx_world_id(handle,x,y,z)` | stable uint64 ID; 0 empty or invalid |
 | `vloodx_world_copy_materials(handle,output,len)` | number of material bytes (x-fastest, then y,z); a short/zero-length buffer returns required size without modification; 0 invalid |
 
@@ -282,3 +288,35 @@ The [mixed material authority](NATIVE-MIXED-MATERIALS.md) admits soil, steel and
 ### Native material admission catalogue (ABI 1, bit 20)
 
 `vloodx_material_catalog` and `vloodx_material_profile` output caller-owned two-pass JSON exactly matching MCP `vloodx_materials list/get`. The 28 reference materials indicate actual grid, dry cube, mixed solid and same-water-ID phase admission independently. `dry_bulk_density_kg_m3` is the actual default dry collider density, not a claim that the reference intrinsic density applies to old bulk materials. Standalone legacy mixed inputs can choose validated density; expanded solid IDs require catalogue density. The metadata is not an assertion of full gas, liquid or fracture support.
+
+### Distribution identity and installed-runtime smoke
+
+A source packaging run emits a platform tarball plus a per-target
+`.tar.gz.sha256` row. The release publisher must combine only validated
+platform rows into the versioned `vloodx-vX.Y.Z-SHA256SUMS.txt`; local
+artifacts are not a public release. Each new package also embeds
+`manifest.json` with product version, target, observed ABI revision and
+capability bits, pinned compiler version, source commit and dirty-source flag.
+A clean published package must report a clean source tree. The manifest
+and checksum establish identity/integrity, not a cryptographic publisher
+signature.
+
+The packaging gate verifies the actual archive through the installer in a
+temporary isolated prefix, calls the installed native CLI and MCP stdio server
+(ordinary grid create/put/step, clean stdin EOF), compiles and runs an external C
+consumer against the installed header/library, and checks invalid checksum,
+archive traversal and existing-file preservation. If Codex CLI is available,
+it verifies explicit local registration and receipt-owned teardown using an
+isolated HOME; this never modifies the real user's settings. Claude registration
+requires its own client-specific confirmation and test before claiming support.
+
+
+### Owning mixed matter, domain and moisture (ABI 1, bits 22–24)
+
+After native mixed migration, `vloodx_world_mixed_add_solid` (SI position and physical edge; actual default bulk density) and `vloodx_world_mixed_add_water` (SI position and existing nominal parcel spacing) return engine-allocated stable IDs or zero. MCP `vloodx_world.mixed_add_solid` and `mixed_add_water` use x/y/z_mm, edge_dmm for the solid and return the same ID. Actual heterogeneous solids and native water are immediately part of one continuous World; duplicate/overlap/capacity rejection is atomic. The previous grid is not edited.
+
+`vloodx_world_mixed_moisture_snapshot` and `vloodx_mixed_moisture_snapshot` return actual native retained-water identities, host IDs, dry/wet mass and pore saturation. MCP operations `mixed_moisture_snapshot` in vloodx_world and `moisture_snapshot` in vloodx_mixed return identical JSON. Retained liquid follows the host, never an extra collider or extra mass in total ledgers. See [scope](NATIVE-MIXED-WET-SOIL.md). No arbitrary pore-pressure or desorption model.
+
+`vloodx_world_mixed_region_plan` produces a read-only JSON plan for new closed-domain dimensions; commit with the exact 64-byte hex token and schema 1. MCP `mixed_region_plan` / `mixed_region_switch` use width, depth, height, token, schema_version. A stale token, clipped full collider/parcel, or invalid domain is rejected without mutating the world. Direct C `vloodx_world_mixed_region_switch` supports only a non-increasing current logical allocation. To grow, use `vloodx_session_world_mixed_region_switch` with the owning context: the reservation grows before success, rejects insufficient quota, and remains reserved on shrink. Standalone `vloodx_mixed_region_plan/switch` use SI bounds with fixed model quota; MCP standalone operations `region_plan/switch` use bx/by/bz. All maintain one owning state, not paged independent simulation.
+
+World contract operations bits 10–12 respectively mean closed mixed domain plan, heterogeneous mixed matter edit, and retained moisture inspection. Individual edits remain subject to validation.

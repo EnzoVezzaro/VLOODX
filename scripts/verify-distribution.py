@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Test the actual versioned archive and installer against an isolated local prefix."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import ctypes as C
+
+repo=Path(__file__).resolve().parents[1]
+archive=Path(sys.argv[1]).resolve()
+m=re.fullmatch(r"vloodx-(v\d+\.\d+\.\d+)-(macos-arm64|linux-x64)\.tar\.gz",archive.name)
+assert m
+version,target=m.groups()
+checksum=archive.with_suffix(archive.suffix+".sha256")
+assert checksum.read_text().split()==[hashlib.file_digest(archive.open("rb"),"sha256").hexdigest(),archive.name]
+with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
+    tmp=Path(tmp)
+    home=tmp/"home"; home.mkdir(); (home/".codex").mkdir()
+    prefix=tmp/"local install"
+    assets=tmp/"assets"; assets.mkdir()
+    fake=tmp/"downloader"; fake.mkdir()
+    # Substitute only the downloader in this test. The real installer still
+    # verifies SHA, extracts, validates the actual CLI, and updates links.
+    curl=fake/"curl"
+    curl.write_text('#!/bin/sh\nset -eu\nwhile [ "$#" -gt 0 ]; do case "$1" in https://github.com/EnzoVezzaro/vloodx/releases/download/*) url="$1";; -o) shift; out="$1";; esac; shift; done\ncp "$TEST_ASSETS/${url##*/}" "$out"\n')
+    curl.chmod(0o755)
+    installed_archive=assets/archive.name
+    shutil.copyfile(archive,installed_archive)
+    sums=assets/f"vloodx-{version}-SHA256SUMS.txt"
+    sums.write_text(checksum.read_text())
+    env=dict(os.environ, HOME=str(home), CODEX_HOME=str(home/".codex"), XDG_STATE_HOME=str(home/".state"),
+             VLOODX_PREFIX=str(prefix), VLOODX_VERSION=version, TEST_ASSETS=str(assets), PATH=f"{fake}:{os.environ['PATH']}")
+    def run(args,ok=True,**kwargs):
+        r=subprocess.run([str(a) for a in args],env=env,cwd=tmp,capture_output=True,text=True,timeout=120,**kwargs)
+        assert (r.returncode==0)==ok,(args,r.returncode,r.stdout,r.stderr)
+        return r.stdout
+    # Existing unrelated files and link targets must be preserved.
+    (prefix/"bin").mkdir(parents=True)
+    unrelated=prefix/"bin/vloodx"
+    unrelated.write_text("unrelated")
+    run(["bash",repo/"scripts/install.sh"],ok=False)
+    assert unrelated.read_text()=="unrelated"
+    unrelated.unlink()
+    # Corrupt download rejected before publication.
+    sums.write_text("0"*64+"  "+archive.name+"\n")
+    run(["bash",repo/"scripts/install.sh"],ok=False)
+    assert not (prefix/"share/vloodx"/version).exists()
+    sums.write_text(checksum.read_text())
+    # Valid matching checksum is not sufficient to justify unsafe archive paths.
+    with tarfile.open(installed_archive,"w:gz") as t:
+        info=tarfile.TarInfo(f"vloodx-{version}/../../escape")
+        data=b"must not escape";info.size=len(data)
+        t.addfile(info,io.BytesIO(data))
+    sums.write_text(hashlib.file_digest(installed_archive.open("rb"),"sha256").hexdigest()+"  "+archive.name+"\n")
+    run(["bash",repo/"scripts/install.sh"],ok=False)
+    assert not (tmp/"escape").exists() and not (prefix/"share/vloodx"/version).exists()
+    with tarfile.open(installed_archive,"w:gz") as t:
+        info=tarfile.TarInfo(f"vloodx-{version}/bin/link")
+        info.type=tarfile.SYMTYPE
+        info.linkname="../../../../escape"
+        t.addfile(info)
+    sums.write_text(hashlib.file_digest(installed_archive.open("rb"),"sha256").hexdigest()+"  "+archive.name+"\n")
+    run(["bash",repo/"scripts/install.sh"],ok=False)
+    assert not (prefix/"share/vloodx"/version).exists()
+    shutil.copyfile(archive,installed_archive);sums.write_text(checksum.read_text())
+    run(["bash",repo/"scripts/install.sh"])
+    dest=prefix/"share/vloodx"/version
+    manifest=json.loads((dest/"manifest.json").read_text())
+    assert manifest["version"]==version[1:] and manifest["target"]==target and manifest["abi_version"]==1
+    assert manifest["schema"]==1 and re.fullmatch(r"[a-f0-9]{40}",manifest["source_commit"])
+    if os.environ.get("GITHUB_ACTIONS")=="true": assert manifest["source_dirty"] is False
+    cli=prefix/"bin/vloodx"; agent=prefix/"bin/vloodx-agent"; server=prefix/"bin/vloodx-mcp"
+    assert json.loads(run([cli,"doctor"]))["version"]==version[1:]
+    config=json.loads(run([agent,"config"]))
+    assert config["mcpServers"]["vloodx"]["command"]==str(dest/"bin/vloodx-mcp")
+    # A real packaged native stdio server responds to generic ordinary world
+    # requests and exits cleanly when its client's stdin closes.
+    request=[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"distribution-smoke","version":"1"}}},
+             {"jsonrpc":"2.0","method":"notifications/initialized"},
+             {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}},
+             {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"create","width":8,"depth":8,"height":8}}},
+             {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"put","x":2,"y":2,"z":3,"material":2}}},
+             {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"step","steps":2}}}]
+    out=run([server],input="\n".join(map(json.dumps,request))+"\n")
+    replies={r["id"]:r for r in map(json.loads,out.splitlines()) if "id" in r}
+    assert replies[1]["result"]["serverInfo"]["version"]==version[1:]
+    assert {"vloodx_world","vloodx_capabilities","vloodx_oriented"}<={t["name"] for t in replies[2]["result"]["tools"]}
+    assert all(not replies[i]["result"].get("isError") for i in (3,4,5))
+    # Real external host linked to the *installed* dynamic library/header.
+    ext="so" if target=="linux-x64" else "dylib"
+    lib=C.CDLL(str(dest/"lib"/f"libvloodx.{ext}"))
+    lib.blood_thread_enter.restype=C.c_int
+    lib.vloodx_sdk_version.restype=C.c_uint32
+    lib.vloodx_sdk_capabilities.restype=C.c_uint64
+    assert lib.blood_thread_enter()==0
+    try:
+        assert lib.vloodx_sdk_version()==manifest["abi_version"]
+        assert lib.vloodx_sdk_capabilities()==manifest["capabilities"]
+    finally:
+        lib.blood_thread_leave()
+    consumer=dest/"smoke-native-consumer"
+    rpath="@loader_path/lib" if target=="macos-arm64" else "$ORIGIN/lib"
+    run([os.environ.get("CC","cc"),"-std=c11","-I"+str(dest/"include"),dest/"examples/sdk/native_consumer.c","-L"+str(dest/"lib"),"-lvloodx","-Wl,-rpath,"+rpath,"-o",consumer])
+    run([consumer])
+    run(["bash",repo/"scripts/install.sh"],ok=False)  # existing version untouched
+    assert cli.is_symlink() and dest.exists()
+    # The actual available Codex CLI can be tested safely using a temporary
+    # HOME/CODEX_HOME and no messages/model/network use. Never touch user config.
+    if shutil.which("codex"):
+        existing_skill=home/".agents/skills/vloodx-integrate"
+        existing_skill.mkdir(parents=True)
+        sentinel=existing_skill/"SKILL.md"
+        sentinel.write_text("existing user skill")
+        run([agent,"setup","codex"])
+        run([agent,"setup","codex"],ok=False)
+        receipt=home/".state/vloodx/codex-mcp.json"
+        assert receipt.is_file()
+        cfg=home/".codex/config.toml"
+        original=cfg.read_text()
+        cfg.write_text(original.replace(str(dest/"bin/vloodx-mcp"),str(dest/"bin/vloodx-mcp-edited")))
+        run([agent,"teardown","codex"],ok=False)
+        assert receipt.exists() and cfg.read_text()!=original
+        cfg.write_text(original)
+        run([agent,"teardown","codex"])
+        assert not receipt.exists() and sentinel.read_text()=="existing user skill"
+        run([agent,"teardown","codex"],ok=False)
+        print("PASS installed native Codex MCP opt-in registration and receipt-owned teardown (isolated HOME).")
+    else:
+        print("SKIP real Codex CLI registration: client not installed; native stdio lifecycle passed.")
+    print("PASS verified package checksum/manifest, unrelated-file preservation, bad checksum and traversal rejection, native staged install, actual CLI/MCP/linked SDK, duplicate install refusal.")

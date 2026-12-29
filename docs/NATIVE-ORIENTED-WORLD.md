@@ -94,3 +94,36 @@ Native tests verify exact restart through 120 continuing ticks. The external
 gate restarts a live rotating/pinned C world in a fresh MCP process, rejects
 bad digest and duplicate IDs without changing its state, then verifies
 byte-identical checkpoint and continuation after another 30 native ticks.
+
+
+## Native oriented framebuffer (bounded)
+
+`oriented_frame(world, OrientedCamera)` renders the actual authoritative rotated
+cuboids directly in Blood. The orthographic camera has an explicit target in
+metres, 0–3 quarter-turns, and pixels per metre (4–1024). Width is 96–640 and
+height is 96–480. It does not step the world or modify camera/physics state.
+
+Each body is projected using its eight rotated corners for a conservative
+screen-space bounding rectangle. Every covered sample is then tested against
+the three actual rotated local slabs, selecting the nearest real face by
+depth. The optional physical floor has no body owner. Wood, stone and quartz
+tones are presentation colors derived from density; the standalone oriented
+authority does not yet carry shared material catalogue IDs.
+
+MCP `vloodx_oriented frame` accepts `fw`, `fh`, `turn`,
+`pixels_per_m`, and camera target `x,y,z` (metres).
+C SDK capability bit 21 provides
+`vloodx_oriented_frame(handle,width,height,turn,pixels_per_m,x,y,z,out,len)`
+as a bounded UTF-8 JSON packet with the same caller-controlled buffer contract
+as snapshots. No separate JavaScript or axis-aligned renderer is used.
+
+The packet carries `width,height,tick,turn,pixels_per_m,target,visible_pixels,
+owner_ids,pixels`. `owner_ids` is the ascending stable-ID table, stored as
+exact decimal strings. `pixels` uses nine ASCII bytes per run (count minus
+one, little-endian RGB24, little-endian owner24, six-bit digits plus ASCII 48).
+Owner zero is no body; otherwise `owner / 8 - 1` (integer division) indexes
+`owner_ids`, with local face `owner % 8`:
+0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z.
+These are real native rotational geometry ownership samples. Existing
+voxel framebuffer formats and worlds remain unchanged. The bounded
+oriented renderer is not a claim of full-scene 1080p60 performance.

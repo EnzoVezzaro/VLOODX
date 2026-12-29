@@ -1,0 +1,112 @@
+namespace vloodx.mixed_world
+
+// Closed, origin-anchored live-domain transition, not partial-world paging.
+// Every material remains in the same continuous simulation authority.
+@derive(std.Json)
+pub struct RegionPlan {
+    pub schema_version:u64
+    pub previous_bounds:vloodx.particle_fluid.Vec3
+    pub bounds:vloodx.particle_fluid.Vec3
+    pub tick:u64
+    pub matter_count:u64
+    pub token:str
+}
+
+pub fn region_contains(w:World,bounds:vloodx.contact3d.Vec3)->bool {
+    if !vloodx.particle_fluid.region_contains(w.water,pvec(bounds)) {return false}
+    for c in w.solids {
+        let p=c.body.position
+        let r=c.body.radius
+        if !(p.x>=r && p.y>=r && p.z>=r && p.x<=bounds.x-r && p.y<=bounds.y-r && p.z<=bounds.z-r) {return false}
+    }
+    let r=nominal_edge(w)*0.35
+    for g in w.vapor {
+        let p=g.position
+        if !(p.x>=r && p.y>=r && p.z>=r && p.x<=bounds.x-r && p.y<=bounds.y-r && p.z<=bounds.z-r) {return false}
+    }
+    true
+}
+
+pub fn prepare_region(w:World,bounds:vloodx.contact3d.Vec3)->Option<RegionPlan> {
+    if !region_contains(w,bounds) {return .None}
+    let .Some(state)=save_checkpoint(w) else {return .None}
+    if std.bytes.of_str(state).len()>4194304 {return .None}
+    let b=pvec(bounds)
+    let state_hash=digest(state)
+    let target=std.json.encode(b)
+    let token=digest("vloodx-mixed-region-1:${state_hash}:${target}")
+    .Some(RegionPlan{schema_version:1,previous_bounds:pvec(w.bounds),bounds:b,tick:w.ticks,
+        matter_count:entity_count(w),token:move token})
+}
+
+pub fn switch_region(mut w:World,bounds:vloodx.contact3d.Vec3,schema_version:u64,token:str)->bool {
+    if schema_version!=1 {return false}
+    let .Some(plan)=prepare_region(w,bounds) else {return false}
+    if token!=plan.token {return false}
+    // This repeats the pure fluid preflight before any mutation. After it
+    // succeeds, remaining work consists only of infallible metadata writes.
+    if !vloodx.particle_fluid.change_region(mut w.water,pvec(bounds)) {return false}
+    w.bounds=bounds
+    w.seed_valid=false
+    w.seed_bins=Map.new()
+    true
+}
+
+test "native mixed region transition keeps all ordinary phases and rejects stale or clipped matter" {
+    let .Some(a)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_solid(mut a,41,20,vloodx.contact3d.v(0.5,0.5,0.8),zero,0.1,7850.0)
+    assert add_water(mut a,42,vloodx.contact3d.v(1.1,0.5,0.7),zero)
+    assert add_water(mut a,43,vloodx.contact3d.v(0.5,1.1,0.8),zero)
+    assert add_water(mut a,44,vloodx.contact3d.v(1.5,1.5,0.8),zero)
+    let start=snapshot(a)
+    assert apply_heat(mut a,43,-start.water[1].enthalpy_j)
+    assert apply_heat(mut a,44,3050000.0*start.water[2].mass_kg-start.water[2].enthalpy_j)
+    assert step(mut a,2)
+    assert a.solids.len()==2 && a.water_ids.len()==1 && a.vapor.len()==1
+    let .Some(base)=save_checkpoint(a) else {assert false;return}
+    let grown=vloodx.contact3d.v(3.0,3.0,3.0)
+    let smaller=vloodx.contact3d.v(1.0,1.0,2.0)
+    assert prepare_region(a,smaller).is_none() && save_checkpoint(a)==.Some(base.clone())
+    let .Some(plan)=prepare_region(a,grown) else {assert false;return}
+    assert plan.tick==2 && plan.matter_count==4
+    assert !switch_region(mut a,grown,2,plan.token) && save_checkpoint(a)==.Some(base.clone())
+    assert !switch_region(mut a,vloodx.contact3d.v(3.1,3.0,3.0),1,plan.token) && save_checkpoint(a)==.Some(base.clone())
+    // Same-tick energy edit invalidates the old token as well.
+    assert apply_heat(mut a,41,1.0)
+    let .Some(heated)=save_checkpoint(a) else {assert false;return}
+    assert !switch_region(mut a,grown,1,plan.token) && save_checkpoint(a)==.Some(heated.clone())
+    let .Some(next)=prepare_region(a,grown) else {assert false;return}
+    assert switch_region(mut a,grown,1,next.token)
+    let .Some(expanded)=save_checkpoint(a) else {assert false;return}
+    let .Some(b)=load_checkpoint(expanded) else {assert false;return}
+    assert save_checkpoint(b)==.Some(expanded.clone())
+    // Immediate reversal changes only domain metadata, not any matter or
+    // ledger byte. This also checks all angular and fluid solver state.
+    let old=vloodx.contact3d.v(2.0,2.0,2.0)
+    let .Some(back)=prepare_region(a,old) else {assert false;return}
+    assert switch_region(mut a,old,1,back.token) && save_checkpoint(a)==.Some(heated.clone())
+    let .Some(back2)=prepare_region(b,old) else {assert false;return}
+    assert switch_region(mut b,old,1,back2.token) && save_checkpoint(b)==.Some(heated.clone())
+    assert step(mut a,20) && step(mut b,20) && save_checkpoint(a)==save_checkpoint(b)
+    assert std.f64.abs(snapshot(a).mass_residual_kg)<0.000000001
+    assert std.f64.abs(snapshot(a).energy_residual_j)<0.000001
+}
+
+test "native mixed region growth moves real wall for ordinary flowing water" {
+    let .Some(a)=new(vloodx.contact3d.v(1.0,1.0,1.0),0.1) else {assert false;return}
+    assert add_water(mut a,51,vloodx.contact3d.v(0.9,0.5,0.45),vloodx.contact3d.v(1.0,0.0,0.0))
+    let .Some(initial)=save_checkpoint(a) else {assert false;return}
+    let .Some(b)=load_checkpoint(initial) else {assert false;return}
+    let expanded=vloodx.contact3d.v(2.0,1.0,1.0)
+    let .Some(p)=prepare_region(b,expanded) else {assert false;return}
+    assert switch_region(mut b,expanded,1,p.token)
+    assert step(mut a,20) && step(mut b,20)
+    let original=snapshot(a)
+    let grown=snapshot(b)
+    assert original.water[0].id==grown.water[0].id && grown.water[0].id==51
+    assert original.water[0].mass_kg==grown.water[0].mass_kg
+    assert original.water[0].position.x<=0.965000001 && grown.water[0].position.x>1.0
+    assert prepare_region(b,vloodx.contact3d.v(1.0,1.0,1.0)).is_none()
+    assert a.ticks==b.ticks && b.ticks==20
+}
