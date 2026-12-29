@@ -514,19 +514,20 @@ async function edit(px,py,openAir=false){
  const hit=pick(px,py);if(!hit){status("No voxel selected");return}
  const m=cell(hit.x,hit.y,hit.z);
  if((mode==="paint"||mode==="micro_open"&&openAir)&&m){hit.x+=hit.normal[0];hit.y+=hit.normal[1];hit.z+=hit.normal[2]}
- // Pause for precise edits; stepping resumes only on Play.
- setPlaying(false);busy=true;
+ // Serialize the edit; physical material changes restart the native clock.
+ setPlaying(false);busy=true;let liveEdit=false;
  try{
   const args={op:mode,x:hit.x,y:hit.y,z:hit.z};
   if(mode==="erase")args.radius=Number($("radius").value);
   if(mode==="paint")args.material=Number($("material").value);
   const result=await call(args);
+  liveEdit=mode==="erase"||mode==="paint"||mode==="cut_column";
   if(mode==="micro_open"){microIsDemo=false;setMicroMode();drawMicro(result.state);$("microLayer").value=99;$("microLayerNo").textContent=99;$("microDialog").showModal()}
   else if(mode==="inspect")$("inspector").textContent=`(${hit.x},${hit.y},${hit.z}) · ${names[result.state.material]} #${result.state.id} · ${["bonded","assembly","loose"][result.state.mode]||"normal"} · bonds ${result.state.bonds||0} · v(${result.state.vx||0},${result.state.vy||0},${result.state.vz||0})`;
   else{apply(result,true);$("inspector").textContent=`(${hit.x},${hit.y},${hit.z}) · ${mode}`}
-  status(mode==="micro_open"?"Native microscope opened":mode==="inspect"?"Native cell identity inspected":mode==="erase"?"Native world edited. Press Step or Play to simulate collapse.":mode==="drop"?"Fictional prism descending from the sky.":mode==="ripple"?"Native water disturbance applied.":mode==="cut_column"?"Column edited. Press Play to settle.":"Voxel inserted in native world.")
+  status(mode==="micro_open"?"Native microscope opened":mode==="inspect"?"Native cell identity inspected":mode==="erase"?"Native material edited · settling under gravity.":mode==="drop"?"Fictional prism descending from the sky.":mode==="ripple"?"Native water disturbance applied.":mode==="cut_column"?"Column edited · settling under gravity.":"Voxel inserted in native world.")
  }catch(e){status(e.message)}finally{busy=false}
- if((mode==="drop"&&state?.orb_state===1)||mode==="ripple"){setPlaying(true);loop()}
+ if(liveEdit||(mode==="drop"&&state?.orb_state===1)||mode==="ripple"){setPlaying(true);loop()}
 }
 canvas.addEventListener("pointerdown",e=>{if((e.shiftKey&&mode!=="micro_open")||e.button===1||e.button===2){drag={x:e.clientX,y:e.clientY,panX,panY};canvas.setPointerCapture(e.pointerId);e.preventDefault()}});
 canvas.addEventListener("pointermove",e=>{if(drag){panX=drag.panX+e.clientX-drag.x;panY=drag.panY+e.clientY-drag.y;render()}});
