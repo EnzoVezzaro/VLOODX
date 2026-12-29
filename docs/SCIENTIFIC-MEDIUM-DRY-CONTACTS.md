@@ -18,7 +18,7 @@ The original is much faster on this fixture but fails the settled engineering ga
 
 Run the native ordinary fixture explicitly:
 ```sh
-blood test -k 'medium ordinary irregular' --release --show-output
+blood test -k 'medium ordinary off-lattice' --release --show-output
 blood test -k 'sparse cube residual includes new neighbors' --release --show-output
 blood build vloodx.native_medium_cube_benchmark.main --release -o /tmp/vloodx-medium-cubes
 /tmp/vloodx-medium-cubes
@@ -29,3 +29,11 @@ blood build vloodx.native_medium_cube_benchmark.main --release -o /tmp/vloodx-me
 Read-only C export `vloodx_world_medium_cube_contact_report(handle, metadata, metadata_len, values, values_len)`: returns 1 for an eligible world and adequate buffers. Metadata[4] = tick, body count, strict convergence (0/1), pass cap; values[4] = actual penetration (m), closing speed (m/s), respective strict targets. Failure returns 0 without changing buffers. Local MCP `vloodx_world` operation `medium_cube_contacts` returns the exact named fields; unsupported worlds produce explicit error. On the fixture at tick 180, both native external hosts returned **identical** (2.183004107009223e-6 m, 0.0002602530212941108 m/s, strict_converged=false), preserving actual data rather than implying tolerance achieved. External parity checked using compiler-generated C header on Linux.
 
 Integrated M2 MacBook Pro run: 180 ticks, median 3.914625 ms, p95 4.265083 ms; overlap 2.183004 µm, closing velocity 0.260253 mm/s, center error 5.024639 µm, speed 0.599027 mm/s, mass error zero. No render workload included. Exact C/MCP diagnostic equality verified; strict convergence remains false.
+
+## Exact off-lattice coaxial subspace (Dec 29)
+
+The earlier 161-body fixture contains 25 separate **coaxial** columns, although every column is shifted away from lattice coordinates. Native admission now proves actual identical horizontal centers within each column, zero lateral and angular speed, valid wall bounds and non-overlapping horizontal footprints between all occupied adjacent bins. Only that special inelastic gravity subspace uses the existing mass-weighted vertical projection. General offset/noncoaxial contact remains on the adaptive sparse solver. Existing large aligned-column path is unchanged.
+
+On M2 the exact same coaxial fixture now produced zero penetration, closing speed, center error, final speed and mass error at tick 180; native median 0.014959 ms and p95 0.0175 ms. C and MCP independently report strict convergence true and max_passes_per_substep=0 to identify the currently eligible noniterative subspace. The prior 4.265 ms p95 was the old general solver on the same geometry, and its small residual was not strict convergence.
+
+A separate 161-body fixture perturbs neighboring horizontal centers by 0.5 mm to actually exercise noncoaxial contacts, not the projection. It retained all IDs/mass, finite bounded poses, mechanical energy within 1% of the initial gravity/kinetic budget, penetration 1.126 nm and closing 9.952 µm/s at tick180, M2 p95 4.214 ms. Several bodies were still moving (3.126 m/s maximum); no rest or arbitrary stack-convergence claim is made. The two fixtures test distinct contact subspaces. Full oriented angular geometry, not the axis-aligned solver, is required for general rotating stacks.

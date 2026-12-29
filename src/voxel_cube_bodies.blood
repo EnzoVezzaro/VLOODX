@@ -108,7 +108,13 @@ priv struct ColumnContact {
     priv weighted_v:f64
 }
 
-priv fn cube_column_layout(w:World)->Option<CubeColumnLayout> {
+priv fn cube_column_layout(w:World)->Option<CubeColumnLayout> {column_layout(w,false)}
+
+// A second, conservative geometric admission path for off-lattice coaxial
+// columns. Only exact horizontal coincidences, zero lateral/angular velocity
+// and mutually non-overlapping actual horizontal footprints are eligible.
+// This is the same 1D inelastic projection, not an iterative tolerance shortcut.
+priv fn column_layout(w:World,off_lattice:bool)->Option<CubeColumnLayout> {
     if w.cube_edge_dmm>w.edge_dmm {return .None}
     let pitch=w.edge_dmm.to_f64()/10000.0
     let plane=w.width*w.depth
@@ -118,6 +124,8 @@ priv fn cube_column_layout(w:World)->Option<CubeColumnLayout> {
     let previous_z:Vec<f64>=Vec.filled(plane,-1000000.0)
     let unsorted:Vec<u8>=Vec.filled(plane,0)
     let tallest:u64=0
+    let centers:Vec<vloodx.contact3d.Vec3>=if off_lattice {Vec.filled(plane,vloodx.contact3d.v(0.0,0.0,0.0))} else {[]}
+    let edge=w.cube_edge_dmm.to_f64()/10000.0
     for i in 0..count {
         if vloodx.materials.expanded_dry_solid(w.cube_bodies[i].material).is_some() {return .None}
         let c=w.cube_bodies[i].body
@@ -125,14 +133,37 @@ priv fn cube_column_layout(w:World)->Option<CubeColumnLayout> {
         let x=(c.position.x/pitch).floor().to_i64()
         let y=(c.position.y/pitch).floor().to_i64()
         if x<0 || x>=w.width.to_i64() || y<0 || y>=w.depth.to_i64() {return .None}
-        if std.f64.abs(c.position.x-(x.to_f64()+0.5)*pitch)>0.000000001 ||
-            std.f64.abs(c.position.y-(y.to_f64()+0.5)*pitch)>0.000000001 {return .None}
+        if !off_lattice && (std.f64.abs(c.position.x-(x.to_f64()+0.5)*pitch)>0.000000001 ||
+            std.f64.abs(c.position.y-(y.to_f64()+0.5)*pitch)>0.000000001) {return .None}
         let column=y.to_u64()*w.width+x.to_u64()
+        if off_lattice {
+            if c.velocity.x!=0.0 || c.velocity.y!=0.0 || c.omega.x!=0.0 || c.omega.y!=0.0 || c.omega.z!=0.0 ||
+                c.position.x<edge*0.5 || c.position.y<edge*0.5 || c.position.x>w.width.to_f64()*pitch-edge*0.5 || c.position.y>w.depth.to_f64()*pitch-edge*0.5 {return .None}
+            if cursors[column]==0 {centers[column]=c.position}
+            else if c.position.x!=centers[column].x || c.position.y!=centers[column].y {return .None}
+        }
         if c.position.z<previous_z[column] {unsorted[column]=1}
         previous_z[column]=c.position.z
         columns[i]=column
         cursors[column]+=1
         tallest=std.num.max(tallest,cursors[column])
+    }
+    if off_lattice {
+        // Because edge <= pitch, footprints from bins more than one apart
+        // cannot overlap along that axis. Check each occupied adjacent bin
+        // against the actual centers, not grid coordinates.
+        for i in 0..plane {
+            if cursors[i]==0 {continue}
+            let x=(i%w.width).to_i64()
+            let y=(i/w.width).to_i64()
+            for dy in 0..3 {for dx in 0..3 {
+                let xx=x+dx.to_i64()-1;let yy=y+dy.to_i64()-1
+                if xx<0 || yy<0 || xx>=w.width.to_i64() || yy>=w.depth.to_i64() {continue}
+                let j=yy.to_u64()*w.width+xx.to_u64()
+                if j<=i || cursors[j]==0 {continue}
+                if std.f64.abs(centers[i].x-centers[j].x)<edge && std.f64.abs(centers[i].y-centers[j].y)<edge {return .None}
+            }}
+        }
     }
     let starts:Vec<u64>=Vec.filled(plane+1,0)
     let total:u64=0
@@ -361,6 +392,9 @@ priv fn step_cube_bodies(mut w:World) {
         if cube_column_layout(w) is .Some(layout) {step_cube_columns(mut w,layout);return}
     }
     if w.cube_bodies.len()<=128 {step_small_cube_bodies(mut w);return}
+    if w.cube_bodies.len()<=4096 {
+        if column_layout(w,true) is .Some(layout) {step_cube_columns(mut w,layout);return}
+    }
     step_larger_cube_bodies(mut w)
 }
 
@@ -452,7 +486,7 @@ pub fn medium_cube_contact_report(w:World)->Option<MediumCubeContactReport> {
     let n=sparse_cube_neighbors(w,edge*1.25)
     let r=sparse_cube_residual(w,n)
     .Some(MediumCubeContactReport{tick:w.tick,bodies:count,strict_converged:r.penetration_m<=0.000001 && r.closing_mps<=0.00001,
-        penetration_m:r.penetration_m,closing_mps:r.closing_mps,penetration_target_m:0.000001,closing_target_mps:0.00001,max_passes_per_substep:128})
+        penetration_m:r.penetration_m,closing_mps:r.closing_mps,penetration_target_m:0.000001,closing_target_mps:0.00001,max_passes_per_substep:if column_layout(w,true).is_some() {0} else {128}})
 }
 
 priv fn step_larger_cube_bodies(mut w:World) {

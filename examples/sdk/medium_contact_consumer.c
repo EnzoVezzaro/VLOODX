@@ -23,10 +23,10 @@ int main(void) {
     for(int i=0;i<4;i++)assert(m[i]==99 && v[i]==99);
     for(int i=0;i<36;i++)assert(vloodx_world_step(h,5)==1);
     assert(vloodx_world_medium_cube_contact_report(h,m,4,v,4)==1);
-    assert(m[0]==180&&m[1]==161&&m[2]==0&&m[3]==128);
-    assert(v[0]<=.00125&&v[1]<=.001&&v[2]==1e-6&&v[3]==1e-5);
+    assert(m[0]==180&&m[1]==161&&m[2]==1&&m[3]==0);
+    assert(v[0]<=1e-6&&v[1]<=1e-5&&v[2]==1e-6&&v[3]==1e-5);
     assert(vloodx_world_tick(h)==180);
-    printf("{\"tick\":%" PRIu64 ",\"bodies\":%" PRIu64 ",\"strict_converged\":false,\"penetration_m\":%.17g,\"closing_mps\":%.17g,\"penetration_target_m\":%.17g,\"closing_target_mps\":%.17g,\"max_passes_per_substep\":%" PRIu64 "}\n",m[0],m[1],v[0],v[1],v[2],v[3],m[3]);
+    printf("{\"tick\":%" PRIu64 ",\"bodies\":%" PRIu64 ",\"strict_converged\":true,\"penetration_m\":%.17g,\"closing_mps\":%.17g,\"penetration_target_m\":%.17g,\"closing_target_mps\":%.17g,\"max_passes_per_substep\":%" PRIu64 "}\n",m[0],m[1],v[0],v[1],v[2],v[3],m[3]);
     assert(vloodx_world_destroy(h)==1);
     assert(vloodx_world_medium_cube_contact_report(h,m,4,v,4)==0);
     blood_thread_leave();return 0;
