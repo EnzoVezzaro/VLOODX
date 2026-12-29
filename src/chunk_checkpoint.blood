@@ -3,7 +3,7 @@ namespace vloodx.chunks
 // Portable checkpoint for the bounded standalone sparse storage backend.
 // Coordinates and cells are canonical; active indexes are rebuilt, not saved
 // as implementation-specific slots. Host applications store the returned JSON.
-pub const CHECKPOINT_SCHEMA:u64=1
+pub const CHECKPOINT_SCHEMA:u64=2
 pub const CHECKPOINT_CHUNKS:u64=256
 pub const CHECKPOINT_CELLS:u64=65536
 pub const CHECKPOINT_BYTES:u64=16777216
@@ -25,6 +25,13 @@ priv struct ChunkRecord {
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct PageReservation {
+    key:u64
+    sha256:str
+    occupied:u64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct Checkpoint {
     version:u64
     width:u64
@@ -38,6 +45,7 @@ priv struct Checkpoint {
     scanned:u64
     active_cells:Vec<u64>
     chunks:Vec<ChunkRecord>
+    pages:Vec<PageReservation>=[]
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -64,7 +72,14 @@ pub fn save_checkpoint(w:World)->Option<str> {
     let active:Vec<u64>=[]
     for key in w.active_cells {active.push(key)}
     active.sort()
-    let payload=std.json.encode(Checkpoint{version:CHECKPOINT_SCHEMA,width:w.width,depth:w.depth,height:w.height,max_chunks:w.max_chunks,dirty:w.dirty_version,tick:w.tick,next_id:w.next_id,last_moves:w.last_moves,scanned:w.scanned,active_cells:move active,chunks:move records})
+    let page_keys=w.paged.keys()
+    page_keys.sort()
+    let pages:Vec<PageReservation>=[]
+    for key in page_keys {
+        let .Some(page)=w.paged.get_view(key) else {return .None}
+        pages.push(PageReservation{key,sha256:page.sha256.clone(),occupied:page.occupied})
+    }
+    let payload=std.json.encode(Checkpoint{version:CHECKPOINT_SCHEMA,width:w.width,depth:w.depth,height:w.height,max_chunks:w.max_chunks,dirty:w.dirty_version,tick:w.tick,next_id:w.next_id,last_moves:w.last_moves,scanned:w.scanned,active_cells:move active,chunks:move records,pages:move pages})
     let encoded=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
     if std.bytes.of_str(encoded).len()>CHECKPOINT_BYTES {return .None}
     .Some(move encoded)
@@ -75,7 +90,7 @@ pub fn load_checkpoint(text:str)->Option<World> {
     let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..} => return .None}
     if checkpoint_digest(env.payload)!=env.sha256 {return .None}
     let p=try {std.json.decode<Checkpoint>(env.payload)?} catch {std.json.Bad{..} => return .None}
-    if p.version!=CHECKPOINT_SCHEMA || p.chunks.len()>CHECKPOINT_CHUNKS || p.chunks.len()>p.max_chunks || p.active_cells.len()>CHECKPOINT_CELLS || p.next_id<1 || p.dirty>9223372036854775807 || p.last_moves>p.scanned {return .None}
+    if (p.version!=1 && p.version!=CHECKPOINT_SCHEMA) || (p.version==1 && p.pages.len()!=0) || p.pages.len()>MAX_PAGES || p.chunks.len()>CHECKPOINT_CHUNKS || p.chunks.len()>p.max_chunks || p.active_cells.len()>CHECKPOINT_CELLS || p.next_id<1 || p.dirty>9223372036854775807 || p.last_moves>p.scanned {return .None}
     let .Some(w)=new(p.width,p.depth,p.height,p.max_chunks) else {return .None}
     let ids:Map<u64,bool>=Map.new()
     let total:u64=0
@@ -129,11 +144,29 @@ pub fn load_checkpoint(text:str)->Option<World> {
         if c.material!=2 {return .None}
         activate_cell(mut w,x,y,z)
     }
+    let paged_total:u64=0
+    let last_page:u64=0
+    let first_page=true
+    let hashes:Map<str,bool>=Map.new()
+    for page in p.pages {
+        if (!first_page && page.key<=last_page) ||
+            page.key>=w.chunks_x*w.chunks_y*w.chunks_z || w.chunks.contains(page.key) ||
+            page.occupied<1 || page.occupied>CHUNK_CELLS ||
+            std.bytes.of_str(page.sha256).len()!=64 || !std.enc.is_lower_hex(page.sha256) || hashes.contains(page.sha256) {return .None}
+        let (x,y,z)=local_coordinates(w,page.key,0)
+        let capacity=std.num.min(16,w.width-x)*std.num.min(16,w.depth-y)*std.num.min(16,w.height-z)
+        if page.occupied>capacity {return .None}
+        first_page=false;last_page=page.key
+        paged_total+=page.occupied
+        hashes.insert(page.sha256.clone(),true)
+        w.paged.insert(page.key,PageMeta{sha256:page.sha256.clone(),occupied:page.occupied})
+    }
     if p.scanned>w.width*w.depth*w.height {return .None}
     // One successful write increments the version and a new ID only ever
     // follows a successful write. Retired cells cannot be resurrected.
-    if total>p.dirty || p.next_id-1>p.dirty {return .None}
+    if total+paged_total>p.dirty || total+paged_total>p.next_id-1 || p.next_id-1>p.dirty {return .None}
     w.occupied=total
+    w.paged_occupied=paged_total
     w.dirty_version=p.dirty
     w.tick=p.tick
     w.next_id=p.next_id
@@ -177,4 +210,17 @@ test "sparse checkpoint rejects corrupt payload and hash-valid duplicated identi
     ]}
     let payload=std.json.encode(p)
     assert load_checkpoint(std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})).is_none()
+}
+
+test "sparse checkpoint schema one migrates without page metadata" {
+    // Exact old payload shape: no pages key at all.
+    let payload=r#"{"version":1,"width":16,"depth":16,"height":16,"max_chunks":2,"dirty":1,"tick":0,"next_id":2,"last_moves":0,"scanned":0,"active_cells":[],"chunks":[{"key":0,"dirty":1,"state":1,"last_active":0,"occupied":[{"index":0,"cell":{"id":1,"material":4,"moved_tick":0}}]}]}"#
+    let encoded=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
+    let .Some(w)=load_checkpoint(encoded) else {assert false;return}
+    assert get(w,0,0,0)==.Some(Cell{id:1,material:4,moved_tick:0})
+    assert stream_stats(w).paged_chunks==0 && stream_stats(w).logical_cells==1
+    let .Some(new_text)=save_checkpoint(w) else {assert false;return}
+    let e=try {std.json.decode<CheckpointEnvelope>(new_text)?} catch {std.json.Bad{..} => {assert false;return}}
+    let p=try {std.json.decode<Checkpoint>(e.payload)?} catch {std.json.Bad{..} => {assert false;return}}
+    assert p.version==CHECKPOINT_SCHEMA && p.pages.len()==0
 }
