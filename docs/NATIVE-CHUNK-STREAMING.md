@@ -87,3 +87,26 @@ body authority remain on their current backends; the sparse payload has
 not yet been generalized to those channels. There is no claim of open
 seam physical exchange while a neighbor is unloaded, asynchronous IO or
 a renderer FPS improvement.
+
+### Native in-process streaming performance
+
+```sh
+blood build vloodx.chunk_stream_benchmark.main --release -o build/chunk-stream
+./build/chunk-stream
+```
+
+Three local Apple Silicon runs (Blood 0.0.26, release build) each used 64
+resident chunks with 128 occupied solid cells per block. Evicting 32 blocks
+released 131,072 resident cell slots, retained 8,192 logical cells, and
+returned 295,730 bytes of page packets. Rehydrating restored exactly 64
+resident chunks and all material. Per-page measurement ranges:
+
+| Operation | p50 | p95 |
+|---|---:|---:|
+| Evict: serialize and hash, then release resident block | 0.040–0.053 ms | 0.052–0.088 ms |
+| Restore: checksum validation, decode, identity validation, seam update | 0.155–0.166 ms | 0.195–0.289 ms |
+
+The host retained packet strings in this benchmark; the slot count is
+structural allocation evidence, **not measured process RSS savings**. The
+timing excludes disk/network IO, and this fixture is not representative of
+a fully occupied chunk or a million simultaneously resident blocks.
