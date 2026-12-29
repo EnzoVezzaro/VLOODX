@@ -51,6 +51,10 @@ blood build vloodx.benchmark.main --release -o build/vloodx-bench
 
 GitHub Actions runs the same checks on pushes and pull requests. See [the toolchain decision](docs/decisions/0001-blood-toolchain.md).
 
+## Inspect a real simulation
+
+After building, run `python3 examples/export_replay.py` and open `build/replay.html`. The frames come from the native engine; playback is a recorded raster replay, not a browser simulation.
+
 ## Architecture direction
 
 The engine will use a data-oriented, chunked world model. Compact storage, structure-of-arrays layouts, dirty-region tracking, sleeping chunks, and material tables are candidate techniques to validate. CPU scalar execution is the correctness baseline. SIMD and GPU backends will be introduced only where profiling demonstrates a benefit and the target toolchain supports them.
