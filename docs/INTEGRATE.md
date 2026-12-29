@@ -1,6 +1,6 @@
 # Install and integrate Vloodx
 
-Vloodx is an **agent-first native physical-pixel and voxel engine**. Embed the SDK in a game, editor or simulator, or let a coding agent operate the bounded native world using the MCP server. The CLI is the headless scripting and verification surface. Matter Lab is optional QA tooling; it is neither the product runtime nor a dependency of your application.
+Vloodx is an **agent-first native physical-pixel and voxel engine**. Embed the SDK in a game, editor or simulator, or let a coding agent operate the bounded native world using the MCP server. The CLI is the headless scripting and verification surface. Use [`vloodx world`](HEADLESS-WORLD-CLI.md) for an ordinary native 3D batch with explicit ticks, material observations and portable checkpoints. Matter Lab is optional QA tooling; it is neither the product runtime nor a dependency of your application.
 
 > Experimental pre-alpha, native Blood 0.0.26. The exported C ABI is version 1 and experimental. It is not a stable SDK guarantee or a complete Teardown-like engine.
 

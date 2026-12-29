@@ -1,0 +1,219 @@
+namespace vloodx.cli_world
+
+// One bounded, process-local batch. The caller supplies stdin JSON and owns
+// stdout/checkpoint storage. No paths, implicit wall time or alternate solver.
+priv const INPUT_LIMIT:u64=33554432
+priv const COMMAND_LIMIT:u64=512
+priv const TICK_LIMIT:u64=240
+priv const WORK_LIMIT:u64=8388608
+priv const MATTER_LIMIT:u64=65536
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NewGrid {
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+    pub edge_dmm:u64=2500
+    pub gravity_mm:u64=9810
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Command {
+    pub op:str
+    pub x:i64= -1
+    pub y:i64= -1
+    pub z:i64= -1
+    pub tx:i64= -1
+    pub ty:i64= -1
+    pub tz:i64= -1
+    pub material:u8=0
+    pub id:u64=0
+    pub index:u64=std.u64.MAX
+    pub steps:u64=0
+    pub edge_dmm:u64=0
+    pub mode:u64=0
+    pub x_mm:f64= -1.0
+    pub y_mm:f64= -1.0
+    pub z_mm:f64= -1.0
+    pub delta_j:Option<f64>=.None
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Request {
+    pub schema_version:u64=1
+    pub new_world:Option<NewGrid>=.None
+    pub checkpoint:Option<str>=.None
+    pub commands:Vec<Command>=[]
+    pub include_grid:bool=true
+    pub save_checkpoint:bool=false
+}
+@derive(std.Json)
+pub struct MaterialView {
+    pub id:u16
+    pub name:str
+    pub phase:vloodx.materials.Phase
+    pub density_g_m3:u32
+    pub specific_heat_j_kg_k:u32
+}
+@derive(std.Json)
+pub struct Observation {
+    pub command_index:u64
+    pub op:str
+    pub id:Option<u64>
+    pub cell:Option<vloodx.voxel.Voxel>
+    pub cube:Option<vloodx.voxel.CubeSelection>
+    pub material:Option<MaterialView>
+}
+@derive(std.Json)
+pub struct Output {
+    pub schema_version:u64
+    pub contract:vloodx.voxel.HostWorldContract
+    pub commands_committed:u64
+    pub ticks_committed:u64
+    pub observations:Vec<Observation>
+    pub grid_runs:Option<Vec<u64>>
+    pub mixed:Option<vloodx.mixed_world.Snapshot>
+    pub moisture:Option<vloodx.mixed_world.MoistureSnapshot>
+    pub vapor:Option<vloodx.mixed_world.VaporSnapshot>
+    pub checkpoint:Option<str>
+}
+@derive(std.Json)
+pub struct Error {pub error:str,pub command_index:Option<u64>}
+priv fn reject(reason:str,index:Option<u64>)->u8 needs {std.sys.Stdio} {
+    std.sys.Stdio.eprintln(std.json.encode(Error{error:reason.clone(),command_index:index}))
+    2
+}
+priv fn bounded(w:vloodx.voxel.World)->bool {
+    let c=vloodx.voxel.host_world_contract(w)
+    (c.kind==1 || c.kind==2 || c.kind==3) && c.grid_cells<=MATTER_LIMIT && c.matter_count<=MATTER_LIMIT
+}
+priv fn initial(r:Request)->Option<vloodx.voxel.World> {
+    if r.new_world.is_some()==r.checkpoint.is_some() {return .None}
+    if r.new_world is .Some(n) {
+        if n.width<1 || n.depth<1 || n.height<1 || n.width>64 || n.depth>64 || n.height>64 ||
+            n.width*n.depth*n.height>MATTER_LIMIT {return .None}
+        let .Some(w)=vloodx.voxel.new(n.width,n.depth,n.height) else {return .None}
+        if !vloodx.voxel.configure_host_grid(mut w,n.edge_dmm,n.gravity_mm) {return .None}
+        return .Some(move w)
+    }
+    let .Some(text)=r.checkpoint else {return .None}
+    if std.bytes.of_str(text).len()>vloodx.voxel.WORLD_CHECKPOINT_BYTES {return .None}
+    vloodx.voxel.load_world(text)
+}
+// Report the engine's material lattice directly in its x-fastest native order.
+priv fn runs(w:vloodx.voxel.World)->Vec<u64> {
+    let out:Vec<u64>=[]
+    let length=vloodx.voxel.host_material_count(w)
+    if length==0 {return move out}
+    let last=vloodx.voxel.host_material_at(w,0).to_u64()
+    let count:u64=0
+    for i in 0..length {
+        let material=vloodx.voxel.host_material_at(w,i).to_u64()
+        if material!=last {
+            out.push(count);out.push(last)
+            last=material;count=0
+        }
+        count+=1
+    }
+    out.push(count);out.push(last)
+    move out
+}
+priv fn execute(mut w:vloodx.voxel.World,a:Command,i:u64,mut observations:Vec<Observation>)->bool {
+    let row=Observation{command_index:i,op:a.op.clone(),id:.None,cell:.None,cube:.None,material:.None}
+    match a.op {
+        "put" => {return vloodx.voxel.host_grid_active(w) && vloodx.voxel.put(mut w,a.x,a.y,a.z,a.material)},
+        "erase" => {return vloodx.voxel.host_grid_active(w) && vloodx.voxel.erase(mut w,a.x,a.y,a.z)},
+        "move" => {return a.id!=0 && vloodx.voxel.host_grid_active(w) && vloodx.voxel.carry(mut w,a.x,a.y,a.z,a.tx,a.ty,a.tz,a.id)},
+        "temperature" => {return a.mode>=1 && a.mode<=4 && vloodx.voxel.host_grid_active(w) && vloodx.voxel.climate_brush(mut w,a.x,a.y,a.z,a.mode)},
+        "water_ripple" => {return vloodx.voxel.host_grid_active(w) && vloodx.voxel.water_ripple(mut w,a.x,a.y)},
+        "weather_start" => {return vloodx.voxel.host_grid_active(w) && vloodx.voxel.start_host_weather(mut w,a.mode)},
+        "weather_stop" => {
+            if !vloodx.voxel.host_grid_active(w) {return false}
+            vloodx.voxel.stop_weather(mut w)
+            return true
+        },
+        "resize_blocks" => {return vloodx.voxel.resize_blocks(mut w,a.edge_dmm)},
+        "migrate_mixed" => {return vloodx.voxel.host_grid_active(w) && vloodx.voxel.migrate_mixed(mut w,a.edge_dmm)},
+        "mixed_heat" => {
+            let .Some(j)=a.delta_j else {return false}
+            return a.id!=0 && j>= -100000000.0 && j<=100000000.0 && vloodx.voxel.mixed_heat(mut w,a.id,j)
+        },
+        "mixed_add_solid" | "mixed_add_water" => {
+            if !(a.x_mm>=0.0 && a.y_mm>=0.0 && a.z_mm>=0.0 && a.x_mm<=192000.0&&a.y_mm<=192000.0&&a.z_mm<=192000.0) {return false}
+            let p=vloodx.contact3d.v(a.x_mm/1000.0,a.y_mm/1000.0,a.z_mm/1000.0)
+            let id=if a.op=="mixed_add_solid" {vloodx.voxel.mixed_add_solid(mut w,a.material,p,a.edge_dmm.to_f64()/10000.0)} else {vloodx.voxel.mixed_add_water(mut w,p)}
+            if id==0 {return false}
+            row.id=.Some(id)
+        },
+        "inspect" => {
+            if !vloodx.voxel.host_grid_active(w) {return false}
+            let .Some(c)=vloodx.voxel.at(w,a.x,a.y,a.z) else {return false}
+            row.cell=.Some(c)
+        },
+        "cube_inspect" => {
+            let .Some(c)=vloodx.voxel.inspect_cube(w,a.index) else {return false}
+            row.cube=.Some(move c)
+        },
+        "cube_move" => {
+            if a.id==0 {return false}
+            let .Some(c)=vloodx.voxel.move_cube_center(mut w,a.index,a.id,a.x_mm,a.y_mm,a.z_mm) else {return false}
+            row.cube=.Some(move c)
+        },
+        "material" => {
+            let catalog=vloodx.materials.defaults()
+            let .Some(m)=catalog.get(a.material.to_u16()) else {return false}
+            row.material=.Some(MaterialView{id:m.id,name:vloodx.materials.name(m.id),phase:m.phase,density_g_m3:m.density_g_m3,specific_heat_j_kg_k:m.specific_heat_j_kg_k})
+        },
+        _ => return false
+    }
+    observations.push(move row)
+    true
+}
+pub fn run() -> u8 needs {std.sys.Stdio} {
+    let bytes=std.bytes.Bytes.with_capacity(65536)
+    loop {
+        let remaining=INPUT_LIMIT+1-bytes.len()
+        if remaining==0 {return reject("input_limit",.None)}
+        let count=try {std.sys.Stdio.read_in_max(mut bytes,std.num.min(65536,remaining))?} catch {std.sys.IoError{..}=>return reject("input_read_failed",.None)}
+        if bytes.len()>INPUT_LIMIT {return reject("input_limit",.None)}
+        if count==0 {break}
+    }
+    let text=try {std.bytes.Bytes.into_str(move bytes)?} catch {std.Malformed{..}=>return reject("invalid_utf8",.None)}
+    let r=try {std.json.decode<Request>(text)?} catch {std.json.Bad{..}=>return reject("invalid_request",.None)}
+    if r.schema_version!=1 || r.commands.len()>COMMAND_LIMIT {return reject("request_limit_or_schema",.None)}
+    let .Some(w)=initial(r) else {return reject("invalid_initial_world",.None)}
+    if !bounded(w) {return reject("world_limit",.None)}
+    let ticks:u64=0
+    let work:u64=0
+    let observations:Vec<Observation>=[]
+    for i in 0..r.commands.len() {
+        let a=r.commands[i]
+        if a.op=="step" {
+            let c=vloodx.voxel.host_world_contract(w)
+            let units=std.num.max(1,std.num.max(c.grid_cells,c.matter_count))
+            if a.steps<1 || a.steps>TICK_LIMIT-ticks || a.steps>(WORK_LIMIT-work)/units {return reject("tick_or_work_limit",.Some(i))}
+            for _ in 0..a.steps {
+                let before=vloodx.voxel.world_tick(w)
+                if before==std.u64.MAX {return reject("native_tick_rejected",.Some(i))}
+                vloodx.voxel.step(mut w,true)
+                if vloodx.voxel.world_tick(w)!=before+1 {return reject("native_tick_rejected",.Some(i))}
+                ticks+=1;work+=units
+            }
+        } else if !execute(mut w,a,i,mut observations) {
+            return reject("native_edit_or_query_rejected",.Some(i))
+        }
+        if !bounded(w) {return reject("world_limit",.Some(i))}
+    }
+    let saved:Option<str>=.None
+    if r.save_checkpoint {
+        let .Some(text)=vloodx.voxel.save_world(w) else {return reject("checkpoint_unavailable",.None)}
+        saved=.Some(move text)
+    }
+    let material_runs:Option<Vec<u64>>=if r.include_grid && vloodx.voxel.host_grid_active(w) {.Some(runs(w))} else {.None}
+    let out=Output{schema_version:1,contract:vloodx.voxel.host_world_contract(w),commands_committed:r.commands.len(),ticks_committed:ticks,
+        observations:move observations,grid_runs:move material_runs,mixed:vloodx.voxel.mixed_snapshot(w),moisture:vloodx.voxel.mixed_moisture_snapshot(w),
+        vapor:vloodx.voxel.mixed_vapor_snapshot(w),checkpoint:move saved}
+    let json=std.json.encode(out)
+    try {std.sys.Stdio.write_out_no_sigpipe("$json\n")?;0u8} catch {std.sys.IoError{..}=>3u8}
+}

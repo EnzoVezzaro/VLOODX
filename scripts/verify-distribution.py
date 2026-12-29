@@ -78,6 +78,11 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     if os.environ.get("GITHUB_ACTIONS")=="true": assert manifest["source_dirty"] is False
     cli=prefix/"bin/vloodx"; agent=prefix/"bin/vloodx-agent"; server=prefix/"bin/vloodx-mcp"
     assert json.loads(run([cli,"doctor"]))["version"]==version[1:]
+    world=json.loads(run([cli,"world"],input=(dest/"examples/cli/world-request.json").read_text()))
+    assert world["contract"]["tick"]==5 and world["checkpoint"]
+    resumed=json.loads(run([cli,"world"],input=json.dumps({"checkpoint":world["checkpoint"],"commands":[{"op":"step","steps":1}]})))
+    assert resumed["contract"]["tick"]==6
+    print("PASS installed headless native CLI world batch and checkpoint continuation.")
     config=json.loads(run([agent,"config"]))
     assert Path(config["mcpServers"]["vloodx"]["command"]).resolve()==(dest/"bin/vloodx-mcp").resolve()
     # A real packaged native stdio server responds to generic ordinary world

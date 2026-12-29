@@ -13,16 +13,18 @@ BLOOD="$BLOOD" ./scripts/build-sdk.sh
 "$BLOOD" build vloodx.lab.main --release -o build/vloodx-lab
 python3 scripts/verify-mcp.py
 python3 scripts/verify-sdk-runtime.py
+python3 scripts/verify-cli-world.py
 python3 scripts/verify-sdk-parallel.py
 base="vloodx-v$ver"; stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 root="$stage/$base"
-mkdir -p "$root"/{bin,lib,include,build,examples/sdk}
+mkdir -p "$root"/{bin,lib,include,build,examples/sdk,examples/cli}
 cp build/vloodx build/vloodx-mcp scripts/vloodx-agent scripts/vloodx-agent-config.py "$root/bin/"
 cp "build/libvloodx.$ext" "$root/lib/"
 cp build/vloodx-sdk.h "$root/include/"
 cp build/vloodx-lab "$root/build/"
 cp examples/sdk/*.c "$root/examples/sdk/"
+cp examples/cli/*.json "$root/examples/cli/"
 cp -R docs agent studio benchmarks "$root/"
 cp README.md LICENSE THIRD-PARTY-NOTICES.md ROADMAP.md ARCHITECTURE.md "$root/"
 find "$root" -type d -name __pycache__ -prune -exec rm -rf {} +
