@@ -276,3 +276,5 @@ simulation, presentation or delivered unique FPS.
 ### Material and phase inspection (ABI 1, bits 18–19)
 
 Use the C SDK `vloodx_world_medium_cube_contact_report` or MCP `vloodx_world.medium_cube_contacts` for measured overlap and closing velocity in non-aligned medium dry worlds. The strict convergence flag is not a promise of exact contact. Use `vloodx_mixed_vapor_snapshot` and `vloodx_world_vapor_snapshot` (two-pass caller-owned JSON buffers) or MCP `vloodx_mixed.vapor_snapshot` and `vloodx_world.mixed_vapor_snapshot` for actual vapor parcels, their IDs, position, velocity, mass and enthalpy. See [native phase model](NATIVE-MIXED-WATER-PHASE.md) and [solid materials](NATIVE-DRY-SOLID-MATERIALS.md). The vapor model is bounded atmospheric transport, not pressure CFD.
+
+The [mixed material authority](NATIVE-MIXED-MATERIALS.md) admits soil, steel and quartz together with water phases. Pass the exact catalogue density for expanded material IDs to `vloodx_mixed_add_solid` / MCP `vloodx_mixed.add_solid`; incorrect density and moisture-bearing grid migration reject atomically.

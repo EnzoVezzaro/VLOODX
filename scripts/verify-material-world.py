@@ -58,6 +58,20 @@ try:
     assert final['water'][0]['id']==771 and abs(final['total_water_mass_kg']-mass)<1e-9
     assert m('vapor_snapshot')==packet(vapor,h) and not packet(vapor,h)['parcels']
     print('PASS C/MCP same-ID ice/liquid/vapor/condensation, rising transport and mass ledger',final['mass_residual_kg'],final['energy_residual_j'])
+
+    extra=create(2,2,2,.1);assert extra
+    try:
+        add_solid=bind('vloodx_mixed_add_solid',u32,u64,u64,u32,*([f64]*8))
+        m('create',bx=2,by=2,bz=2,spacing=.1)
+        assert add_solid(extra,10,20,1,1,.5,0,0,0,.1,1300)==0
+        reject=req('tools/call',dict(name='vloodx_mixed',arguments=dict(op='add_solid',id=10,material=20,x=1,y=1,z=.5,edge=.1,density=1300)))
+        assert reject['isError']
+        assert packet(snap,extra)==m('snapshot')
+        for id,x,material,d in ((10,.8,20,7850),(11,1.2,25,2650)):
+            assert add_solid(extra,id,material,x,1,.5,0,0,0,.1,d)==1
+            assert m('add_solid',id=id,material=material,x=x,y=1,z=.5,edge=.1,density=d)==packet(snap,extra)
+    finally:assert destroy(extra)==1
+
     def w(op,**kw):return call('vloodx_world',op,**kw)
     w('create',width=8,depth=8,height=8);w('configure_grid',edge_dmm=2500,gravity_mm=9810)
     for i,material in enumerate((8,20,25)):w('put',x=1+i*2,y=2,z=1,material=material)
@@ -91,6 +105,30 @@ try:
         assert packet(wv,world)==gas, 'render must not mutate vapor'
     finally:assert wd(world)==1
     print('PASS active voxel world native C/MCP vapor query and visible immutable native marker',gas['mass_kg'])
+
+    # One authoritative world: dry soil, steel, quartz, liquid, and later vapor.
+    ms=bind('vloodx_world_mixed_snapshot',u64,u64,buf,C.c_size_t)
+    save=bind('vloodx_world_save_checkpoint',u64,u64,buf,C.c_size_t)
+    world=wc(12,12,12);assert world
+    try:
+        assert cfg(world,1000,9810)==1
+        w('create',width=12,depth=12,height=12);w('configure_grid',edge_dmm=1000,gravity_mm=9810)
+        for x,y,z,material in ((3,3,0,8),(4,3,0,20),(5,3,0,25),(4,3,2,3)):
+            assert put(world,x,y,z,material)==1;w('put',x=x,y=y,z=z,material=material)
+        assert migrate(world,1000)==1;w('migrate_mixed',edge_dmm=1000)
+        mix=w('mixed_snapshot');assert mix==packet(ms,world)
+        assert [b['material'] for b in mix['solids']]==[8,20,25]
+        assert all(abs(b['mass_kg']-mass)<1e-9 for b,mass in zip(mix['solids'],[1.3,7.85,2.65]))
+        ident=mix['solids'][1]['id'];assert wh(world,ident,1000)==1;w('mixed_heat',id=ident,delta_j=1000)
+        for _ in range(24):
+            assert ws(world,5)==1;w('step',steps=5,compact=True)
+        mix=w('mixed_snapshot');assert mix==packet(ms,world)
+        assert mix['fluid_contacts']>0 and mix['thermal_contacts']>0
+        assert abs(mix['mass_residual_kg'])<1e-9 and abs(mix['energy_residual_j'])<1e-6
+        cp=w('checkpoint')['text'];assert json.loads(cp)==packet(save,world)
+        print('PASS combined native C/MCP soil/steel/quartz/liquid mass, contact, heat and checkpoint',mix['fluid_contacts'],mix['thermal_contacts'])
+    finally:assert wd(world)==1
+
 
 
 finally:
