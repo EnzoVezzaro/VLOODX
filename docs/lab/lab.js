@@ -25,6 +25,7 @@ const scenarios=[
  ["16","Tidal archipelago","160 × 120 × 40","Three tropical islands with broad native wave fields, beaches, rock shelves, foliage and a lighthouse."],
  ["17","Rolling & impacts","16 × 8 m","Planar disks · 240 Hz. A heavy wheel rolls down the incline into three lighter bodies. Step or play to see momentum transfer."],
  ["18","Lake spillway","72 × 32 × 22","A raised lake drains through a notch into a stepped waterfall. Watch the dry plain flood, adjust resistance or release bank soil."],
+ ["19","Dry Highlands · cube physics","144 × 96 × 72","Large solid-only native terrain from the Highlands generator. Edit every physical cube edge and settle vertically at 60 Hz; liquid coupling uses separate wet landscapes."],
 ];
 const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Grass","Roof","Trim","Leaves","Wood"];
 let frameSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null;
@@ -97,8 +98,8 @@ let playing=false,mode="hand",width=0,height=0,transform=null,drag=null,renderMs
 let requestCount=0,showGrid=false,loopToken=0,clockLast=0,clockDebt=0,autoSettling=false,quietTicks=0;
 const fmt=n=>typeof n==="string"&&/^\d{16,}$/.test(n)?BigInt(n).toLocaleString("en-US"):Number(n).toLocaleString("en-US");
 const metric=n=>Number(n.toPrecision(9));
-const worlds=new Set([8,12,13,15,17]);
-const sceneKinds=["Granular · 2D","Fluid · 2D","Structures","Structures","City","Stress test","Sandbox","Atmosphere","Water","Micro · 2D","Micro · 3D","Contacts","Coast","Highlands","Contacts","Islands","Planar · Blood raster","Lake"];
+const worlds=new Set([8,12,13,15,17,18]);
+const sceneKinds=["Granular · 2D","Fluid · 2D","Structures","Structures","City","Stress test","Sandbox","Atmosphere","Water","Micro · 2D","Micro · 3D","Contacts","Coast","Highlands","Contacts","Islands","Planar · Blood raster","Lake","Large solid physics"];
 scenarios.forEach((s,i)=>{
  const b=document.createElement("button");b.className="scene";b.dataset.scenario=i;
  b.setAttribute("aria-label",s[1]+" · "+s[2]+" · "+sceneKinds[i]);
@@ -167,6 +168,7 @@ function updateStats(result){
   const lines=[];
   if(flow)lines.push(flow,"Origin "+env.x0+", "+env.y0+" · "+env.wet+"/64 wet","Hydro "+fmt(env.hydro_steps)+" · CFD "+fmt(env.cfd_steps));
   if(env.supply_nl)lines.push("Rain · "+env.rain_ticks+" ticks left","Runoff "+fmt(env.runoff_cells)+" cells · Soil "+(env.soil_nl/1e9).toFixed(2)+" L","Stored "+(env.retained_nl/1e9).toFixed(2)+" L · Eroded "+fmt(env.eroded));
+  if(env.runoff_transport_nl)lines.push("Downhill runoff "+(env.runoff_transport_nl/1e9).toFixed(2)+" L · "+fmt(env.runoff_moves)+" moves");
   if(s.wind?.length)lines.push("Breeze · "+s.wind.length/2+" samples");
   if(env.thermal_contacts)lines.push("Heat exchanges "+fmt(env.thermal_contacts));
   $("climateReport").textContent=lines.join("\n");
