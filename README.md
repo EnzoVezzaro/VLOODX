@@ -21,7 +21,7 @@ It treats pixels and voxels as physical matter: independently addressable elemen
 - Native Blood 0.0.26 toolchain, CI, tests and validation scripts.
 - Bounded 2D world with stable pixel identity and deterministic cellular motion.
 - Bounded 3D voxel world with individually editable cells, authored bonds, support connectivity and limited loose-cell motion.
-- Sparse fine-microcell prototype and local Matter Lab.\n- Standalone 16³ sparse chunk store with quotas, stable cell IDs, dirty versions and sleep/wake state; integration into the current voxel world remains in progress.\n- Matched Blood/Rust storage benchmark with deterministic parity assertions.
+- Sparse fine-microcell prototype and local Matter Lab.\n- Standalone 16³ sparse chunk store with quotas, stable cell IDs, dirty versions, deterministic active-chunk worklists and sleep/wake state; integration into the current voxel world remains in progress.\n- Fixed-step scheduler utility with bounded catch-up and explicit dropped-time accounting; not yet wired into every solver.\n- Matched Blood/Rust storage benchmark with deterministic parity assertions.
 - Separate continuous free-pixel SoA/collision prototype.
 - Typed 24-material catalogue; not yet wired into every solver.
 - Independent hydrodynamics, particle-fluid, incompressible CFD, atmosphere and thermal experiments; not yet one coupled multiphase solver.
@@ -70,7 +70,7 @@ See [Matter Lab contract](docs/VOXEL-LAB.md), [benchmarks](benchmarks/README.md)
 ## Repository map
 
 - `physics.blood` — continuous free-pixel integration kernel and SoA prototype.
-- `src/` — native world, voxel, sparse chunk storage, material, fluid, thermal, environment, CLI, MCP, tests and benchmarks.\n- `benchmarks/reference/` — matched non-Blood reference kernels for cross-language comparison.
+- `src/` — native world, voxel, sparse chunk storage, scheduler, material, fluid, thermal, environment, CLI, MCP, tests and benchmarks.\n- `benchmarks/reference/` — matched non-Blood reference kernels for cross-language comparison.
 - `studio/` — local Matter Lab presentation and interaction host.
 - `scripts/` — reproducible validation and integration tests.
 - `agent/` — MCP documentation, skills and workflows.
