@@ -213,7 +213,9 @@ try:
     info=(u64*2)();coords=(f64*7)()
     assert query(h,0.5,0.5,1.5,0,0,-1,2,info,2,coords,7)==1 and info[0]==2 and abs(coords[0]-1.1)<1e-9
     assert migrate(h,1000)==1 and model_hz(h)==120
-    assert query(h,0.5,0.5,1.5,0,0,-1,2,info,2,coords,7)==2
+    assert query(h,0.5,0.5,1.5,0,0,-1,2,info,2,coords,7)==1 and info[0]==2 and abs(coords[0]-1.15)<1e-9
+    assert query(h,1.1,1.1,1.5,0,0,-1,2,info,2,coords,7)==1 and info[0]==4 and abs(coords[0]-0.965)<1e-9
+    assert tick(h)==0
     assert step(h,5)==1 and step(h,1)==1 and world_resize(h,750)==1 and world_heat(h,4,1000)==1
     n=world_mixed(h,None,0);out=(C.c_uint8*n)()
     assert n and world_mixed(h,out,n)==n

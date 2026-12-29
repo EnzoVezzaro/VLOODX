@@ -55,6 +55,27 @@ priv fn ray_box(origin:vloodx.contact3d.Vec3,unit:vloodx.contact3d.Vec3,lo:vlood
     .Some(RayInterval{enter,leave,normal})
 }
 
+// Liquid parcels use their actual physical contact radius, not the larger
+// nominal volume marker drawn by the raster. This is a local read-only
+// material inspection operation; origin-inside follows the same contract.
+priv fn ray_parcel(origin:vloodx.contact3d.Vec3,unit:vloodx.contact3d.Vec3,center:vloodx.contact3d.Vec3,r:f64,limit:f64)->Option<RayInterval> {
+    let delta=vloodx.contact3d.sub(origin,center)
+    let c=vloodx.contact3d.dot(delta,delta)-r*r
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    if c<=0.0 {return .Some(RayInterval{enter:0.0,leave:limit,normal:zero})}
+    let b=vloodx.contact3d.dot(delta,unit)
+    if b>=0.0 {return .None}
+    let discriminant=b*b-c
+    if discriminant<0.0 {return .None}
+    let root=discriminant.sqrt()
+    // Stable quadratic root avoids subtracting two nearly equal numbers.
+    let enter=c/(-b+root)
+    if enter>limit {return .None}
+    let contact=vloodx.contact3d.add(delta,vloodx.contact3d.mul(unit,enter))
+    let normal=vloodx.contact3d.mul(contact,1.0/r)
+    .Some(RayInterval{enter,leave:std.num.min(limit,-b+root),normal})
+}
+
 priv fn hit_at(id:u64,material:u8,origin:vloodx.contact3d.Vec3,unit:vloodx.contact3d.Vec3,interval:RayInterval)->GeometryHit {
     let p=vloodx.contact3d.add(origin,vloodx.contact3d.mul(unit,interval.enter))
     GeometryHit{id,material,distance_m:interval.enter,x_m:p.x,y_m:p.y,z_m:p.z,nx:interval.normal.x,ny:interval.normal.y,nz:interval.normal.z}
@@ -67,7 +88,8 @@ priv fn boundary_time(origin:f64,d:f64,cell:i64,pitch:f64)->f64 {
 
 // Read-only ordinary scene selection. Grid mode traverses only intersected
 // cells (3D DDA). Independent cube mode queries actual collider positions,
-// not the retained legacy lattice. Other authority modes reject explicitly.
+// not the retained legacy lattice. Mixed mode reads live solid cubes and
+// liquid contacts; other authority modes reject explicitly.
 pub fn geometry_query(w:World,origin:vloodx.contact3d.Vec3,direction:vloodx.contact3d.Vec3,limit_m:f64)->Option<GeometryHit> {
     if !std.f64.is_finite(limit_m) || limit_m<=0.0 || limit_m>1000.0 { return .None }
     for axis in 0..3 {
@@ -76,6 +98,33 @@ pub fn geometry_query(w:World,origin:vloodx.contact3d.Vec3,direction:vloodx.cont
     let norm=vloodx.contact3d.norm(direction)
     if !std.f64.is_finite(norm) || norm<0.000000000001 {return .None}
     let unit=vloodx.contact3d.mul(direction,1.0/norm)
+    if w.mixed_mode {
+        let .Some(m)=mixed_snapshot(w) else {return .None}
+        let best:Option<GeometryHit>=.None
+        let nearest=limit_m
+        let best_id:u64=std.u64.MAX
+        for b in m.solids {
+            let center=vloodx.contact3d.v(b.position.x,b.position.y,b.position.z)
+            let r=b.edge_m*0.5
+            let size=vloodx.contact3d.v(r,r,r)
+            let .Some(hit)=ray_box(origin,unit,vloodx.contact3d.sub(center,size),vloodx.contact3d.add(center,size),nearest) else {continue}
+            if hit.enter<nearest || (hit.enter==nearest && b.id<best_id) {
+                nearest=hit.enter
+                best_id=b.id
+                best=.Some(hit_at(b.id,b.material,origin,unit,hit))
+            }
+        }
+        for b in m.water {
+            let center=vloodx.contact3d.v(b.position.x,b.position.y,b.position.z)
+            let .Some(hit)=ray_parcel(origin,unit,center,b.nominal_edge_m*0.35,nearest) else {continue}
+            if hit.enter<nearest || (hit.enter==nearest && b.id<best_id) {
+                nearest=hit.enter
+                best_id=b.id
+                best=.Some(hit_at(b.id,3,origin,unit,hit))
+            }
+        }
+        return move best
+    }
     if independent_cubes(w) {
         let best:Option<GeometryHit>=.None
         let nearest=limit_m
@@ -141,5 +190,30 @@ test "ordinary independent collider query follows size and real body placement, 
     let .Some(h)=geometry_query(w,vloodx.contact3d.v(0.875,0.875,-1.0),vloodx.contact3d.v(0.0,0.0,1.0),5.0) else {assert false;return}
     assert h.id==id && std.f64.abs(h.distance_m-1.5625)<0.00000001
     assert geometry_query(w,vloodx.contact3d.v(0.77,0.77,-1.0),vloodx.contact3d.v(0.0,0.0,1.0),5.0).is_none()
+    assert w.tick==0
+}
+
+
+test "mixed ordinary selection reads live physical cube and water contact geometry without changing state" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,200,9810)
+    assert put(mut w,2,2,1,4) && put(mut w,5,5,2,3)
+    assert migrate_mixed(mut w,1000)
+    let before=std.json.encode(mixed_snapshot(w))
+    let down=vloodx.contact3d.v(0.0,0.0,-1.0)
+    let .Some(s)=geometry_query(w,vloodx.contact3d.v(0.5,0.5,1.5),down,2.0) else {assert false;return}
+    assert s.id==1 && s.material==4 && s.nz==1.0
+    assert std.f64.abs(s.distance_m-1.15)<0.00000001
+    let .Some(p)=geometry_query(w,vloodx.contact3d.v(1.1,1.1,1.5),down,2.0) else {assert false;return}
+    assert p.id==2 && p.material==3 && std.f64.abs(p.nz-1.0)<0.00000001
+    assert std.f64.abs(p.distance_m-0.965)<0.00000001
+    assert geometry_query(w,vloodx.contact3d.v(1.14,1.1,1.5),down,2.0).is_none()
+    assert geometry_query(w,vloodx.contact3d.v(1.1,1.1,1.5),down,0.9).is_none()
+    let .Some(inside)=geometry_query(w,vloodx.contact3d.v(1.1,1.1,0.5),down,0.01) else {assert false;return}
+    assert inside.id==2 && inside.distance_m==0.0 && inside.nz==0.0
+    assert w.tick==0 && before==std.json.encode(mixed_snapshot(w))
+    assert resize_blocks(mut w,500)
+    let .Some(shrunk)=geometry_query(w,vloodx.contact3d.v(1.1,1.1,1.5),down,2.0) else {assert false;return}
+    assert shrunk.id==2 && std.f64.abs(shrunk.distance_m-0.9825)<0.00000001
     assert w.tick==0
 }

@@ -247,7 +247,7 @@ Sparse thermal operations: heat (x,y,z + signed delta_mj), moisture (amount_mg),
 
 `vloodx_world migrate_mixed` (edge_dmm 200..4000 in eligible bounded ordinary grids) transactionally migrates the **existing** World into one real mixed authority, releases grid material arrays, and preserves physical centers/IDs. Native step then uses 120 Hz; clock_configure for the new rate. resize_blocks acts on real solid/liquid geometry; mixed_heat uses stable ID and ordinary delta_j; mixed_snapshot exposes native physical/thermal state. Legacy grid editing/inspection and direct dense checkpoint reject the migrated representation. Renderer coverage is backend-specific. C SDK and MCP independent same-handle migration states exactly match.
 
-`geometry_query`: metric origin_x_m/origin_y_m/origin_z_m, direction_x/y/z, limit_m. It returns actual nearest native ID/material, distance/position/normal, or null for miss. Grid or independent axis-aligned physical cubes only; unsupported rigid/mixed returns explicit error, no browser geometry copy and no tick advances. Read-only ordinary geometry selection.
+`geometry_query`: metric origin_x_m/origin_y_m/origin_z_m, direction_x/y/z, limit_m. It returns actual nearest native ID/material, distance/position/normal, or null for miss. Grid, independent axis-aligned physical cubes, or mixed solid AABBs and liquid contact spheres; unsupported rigid returns explicit error, no browser geometry copy and no tick advances. Read-only ordinary geometry selection.
 
 ### Native elastic assembly reference
 

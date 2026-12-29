@@ -540,14 +540,15 @@ print("PASS: native sparse sensible heat and moisture survive page checkpoint, c
 assert result(706)["hit"]["id"]==2 and abs(result(706)["hit"]["distance_m"]-1.1)<1e-9
 assert result(707)["mixed_mode"] and result(707)["runs"]==[] and result(707)["physics_hz"]==120
 assert result(708)["solids"][0]["id"]==1 and result(708)["water"][1]["id"]==4
-assert replies[709]["result"]["isError"] and replies[710]["result"]["isError"]
+assert replies[709]["result"]["isError"]
+assert result(710)["hit"]["id"]==2 and abs(result(710)["hit"]["distance_m"]-1.15)<1e-9
 assert result(712)["plan"]["steps"]==6 and result(713)["ticks"]==6
 assert result(716)["water"][1]["id"]==4 and result(716)["water"][1]["nominal_edge_m"]==0.075
 assert result(716)["external_heat_j"]==1000 and abs(result(716)["mass_residual_kg"])<1e-9 and abs(result(716)["energy_residual_j"])<1e-6
 assert not result(717)["supported"] and replies[718]["result"]["isError"]
 assert result(723)["hit"]["id"]==result(725)["hit"]["id"]==1
 assert abs(result(725)["hit"]["distance_m"]-1.15)<1e-9 and result(726)["tick"]==0
-print("PASS: same active native World migrates once to mixed 120Hz authority, stable IDs/heat/physical resizing, stale grid/query rejected and read-only native geometry follows actual cube size.")
+print("PASS: same active native World migrates once to mixed 120Hz authority, stable IDs/heat/physical resizing, stale grid rejected and mixed selection verified and read-only native geometry follows actual cube size.")
 assert result(736)==result(738) and replies[737]["result"]["isError"]
 assert result(739)["tick"]==3 and result(739)["max_distance_error_m"]<1e-8 and result(739)["max_bend_error_rad"]<1e-8
 assert result(740)["id"]==3 and abs(result(740)["position"]["x"])<1e-8
