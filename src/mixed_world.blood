@@ -10,7 +10,17 @@ pub struct World {
     priv bounds:vloodx.contact3d.Vec3
     priv water:vloodx.particle_fluid.Fluid
     priv water_ids:Vec<u64>
+    priv water_energy:Vec<f64>
     priv solids:Vec<vloodx.contact3d.CubeBody>
+    priv solid_energy:Vec<f64>
+    priv materials:vloodx.materials.Catalog
+    priv thermal_active:bool
+    priv placed_energy_j:f64
+    priv external_heat_j:f64
+    priv resize_energy_j:f64
+    priv freeze_count:u64
+    priv thaw_count:u64
+    priv thermal_contacts:u64
     priv ticks:u64
     priv edit_mass_kg:f64
     priv initial_mass_kg:f64
@@ -26,6 +36,10 @@ pub struct SolidView {
     pub velocity:vloodx.particle_fluid.Vec3
     pub edge_m:f64
     pub mass_kg:f64
+    pub enthalpy_j:f64
+    pub temperature_c:f64
+    pub ice_fraction:f64
+    pub phase:str
 }
 
 @derive(std.Json)
@@ -35,6 +49,10 @@ pub struct WaterView {
     pub velocity:vloodx.particle_fluid.Vec3
     pub nominal_edge_m:f64
     pub mass_kg:f64
+    pub enthalpy_j:f64
+    pub temperature_c:f64
+    pub ice_fraction:f64
+    pub phase:str
 }
 
 @derive(std.Json)
@@ -46,6 +64,18 @@ pub struct Snapshot {
     pub water:Vec<WaterView>
     pub water_mass_kg:f64
     pub solid_mass_kg:f64
+    pub ice_mass_kg:f64
+    pub total_water_mass_kg:f64
+    pub stored_energy_j:f64
+    pub placed_energy_j:f64
+    pub external_heat_j:f64
+    pub resize_energy_delta_j:f64
+    pub energy_residual_j:f64
+    pub freeze_count:u64
+    pub thaw_count:u64
+    pub pending_freeze:u64
+    pub pending_thaw:u64
+    pub thermal_contacts:u64
     pub placed_mass_kg:f64
     pub resize_mass_delta_kg:f64
     pub mass_residual_kg:f64
@@ -59,7 +89,7 @@ priv fn pvec(p:vloodx.contact3d.Vec3)->vloodx.particle_fluid.Vec3 {
 
 pub fn new(bounds:vloodx.contact3d.Vec3,spacing:f64)->Option<World> {
     let .Some(water)=vloodx.particle_fluid.new(pvec(bounds),spacing) else {return .None}
-    .Some(World {bounds,water:move water,water_ids:[],solids:[],ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
+    .Some(World {bounds,water:move water,water_ids:[],water_energy:[],solids:[],solid_energy:[],materials:vloodx.materials.defaults(),thermal_active:false,placed_energy_j:0.0,external_heat_j:0.0,resize_energy_j:0.0,freeze_count:0,thaw_count:0,thermal_contacts:0,ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
 }
 
 priv fn contains_id(w:World,id:u64)->bool {
@@ -100,7 +130,11 @@ pub fn add_solid(mut w:World,id:u64,material:u8,position:vloodx.contact3d.Vec3,v
         let .Some(p)=vloodx.particle_fluid.position_at(w.water,i) else {return false}
         if occupied_water(c,p,radius) {return false}
     }
-    w.initial_mass_kg+=1.0/c.body.inv_mass
+    let mass=1.0/c.body.inv_mass
+    let energy=mass*solid_cp(w,material)*20.0
+    w.initial_mass_kg+=mass
+    w.placed_energy_j+=energy
+    w.solid_energy.push(energy)
     w.solids.push(move c)
     true
 }
@@ -112,7 +146,11 @@ pub fn add_water(mut w:World,id:u64,position:vloodx.contact3d.Vec3,velocity:vloo
     for c in w.solids {if occupied_water(c,p,radius) {return false}}
     if !vloodx.particle_fluid.add(mut w.water,p,pvec(velocity)) {return false}
     w.water_ids.push(id)
-    w.initial_mass_kg+=vloodx.particle_fluid.parcel_mass(w.water)
+    let mass=vloodx.particle_fluid.parcel_mass(w.water)
+    let energy=mass*417680.0
+    w.water_energy.push(energy)
+    w.placed_energy_j+=energy
+    w.initial_mass_kg+=mass
     true
 }
 
@@ -160,14 +198,25 @@ pub fn resize_all(mut w:World,edge:f64)->bool {
     if !std.f64.is_finite(edge) || edge<0.02 || edge>0.4 {return false}
     let replacement:Vec<vloodx.contact3d.CubeBody>=[]
     for c in w.solids {
-        let .Some(next)=vloodx.contact3d.resize_cube(c,edge) else {return false}
+        // Frozen parcels retain water mass at the edited nominal spacing.
+        // The slightly larger ice collider reflects its lower density.
+        let actual=if c.material==3 {ice_edge(edge)} else {edge}
+        let .Some(next)=vloodx.contact3d.resize_cube(c,actual) else {return false}
         if !cube_inside(w,next) {return false}
         replacement.push(move next)
     }
     let before=solid_mass(w)+water_mass(w)
+    let energy_before=energy_total(w)
+    let old_water_mass=vloodx.particle_fluid.parcel_mass(w.water)
     if !vloodx.particle_fluid.resize_spacing(mut w.water,edge) {return false}
+    let water_ratio=vloodx.particle_fluid.parcel_mass(w.water)/old_water_mass
+    for i in 0..w.water_energy.len() {w.water_energy[i]*=water_ratio}
+    for i in 0..w.solid_energy.len() {
+        w.solid_energy[i]*=w.solids[i].body.inv_mass/replacement[i].body.inv_mass
+    }
     w.solids=move replacement
     w.edit_mass_kg+=solid_mass(w)+water_mass(w)-before
+    w.resize_energy_j+=energy_total(w)-energy_before
     true
 }
 
@@ -193,6 +242,7 @@ pub fn step(mut w:World,steps:u64)->bool {
         }
         for i in 0..w.solids.len() {constrain(mut w.solids[i],w.bounds)}
         support(mut w,2)
+        if w.thermal_active {thermal_step(mut w)}
         w.ticks+=1
     }
     true
@@ -200,22 +250,36 @@ pub fn step(mut w:World,steps:u64)->bool {
 
 pub fn snapshot(w:World)->Snapshot {
     let solids:Vec<SolidView>=[]
-    for c in w.solids {
+    let ice_mass=0.0
+    let pending_thaw:u64=0
+    for i in 0..w.solids.len() {
+        let c=w.solids[i]
+        let heat=solid_sample(w,i)
+        if c.material==3 {ice_mass+=heat.mass; if heat.energy>=334000.0*heat.mass {pending_thaw+=1}}
         solids.push(SolidView{id:c.id,material:c.material,position:pvec(c.body.position),velocity:pvec(c.body.velocity),
-            edge_m:vloodx.contact3d.cube_edge(c),mass_kg:1.0/c.body.inv_mass})
+            edge_m:vloodx.contact3d.cube_edge(c),mass_kg:heat.mass,enthalpy_j:heat.energy,temperature_c:temperature(heat),
+            ice_fraction:if heat.water {ice_fraction(heat)} else {0.0},phase:if heat.water {"ice"} else {"solid"}})
     }
     let water:Vec<WaterView>=[]
+    let pending_freeze:u64=0
     let particles=vloodx.particle_fluid.snapshot(w.water)
     // The only water insertion path appends exactly one ID after one
     // successful particle insertion. No step or resize reorders particles.
     for i in 0..w.water_ids.len() {
+        let heat=water_sample(w,i)
+        if heat.energy<=0.0 {pending_freeze+=1}
         water.push(WaterView{id:w.water_ids[i],position:particles.positions[i],velocity:particles.velocities[i],
-            nominal_edge_m:particles.spacing_m,mass_kg:vloodx.particle_fluid.parcel_mass(w.water)})
+            nominal_edge_m:particles.spacing_m,mass_kg:heat.mass,enthalpy_j:heat.energy,temperature_c:temperature(heat),
+            ice_fraction:ice_fraction(heat),phase:"liquid"})
     }
     let sm=solid_mass(w)
     let wm=water_mass(w)
     Snapshot {bounds:pvec(w.bounds),ticks:w.ticks,physics_hz:120,solids:move solids,water:move water,
-        water_mass_kg:wm,solid_mass_kg:sm,placed_mass_kg:w.initial_mass_kg,resize_mass_delta_kg:w.edit_mass_kg,
+        water_mass_kg:wm,solid_mass_kg:sm,ice_mass_kg:ice_mass,total_water_mass_kg:wm+ice_mass,stored_energy_j:energy_total(w),
+        placed_energy_j:w.placed_energy_j,external_heat_j:w.external_heat_j,resize_energy_delta_j:w.resize_energy_j,
+        energy_residual_j:energy_total(w)-w.placed_energy_j-w.external_heat_j-w.resize_energy_j,
+        freeze_count:w.freeze_count,thaw_count:w.thaw_count,pending_freeze,pending_thaw,thermal_contacts:w.thermal_contacts,
+        placed_mass_kg:w.initial_mass_kg,resize_mass_delta_kg:w.edit_mass_kg,
         mass_residual_kg:sm+wm-w.initial_mass_kg-w.edit_mass_kg,solid_contacts:w.solid_contacts,fluid_contacts:w.fluid_contacts}
 }
 
