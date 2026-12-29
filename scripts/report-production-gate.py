@@ -190,6 +190,24 @@ for file in ("linux-native-resource-lifecycle-3eeeb58-2026-12-29.json","m2-nativ
         record("resource_lifecycle_"+file,"unverified","Valid native resource artifact.",error=str(exc))
 
 try:
+    data,ev=artifact("m2-native-dense-600-tick-2026-12-29.json")
+    rows=data["runs"]
+    assert len(rows)==3 and len({r["final_checkpoint_sha256"] for r in rows})==1
+    for r in rows:
+        a=sorted(r["samples_ns"])
+        assert len(a)==600 and r["physical_ticks"]==600 and r["model_hz"]==120 and r["solids"]+r["liquid"]==5120
+        assert [r["p50_ns"],r["p95_ns"],r["p99_ns"],r["max_ns"]]==[a[299],a[569],a[593],a[599]]
+        assert r["under_60"]==sum(x<=16666667 for x in a) and r["under_120"]==sum(x<=8333333 for x in a)
+        assert r["mass_residual_kg"]==0 and math.isfinite(r["energy_residual_j"])
+    times=[r["p95_ns"]/1e6 for r in rows]
+    record("sustained_dense_native_physics", "failed" if any(x>BUDGET_120 for x in times) else "partial",
+           "Sustained actual dense 120Hz native world, fixed state fidelity, every step retained.",
+           **ev,candidate_p95_ms=times,under_60=[r["under_60"] for r in rows],under_120=[r["under_120"] for r in rows],
+           note="Contact density evolves; 60-step warm transient does not represent sustained model throughput.")
+except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:
+    record("sustained_dense_native_physics","unverified","Valid sustained actual native trace.",error=str(exc))
+
+try:
     data, ev = artifact("m2-native-external-contract-d351-2026-12-29.json")
     cap = data["hardware_capture"]
     assert cap["input"] == [1920,1080] and cap["scaling"] is False and cap["duration_s"] > 0

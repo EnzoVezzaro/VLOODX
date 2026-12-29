@@ -25,3 +25,7 @@ The native PGO compiler warned of 248 live unprofiled functions across 25 of 94 
 - Official first-party GPU/shader/material packages require separate pinned API and hardware verification. Any future GPU backend must consume the actual native authoritative geometry/state, keep CPU reference and depth/owner parity, and never add a separate simulation. No external renderer or desktop application is required for the core product. The current product renderer remains native Blood CPU raster; no GPU backend claimed.
 
 Actual native M2 `blood profile --lines --alloc --heap-live` on pressure-buffer implementation: 209,100 allocations, 375.4 MiB allocated, 6 buffer copies including setup/checkpoints, zero live heap at exit in the instrumented process. Sampled hotspots (281 mapped samples): dense_neighbors_at 16.7%, pressure_rebuild 14.6%, project_from 14.6%. The hot-loop allocation reports drove exact reused scratch and sparse bucket candidate optimization. Sampling percentages are directional, not production timing.
+
+### Latest pressure/allocated-scratch candidate experiment
+
+Exact 2c5edfe target M2 repeated PGO experiment under the same physical workload: LTO p50 8.826 / p95 12.927 ms, PGO p50 7.844 / p95 11.754 ms. All six complete snapshots/checkpoints and conservation/contact ledgers remain identical. The median physics time is now within 8.33 ms, but p95 is not; no 120 Hz guarantee. Compiler warns of 249 live unprofiled functions across 26/94 units. [Raw latest figures](../benchmarks/results/m2-blood-native-pgo-pressure-latest-2026-12-29.json).
