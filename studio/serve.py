@@ -60,12 +60,15 @@ class NativeLab:
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--port",type=int,default=4193)
+    parser.add_argument("--allow-pages",action="store_true",help="Opt in to paired native Matter Lab access from the official Vloodx GitHub Pages origin")
     args=parser.parse_args()
     if not (1024<=args.port<=65535): parser.error("port must be 1024..65535")
     lab=NativeLab()
     token=secrets.token_urlsafe(24)
     hosts={f"127.0.0.1:{args.port}",f"localhost:{args.port}"}
     origins={"http://"+h for h in hosts}
+    pages_origin="https://enzovezzaro.github.io"
+    if args.allow_pages: origins.add(pages_origin)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def reply(self,status,body,content_type):
@@ -75,6 +78,9 @@ def main():
             self.send_header("Cache-Control","no-store")
             self.send_header("X-Content-Type-Options","nosniff")
             self.send_header("Referrer-Policy","no-referrer")
+            if args.allow_pages and self.path=="/api/lab" and self.headers.get("Origin")==pages_origin:
+                self.send_header("Access-Control-Allow-Origin",pages_origin)
+                self.send_header("Vary","Origin")
             self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
             self.end_headers()
             self.wfile.write(body)
@@ -88,6 +94,7 @@ def main():
             files.update({
                 "/brand.css": ("brand.css", "text/css"),
                 "/brand.svg": (ROOT / "docs/brand/vloodx.svg", "image/svg+xml"),
+                "/icon.svg": (ROOT / "docs/brand/favicon.svg", "image/svg+xml"),
                 "/brand-motion.mp4": (ROOT / "docs/brand/crimson-native.mp4", "video/mp4"),
             })
             for index in range(18):
@@ -97,6 +104,20 @@ def main():
                 f,typ=files[self.path]
                 return self.reply(200,(STUDIO/f).read_bytes(),typ)
             self.reply(404,b"Not found","text/plain")
+        def do_OPTIONS(self):
+            if not args.allow_pages or self.path!="/api/lab" or self.headers.get("Host") not in hosts or self.headers.get("Origin")!=pages_origin or self.headers.get("Access-Control-Request-Method")!="POST":
+                return self.reply(403,b"Denied","text/plain")
+            requested={v.strip().lower() for v in self.headers.get("Access-Control-Request-Headers","").split(",") if v.strip()}
+            if not requested <= {"content-type","x-vloodx-token"}:return self.reply(403,b"Denied","text/plain")
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin",pages_origin)
+            self.send_header("Access-Control-Allow-Methods","POST")
+            self.send_header("Access-Control-Allow-Headers","Content-Type, X-Vloodx-Token")
+            self.send_header("Access-Control-Allow-Private-Network","true")
+            self.send_header("Vary","Origin")
+            self.send_header("Cache-Control","no-store")
+            self.send_header("Content-Length","0")
+            self.end_headers()
         def do_POST(self):
             if self.path!="/api/lab" or self.headers.get("Host") not in hosts or self.headers.get("Origin") not in origins or not secrets.compare_digest(self.headers.get("X-Vloodx-Token",""),token):
                 return self.reply(403,b"Denied","text/plain")
@@ -118,6 +139,8 @@ def main():
     try:
         with http.server.ThreadingHTTPServer(("127.0.0.1",args.port),Handler) as server:
             print(f"Vloodx native studio: http://127.0.0.1:{args.port}",flush=True)
+            if args.allow_pages:
+                print(f"PAIRING TOKEN (paste only into https://enzovezzaro.github.io/vloodx/lab/): {token}",flush=True)
             server.serve_forever()
     finally: lab.close()
 

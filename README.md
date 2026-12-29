@@ -1,5 +1,9 @@
 <div align="center">
-  <img src="docs/brand/vloodx.svg" alt="Vloodx" width="380">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/vloodx.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/brand/vloodx-light.svg">
+    <img src="docs/brand/vloodx-light.svg" alt="Vloodx" width="420">
+  </picture>
 
   **Every pixel is matter.**
 
@@ -9,7 +13,7 @@
 ![Vloodx — the physical-pixel engine](docs/brand/banner.png)
 
 > [!WARNING]
-> **Vloodx is experimental pre-alpha software built on Blood 0.0.26.** The compiler, native APIs and simulation model can change without compatibility guarantees. Physics modules use different numerical approximations; they are not yet a fully coupled, validated scientific or engineering solver. Do not use Vloodx for safety-critical predictions. GPU simulation, a stable SDK/ABI, and complete cross-material coupling remain work in progress. Benchmark results describe the named fixtures and hardware, not guaranteed game frame rates.
+> **Vloodx is experimental pre-alpha software built on Blood 0.0.26.** The compiler, native APIs and simulation model can change without compatibility guarantees. Physics modules use different numerical approximations; they are not yet a fully coupled, validated scientific or engineering solver. Do not use Vloodx for safety-critical predictions. GPU simulation, a stable SDK/ABI (experimental ABI 1 is available), and complete cross-material coupling remain work in progress. Benchmark results describe the named fixtures and hardware, not guaranteed game frame rates.
 
 Vloodx is a reusable physical-pixel engine written in [Blood](https://github.com/anomalyco/blood). Build interactive worlds from addressable matter rather than static scenery. The simulation owns the state: renders, tools and agents read the same native world.
 
@@ -19,30 +23,40 @@ Vloodx is a reusable physical-pixel engine written in [Blood](https://github.com
 - **Interactive editing.** Matter Lab exposes native state, diagnostics, topology and scene controls. Only supported native operations mutate the world.
 - **Agent-ready.** CLI, stdio MCP, documented capabilities and reproducible scenarios.
 
-## Get started
+## Install Vloodx
 
-Install [Blood](https://github.com/anomalyco/blood#get-started) and use the project-pinned toolchain. Then:
+Vloodx is an **agent-first engine SDK**, with native CLI, MCP and verified skills included in the distribution. Matter Lab is an optional developer testing interface, not part of the product runtime.
+
+Download the [v0.7.1 pre-alpha distribution](https://github.com/EnzoVezzaro/vloodx/releases/tag/v0.7.1) for macOS ARM64 or Linux x64, or use the versioned checksum-verifying user-local installer:
 
 ```sh
-git clone https://github.com/EnzoVezzaro/VLOODX.git
-cd VLOODX
-blood --version
-./scripts/validate.sh
-./build/vloodx doctor
-./build/vloodx simulate 48 32 120
+curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.7.1/install.sh
+bash install.sh
+export PATH="$HOME/.local/bin:$PATH"
+vloodx doctor
+vloodx simulate 48 32 120
 ```
 
-The checked-in pin is Blood `0.0.26`. The current validation workflow also uses Python 3 and Node.js for test transport and replay checks. Read the [toolchain decision](docs/decisions/0001-blood-toolchain.md) before changing compiler versions.
+### Agent-first
 
-Or paste into your coding agent:
-
-```text
-Read VLOODX/AGENTS.md and docs/README.md. Use the pinned Blood toolchain.
-Build, run the native tests, and open Matter Lab. Verify an actual
-simulation before claiming a feature or performance result.
+```sh
+vloodx-agent config      # standard MCP JSON (any MCP client)
+vloodx-agent setup codex # opt-in: register MCP + integration skill
+# or: vloodx-agent setup claude
 ```
 
-## Matter Lab
+Agents can call the bundled native MCP tools `vloodx_simulate` and `vloodx_world` to create, edit, step and inspect isolated state. See the [agent-first integration guide](docs/INTEGRATE.md) and [MCP contract](agent/mcp/README.md). Registration is explicit; the installer does not change your agent settings.
+
+### Embed Vloodx in your application
+
+Link the experimental native ABI 1 via the generated `include/vloodx-sdk.h` and `lib/libvloodx` shared library. The [actual C consumer](examples/sdk/native_consumer.c) proves create, put/erase, fixed-step, stable identity, material-buffer transfer and handle teardown. Other languages can wrap this ABI; stable bindings and package registries are future work. Your application owns rendering and game logic.
+
+[Read the integration and build guide →](docs/INTEGRATE.md)
+
+## Optional developer playground: Matter Lab
+
+Launch the bundled testing interface with `vloodx-agent lab` or pair the [hosted Matter Lab](https://enzovezzaro.github.io/vloodx/lab/) using `vloodx-agent lab --allow-pages`. The hosted UI connects to your local native Blood process; it is not a browser physics reimplementation. From source:
+
 
 ```sh
 blood build vloodx.lab.main --release -o build/vloodx-lab
@@ -88,6 +102,7 @@ See [benchmarks and methodology](benchmarks/README.md) and [independent verifica
 
 ## Build an integration
 
+- [Installation and SDK integration](docs/INTEGRATE.md)
 - [Architecture](ARCHITECTURE.md) and [engine platform plan](docs/ENGINE-PLATFORM-PLAN.md)
 - [Material contract](docs/physics/MATERIAL-CONTRACT.md) and [port attribution](docs/physics/PORT-ATTRIBUTION.md)
 - [Reference engine comparison](docs/ALTERNATIVE-ENGINE-COMPARISON.md)
