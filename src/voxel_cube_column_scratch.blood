@@ -3,6 +3,7 @@ namespace vloodx.voxel
 @derive(Copy)
 priv struct ColumnLocal {
     start:f64
+    start_velocity:f64
     z:f64
     velocity:f64
     mass:f64
@@ -17,23 +18,33 @@ priv struct ColumnMeanContact {
     weighted_v:f64
     mean_q:f64
 }
-priv fn step_cube_columns_gathered(mut w:World,layout:CubeColumnLayout) {
+priv fn step_cube_columns_gathered(mut w:World,mut layout:CubeColumnLayout) {
     let dt=1.0/120.0
     let edge=w.cube_edge_dmm.to_f64()/10000.0
     let r=edge*0.5
     let dv=w.gravity_mm.to_f64()/1000.0*dt
     let count=w.cube_bodies.len()
-    let local:Vec<ColumnLocal>=Vec.filled(layout.tallest,ColumnLocal{start:0.0,z:0.0,velocity:0.0,mass:0.0,offset:0.0})
+    let local:Vec<ColumnLocal>=Vec.filled(layout.tallest,ColumnLocal{start:0.0,start_velocity:0.0,z:0.0,velocity:0.0,mass:0.0,offset:0.0})
     let scratch:Vec<ColumnMeanContact>=Vec.filled(layout.tallest,ColumnMeanContact{first:0,end:0,mass:0.0,weighted_q:0.0,weighted_v:0.0,mean_q:0.0})
     let moved:u64=0
+    let columns=layout.starts.len()-1
+    if layout.awake.len()!=columns || layout.sleep_gravity_mm!=w.gravity_mm || layout.sleep_edge_dmm!=w.cube_edge_dmm {
+        layout.awake=Vec.filled(columns,true)
+        layout.sleep_gravity_mm=w.gravity_mm
+        layout.sleep_edge_dmm=w.cube_edge_dmm
+    }
     // Gather once, execute both exact separated-column substeps in
     // bounded contiguous scratch, then write back only Z and Vz once.
-    for column in 0..layout.starts.len()-1 {
+    for column in 0..columns {
+        // A sleeping column is an exact fixed point: it contributes no
+        // moves and its bodies already hold the bits this tick would write.
+        if !layout.awake[column] {continue}
         let first=layout.starts[column]
         let n=layout.starts[column+1]-first
+        if n==0 {layout.awake[column]=false;continue}
         for j in 0..n {
             let b=w.cube_bodies[layout.order[first+j]].body
-            local[j]=ColumnLocal{start:b.position.z,z:b.position.z,velocity:b.velocity.z,mass:1.0/b.inv_mass,offset:j.to_f64()*edge}
+            local[j]=ColumnLocal{start:b.position.z,start_velocity:b.velocity.z,z:b.position.z,velocity:b.velocity.z,mass:1.0/b.inv_mass,offset:j.to_f64()*edge}
         }
         for _ in 0..2 {
             let groups:u64=0
@@ -66,13 +77,16 @@ priv fn step_cube_columns_gathered(mut w:World,layout:CubeColumnLayout) {
                 }
             }
         }
+        let fixed=true
         for j in 0..n {
             let i=layout.order[first+j]
             let b=local[j]
             w.cube_bodies[i].body.position.z=b.z
             w.cube_bodies[i].body.velocity.z=b.velocity
             if std.f64.abs(b.z-b.start)>0.00001 {moved+=1}
+            if std.f64.to_bits(b.z)!=std.f64.to_bits(b.start) || std.f64.to_bits(b.velocity)!=std.f64.to_bits(b.start_velocity) {fixed=false}
         }
+        if fixed {layout.awake[column]=false}
     }
     w.scanned=count
     w.last_moves=moved
@@ -107,11 +121,11 @@ pub fn bench_column_scratch()->u8 needs {std.sys.Stdio} {
                 step_cube_columns_scalar(mut a,la)
                 ref_ns=std.perf.now_ns()-t
                 let t=std.perf.now_ns()
-                step_cube_columns_gathered(mut b,lb)
+                step_cube_columns_gathered(mut b,mut lb)
                 cand_ns=std.perf.now_ns()-t
             } else {
                 let t=std.perf.now_ns()
-                step_cube_columns_gathered(mut b,lb)
+                step_cube_columns_gathered(mut b,mut lb)
                 cand_ns=std.perf.now_ns()-t
                 let t=std.perf.now_ns()
                 step_cube_columns_scalar(mut a,la)
@@ -137,4 +151,36 @@ pub fn bench_column_scratch()->u8 needs {std.sys.Stdio} {
     }
     std.sys.Stdio.write_out(std.json.encode(reports)) ?? ()
     0
+}
+
+test "sleeping aligned columns stay bit-identical to an uncached solve across settling, zero gravity and edits" {
+    let .Some(a)=scenario(18) else {assert false;return}
+    let .Some(b)=scenario(18) else {assert false;return}
+    assert resize_blocks(mut a,1250) && resize_blocks(mut b,1250)
+    for t in 0..220 {
+        // Weather-style gravity changes do not discard the cached layout,
+        // so the sleep state must notice them on its own.
+        if t==100 {a.gravity_mm=0;b.gravity_mm=0}
+        if t==130 {a.gravity_mm=9810;b.gravity_mm=9810}
+        if t==170 {
+            let k=a.cube_bodies.len()-1
+            let c=a.cube_bodies[k]
+            let z=(a.height.to_f64()*a.edge_dmm.to_f64()/10000.0-0.5)*1000.0
+            assert move_cube_center(mut a,k,c.id,c.body.position.x*1000.0,c.body.position.y*1000.0,z).is_some()
+            assert move_cube_center(mut b,k,c.id,c.body.position.x*1000.0,c.body.position.y*1000.0,z).is_some()
+        }
+        step(mut a,true)
+        b.cube_layout=.None
+        step(mut b,true)
+        assert a.tick==b.tick && a.last_moves==b.last_moves && a.scanned==b.scanned
+        for i in 0..a.cube_bodies.len() {
+            let x=a.cube_bodies[i].body
+            let y=b.cube_bodies[i].body
+            assert std.f64.to_bits(x.position.z)==std.f64.to_bits(y.position.z)
+            assert std.f64.to_bits(x.velocity.z)==std.f64.to_bits(y.velocity.z)
+        }
+    }
+    let .Some(sa)=save_world(a) else {assert false;return}
+    let .Some(sb)=save_world(b) else {assert false;return}
+    assert sa==sb
 }
