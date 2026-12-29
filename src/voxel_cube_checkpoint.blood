@@ -3,7 +3,8 @@ namespace vloodx.voxel
 // Canonical native dry-body checkpoint. The former lattice is no longer
 // authoritative: store exact collider positions/velocities and stable IDs,
 // not the old cells. Compact aligned-column format covers large dry worlds.
-// Constraints, active material fields and other authorities fail closed.
+// Active material fields and other authorities fail closed; constraint
+// topology uses a separate schema-3 envelope below.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct CubeCheckpoint {
@@ -46,7 +47,7 @@ priv fn checkpoint_aligned(w:World)->bool {
 
 priv fn can_checkpoint_cubes(w:World)->bool {
     let n=w.cube_bodies.len()
-    if !w.cube_mode || w.mixed_mode || w.linked || constrained_cube_authority(w) || n==0 || n!=w.live || n>262144 || w.width*w.depth*w.height>1048576 || w.water.wet_count!=0 || w.water.open_sea || w.water.basin || w.water.entries.len()!=0 || w.env.report.supply_nl!=0 || w.env.report.weather_ticks!=0 || w.env.report.flow || w.env.fronts.len()!=0 || w.env.zones.len()!=0 || w.env.breeze!=0 || w.assembly_state!=0 || w.effect_running || w.effect_kind!=0 || w.drops.len()!=0 || w.orb_state!=0 {return false}
+    if !w.cube_mode || w.mixed_mode || w.linked || n==0 || n!=w.live || n>262144 || w.width*w.depth*w.height>1048576 || w.water.wet_count!=0 || w.water.open_sea || w.water.basin || w.water.entries.len()!=0 || w.env.report.supply_nl!=0 || w.env.report.weather_ticks!=0 || w.env.report.flow || w.env.fronts.len()!=0 || w.env.zones.len()!=0 || w.env.breeze!=0 || w.assembly_state!=0 || w.effect_running || w.effect_kind!=0 || w.drops.len()!=0 || w.orb_state!=0 {return false}
     for f in w.fields {if f!=0 {return false}}
     if n>65536 && !checkpoint_aligned(w) {return false}
     // Ensure restoring shape-derived inertia/density is lossless.
@@ -163,4 +164,80 @@ test "native aligned dry cube checkpoint is compact and rejects corrupt duplicat
     p.ids[1]=p.ids[0]
     let modified=std.json.encode(p)
     assert load_world(std.json.encode(GridEnvelope{sha256:grid_digest(modified),payload:move modified})).is_none()
+}
+
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavedDistance {
+    id:u64
+    first_id:u64
+    second_id:u64
+    rest_m:f64
+    compliance_m_per_n:f64
+    lambda:f64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ConstrainedCheckpoint {
+    version:u64
+    cubes:str
+    pins:Vec<u64>
+    links:Vec<SavedDistance>
+}
+
+// A constrained checkpoint wraps the same exact body packet and stores
+// only topology and the last valid substep's observable multipliers.
+// No second set of body poses exists during save or restoration.
+priv fn save_constrained_checkpoint(w:World)->Option<str> {
+    if !constrained_cube_authority(w) || w.cube_bodies.len()>128 || w.cube_links.len()>512 {return .None}
+    let .Some(cubes)=save_cube_checkpoint(w) else {return .None}
+    let links:Vec<SavedDistance>=[]
+    for l in w.cube_links {
+        if !std.f64.is_finite(l.lambda) || std.f64.abs(l.lambda)>1000000000000.0 {return .None}
+        links.push(SavedDistance{id:l.id,first_id:w.cube_bodies[l.first].id,second_id:w.cube_bodies[l.second].id,rest_m:l.rest_m,compliance_m_per_n:l.compliance_m_per_n,lambda:l.lambda})
+    }
+    let payload=std.json.encode(ConstrainedCheckpoint{version:3,cubes:move cubes,pins:w.cube_pins.clone(),links:move links})
+    let text=std.json.encode(GridEnvelope{sha256:grid_digest(payload),payload:move payload})
+    if std.bytes.of_str(text).len()>WORLD_CHECKPOINT_BYTES {return .None}
+    .Some(move text)
+}
+
+priv fn load_constrained_checkpoint(payload:str)->Option<World> {
+    let p=try {std.json.decode<ConstrainedCheckpoint>(payload)?} catch {std.json.Bad{..}=>return .None}
+    if p.version!=3 || p.pins.len()>128 || p.links.len()>512 || p.pins.len()+p.links.len()==0 {return .None}
+    let envelope=try {std.json.decode<GridEnvelope>(p.cubes)?} catch {std.json.Bad{..}=>return .None}
+    if grid_digest(envelope.payload)!=envelope.sha256 {return .None}
+    let .Some(w)=load_cube_checkpoint(envelope.payload) else {return .None}
+    if w.cube_bodies.len()>128 || w.resting {return .None}
+    for id in p.pins {
+        if cube_pinned(w,id) {return .None}
+        let .Some(i)=cube_index(w,id) else {return .None}
+        let body=w.cube_bodies[i].body
+        if vloodx.contact3d.norm(body.velocity)!=0.0 || vloodx.contact3d.norm(body.omega)!=0.0 || !pin_cube(mut w,id,true) {return .None}
+    }
+    for l in p.links {
+        if !std.f64.is_finite(l.lambda) || std.f64.abs(l.lambda)>1000000000000.0 || !add_cube_distance(mut w,l.id,l.first_id,l.second_id,l.rest_m,l.compliance_m_per_n) {return .None}
+    }
+    for i in 0..p.links.len() {w.cube_links[i].lambda=p.links[i].lambda}
+    .Some(move w)
+}
+
+test "native constrained checkpoint restores link force support and exact continuation" {
+    let .Some(a)=new(8,8,16) else {assert false;return}
+    assert configure(mut a,250,9810)
+    assert put(mut a,3,3,5,4) && put(mut a,3,3,6,1)
+    assert resize_blocks(mut a,1250)
+    let bottom=a.cube_bodies[0].id
+    let top=a.cube_bodies[1].id
+    assert pin_cube(mut a,top,true)
+    assert add_cube_distance(mut a,9,bottom,top,0.25,0.001)
+    for _ in 0..20 {step(mut a,true)}
+    let .Some(text)=save_world(a) else {assert false;return}
+    let .Some(b)=load_world(text) else {assert false;return}
+    assert constrained_cube_authority(b) && cube_pinned(b,top)
+    assert std.json.encode(cube_constraint(a,9))==std.json.encode(cube_constraint(b,9))
+    assert save_world(b)==.Some(text)
+    for _ in 0..20 {step(mut a,true);step(mut b,true);assert save_world(a)==save_world(b)}
+    assert a.tick==40 && b.tick==40
 }
