@@ -212,7 +212,26 @@ priv fn cube(mut f:Film,u:f64,v:f64,top:f64,size:f64,high:f64,mask:u64,owner:u64
     }
 }
 
+// Native center-only optical sample for ordinary wet views. The same
+// physical water-ray function and lighting are used by the scalar path.
+priv fn sample_water_center(w:World,tag:u64,v:View,scale:f64,ox:f64,oy:f64)->u64 {
+    if (tag%8&1)==0 {return 0}
+    let i=tag/8
+    let x=i%w.width
+    let y=i/w.width%w.depth
+    let z=i/(w.width*w.depth)
+    let u=screen_u(w,x,y,v.turn)
+    let vv=screen_v(w,x,y,v.turn)
+    let center=ox+(u-vv)*scale
+    let edge=oy+((u+vv)*0.49-(z+1).to_f64()*0.94)*scale
+    if center+scale<0.0 || center-scale>=v.width.to_f64() || edge+2.0*scale<0.0 || edge-scale>=v.height.to_f64() {return 0}
+    let shade:u64=if v.shadows && occluded(w,x,y,z) {168} else {256}
+    water_light(w,x,y,z,head_at(w,y*w.width+x,z),v.turn,shade,0.5,0.5)
+}
 priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
+    draw_cell_prepared(w,mut f,i,mask,.None)
+}
+priv fn draw_cell_prepared(w:World,mut f:Film,i:u64,mask:u64,prepared:Option<u64>) {
     let x=i%w.width
     let y=i/w.width%w.depth
     let z=i/(w.width*w.depth)
@@ -243,7 +262,7 @@ priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
     let edge=f.oy+((u+v)*0.49-top*0.94)*f.scale
     if center+f.scale<0.0 || center-f.scale>=f.view.width.to_f64() || edge+2.0*f.scale<0.0 || edge-f.scale>=f.view.height.to_f64() { return }
     let light=262+(x*17+y*31+z*47)%29
-    if f.view.shadows && occluded(w,x,y,z) { light=light*68/100 }
+    if prepared.is_none() && f.view.shadows && occluded(w,x,y,z) { light=light*68/100 }
     if f.linked_detail && f.edited_blocks<256 && vloodx.microcells.edited_block(w.fine,i) {
         edited_tiles(w,mut f,x,y,z,u,v,owner,light)
         return
@@ -252,7 +271,7 @@ priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
         let shade:u64=if light<240 { 168 } else { 256 }
         let col=y*w.width+x
         let h=head_at(w,col,z)
-        let water=water_light(w,x,y,z,h,t,shade,0.5,0.5)
+        let water=if prepared is .Some(c) {c} else {water_light(w,x,y,z,h,t,shade,0.5,0.5)}
         // Supersample optical paths when the projected cell spans many
         // pixels. All rays originate on the same conserved column top.
         if f.scale>=6.0 && f.view.detail>1 && !f.view.grid {
@@ -953,6 +972,10 @@ priv fn draw_native_film(mut w:World,v:View)->Option<Film> {
         let tag=f.water[k]
         draw_cell(w,mut f,tag/8,tag%8)
     }
+    draw_world_overlay(w,mut f)
+    .Some(move f)
+}
+priv fn draw_world_overlay(w:World,mut f:Film) {
     for k in 0..w.env.rain_hits.len()/3 { streak(w,mut f,w.env.rain_hits[k*3],w.env.rain_hits[k*3+1],true) }
     for k in 0..w.env.wind.len()/2 { streak(w,mut f,w.env.wind[k*2],w.env.wind[k*2+1],false) }
     // Native warm-colored markers are sampled only from cells receiving heat.
@@ -967,8 +990,35 @@ priv fn draw_native_film(mut w:World,v:View)->Option<Film> {
         transient_glyph(mut f,px,py,2)
     }
     transient_objects(w,mut f)
-    .Some(move f)
 }
+priv fn grid_parallel_supported(w:World,v:View)->bool needs {std.tasks.Tasks} {
+    !w.cube_mode && !w.mixed_mode && !rigid_scene(w) && w.depth>1 && !w.linked &&
+        v.width*v.height>=262144 && std.tasks.Tasks.width()>1
+}
+priv fn grid_parallel_film(mut w:World,v:View)->Film needs {std.tasks.Tasks} {
+    let _=rebuild(mut w)
+    let _=water_refresh(mut w)
+    let f=base_layer(mut w,v)
+    // The parallel path is only for exactly one center optical sample
+    // per water surface. Supersampled views retain the original path.
+    if f.water.len()>=512 && (f.scale<6.0 || f.view.detail<=1 || f.view.grid) {
+        let view=f.view
+        let scale=f.scale
+        let ox=f.ox
+        let oy=f.oy
+        let colors=std.tasks.par_map_dynamic(f.water.clone(),256,|tag|sample_water_center(w,tag,view,scale,ox,oy))
+        f.raster_workers=std.num.min(std.tasks.Tasks.width(),(f.water.len()+255)/256)
+        for k in 0..f.water.len() {
+            let tag=f.water[k]
+            draw_cell_prepared(w,mut f,tag/8,tag%8,if (tag%8&1)!=0 {.Some(colors[k])} else {.None})
+        }
+    } else {
+        for tag in f.water {draw_cell(w,mut f,tag/8,tag%8)}
+    }
+    draw_world_overlay(w,mut f)
+    move f
+}
+
 // Optional native task-host raster. Scalar renderer remains the exact
 // fallback for hosts without a scheduler and for small/unrelated worlds.
 priv fn body_parallel_supported(w:World,v:View)->bool needs {std.tasks.Tasks} {
@@ -977,9 +1027,9 @@ priv fn body_parallel_supported(w:World,v:View)->bool needs {std.tasks.Tasks} {
 }
 pub fn raster_buffer_parallel(mut w:World,v:View)->Option<NativeRaster> needs {std.tasks.Tasks} {
     if !view_valid(v) {return .None}
-    if !body_parallel_supported(w,v) {return raster_buffer(mut w,v)}
+    if !body_parallel_supported(w,v) && !grid_parallel_supported(w,v) {return raster_buffer(mut w,v)}
     let start=std.perf.now_ns()
-    let f=independent_body_strips(w,v)
+    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v)} else {grid_parallel_film(mut w,v)}
     .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:move f.mixed_owner_ids,pixels:move f.pixels})
 }
 pub fn raster_buffer(mut w:World,v:View)->Option<NativeRaster> {
@@ -1010,9 +1060,9 @@ pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<
 }
 pub fn next_frame_parallel(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> needs {std.tasks.Tasks} {
     if !view_valid(v) {return .None}
-    if !body_parallel_supported(w,v) {return next_frame(mut w,v,mut history,base)}
+    if !body_parallel_supported(w,v) && !grid_parallel_supported(w,v) {return next_frame(mut w,v,mut history,base)}
     let start=std.perf.now_ns()
-    let f=independent_body_strips(w,v)
+    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v)} else {grid_parallel_film(mut w,v)}
     .Some(finish_native_frame(w,move f,mut history,base,start))
 }
 test "direct native framebuffer equals the transported native framebuffer" {
@@ -1307,6 +1357,25 @@ test "visible mask groups preserve exact full archipelago raster through natural
             for k in 0..w.env.wind.len()/2 {streak(w,mut reference,w.env.wind[k*2],w.env.wind[k*2+1],false)}
             assert candidate.faces==reference.faces && candidate.cells==reference.cells && candidate.fine_faces==reference.fine_faces && candidate.view.detail==reference.view.detail
             assert candidate.pixels==reference.pixels && candidate.depth==reference.depth
+        }
+    }
+}
+
+test "parallel center water optics preserve exact native rendered samples and supersampled fallback" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=scenario(15) else {assert false;return}
+        assert start_weather(mut w,3)
+        for t in 0..4 {
+            let v=View{width:1920,height:1080,turn:t,zoom:if t==3 {1250} else {1000},pan_x:if t==2 {-300} else {0},pan_y:if t==2 {120} else {0},shadows:t!=1,grid:t==2,detail:8}
+            for _ in 0..2 {
+                step(mut w,true)
+                let .Some(reference)=draw_native_film(mut w,v) else {assert false;return}
+                let actual=grid_parallel_film(mut w,v)
+                assert actual.pixels==reference.pixels && actual.depth==reference.depth
+                assert actual.faces==reference.faces && actual.cells==reference.cells && actual.view.detail==reference.view.detail
+                if actual.scale<6.0 || v.grid {assert actual.raster_workers>1}
+                else {assert actual.raster_workers==1}
+            }
         }
     }
 }
