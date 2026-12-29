@@ -86,7 +86,7 @@ cc -Iinclude examples/sdk/native_consumer.c -Llib -lvloodx \
 | ABI 1 function | Contract |
 |---|---|
 | `vloodx_sdk_version()` | 1, experimental ABI revision |
-| `vloodx_sdk_capabilities()` | 2047: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query; additive ABI 1 exports |
+| `vloodx_sdk_capabilities()` | 4095: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission; additive ABI 1 exports |
 | `vloodx_world_create(w,d,h)` | uint64 handle or 0; bounded by native core |
 | `vloodx_world_destroy(handle)` | 1 success, 0 invalid/retired/wrong-thread |
 | `vloodx_world_put/erase(...)` | 1 success; 0 rejected; single voxel |
@@ -179,3 +179,52 @@ Native sparse cells preserve sensible heat and retained moisture as actual autho
 ### Ordinary metric geometry selection
 
 `vloodx_world_geometry_query` accepts metric origin xyz, direction xyz and max range in meters, metadata[2] [id,material], output[7] [distance, hit xyz, normal xyz]. Return 1 actual hit, 0 miss/rejection and 2 unsupported body representation. It reads native occupied grid or exact independent cube geometry (coarse selection for grid fine refinements), never a projected display pixel or duplicate browser solver; read-only, no simulation tick advancement. Mixed authority also reads live solid AABBs and physical liquid contact spheres (0.35 × nominal edge); a liquid display marker can be larger than its actual contact surface. Rigid scene authority remains unsupported. Ordinary fixture 19 loads the actual small mixed tank using either C scenario creation or product MCP; its native frame includes a decimal stable-ID owner lookup table in MCP and exact packed owner tags in the C framebuffer. Product MCP `geometry_query` returns structured hit or null for valid miss; unsupported authority errors explicitly. Actual SDK/MCP checks demonstrate the same ID's nearest geometry changes only on real physical resize, not query or camera.
+
+
+### Managed native SDK lifecycle (ABI 1, capability bit 11)
+
+For a reusable game/editor host that needs bounded aggregate admission, create one
+managed session per registered host thread with
+`vloodx_session_create(max_handles, max_units)`. The limits are 1–32 children
+and 1–2,097,152 reservation units. A unit is **a conservative admission weight,
+not a byte of memory**. Different native representations reserve against the same
+ledger before allocation:
+
+| Managed constructor | Reservation |
+| --- | ---: |
+| `vloodx_session_world_create(ctx,width,depth,height)` | width × depth × height |
+| `vloodx_session_world_scenario(ctx,id)` | 1,048,576 |
+| `vloodx_session_world_load(ctx,input,len)` | 1,048,576 |
+| `vloodx_session_sparse_create(ctx,width,depth,height,max_chunks)` | 4096 × max_chunks |
+| `vloodx_session_sparse_load(ctx,input,len)` | 1,048,576 |
+| `vloodx_session_mixed_create(ctx,bx,by,bz,spacing)` | 65,536 |
+
+Child handles are the exact same typed native handles used by all existing world
+APIs. Both count and capacity are enforced across models. Invalid or over-budget
+creation returns zero without changing the ledger. Reservations remain until
+release, including after resizing or migration; this is intentionally conservative.
+Checkpoint loading uses the maximum reservation before accepting input, so it
+does not allocate hidden worlds to estimate cost.
+
+`vloodx_session_stats(ctx,output,len)` returns four uint64 values
+[child count, max children, reserved units, max units]. A short buffer returns
+the required length (4) without writing. `vloodx_session_release(ctx,child)`
+retires that child and releases its reservation; unrelated or already-released handles
+are rejected. `vloodx_session_destroy(ctx)` closes every remaining child and
+retires the context. A child previously destroyed through the legacy native
+API can be reconciled by release; its reservation is retained until then.
+Call close before `blood_thread_leave()` on the originating registered thread.
+
+This is **per-context admission**, not a global process RSS limit. The pinned
+Blood runtime has no mutable globals; direct ABI1 constructors remain backward
+compatible and unmanaged, so a host requiring bounded aggregate admission
+must use one managed context and refrain from allocating outside it. Temporary
+raster/solver scratch and caller-owned buffers are not measured by reservation
+units. Do not share handles across threads: native typed handles reject wrong
+thread, wrong type, stale and retired accesses. A host can use separate contexts
+on independent registered threads, budgeting them externally.
+
+The native external integration gate checks weighted and handle-count quota
+rejection, invalid creation rollback, actual simultaneous wrong-thread operations,
+wrong-type and retired handles, independent contexts, checkpoint restoration,
+close-all cleanup and repeated allocation lifecycle. No Matter Lab dependency.

@@ -310,3 +310,108 @@ assert pixels==reference
 owners={p>>26 for p in pixels if p>>26}
 assert owners and max(owners)<=len(ids)
 print(f"PASS ordinary mixed fixture19 native MCP/C: {len(ids)} decimal stable owner IDs, {len(owners)} visible, exact RGB/owner and unchanged world on frame/invalid grid edit.")
+
+# Registered foreign threads use native opaque typed handles. Managed
+# contexts reserve a combined bounded budget before creating child worlds.
+import threading
+session=bind("vloodx_session_create",u64,u32,u64)
+close_session=bind("vloodx_session_destroy",u32,u64)
+session_stats=bind("vloodx_session_stats",u64,u64,C.POINTER(u64),C.c_size_t)
+session_world=bind("vloodx_session_world_create",u64,u64,u32,u32,u32)
+session_scenario=bind("vloodx_session_world_scenario",u64,u64,u32)
+session_sparse=bind("vloodx_session_sparse_create",u64,u64,u64,u64,u64,u64)
+session_mixed=bind("vloodx_session_mixed_create",u64,u64,f64,f64,f64,f64)
+session_load=bind("vloodx_session_world_load",u64,u64,C.POINTER(C.c_uint8),C.c_size_t)
+session_sparse_load=bind("vloodx_session_sparse_load",u64,u64,C.POINTER(C.c_uint8),C.c_size_t)
+release_child=bind("vloodx_session_release",u32,u64,u64)
+assert enter()==0
+def ledger(h):
+    x=(u64*4)()
+    assert session_stats(h,x,4)==4
+    return list(x)
+s=session(3,70000)
+assert s and session(33,1)==0 and session(1,2097153)==0
+short=(u64*2)(111,222)
+assert session_stats(s,short,2)==4 and list(short)==[111,222]
+w=session_world(s,8,8,8)
+a=session_sparse(s,100,100,100,1)
+assert w and a and ledger(s)==[2,3,4608,70000],(w,a,ledger(s))
+# Individually valid capacities but aggregate combined reservation fails.
+assert session_mixed(s,2,2,2,.1)==0
+assert session_scenario(s,19)==0
+assert session_load(s,None,0)==0 and session_sparse_load(s,None,0)==0
+assert ledger(s)==[2,3,4608,70000]
+assert put(w,1,1,1,1)==1
+assert release_child(s,a)==1
+m=session_mixed(s,2,2,2,.1)
+assert m and ledger(s)==[2,3,66048,70000]
+assert session_world(s,4,4,4)
+assert session_world(s,1,1,1)==0  # handle-count admission independent of units
+assert ledger(s)==[3,3,66112,70000]
+assert destroy(m)==0 and mixed_destroy(w)==0
+assert tick(s)==2**64-1 and tick(m)==2**64-1
+assert session_world(w,1,1,1)==0 and release_child(w,m)==0
+assert release_child(s,0)==0
+# On another registered thread the opaque context and owned world handles
+# cooperate neither for read nor destroy, without mutating the owner.
+failures=[]
+def cross_thread():
+    try:
+        assert enter()==0
+        try:
+            buf=(u64*4)(11,22,33,44)
+            assert session_stats(s,buf,4)==0 and list(buf)==[11,22,33,44]
+            assert session_world(s,1,1,1)==0
+            assert close_session(s)==0 and release_child(s,w)==0
+            assert destroy(w)==0 and put(w,2,2,2,1)==0
+            assert tick(w)==2**64-1 and mixed_destroy(m)==0
+        finally:
+            leave()
+    except BaseException as exc:
+        failures.append(exc)
+t=threading.Thread(target=cross_thread)
+t.start();t.join()
+assert not failures,failures
+assert ledger(s)==[3,3,66112,70000] and tick(w)==0 and identity(w,1,1,1)>0
+# Legacy destroy reconciles without incorrectly freeing another context's
+# reservation or child; context close retires every remaining child.
+s2=session(2,1024)
+w2=session_world(s2,2,2,2)
+assert w2 and release_child(s,w2)==0 and tick(w2)==0
+assert destroy(w)==1 and release_child(s,w)==1 and release_child(s,w)==0
+assert tick(w)==2**64-1 and ledger(s)==[2,3,65600,70000]
+assert close_session(s)==1 and close_session(s)==0 and mixed_destroy(m)==0
+assert session_world(s,1,1,1)==0 and tick(w2)==0
+assert close_session(s2)==1 and tick(w2)==2**64-1
+# Allocation failures never consume a reservation. Both managed checkpoint
+# paths use conservative pre-admission and retire restored worlds on close.
+s=session(2,2097152)
+bad=(C.c_uint8*3)(255,255,255)
+assert session_load(s,bad,3)==0 and session_sparse_load(s,bad,3)==0 and ledger(s)==[0,2,0,2097152]
+w=session_world(s,4,4,4)
+assert put(w,0,0,0,1)==1
+save=bind("vloodx_world_save_checkpoint",u64,u64,C.POINTER(C.c_uint8),C.c_size_t)
+length=save(w,None,0); data=(C.c_uint8*length)()
+assert length and save(w,data,length)==length
+copy=session_load(s,data,length)
+assert copy and tick(copy)==0 and identity(copy,0,0,0)==identity(w,0,0,0)
+assert ledger(s)==[2,2,1048640,2097152]
+assert close_session(s)==1 and tick(copy)==2**64-1
+s=session(2,2097152)
+a=session_sparse(s,16,16,16,4)
+assert a and sparse_put(a,2,2,2,2)==1
+length=sparse_checkpoint(a,None,0); data=(C.c_uint8*length)()
+assert length and sparse_checkpoint(a,data,length)==length
+copy=session_sparse_load(s,data,length)
+assert copy and ledger(s)==[2,2,1064960,2097152]
+out=(C.c_uint8*length)()
+assert sparse_checkpoint(copy,out,length)==length and bytes(out)==bytes(data)
+assert close_session(s)==1 and sparse_destroy(copy)==0
+# Repeat allocation churn to prove stale handles don't recover ownership.
+for i in range(64):
+    h=session(1,128)
+    assert h and h!=s
+    child=session_world(h,4,4,4)
+    assert child and close_session(h)==1 and tick(child)==2**64-1
+leave()
+print("PASS managed native SDK context: aggregate weighted reservation and handle limits, allocation rollback, wrong-thread/type/retired rejection, independent context ownership, checkpoint load, deterministic close and 64 lifecycle churn cycles.")

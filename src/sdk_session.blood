@@ -1,0 +1,140 @@
+namespace vloodx.sdk
+
+// Managed foreign-host context. No process globals: Blood's pinned opaque
+// context owns a reservation ledger and its child handles. Legacy constructors
+// remain available for callers that own their own admission policy.
+@derive(Copy)
+priv struct Child {
+    handle:u64
+    kind:u32
+    units:u64
+}
+priv struct HostSession {
+    max_handles:u64
+    max_units:u64
+    used_units:u64
+    children:Vec<Child>
+}
+priv fn admit(s:HostSession,units:u64)->bool {
+    units>0 && s.children.len()<s.max_handles && units<=s.max_units-s.used_units
+}
+priv fn drop_child(c:Child)->bool {
+    if c.kind==1 {return std.hot.try_box_drop<vloodx.voxel.World>(c.handle)}
+    if c.kind==2 {return std.hot.try_box_drop<vloodx.chunks.World>(c.handle)}
+    if c.kind==3 {return std.hot.try_box_drop<vloodx.mixed_world.World>(c.handle)}
+    false
+}
+priv fn settle(handle:u64,move s:HostSession)->bool {
+    // A leased same-thread context can only be restored to its original slot.
+    // If restoration unexpectedly fails, retire all still-owned children.
+    if std.hot.try_box_put<HostSession>(handle,move s) is .Some(orphan) {
+        for child in orphan.children {let _=drop_child(child)}
+        return false
+    }
+    true
+}
+priv fn finish_create(context:u64,move s:HostSession,kind:u32,units:u64,child:u64)->u64 {
+    if child!=0 {
+        s.children.push(Child{handle:child,kind,units})
+        s.used_units+=units
+    }
+    if settle(context,move s) {return child}
+    0
+}
+
+// Bounds are reservation units (not bytes), documented for each model.
+// All managed constructors check aggregate capacity before allocation.
+@export("vloodx_session_create")
+pub fn session_create(max_handles:u32,max_units:u64)->u64 {
+    if max_handles<1 || max_handles>32 || max_units<1 || max_units>2097152 {return 0}
+    let s=HostSession{max_handles:max_handles.to_u64(),max_units,used_units:0,children:[]}
+    match std.hot.try_box_new<HostSession>(move s) {
+        .Ok(handle)=>handle,
+        .Err(_)=>0
+    }
+}
+@export("vloodx_session_stats")
+pub fn session_stats(context:u64,mut output:[u64])->u64 {
+    std.hot.try_with_box<HostSession,u64>(context,|s| {
+        if output.len()<4 {return 4u64}
+        output[0]=s.children.len()
+        output[1]=s.max_handles
+        output[2]=s.used_units
+        output[3]=s.max_units
+        4u64
+    }) ?? 0
+}
+@export("vloodx_session_world_create")
+pub fn session_world_create(context:u64,width:u32,depth:u32,height:u32)->u64 {
+    if width<1 || width>192 || depth<1 || depth>128 || height<1 || height>96 {return 0}
+    let units=width.to_u64()*depth.to_u64()*height.to_u64()
+    if units>1048576 {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let child=if admit(s,units) {allocate_create(width,depth,height)} else {0}
+    finish_create(context,move s,1,units,child)
+}
+@export("vloodx_session_world_scenario")
+pub fn session_world_scenario(context:u64,id:u32)->u64 {
+    // Reserve the largest eligible dense fixture; no allocation to discover
+    // cost, and migration/resize never frees this conservative reservation.
+    let units=1048576u64
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let child=if admit(s,units) {allocate_create_scenario(id)} else {0}
+    finish_create(context,move s,1,units,child)
+}
+@export("vloodx_session_world_load")
+pub fn session_world_load(context:u64,input:[u8])->u64 {
+    let units=1048576u64
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let child=if admit(s,units) {allocate_load_checkpoint(input)} else {0}
+    finish_create(context,move s,1,units,child)
+}
+@export("vloodx_session_sparse_create")
+pub fn session_sparse_create(context:u64,width:u64,depth:u64,height:u64,max_chunks:u64)->u64 {
+    if max_chunks<1 || max_chunks>256 {return 0}
+    let units=max_chunks*4096
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let child=if admit(s,units) {allocate_sparse_create(width,depth,height,max_chunks)} else {0}
+    finish_create(context,move s,2,units,child)
+}
+@export("vloodx_session_sparse_load")
+pub fn session_sparse_load(context:u64,input:[u8])->u64 {
+    // Checkpoint can reserve up to 256 physical chunks.
+    let units=1048576u64
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let child=if admit(s,units) {allocate_sparse_load_checkpoint(input)} else {0}
+    finish_create(context,move s,2,units,child)
+}
+@export("vloodx_session_mixed_create")
+pub fn session_mixed_create(context:u64,bx:f64,by:f64,bz:f64,spacing:f64)->u64 {
+    let units=65536u64
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let child=if admit(s,units) {allocate_mixed_create(bx,by,bz,spacing)} else {0}
+    finish_create(context,move s,3,units,child)
+}
+// Only the owning context can release its child reservation; a retired
+// child (destroyed explicitly via ABI1) may still be reconciled here.
+@export("vloodx_session_release")
+pub fn session_release(context:u64,child:u64)->u32 {
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let found=false
+    for i in 0..s.children.len() {
+        if s.children[i].handle==child {
+            let item=s.children[i]
+            let _=s.children.swap_remove(i) ?? item
+            let _=drop_child(item)
+            s.used_units-=item.units
+            found=true
+            break
+        }
+    }
+    if settle(context,move s) && found {1} else {0}
+}
+// Close and retire every owned child. A caller must do this on its creating
+// registered thread before blood_thread_leave().
+@export("vloodx_session_destroy")
+pub fn session_destroy(context:u64)->u32 {
+    let .Some(s)=std.hot.try_box_into_inner<HostSession>(context) else {return 0}
+    for item in s.children {let _=drop_child(item)}
+    1
+}
