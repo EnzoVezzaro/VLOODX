@@ -3,13 +3,15 @@ namespace vloodx.chunks
 // The only unloaded state retained by the World is a key reservation, hash
 // and matter count. The caller owns the packet bytes and durable storage.
 // No cell has two mutable authoritative copies in this module.
-pub const PAGE_SCHEMA:u64=1
+pub const PAGE_SCHEMA:u64=2
 pub const MAX_PAGES:u64=65536
 pub const MAX_PAGE_BYTES:u64=1048576
 
 priv struct PageMeta {
     sha256:str
     occupied:u64
+    heat_mj:i64
+    moisture_mg:u64
 }
 
 @derive(Copy,std.Json)
@@ -68,10 +70,14 @@ pub fn evict_chunk(mut w:World,coord:ChunkCoord)->Option<str> {
     let .Some(chunk)=w.chunks.get_view(key) else {return .None}
     let occupied:Vec<CellRecord>=[]
     let active:Vec<u64>=[]
+    let heat_mj:i64=0
+    let moisture_mg:u64=0
     for i in 0..CHUNK_CELLS {
         let c=chunk.cells[i]
         if c.material==0 {continue}
         occupied.push(CellRecord{index:i,cell:c})
+        heat_mj+=c.heat_mj
+        moisture_mg+=c.moisture_mg.to_u64()
         let (x,y,z)=local_coordinates(w,key,i)
         if w.active_cell_slots.contains(linear_key(w,x,y,z)) {active.push(i)}
     }
@@ -91,7 +97,11 @@ pub fn evict_chunk(mut w:World,coord:ChunkCoord)->Option<str> {
     if state==1 {w.active_chunks-=1;remove_active(mut w,key)}
     w.occupied-=occupied_count
     w.paged_occupied+=occupied_count
-    w.paged.insert(key,PageMeta{sha256:move digest,occupied:occupied_count})
+    w.heat_resident_mj-=heat_mj
+    w.heat_paged_mj+=heat_mj
+    w.moisture_resident_mg-=moisture_mg
+    w.moisture_paged_mg+=moisture_mg
+    w.paged.insert(key,PageMeta{sha256:move digest,occupied:occupied_count,heat_mj,moisture_mg})
     w.dirty_version+=1
     .Some(move encoded)
 }
@@ -123,23 +133,29 @@ pub fn restore_chunk(mut w:World,text:str)->bool {
     let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..} => return false}
     if checkpoint_digest(env.payload)!=env.sha256 {return false}
     let p=try {std.json.decode<PagePayload>(env.payload)?} catch {std.json.Bad{..} => return false}
-    if p.version!=PAGE_SCHEMA || p.width!=w.width || p.depth!=w.depth || p.height!=w.height || p.key>=w.chunks_x*w.chunks_y*w.chunks_z || p.evicted_version==0 || p.evicted_version>w.dirty_version || p.evicted_tick>w.tick || w.chunks.contains(p.key) {return false}
+    if (p.version!=1 && p.version!=PAGE_SCHEMA) || p.width!=w.width || p.depth!=w.depth || p.height!=w.height || p.key>=w.chunks_x*w.chunks_y*w.chunks_z || p.evicted_version==0 || p.evicted_version>w.dirty_version || p.evicted_tick>w.tick || w.chunks.contains(p.key) {return false}
     let .Some(meta)=w.paged.get_view(p.key) else {return false}
     if env.sha256!=meta.sha256 || p.chunk.key!=p.key || p.chunk.occupied.len()!=meta.occupied || p.chunk.occupied.len()==0 || p.chunk.occupied.len()>CHUNK_CELLS || p.chunk.state>1 || p.chunk.dirty==0 || p.chunk.dirty>=p.evicted_version || p.chunk.last_active>p.evicted_tick || p.active.len()>p.chunk.occupied.len() {return false}
     let chunk=empty_chunk()
+    let table=parcel_table()
     let ids:Map<u64,bool>=Map.new()
+    let heat_mj:i64=0
+    let moisture_mg:u64=0
     let previous:u64=0
     let first=true
     for r in p.chunk.occupied {
         let c=r.cell
-        if (!first && r.index<=previous) || r.index>=CHUNK_CELLS || c.material<1 || c.material>12 || c.id==0 || c.id>=w.next_id || c.moved_tick>p.evicted_tick || ids.contains(c.id) {return false}
+        if (!first && r.index<=previous) || r.index>=CHUNK_CELLS || c.material<1 || c.material>12 || c.id==0 || c.id>=w.next_id || c.moved_tick>p.evicted_tick || ids.contains(c.id) || !valid_thermal_cell(c,table) || (p.version==1 && (c.heat_mj!=0 || c.moisture_mg!=0)) {return false}
         first=false;previous=r.index
         let (x,y,z)=local_coordinates(w,p.key,r.index)
         if !in_bounds(w,x,y,z) {return false}
         ids.insert(c.id,true)
         chunk.cells[r.index]=c
         chunk.occupied+=1
+        heat_mj+=c.heat_mj
+        moisture_mg+=c.moisture_mg.to_u64()
     }
+    if heat_mj!=meta.heat_mj || moisture_mg!=meta.moisture_mg {return false}
     // Defense in depth for an externally reconstructed manifest: the packet
     // must not create a second resident stable ID.
     for key in w.chunks.keys() {
@@ -158,6 +174,10 @@ pub fn restore_chunk(mut w:World,text:str)->bool {
     chunk.dirty_version=w.dirty_version
     w.occupied+=chunk.occupied
     w.paged_occupied-=chunk.occupied
+    w.heat_paged_mj-=heat_mj
+    w.heat_resident_mj+=heat_mj
+    w.moisture_paged_mg-=moisture_mg
+    w.moisture_resident_mg+=moisture_mg
     if chunk.state==1 {w.active_chunks+=1;add_active(mut w,p.key)}
     let _=w.paged.remove(p.key)
     w.chunks.insert(p.key,move chunk)

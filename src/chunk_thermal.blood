@@ -1,0 +1,278 @@
+namespace vloodx.chunks
+
+// Conservative sensible heat for the same authoritative sparse cell records.
+// Each dry parcel is a representative gram at reference 20 C. Equal-area
+// 1 cm contact geometry is a bounded game model, not a calibrated material
+// simulation. Phase transitions and moisture transport are not implied.
+pub const THERMAL_MAX_RESIDENT_CHUNKS:u64=256
+pub const THERMAL_MAX_DT_MS:u64=1000
+pub const THERMAL_LEDGER_LIMIT:i64=1000000000000000000
+
+@derive(Copy)
+priv struct ParcelProperties {
+    cp_mj_k:i64
+    conductivity_mw_m_k:i64
+    moisture_limit_mg:u32
+}
+
+priv fn parcel_properties(catalog:vloodx.materials.Catalog,id:u8)->Option<ParcelProperties> {
+    let .Some(m)=catalog.get(id.to_u16()) else {return .None}
+    // Representative dry bulk volume: porosity admits water mass at
+    // catalog liquid-water density, with a maximum 1g retained per dry gram.
+    let moisture=std.num.min(1000,m.porosity_permille.to_u64()*997000/m.density_g_m3.to_u64())
+    .Some(ParcelProperties{cp_mj_k:m.specific_heat_j_kg_k.to_i64(),conductivity_mw_m_k:m.conductivity_mw_m_k.to_i64(),moisture_limit_mg:moisture.to_u32()})
+}
+
+priv fn parcel_table()->Vec<ParcelProperties> {
+    let catalog=vloodx.materials.defaults()
+    let values:Vec<ParcelProperties>=[ParcelProperties{cp_mj_k:0,conductivity_mw_m_k:0,moisture_limit_mg:0}]
+    for id in 1..13 {
+        let .Some(p)=parcel_properties(catalog,id.to_u8()) else {return []}
+        values.push(p)
+    }
+    values
+}
+
+priv fn heat_capacity(p:ParcelProperties,c:Cell)->i64 {
+    // Specific heat of retained liquid water: 4182 mJ/(g K).
+    p.cp_mj_k+4182*c.moisture_mg.to_i64()/1000
+}
+
+priv fn valid_thermal_cell(c:Cell,table:Vec<ParcelProperties>)->bool {
+    if c.material==0 {return c.heat_mj==0 && c.moisture_mg==0}
+    if c.material.to_u64()>=table.len() {return false}
+    let p=table[c.material.to_u64()]
+    let cp=heat_capacity(p,c)
+    c.moisture_mg<=p.moisture_limit_mg && cp>0 && c.heat_mj>= -20*cp && c.heat_mj<=60*cp
+}
+
+pub fn temperature_mc(w:World,x:u64,y:u64,z:u64)->Option<i64> {
+    let .Some(c)=get(w,x,y,z) else {return .None}
+    if c.material==0 {return .None}
+    let catalog=vloodx.materials.defaults()
+    let .Some(p)=parcel_properties(catalog,c.material) else {return .None}
+    .Some(20000+c.heat_mj*1000/heat_capacity(p,c))
+}
+
+@derive(std.Json)
+pub struct ThermalStats {
+    pub resident_heat_mj:i64
+    pub paged_heat_mj:i64
+    pub total_heat_mj:i64
+    pub input_heat_mj:i64
+    pub removed_heat_mj:i64
+    pub residual_heat_mj:i64
+    pub resident_moisture_mg:u64
+    pub paged_moisture_mg:u64
+    pub total_moisture_mg:u64
+    pub added_moisture_mg:u64
+    pub removed_moisture_mg:u64
+    pub residual_moisture_mg:i64
+    pub steps:u64
+    pub elapsed_ms:u64
+    pub pairs_last_step:u64
+}
+
+pub fn thermal_stats(w:World)->ThermalStats {
+    let q=w.heat_resident_mj+w.heat_paged_mj
+    let m=w.moisture_resident_mg+w.moisture_paged_mg
+    ThermalStats{resident_heat_mj:w.heat_resident_mj,paged_heat_mj:w.heat_paged_mj,total_heat_mj:q,input_heat_mj:w.heat_input_mj,removed_heat_mj:w.heat_removed_mj,residual_heat_mj:q-(w.heat_input_mj-w.heat_removed_mj),
+        resident_moisture_mg:w.moisture_resident_mg,paged_moisture_mg:w.moisture_paged_mg,total_moisture_mg:m,added_moisture_mg:w.moisture_added_mg,removed_moisture_mg:w.moisture_removed_mg,
+        residual_moisture_mg:m.to_i64()-(w.moisture_added_mg.to_i64()-w.moisture_removed_mg.to_i64()),steps:w.thermal_steps,elapsed_ms:w.thermal_elapsed_ms,pairs_last_step:w.thermal_pairs}
+}
+
+// Explicit signed heat input is measured, including cooling. Sensible-only
+// bounds 0..80 C deliberately avoid material phase-change claims.
+pub fn add_heat(mut w:World,x:u64,y:u64,z:u64,delta_mj:i64)->bool {
+    let .Some(c)=get(w,x,y,z) else {return false}
+    if c.material==0 || delta_mj< -1000000 || delta_mj>1000000 || w.dirty_version>=9223372036854775807 {return false}
+    let input=w.heat_input_mj+delta_mj
+    if input< -THERMAL_LEDGER_LIMIT || input>THERMAL_LEDGER_LIMIT {return false}
+    c.heat_mj+=delta_mj
+    if !valid_thermal_cell(c,parcel_table()) || !write_cell(mut w,x,y,z,c) {return false}
+    w.heat_input_mj=input
+    true
+}
+
+// External ambient-temperature moisture only. Sensible heat remains exact;
+// temperature responds to changed heat capacity. No vaporization is simulated.
+pub fn add_moisture(mut w:World,x:u64,y:u64,z:u64,amount_mg:u32)->bool {
+    let .Some(c)=get(w,x,y,z) else {return false}
+    if c.material==0 || amount_mg==0 || amount_mg>1000 || amount_mg.to_u64()>THERMAL_LEDGER_LIMIT.to_u64()-w.moisture_added_mg || w.dirty_version>=9223372036854775807 {return false}
+    c.moisture_mg+=amount_mg
+    if !valid_thermal_cell(c,parcel_table()) || !write_cell(mut w,x,y,z,c) {return false}
+    w.moisture_added_mg+=amount_mg.to_u64()
+    true
+}
+
+priv fn heat_pair(mut w:World,table:Vec<ParcelProperties>,x:u64,y:u64,z:u64,tx:u64,ty:u64,tz:u64,dt_ms:u64)->bool {
+    let .Some(a)=get(w,x,y,z) else {return false}
+    let .Some(b)=get(w,tx,ty,tz) else {return false}
+    if a.material==0 || b.material==0 {return false}
+    let pa=table[a.material.to_u64()]
+    let pb=table[b.material.to_u64()]
+    let ca=heat_capacity(pa,a)
+    let cb=heat_capacity(pb,b)
+    let ka=pa.conductivity_mw_m_k
+    let kb=pb.conductivity_mw_m_k
+    if ka==0 || kb==0 {return false}
+    // Positive means energy should move from a into b. Limit the explicit
+    // step by pair equilibration, preserving exact energy and preventing
+    // overshoot even at the longest permitted time step.
+    let numerator=a.heat_mj*cb-b.heat_mj*ca
+    let d_mc=numerator*1000/(ca*cb)
+    let conductance=2*ka*kb/(ka+kb)
+    let desired=conductance*d_mc*dt_ms.to_i64()/100000000
+    let equilibrium=numerator/(ca+cb)
+    let q=if equilibrium>=0 {std.num.max(0,std.num.min(equilibrium,desired))} else {std.num.min(0,std.num.max(equilibrium,desired))}
+    if q==0 {return false}
+    a.heat_mj-=q
+    b.heat_mj+=q
+    // Both addresses were populated and preflight bounded. None of the
+    // operation can allocate a new chunk or cross an unavailable seam.
+    assert write_cell(mut w,x,y,z,a)
+    assert write_cell(mut w,tx,ty,tz,b)
+    true
+}
+
+priv fn thermal_ready(w:World,dt_ms:u64)->bool {
+    dt_ms>=1 && dt_ms<=THERMAL_MAX_DT_MS && w.chunks.len()<=THERMAL_MAX_RESIDENT_CHUNKS &&
+        w.thermal_steps<THERMAL_LEDGER_LIMIT.to_u64() && w.thermal_elapsed_ms<=THERMAL_LEDGER_LIMIT.to_u64()-dt_ms &&
+        w.dirty_version<=9223372036854775807-6*CHUNK_CELLS*THERMAL_MAX_RESIDENT_CHUNKS
+}
+
+// Build a deterministic frontier of occupied faces touching a cell with
+// nonzero sensible energy at the beginning of the step. Newly warmed
+// ambient parcels join on the next step. No scan of logical empty space.
+priv fn queue_heat_face(w:World,mut seen:Map<u64,bool>,mut faces:Vec<u64>,x:u64,y:u64,z:u64,axis:u64) {
+    let tx=x+(if axis==0 {1} else {0})
+    let ty=y+(if axis==1 {1} else {0})
+    let tz=z+(if axis==2 {1} else {0})
+    let .Some(a)=get(w,x,y,z) else {return}
+    let .Some(b)=get(w,tx,ty,tz) else {return}
+    if a.material==0 || b.material==0 {return}
+    let key=linear_key(w,x,y,z)*3+axis
+    if !seen.contains(key) {seen.insert(key,true);faces.push(key)}
+}
+
+// Fixed order and one undirected face each; heat and retained moisture
+// travel with the existing granular state on cell movement.
+pub fn step_heat(mut w:World,dt_ms:u64)->bool {
+    if !thermal_ready(w,dt_ms) {return false}
+    let table=parcel_table()
+    if table.len()!=13 {return false}
+    let keys=w.chunks.keys()
+    let seen:Map<u64,bool>=Map.new()
+    let faces:Vec<u64>=[]
+    for key in keys {
+        let .Some(chunk)=w.chunks.get_view(key) else {continue}
+        for i in 0..CHUNK_CELLS {
+            let c=chunk.cells[i]
+            if c.material==0 || c.heat_mj==0 {continue}
+            let (x,y,z)=local_coordinates(w,key,i)
+            queue_heat_face(w,mut seen,mut faces,x,y,z,0)
+            queue_heat_face(w,mut seen,mut faces,x,y,z,1)
+            queue_heat_face(w,mut seen,mut faces,x,y,z,2)
+            if x>0 {queue_heat_face(w,mut seen,mut faces,x-1,y,z,0)}
+            if y>0 {queue_heat_face(w,mut seen,mut faces,x,y-1,z,1)}
+            if z>0 {queue_heat_face(w,mut seen,mut faces,x,y,z-1,2)}
+        }
+    }
+    faces.sort()
+    let count:u64=0
+    for key in faces {
+        let i=key/3
+        let axis=key%3
+        let x=i%w.width
+        let y=i/w.width%w.depth
+        let z=i/(w.width*w.depth)
+        if heat_pair(mut w,table,x,y,z,x+(if axis==0 {1} else {0}),y+(if axis==1 {1} else {0}),z+(if axis==2 {1} else {0}),dt_ms) {count+=1}
+    }
+    w.thermal_steps+=1
+    w.thermal_elapsed_ms+=dt_ms
+    w.thermal_pairs=count
+    true
+}
+
+// Coupled convenience step for callers that want the same owned world to
+// advance both existing granular motion and the new thermal operator.
+pub fn step_coupled(mut w:World,dt_ms:u64)->bool {
+    if !thermal_ready(w,dt_ms) || w.max_chunks>THERMAL_MAX_RESIDENT_CHUNKS || w.tick==std.u64.MAX || w.dirty_version>9223372036854775807-8*CHUNK_CELLS*THERMAL_MAX_RESIDENT_CHUNKS {return false}
+    if !step_granular(mut w) {return false}
+    step_heat(mut w,dt_ms)
+}
+
+test "sparse heat crosses resident chunk seam with exact ledger and no overshoot" {
+    let .Some(w)=new(32,16,16,4) else {assert false;return}
+    assert put(mut w,15,4,4,4) && put(mut w,16,4,4,4)
+    let .Some(b)=get(w,16,4,4) else {assert false;return}
+    assert add_heat(mut w,15,4,4,50400)
+    assert temperature_mc(w,15,4,4)==.Some(80000)
+    assert temperature_mc(w,16,4,4)==.Some(20000)
+    for _ in 0..40 {assert step_heat(mut w,1000);assert thermal_stats(w).residual_heat_mj==0}
+    let .Some(a)=get(w,15,4,4) else {assert false;return}
+    let .Some(c)=get(w,16,4,4) else {assert false;return}
+    assert a.heat_mj<50400 && c.heat_mj>0 && a.heat_mj>=c.heat_mj && c.id==b.id
+    assert a.heat_mj+c.heat_mj==50400
+}
+
+test "coupled granular movement carries moisture and sensible heat with stable identity" {
+    let .Some(w)=new(16,16,32,4) else {assert false;return}
+    assert put(mut w,4,4,16,2)
+    assert add_heat(mut w,4,4,16,4150)
+    assert add_moisture(mut w,4,4,16,100)
+    let .Some(before)=get(w,4,4,16) else {assert false;return}
+    assert step_coupled(mut w,1000)
+    let .Some(after)=get(w,4,4,15) else {assert false;return}
+    assert after.id==before.id && after.heat_mj==4150 && after.moisture_mg==100
+    assert erase(mut w,4,4,15)
+    let ledger=thermal_stats(w)
+    assert ledger.total_heat_mj==0 && ledger.removed_heat_mj==4150 && ledger.residual_heat_mj==0
+    assert ledger.total_moisture_mg==0 && ledger.removed_moisture_mg==100 && ledger.residual_moisture_mg==0
+}
+
+test "paged thermal seam is insulated until restored, preserving exact energy and moisture" {
+    let .Some(a)=new(32,16,16,4) else {assert false;return}
+    assert put(mut a,15,4,4,8) && put(mut a,16,4,4,4)
+    assert add_heat(mut a,15,4,4,40000) && add_moisture(mut a,15,4,4,100)
+    let .Some(original)=get(a,15,4,4) else {assert false;return}
+    let .Some(page)=evict_chunk(mut a,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    let paged=thermal_stats(a)
+    assert paged.paged_heat_mj==40000 && paged.paged_moisture_mg==100
+    assert paged.residual_heat_mj==0 && paged.residual_moisture_mg==0
+    assert !add_heat(mut a,15,4,4,1)
+    assert step_heat(mut a,1000)
+    assert temperature_mc(a,16,4,4)==.Some(20000)
+    let .Some(save)=save_checkpoint(a) else {assert false;return}
+    let .Some(b)=load_checkpoint(save) else {assert false;return}
+    assert save_checkpoint(b)==.Some(save)
+    assert restore_chunk(mut a,page) && restore_chunk(mut b,page)
+    assert get(b,15,4,4)==.Some(original)
+    for _ in 0..20 {
+        assert step_coupled(mut a,1000) && step_coupled(mut b,1000)
+        let .Some(now)=save_checkpoint(a) else {assert false;return}
+        assert save_checkpoint(b)==.Some(now)
+        assert thermal_stats(b).residual_heat_mj==0 && thermal_stats(b).residual_moisture_mg==0
+    }
+    let .Some(after)=get(b,16,4,4) else {assert false;return}
+    assert after.heat_mj>0 && thermal_stats(b).total_heat_mj==40000
+}
+
+test "material catalogue heat capacities determine equilibrium and conductivity" {
+    let .Some(w)=new(16,16,16,2) else {assert false;return}
+    assert put(mut w,1,1,1,1) && put(mut w,2,1,1,12)
+    assert add_heat(mut w,1,1,1,7900) && add_heat(mut w,2,1,1,17000)
+    assert temperature_mc(w,1,1,1)==.Some(30000) && temperature_mc(w,2,1,1)==.Some(30000)
+    assert step_heat(mut w,1000) && thermal_stats(w).pairs_last_step==0
+    assert put(mut w,4,1,1,1) && put(mut w,5,1,1,1)
+    assert put(mut w,8,1,1,12) && put(mut w,9,1,1,12)
+    assert add_heat(mut w,4,1,1,31600) && add_heat(mut w,8,1,1,68000)
+    assert temperature_mc(w,4,1,1)==.Some(60000) && temperature_mc(w,8,1,1)==.Some(60000)
+    assert !add_moisture(mut w,4,1,1,1000)
+    assert !add_heat(mut w,4,1,1,1000000)
+    assert step_heat(mut w,1000)
+    let .Some(stone)=get(w,5,1,1) else {assert false;return}
+    let .Some(wood)=get(w,9,1,1) else {assert false;return}
+    assert stone.heat_mj>wood.heat_mj && wood.heat_mj>0
+    assert thermal_stats(w).residual_heat_mj==0
+}

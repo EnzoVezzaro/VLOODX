@@ -3,7 +3,7 @@ namespace vloodx.chunks
 // Portable checkpoint for the bounded standalone sparse storage backend.
 // Coordinates and cells are canonical; active indexes are rebuilt, not saved
 // as implementation-specific slots. Host applications store the returned JSON.
-pub const CHECKPOINT_SCHEMA:u64=2
+pub const CHECKPOINT_SCHEMA:u64=3
 pub const CHECKPOINT_CHUNKS:u64=256
 pub const CHECKPOINT_CELLS:u64=65536
 pub const CHECKPOINT_BYTES:u64=16777216
@@ -29,6 +29,8 @@ priv struct PageReservation {
     key:u64
     sha256:str
     occupied:u64
+    heat_mj:i64=0
+    moisture_mg:u64=0
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -46,6 +48,13 @@ priv struct Checkpoint {
     active_cells:Vec<u64>
     chunks:Vec<ChunkRecord>
     pages:Vec<PageReservation>=[]
+    heat_input_mj:i64=0
+    heat_removed_mj:i64=0
+    moisture_added_mg:u64=0
+    moisture_removed_mg:u64=0
+    thermal_steps:u64=0
+    thermal_pairs:u64=0
+    thermal_elapsed_ms:u64=0
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -77,9 +86,11 @@ pub fn save_checkpoint(w:World)->Option<str> {
     let pages:Vec<PageReservation>=[]
     for key in page_keys {
         let .Some(page)=w.paged.get_view(key) else {return .None}
-        pages.push(PageReservation{key,sha256:page.sha256.clone(),occupied:page.occupied})
+        pages.push(PageReservation{key,sha256:page.sha256.clone(),occupied:page.occupied,heat_mj:page.heat_mj,moisture_mg:page.moisture_mg})
     }
-    let payload=std.json.encode(Checkpoint{version:CHECKPOINT_SCHEMA,width:w.width,depth:w.depth,height:w.height,max_chunks:w.max_chunks,dirty:w.dirty_version,tick:w.tick,next_id:w.next_id,last_moves:w.last_moves,scanned:w.scanned,active_cells:move active,chunks:move records,pages:move pages})
+    let payload=std.json.encode(Checkpoint{version:CHECKPOINT_SCHEMA,width:w.width,depth:w.depth,height:w.height,max_chunks:w.max_chunks,dirty:w.dirty_version,tick:w.tick,next_id:w.next_id,last_moves:w.last_moves,scanned:w.scanned,active_cells:move active,chunks:move records,pages:move pages,
+        heat_input_mj:w.heat_input_mj,heat_removed_mj:w.heat_removed_mj,moisture_added_mg:w.moisture_added_mg,
+        moisture_removed_mg:w.moisture_removed_mg,thermal_steps:w.thermal_steps,thermal_pairs:w.thermal_pairs,thermal_elapsed_ms:w.thermal_elapsed_ms})
     let encoded=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
     if std.bytes.of_str(encoded).len()>CHECKPOINT_BYTES {return .None}
     .Some(move encoded)
@@ -90,8 +101,14 @@ pub fn load_checkpoint(text:str)->Option<World> {
     let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..} => return .None}
     if checkpoint_digest(env.payload)!=env.sha256 {return .None}
     let p=try {std.json.decode<Checkpoint>(env.payload)?} catch {std.json.Bad{..} => return .None}
-    if (p.version!=1 && p.version!=CHECKPOINT_SCHEMA) || (p.version==1 && p.pages.len()!=0) || p.pages.len()>MAX_PAGES || p.chunks.len()>CHECKPOINT_CHUNKS || p.chunks.len()>p.max_chunks || p.active_cells.len()>CHECKPOINT_CELLS || p.next_id<1 || p.dirty>9223372036854775807 || p.last_moves>p.scanned {return .None}
+    if (p.version!=1 && p.version!=2 && p.version!=CHECKPOINT_SCHEMA) || (p.version==1 && p.pages.len()!=0) || p.pages.len()>MAX_PAGES || p.chunks.len()>CHECKPOINT_CHUNKS || p.chunks.len()>p.max_chunks || p.active_cells.len()>CHECKPOINT_CELLS || p.next_id<1 || p.dirty>9223372036854775807 || p.last_moves>p.scanned {return .None}
+    if p.heat_input_mj< -THERMAL_LEDGER_LIMIT || p.heat_input_mj>THERMAL_LEDGER_LIMIT || p.heat_removed_mj< -THERMAL_LEDGER_LIMIT || p.heat_removed_mj>THERMAL_LEDGER_LIMIT ||
+        p.moisture_added_mg>THERMAL_LEDGER_LIMIT.to_u64() || p.moisture_removed_mg>p.moisture_added_mg || p.thermal_steps>THERMAL_LEDGER_LIMIT.to_u64() || p.thermal_elapsed_ms>THERMAL_LEDGER_LIMIT.to_u64() || p.thermal_pairs>3*CHUNK_CELLS*THERMAL_MAX_RESIDENT_CHUNKS {return .None}
+    if p.version<3 && (p.heat_input_mj!=0 || p.heat_removed_mj!=0 || p.moisture_added_mg!=0 || p.moisture_removed_mg!=0 || p.thermal_steps!=0 || p.thermal_pairs!=0 || p.thermal_elapsed_ms!=0) {return .None}
     let .Some(w)=new(p.width,p.depth,p.height,p.max_chunks) else {return .None}
+    let table=parcel_table()
+    let resident_heat:i64=0
+    let resident_moisture:u64=0
     let ids:Map<u64,bool>=Map.new()
     let total:u64=0
     let previous:u64=0
@@ -109,7 +126,7 @@ pub fn load_checkpoint(text:str)->Option<World> {
         let first_cell=true
         for r in record.occupied {
             let c=r.cell
-            if (!first_cell && r.index<=last) || r.index>=CHUNK_CELLS || c.id==0 || c.id>=p.next_id || c.material<1 || c.material>12 || c.moved_tick>p.tick || ids.contains(c.id) {return .None}
+            if (!first_cell && r.index<=last) || r.index>=CHUNK_CELLS || c.id==0 || c.id>=p.next_id || c.material<1 || c.material>12 || c.moved_tick>p.tick || ids.contains(c.id) || !valid_thermal_cell(c,table) || (p.version<3 && (c.heat_mj!=0 || c.moisture_mg!=0)) {return .None}
             first_cell=false
             last=r.index
             let x=cx*16+r.index%16
@@ -120,6 +137,8 @@ pub fn load_checkpoint(text:str)->Option<World> {
             chunk.cells[r.index]=c
             chunk.occupied+=1
             total+=1
+            resident_heat+=c.heat_mj
+            resident_moisture+=c.moisture_mg.to_u64()
         }
         chunk.dirty_version=record.dirty
         chunk.state=record.state
@@ -145,6 +164,8 @@ pub fn load_checkpoint(text:str)->Option<World> {
         activate_cell(mut w,x,y,z)
     }
     let paged_total:u64=0
+    let paged_heat:i64=0
+    let paged_moisture:u64=0
     let last_page:u64=0
     let first_page=true
     let hashes:Map<str,bool>=Map.new()
@@ -155,18 +176,32 @@ pub fn load_checkpoint(text:str)->Option<World> {
             std.bytes.of_str(page.sha256).len()!=64 || !std.enc.is_lower_hex(page.sha256) || hashes.contains(page.sha256) {return .None}
         let (x,y,z)=local_coordinates(w,page.key,0)
         let capacity=std.num.min(16,w.width-x)*std.num.min(16,w.depth-y)*std.num.min(16,w.height-z)
-        if page.occupied>capacity {return .None}
+        if page.occupied>capacity || page.heat_mj< -1000000*page.occupied.to_i64() || page.heat_mj>1000000*page.occupied.to_i64() || page.moisture_mg>1000*page.occupied || (p.version<3 && (page.heat_mj!=0 || page.moisture_mg!=0)) {return .None}
         first_page=false;last_page=page.key
         paged_total+=page.occupied
+        paged_heat+=page.heat_mj
+        paged_moisture+=page.moisture_mg
         hashes.insert(page.sha256.clone(),true)
-        w.paged.insert(page.key,PageMeta{sha256:page.sha256.clone(),occupied:page.occupied})
+        w.paged.insert(page.key,PageMeta{sha256:page.sha256.clone(),occupied:page.occupied,heat_mj:page.heat_mj,moisture_mg:page.moisture_mg})
     }
     if p.scanned>w.width*w.depth*w.height {return .None}
     // One successful write increments the version and a new ID only ever
     // follows a successful write. Retired cells cannot be resurrected.
     if total+paged_total>p.dirty || total+paged_total>p.next_id-1 || p.next_id-1>p.dirty {return .None}
+    if resident_heat+paged_heat!=p.heat_input_mj-p.heat_removed_mj || resident_moisture+paged_moisture!=p.moisture_added_mg-p.moisture_removed_mg {return .None}
     w.occupied=total
     w.paged_occupied=paged_total
+    w.heat_resident_mj=resident_heat
+    w.heat_paged_mj=paged_heat
+    w.heat_input_mj=p.heat_input_mj
+    w.heat_removed_mj=p.heat_removed_mj
+    w.moisture_resident_mg=resident_moisture
+    w.moisture_paged_mg=paged_moisture
+    w.moisture_added_mg=p.moisture_added_mg
+    w.moisture_removed_mg=p.moisture_removed_mg
+    w.thermal_steps=p.thermal_steps
+    w.thermal_pairs=p.thermal_pairs
+    w.thermal_elapsed_ms=p.thermal_elapsed_ms
     w.dirty_version=p.dirty
     w.tick=p.tick
     w.next_id=p.next_id

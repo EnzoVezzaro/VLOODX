@@ -10,6 +10,8 @@ pub struct Cell {
     pub id:u64
     pub material:u8
     pub moved_tick:u64
+    pub heat_mj:i64=0
+    pub moisture_mg:u32=0
 }
 
 priv fn empty_cell()->Cell { Cell { id:0,material:0,moved_tick:0 } }
@@ -49,6 +51,17 @@ pub struct World {
     priv chunks:Map<u64,Chunk>
     priv paged:Map<u64,PageMeta>
     priv paged_occupied:u64
+    priv heat_resident_mj:i64
+    priv heat_paged_mj:i64
+    priv heat_input_mj:i64
+    priv heat_removed_mj:i64
+    priv moisture_resident_mg:u64
+    priv moisture_paged_mg:u64
+    priv moisture_added_mg:u64
+    priv moisture_removed_mg:u64
+    priv thermal_steps:u64
+    priv thermal_pairs:u64
+    priv thermal_elapsed_ms:u64
     priv active_keys:Vec<u64>
     priv active_slots:Map<u64,u64>
     priv active_cells:Vec<u64>
@@ -73,6 +86,9 @@ pub fn new(width:u64,depth:u64,height:u64,max_chunks:u64)->Option<World> {
     let cz=(height+15)/16
     if cx*cy*cz>281474976710656 { return .None }
     .Some(World { width,depth,height,chunks_x:cx,chunks_y:cy,chunks_z:cz,chunks:Map.new(),paged:Map.new(),paged_occupied:0,
+        heat_resident_mj:0,heat_paged_mj:0,heat_input_mj:0,heat_removed_mj:0,
+        moisture_resident_mg:0,moisture_paged_mg:0,moisture_added_mg:0,moisture_removed_mg:0,
+        thermal_steps:0,thermal_pairs:0,thermal_elapsed_ms:0,
         active_keys:[],active_slots:Map.new(),active_cells:[],active_cell_slots:Map.new(),max_chunks,occupied:0,active_chunks:0,dirty_version:0,tick:0,next_id:1,last_moves:0,scanned:0 })
 }
 
@@ -134,7 +150,7 @@ priv fn write_cell(mut w:World,x:u64,y:u64,z:u64,cell:Cell)->bool {
     let chunk=w.chunks.remove(key) ?? empty_chunk()
     let index=local_index(x,y,z)
     let old=chunk.cells[index]
-    if old.id==cell.id && old.material==cell.material {
+    if old==cell {
         w.chunks.insert(key,move chunk)
         return true
     }
@@ -146,6 +162,8 @@ priv fn write_cell(mut w:World,x:u64,y:u64,z:u64,cell:Cell)->bool {
         chunk.occupied-=1
         w.occupied-=1
     }
+    w.heat_resident_mj+=cell.heat_mj-old.heat_mj
+    w.moisture_resident_mg=w.moisture_resident_mg-old.moisture_mg.to_u64()+cell.moisture_mg.to_u64()
     w.dirty_version+=1
     chunk.dirty_version=w.dirty_version
     chunk.cells[index]=cell
@@ -223,7 +241,11 @@ pub fn erase(mut w:World,x:u64,y:u64,z:u64)->bool {
     let .Some(old)=get(w,x,y,z) else { return false }
     if old.material==0 { return false }
     let key=linear_key(w,x,y,z)
+    let heat_removed=w.heat_removed_mj+old.heat_mj
+    if heat_removed< -THERMAL_LEDGER_LIMIT || heat_removed>THERMAL_LEDGER_LIMIT || old.moisture_mg.to_u64()>THERMAL_LEDGER_LIMIT.to_u64()-w.moisture_removed_mg {return false}
     if !write_cell(mut w,x,y,z,empty_cell()) { return false }
+    w.heat_removed_mj=heat_removed
+    w.moisture_removed_mg+=old.moisture_mg.to_u64()
     deactivate_cell(mut w,key)
     wake_neighbors(mut w,x,y,z)
     true
@@ -235,7 +257,7 @@ pub fn move_cell(mut w:World,sx:u64,sy:u64,sz:u64,dx:u64,dy:u64,dz:u64)->bool {
     let .Some(source)=get(w,sx,sy,sz) else { return false }
     let .Some(destination)=get(w,dx,dy,dz) else { return false }
     if source.material==0 || destination.material!=0 || (sx==dx && sy==dy && sz==dz) { return false }
-    let moved=Cell { id:source.id,material:source.material,moved_tick:w.tick }
+    let moved=Cell { id:source.id,material:source.material,moved_tick:w.tick,heat_mj:source.heat_mj,moisture_mg:source.moisture_mg }
     if !write_cell(mut w,dx,dy,dz,moved) { return false }
     if !write_cell(mut w,sx,sy,sz,empty_cell()) { return false }
     let source_key=linear_key(w,sx,sy,sz)
