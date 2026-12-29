@@ -1,97 +1,83 @@
 # Vloodx
 
-**Vloodx is an open-source, reusable physical-pixel simulation engine.**
+**Vloodx is a reusable physical-pixel and voxel simulation engine.**
 
-It treats pixels as physical matter: independently addressable elements that can move, collide, deform, connect, fracture, and interact with materials, fluids, heat, and forces.
+It treats pixels and voxels as physical matter: independently addressable elements that can move, collide, deform, connect, fracture, flow, burn, melt and interact with fields and forces. Vloodx is infrastructure for developers building games, interactive worlds and physical simulations—not a game template or a falling-sand toy.
 
-Vloodx is an engine, not a game and not a falling-sand toy. It is infrastructure for developers building games, interactive worlds, and physical simulations.
-
-> Project status: experimental native Blood 0.0.26 scalar CPU engine. The reusable discrete 2D and 3D voxel world cores, continuous-motion SoA prototype with uniform-grid, density/restitution-aware free-contact solver, CLI and MCP adapter compile and run. Continuous collision detection, rigid/deformable structures, chunk scheduling, thermal reactions, C ABI, production rendering and GPU physics are not implemented. The local Matter Lab renders native voxel snapshots via WebGL2 or Canvas.
+> **Current status:** experimental native Blood 0.0.26 scalar CPU engine. The repository contains discrete 2D and 3D world cores, a continuous-motion SoA prototype, separate fluid/thermal/atmospheric experiments, a 24-material catalogue, native CLI/MCP integration and a browser Matter Lab using native snapshots. General sparse chunk streaming, a complete coupled physics solver, production renderer, full game runtime, multiplayer replication, stable C ABI and production SIMD/GPU backends are not implemented. See the [complete engine plan](docs/ENGINE-PLATFORM-PLAN.md).
 
 ## Principles
 
-- **Physical state is authoritative.** Rendering is derived from simulation state.
-- **Pixels are matter.** They can move, collide, deform, connect, separate, and transfer between simulation modes.
-- **Structures are real.** Supports, constraints, fracture, and collapse are modeled rather than faked with visual effects.
-- **Performance is measured.** CPU, SIMD, and GPU approaches are selected through profiling and reproducible benchmarks.
-- **Developer-first.** A stable SDK and language interoperability let games use Vloodx without being written in Blood.
-- **Agent-native.** MCP, skills, machine-readable diagnostics, and verifiable workflows are first-class capabilities.
+- **Physical state is authoritative.** Rendering, editor views and network presentation are derived.
+- **Pixels are matter.** Cells can move, collide, connect, deform, separate and transition between simulation modes.
+- **Volume matters.** Destruction changes real world data, not just a surface mesh or canned animation.
+- **One engine, multiple solver models.** Grid cells, particles, rigid islands, deformables, fluids and fields coexist through explicit adapters.
+- **Performance is measured.** Scalar CPU is the correctness reference; SIMD, threads and GPU backends require profiling and conformance tests.
+- **Developer-first.** Games integrate through a stable SDK and C ABI without being written in Blood.
+- **Agent-native.** CLI, MCP, skills, diagnostics and verifiable workflows are first-class.
 
-## Implemented slice
+## What exists today
 
-The initial `physics.blood` module defines:
-- A compact Vec2 value.
-- A physical-pixel state record with stable ID, material ID, position, velocity, and simulation mode.
-- Vector addition and scalar multiplication.
-- Semi-implicit Euler integration for free pixels under a uniform acceleration vector.
-- Append-only structure-of-arrays storage for stable IDs, materials, positions, velocities and modes; scalar world stepping.
-- Per-world material registry with validated density and restitution.
-- Uniform-grid broadphase and material-aware free/free unit-square collision, with four deterministic passes. Worst-case dense-cell behavior remains quadratic; no continuous/static collision or friction yet.
-- Tests for vector arithmetic, gravity integration, zero timestep, stable IDs, and leaving non-free modes untouched.
+- Native Blood 0.0.26 toolchain, CI, tests and validation scripts.
+- Bounded 2D world with stable pixel identity and deterministic cellular motion.
+- Bounded 3D voxel world with individually editable cells, authored bonds, support connectivity and limited loose-cell motion.
+- Sparse fine-microcell prototype and local Matter Lab.
+- Separate continuous free-pixel SoA/collision prototype.
+- Typed 24-material catalogue; not yet wired into every solver.
+- Independent hydrodynamics, particle-fluid, incompressible CFD, atmosphere and thermal experiments; not yet one coupled multiphase solver.
+- Native CLI and bounded MCP workflows; WebGL2/Canvas Matter Lab presentation is derived from native snapshots.
 
-The bounded world core in `src/world.blood` adds cell occupancy, stable pixel identities, stone/sand/water, deterministic gravity and lateral motion, insertion/removal, raster inspection and conservation tests. The continuous-motion SoA solver above is a separate experimental backend, not wired into the cellular solver. The two representations have different numerical semantics; a shared abstraction and conformance plan are future work.
+These are foundations, not claims of full engine parity. The [capability matrix and architecture plan](docs/ENGINE-PLATFORM-PLAN.md) labels implemented, partial and planned systems.
 
-The 3D voxel core adds bounded, individually editable cells, persistent reciprocal authored bonds, detached-cell fixed-point translational gravity/contact response, swept grid contact queries and a cached active-cell solver; the interactive lab uses this backend.
+## Reference-engine research
 
-The shared material catalogue in `src/materials.blood` defines stable IDs and typed mechanical, thermal, fluid, moisture and combustion metadata for 24 starter materials. It is not yet wired into every solver; see the [material contract](docs/physics/MATERIAL-CONTRACT.md) and [open-source port plan](docs/physics/PORTING-PLAN.md).\n\nThe same native scenario API drives CLI and MCP output. See [World contract](docs/WORLD-CORE.md) and [MCP quickstart](agent/mcp/README.md#working-native-server).
+The architecture learns from Roblox's assemblies, constraints, adaptive timesteps, sleep, streaming and network ownership; Unity's data-oriented storage and job scheduling; Luanti's chunked world/content model; Teardown's object-local volumetric destruction; and Godot Voxel Tools' editable paged terrain, meshers and LOD. Proprietary engines are documentation-only references. Open-source source ports require exact commit and license audits.
 
-## Target capabilities
-
-These remain design goals, not claims of current implementation: connected and deformable structures; fluids and gases; heat and material reactions; explosions that modify actual world state; deterministic headless simulation; rendering and runtime integration; a native SDK with a stable C ABI; and MCP, agent skills, and CLI workflows.
+Read the [complete engine capability and Blood implementation plan](docs/ENGINE-PLATFORM-PLAN.md), [Roadmap](ROADMAP.md), [physics playbook](docs/physics/ENGINE-PLAYBOOK.md), [material contract](docs/physics/MATERIAL-CONTRACT.md) and [open-source port plan](docs/physics/PORTING-PLAN.md).
 
 ## Build and validate
 
-The compiler is pinned in package.blood. With Blood 0.0.26 installed:
+With Blood 0.0.26 installed:
 
 ```sh
 blood --version
 ./scripts/validate.sh
 ./build/vloodx doctor
 ./build/vloodx simulate 48 32 120
-# Native benchmark (optional)
+```
+
+Optional native benchmark:
+
+```sh
 blood build vloodx.benchmark.main --release -o build/vloodx-bench
 ./build/vloodx-bench
 ```
 
-GitHub Actions runs the same checks on pushes and pull requests. See [the toolchain decision](docs/decisions/0001-blood-toolchain.md).
-
 ## Interactive Matter Lab
 
-Run `./scripts/validate.sh` then `python3 studio/serve.py --port 4193`. Open http://127.0.0.1:4193/. Eighteen live scenarios, pixel-by-pixel edits, support collapse, cinematic prism burst / tornado / fountain, throwable fictional orb, 1-device-pixel view, moving glass and ceramic micro-assemblies, camera controls, native surface extraction and depth-buffer rendering, three detailed fine-grid landscapes, conservative native surface waves, wind and rain recirculation, a 100× sparse microcell microscope and local 240 Hz grain physics, a scaled cube workshop, planar rigid disks, and a hydraulic spillway with bank erosion. See [technical contract](docs/VOXEL-LAB.md), [physics engine playbook](docs/physics/ENGINE-PLAYBOOK.md), [visual target](docs/VISUAL-TARGET.md) and [measured benchmarks](benchmarks/README.md).
+Run `./scripts/validate.sh`, then `python3 studio/serve.py --port 4193` and open http://127.0.0.1:4193/. The lab supports native scenarios, pixel/voxel edits, support collapse, effects, fine microcells, surface extraction, camera controls and native snapshot inspection. It is a local development lab, not a production editor or multiplayer runtime.
 
-## Inspect a recorded simulation
-
-After building, run `python3 examples/export_replay.py` and open `build/replay.html`. The frames come from the native engine; playback is a recorded raster replay, not a browser simulation.
-
-## Architecture direction
-
-The engine will use a data-oriented, chunked world model. Compact storage, structure-of-arrays layouts, dirty-region tracking, sleeping chunks, and material tables are candidate techniques to validate. CPU scalar execution is the correctness baseline. SIMD and GPU backends will be introduced only where profiling demonstrates a benefit and the target toolchain supports them.
-
-See [ARCHITECTURE.md](ARCHITECTURE.md), [ROADMAP.md](ROADMAP.md), and [AGENTS.md](AGENTS.md).
+See [Matter Lab contract](docs/VOXEL-LAB.md), [benchmarks](benchmarks/README.md) and [visual target](docs/VISUAL-TARGET.md).
 
 ## Agent-native development
 
 - [Agent integration](agent/README.md)
 - [MCP architecture](agent/mcp/README.md)
 - [Skills catalog](agent/skills/README.md)
+- [Engine architecture skill](agent/skills/vloodx-engine-architecture/SKILL.md)
 - [Agent workflows](agent/workflows/README.md)
 
 ## Repository map
 
-- `physics.blood` — continuous free-pixel integration kernel and SoA world prototype.
-- `physics_tests.blood` — deterministic unit scenarios for the continuous solver.
-- `src/` — scalar world, scenario SDK, native CLI and MCP entries, tests and benchmark.
-- `scripts/` — reproducible validation including a real stdio MCP client.
+- `physics.blood` — continuous free-pixel integration kernel and SoA prototype.
+- `src/` — native world, voxel, material, fluid, thermal, environment, CLI, MCP, tests and benchmarks.
+- `studio/` — local Matter Lab presentation and interaction host.
+- `scripts/` — reproducible validation and integration tests.
 - `agent/` — MCP documentation, skills and workflows.
-- docs/ — architecture, decisions, API references, and developer guides.
-- .github/workflows/ci.yml — pinned Blood type-check, test, and lint workflow.
+- `docs/` — architecture, physics contracts, decisions and developer guides.
 
-Further directories will be added alongside working implementations rather than created as empty placeholders.
-
-## Contributing
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) and review the open decisions in the architecture document.
+New modules should be added alongside a working implementation and tests, never as empty placeholders.
 
 ## License
 
-No license has been selected yet. MIT and Apache-2.0 are under consideration; no license grant should be inferred until a LICENSE file is committed.
+No project license has been selected yet. MIT and Apache-2.0 are under consideration. No license grant should be inferred until a LICENSE file is committed.
