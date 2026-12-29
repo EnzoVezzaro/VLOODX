@@ -1,0 +1,3 @@
+# Native Jacobi filter fusion
+
+Astra fused exact neighbor filtering and multiplication for liquid populations at least 512. Original index order, strict distance test, all four Jacobi projections, rounding, force laws and buffer rebuild for final viscosity are retained. Target native release selectors Jacobi 5/5, liquid 20/20 passed. Six interleaved sustained 600-tick runs on target M2 produce baseline p95 19.715/19.047/19.910 ms and candidate 18.629/18.106/18.511 ms (median 19.715→18.511 ms, 6.1% lower); identical state/checkpoint and mass, energy, counts and contact ledgers. [Raw trace](../benchmarks/results/m2-native-astra-jacobi-filter-600.json). Current mixed model remains hydrostatically unqualified and above 8.333ms; no change of scope or quality.
