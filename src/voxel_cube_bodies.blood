@@ -2,17 +2,18 @@ namespace vloodx.voxel
 
 // Native independent body mode. Large dry scenes use exact separated
 // vertical columns when all XY centers remain on the original lattice.
-// The original lattice is retained for non-resized worlds and never used as
-// the motion authority while independent bodies are active.
+// The original lattice is retired when independent body authority commits.
+// All ordinary grid edits fail closed after migration.
 pub fn independent_cubes(w:World)->bool {w.cube_mode}
 
 pub fn can_resize_blocks(w:World)->bool {
     if w.mixed_mode {return true}
     if w.cube_mode {return true}
-    if w.depth<2 || w.live==0 || w.linked || rigid_scene(w) || w.assembly_state!=0 || w.effect_running || w.env.report.weather_ticks>0 {return false}
+    if w.depth<2 || w.live==0 || w.linked || rigid_scene(w) || w.assembly_state!=0 || w.effect_running || w.env.report.weather_ticks>0 || w.env.report.supply_nl!=0 || w.env.report.flow || w.env.fronts.len()!=0 || w.env.zones.len()!=0 || w.env.breeze!=0 || w.water.open_sea || w.water.basin || w.water.entries.len()!=0 {return false}
     for c in w.cells {
-        if c.material==3 || c.mode==1 || c.mode==3 || c.mode==4 {return false}
-        if w.live>4096 && (c.vx!=0 || c.vy!=0) {return false}
+        if c.material==0 {continue}
+        if c.material==3 || c.mode==1 || c.mode==3 || c.mode==4 || c.moisture!=0 || c.heat!=ambient_heat(c.material) {return false}
+        if w.live>4096 && (c.vx!=0 || c.vy!=0 || c.rx!=0 || c.ry!=0) {return false}
     }
     true
 }
@@ -27,6 +28,15 @@ priv fn solid_density(m:u8)->f64 {
     else {2200.0}
 }
 
+// Retire the inactive grid arrays, including its dynamic worklist. Keep only
+// domain metadata and current native cube bodies; raster derives from poses.
+priv fn retire_dry_grid(mut w:World) {
+    w.cells=[];w.supported=[];w.dynamic_ix=[];w.dynamic_slots=[]
+    w.dynamic=0;w.unsupported=0;w.dirty=false
+    w.mesh=mesh_new(w.width,w.depth,w.height)
+    w.water=water_new(w.width,w.depth)
+    w.env=environment_new()
+}
 pub fn resize_blocks(mut w:World,edge_dmm:u64)->bool {
     if w.mixed_mode {return resize_mixed(mut w,edge_dmm)}
     if edge_dmm<10 || edge_dmm>10000 || !can_resize_blocks(w) {return false}
@@ -49,13 +59,14 @@ pub fn resize_blocks(mut w:World,edge_dmm:u64)->bool {
             let px=(i%w.width).to_f64()
             let py=(i/w.width%w.depth).to_f64()
             let pz=(i/(w.width*w.depth)).to_f64()
-            let center=vloodx.contact3d.v((px+0.5)*pitch,(py+0.5)*pitch,(pz+0.5)*pitch)
+            let center=vloodx.contact3d.v((px+0.5+c.rx.to_f64()/256.0)*pitch,(py+0.5+c.ry.to_f64()/256.0)*pitch,(pz+0.5+c.rz.to_f64()/256.0)*pitch)
             let vel=vloodx.contact3d.v(c.vx.to_f64()*pitch*hz/256.0,c.vy.to_f64()*pitch*hz/256.0,c.vz.to_f64()*pitch*hz/256.0)
             let .Some(body)=vloodx.contact3d.cube_body(c.id,c.material,center,vel,edge,solid_density(c.material)) else {return false}
             replacement.push(move body)
         }
     }
     if replacement.len()!=w.live {return false}
+    if !w.cube_mode {retire_dry_grid(mut w)}
     w.cube_bodies=move replacement
     w.cube_layout=.None
     w.cube_mode=true
@@ -446,13 +457,15 @@ test "large native independent terrain settles without gaps or overlap and keeps
     }
     let count=w.live
     assert count>4096
+    let original=w.cells.clone()
     assert resize_blocks(mut w,1250)
+    assert w.cells.len()==0
     let layout=cube_column_layout(w)
     assert layout.is_some()
     assert w.cube_bodies.len()==count
     let k:u64=0
-    for i in 0..w.cells.len() {
-        let c=w.cells[i]
+    for i in 0..original.len() {
+        let c=original[i]
         if c.material==0 {continue}
         let body=w.cube_bodies[k]
         assert body.id==c.id && body.material==c.material
@@ -462,6 +475,7 @@ test "large native independent terrain settles without gaps or overlap and keeps
         assert std.f64.abs(body.body.position.z-((i/(w.width*w.depth)).to_f64()+0.5)*0.25)<0.00000001
         k+=1
     }
+    assert k==count
     for _ in 0..90 {step(mut w,true)}
     let .Some(layout)=cube_column_layout(w) else {assert false;return}
     for c in 0..layout.starts.len()-1 {
@@ -632,4 +646,36 @@ test "cached aligned columns exactly match original contact ordering across edit
             assert a.cube_bodies[i].body.velocity.z==b.cube_bodies[i].body.velocity.z
         }
     }
+}
+
+
+test "dry conversion retires stale ordinary lattice and rejects grid edits without losing native pose" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,250,9810)
+    assert put(mut w,3,3,3,4)
+    let i=ix(w,3,3,3)
+    let id=w.cells[i].id
+    w.cells[i].mode=2
+    w.cells[i].rx=32;w.cells[i].rz=64
+    assert resize_blocks(mut w,1250)
+    assert w.cells.len()==0 && w.dynamic_ix.len()==0 && w.dynamic_slots.len()==0 && w.supported.len()==0
+    assert w.cube_bodies[0].id==id && std.f64.abs(w.cube_bodies[0].body.position.x-0.90625)<0.00000001 && std.f64.abs(w.cube_bodies[0].body.position.z-0.9375)<0.00000001
+    assert !put(mut w,1,1,1,4) && !erase(mut w,3,3,3) && at(w,3,3,3).is_none()
+    assert !refine(mut w) && !resize_fine(mut w,2) && !configure_edge(mut w,2000,9810) && !water_ripple(mut w,3,3) && !breeze(mut w)
+    assert cached_snapshot(mut w).occupied==1 && surface_runs(w).len()==0 && w.tick==0
+    assert resize_blocks(mut w,500)
+    step(mut w,true)
+    assert w.cube_bodies[0].id==id && w.tick==1 && w.live==1
+}
+
+test "dry body conversion refuses ordinary material fields it cannot retain" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,250,9810)
+    assert put(mut w,2,2,2,8)
+    let i=ix(w,2,2,2)
+    let id=w.cells[i].id
+    w.cells[i].heat+=1000
+    let before=std.json.encode(w.cells)
+    assert !resize_blocks(mut w,1250) && !w.cube_mode
+    assert w.cells[i].id==id && std.json.encode(w.cells)==before
 }

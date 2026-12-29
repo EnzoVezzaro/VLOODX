@@ -383,47 +383,53 @@ priv fn draw_cached_world(mut w:World,mut f:Film)->bool {
             w.mesh.fragment_total-=old.samples.len()
         }
     }
-    for i in 0..w.cells.len() {
-        let raw=w.mesh.masks[i].to_u64()
-        if raw==0 {continue}
-        let mask=(raw&1)+(if (raw&ub[t])!=0 {2} else {0})+(if (raw&vb[t])!=0 {4} else {0})
-        if mask==0 {continue}
-        f.cells+=1
-        let c=w.cells[i]
-        if liquid_cell(c) {f.water.push(i*8+mask);continue}
-        let shadow=f.view.shadows && occluded(w,i%w.width,i/w.width%w.depth,i/(w.width*w.depth))
-        let key=pigment(c)+(c.material.to_u64()<<24)+(mask<<32)+(if shadow {1u64<<40} else {0})
-        if w.mesh.fragment_entries.get_view(i) is .Some(entry) {
-            if entry.key==key {
-                f.faces+=entry.faces
-                f.fine_faces+=entry.fine_faces
-                continue
+    for group in 0..w.mesh.mask_groups.len() {
+        if w.mesh.mask_groups[group]==0 {continue}
+        let row=group/w.mesh.nx
+        let x0=group%w.mesh.nx*8
+        for x in x0..std.num.min(x0+8,w.width) {
+            let i=row*w.width+x
+            let raw=w.mesh.masks[i].to_u64()
+            if raw==0 {continue}
+            let mask=(raw&1)+(if (raw&ub[t])!=0 {2} else {0})+(if (raw&vb[t])!=0 {4} else {0})
+            if mask==0 {continue}
+            f.cells+=1
+            let c=w.cells[i]
+            if liquid_cell(c) {f.water.push(i*8+mask);continue}
+            let shadow=f.view.shadows && occluded(w,i%w.width,i/w.width%w.depth,i/(w.width*w.depth))
+            let key=pigment(c)+(c.material.to_u64()<<24)+(mask<<32)+(if shadow {1u64<<40} else {0})
+            if w.mesh.fragment_entries.get_view(i) is .Some(entry) {
+                if entry.key==key {
+                    f.faces+=entry.faces
+                    f.fine_faces+=entry.fine_faces
+                    continue
+                }
             }
+            if w.mesh.fragment_entries.remove(i) is .Some(old) {
+                mark_fragment_tiles(mut dirty,cols,old)
+                w.mesh.fragment_total-=old.samples.len()
+            }
+            let before=f.faces
+            let fine=f.fine_faces
+            f.recording=true
+            draw_cell(w,mut f,i,mask)
+            f.recording=false
+            let samples=move f.fragments
+            f.fragments=[]
+            w.mesh.fragment_total+=samples.len()
+            // Bound all retained fragments. The caller falls back to original
+            // rasterization if this scene exceeds the cache budget.
+            if w.mesh.fragment_total>4194304 {
+                w.mesh.fragment_entries=Map.new()
+                w.mesh.fragment_total=0
+                w.mesh.fragment_depth=[]
+                w.mesh.fragment_pixels=[]
+                return false
+            }
+            let entry=fragment_record(key,f.faces-before,f.fine_faces-fine,move samples,width)
+            mark_fragment_tiles(mut dirty,cols,entry)
+            w.mesh.fragment_entries.insert(i,move entry)
         }
-        if w.mesh.fragment_entries.remove(i) is .Some(old) {
-            mark_fragment_tiles(mut dirty,cols,old)
-            w.mesh.fragment_total-=old.samples.len()
-        }
-        let before=f.faces
-        let fine=f.fine_faces
-        f.recording=true
-        draw_cell(w,mut f,i,mask)
-        f.recording=false
-        let samples=move f.fragments
-        f.fragments=[]
-        w.mesh.fragment_total+=samples.len()
-        // Bound all retained fragments. The caller falls back to original
-        // rasterization if this scene exceeds the cache budget.
-        if w.mesh.fragment_total>4194304 {
-            w.mesh.fragment_entries=Map.new()
-            w.mesh.fragment_total=0
-            w.mesh.fragment_depth=[]
-            w.mesh.fragment_pixels=[]
-            return false
-        }
-        let entry=fragment_record(key,f.faces-before,f.fine_faces-fine,move samples,width)
-        mark_fragment_tiles(mut dirty,cols,entry)
-        w.mesh.fragment_entries.insert(i,move entry)
     }
     for ty in 0..rows {
         for tx in 0..cols {
@@ -1284,5 +1290,23 @@ test "mixed native raster uses real parcel positions and preserves exact large u
         let .Some(b)=next_frame(mut w,v,mut history,0) else {assert false;return}
         assert b.mixed_owner_ids==first.mixed_owner_ids && a.pixels==history.previous
         for tag in a.pixels {assert tag>>26<=a.mixed_owner_ids.len()}
+    }
+}
+
+test "visible mask groups preserve exact full archipelago raster through natural rain and camera turns" {
+    let .Some(w)=scenario(15) else {assert false;return}
+    assert start_weather(mut w,3)
+    for t in 0..4 {
+        let v=View{width:1920,height:1080,turn:t,zoom:if t%2==0 {1000} else {1250},pan_x:0,pan_y:0,shadows:true,grid:false,detail:8}
+        for _ in 0..2 {
+            step(mut w,true)
+            let .Some(candidate)=draw_native_film(mut w,v) else {assert false;return}
+            let reference=camera(w,v)
+            draw_world(w,mut reference,false)
+            for k in 0..w.env.rain_hits.len()/3 {streak(w,mut reference,w.env.rain_hits[k*3],w.env.rain_hits[k*3+1],true)}
+            for k in 0..w.env.wind.len()/2 {streak(w,mut reference,w.env.wind[k*2],w.env.wind[k*2+1],false)}
+            assert candidate.faces==reference.faces && candidate.cells==reference.cells && candidate.fine_faces==reference.fine_faces && candidate.view.detail==reference.view.detail
+            assert candidate.pixels==reference.pixels && candidate.depth==reference.depth
+        }
     }
 }
