@@ -87,7 +87,7 @@ cc -Iinclude examples/sdk/native_consumer.c -Llib -lvloodx \
 | ABI 1 function | Contract |
 |---|---|
 | `vloodx_sdk_version()` | 1, experimental ABI revision |
-| `vloodx_sdk_capabilities()` | 32767: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission, bit 12 native dry cube constraints, bit 13 atomic sparse region transitions, bit 14 bounded native oriented multi-body world; additive ABI 1 exports |
+| `vloodx_sdk_capabilities()` | 65535: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission, bit 12 native dry cube constraints, bit 13 atomic sparse region transitions, bit 14 bounded native oriented multi-body world, bit 15 native foreign-thread pooled framebuffer; additive ABI 1 exports |
 | `vloodx_world_create(w,d,h)` | uint64 handle or 0; bounded by native core |
 | `vloodx_world_destroy(handle)` | 1 success, 0 invalid/retired/wrong-thread |
 | `vloodx_world_put/erase(...)` | 1 success; 0 rejected; single voxel |
@@ -118,7 +118,7 @@ The last call renders the **same native CPU Blood framebuffer** as the web showc
 
 Each row-major uint64 pixel is `(face_owner << 24) | rgb24`, with RGB channels in bits 16–23, 8–15 and 0–7. For grid worlds, face_owner is a frame-local geometric tag `4*(x-fastest cell index+1)+side`, zero for background; it is not the stable material ID. Query the native world by cell coordinates for the stable ID. The host owns presentation, frame timing and game logic. No window system or Matter Lab is required. For example, a host can query required length with NULL/0, allocate its own buffer, then copy exact native pixels on the same registered thread.
 
-Product MCP has a process-lifetime pinned Blood task provider: `frame_full` uses the same native parallel strip implementation as Matter Lab whenever the scene and resolution satisfy its native eligibility conditions. Unsupported representations and small frames use the exact scalar fallback. The actual worker count is in the frame metadata. The exported C framebuffer call remains the explicit scalar baseline on a registered foreign thread; no external scheduler ABI or GPU guarantee is implied. MCP full JSON frames are diagnostic readbacks, not a high-rate presentation transport.
+Product MCP has a process-lifetime pinned Blood task provider: `frame_full` uses the same native parallel strip implementation as Matter Lab whenever the scene and resolution satisfy its native eligibility conditions. Unsupported representations and small frames use the exact scalar fallback. The actual worker count is in the frame metadata. The original C framebuffer remains the explicit scalar baseline. Opt-in `vloodx_world_render_pixels_parallel` uses the same official native task provider on a registered foreign host thread; it returns actual worker-count and native raster-time metadata and falls back to scalar when the native scene is ineligible. No GPU or scheduler-speed guarantee is implied. MCP full JSON frames are diagnostic readbacks, not a high-rate presentation transport.
 
 The C host can optionally export a real native frame with `./example world.ppm`. From source, after building the SDK and MCP, run `python3 scripts/verify-sdk-runtime.py` to compare exact RGB plus ownership of all pixels at three ticks across independent SDK and MCP worlds. The gate also compares ordinary material identity and actual rainfall supply. This is not an FPS, full scientific simulation, or general rigid-body or fully coupled ABI claim.
 
@@ -235,3 +235,32 @@ close-all cleanup and repeated allocation lifecycle. No Matter Lab dependency.
 ### Native dry cube checkpoints (schema 2)
 
 The existing `vloodx_world_save_checkpoint` / `load_checkpoint` and MCP `checkpoint` / `restore_checkpoint` support ordinary dry independent cubes as well as schema-1 grid worlds. The SHA-256 envelope stores the authoritative SI pose, velocity, stable identity and material; restored geometry is not reconstructed from the original voxel map. Aligned large bodies use exact column indices and vertical states; arbitrary dry poses are limited to 65,536 bodies, aligned dry worlds to 262,144 and all packets to 16 MiB. Reject invalid identity, shape or schema without mutation; callers store bytes durably. Constraint schema 3 additionally wraps the same body packet with stable support pins, link endpoints/parameters and observed native multipliers, for ≤128 bodies and ≤512 links. Schema 4 also restores the bounded mixed solid/water/ice authority, with its native clocks, enthalpy and phase identities. Other unsupported active authorities still reject. Run `python3 scripts/verify-cube-checkpoint.py` (add `--large` for the 215,448-body terrain).
+
+
+### Foreign native pooled framebuffer (ABI 1, capability bit 15)
+
+After `blood_thread_enter()`, the owning registered C host thread can call
+`vloodx_world_render_pixels_parallel(..., output, output_len, metadata, metadata_len)`.
+The parameters up to `output_len` are identical to the scalar API; metadata
+contains four uint64 values: [actual native raster workers, native raster
+nanoseconds, world tick, faces]. Use distinct non-overlapping caller-owned
+buffers. A short/zero-sized pixel output queries required size without writing
+pixel/metadata data. A full call requires at least four metadata entries.
+Invalid/stale/wrong-thread handles return zero without writing outputs.
+
+The Blood entry point leases the typed native World, supplies the official
+`std.tasks.PoolTasks` provider in a lexical task scope and joins the strips
+before restoring the same world and copying into caller-owned buffers. Neither
+caller pointer enters a worker task. The original registered thread retains
+world ownership; separate registered host threads may create and operate their
+own world handles but cannot operate a world on a different thread. Renderer
+eligibility, resolution and native fallback are identical to the product MCP
+and Matter Lab. Returned worker count 1 is an explicit scalar fallback, not a
+claim of GPU/parallel work.
+
+Run `python3 scripts/verify-sdk-parallel.py` after building the SDK to verify
+actual packed RGB/owner parity at 1920×1080 across independent registered host
+threads, wrong-thread rejection, scalar fallback and lifetime. Optional
+`--benchmark` alternates the same immutable rendered state and view between
+the two C entry points, measuring native readback and caller-buffer copy, not
+simulation, presentation or delivered unique FPS.
