@@ -55,7 +55,7 @@ Link the experimental native ABI 1 via the generated `include/vloodx-sdk.h` and 
 
 ## Optional developer playground: Matter Lab
 
-Launch the bundled testing interface with `vloodx-agent lab` or pair the [hosted Matter Lab](https://enzovezzaro.github.io/vloodx/lab/) using `vloodx-agent lab --allow-pages`. The hosted UI connects to your local native Blood process; it is not a browser physics reimplementation. From source:
+Launch the bundled testing interface with `vloodx-agent lab` or pair the [hosted Matter Lab](https://enzovezzaro.github.io/vloodx/lab/) using `vloodx-agent lab --allow-pages`. The hosted UI opens directly in a native-frame preview; choose Connect engine inside the lab to connect to your local native Blood process; it is not a browser physics reimplementation. From source:
 
 
 ```sh

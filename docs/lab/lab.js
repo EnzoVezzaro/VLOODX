@@ -7,6 +7,7 @@ const gpuCanvas=$("gpu"),fxCanvas=$("fx"),fx=fxCanvas.getContext("2d");
 let token=document.querySelector('meta[name="vloodx-token"]').content;
 const hosted=token==="__PAGES_PAIRING__";
 let labEndpoint="/api/lab";
+let hostedConnected=!hosted, pairing=false;
 const scenarios=[
  ["01","Granular sandbox","72 × 1 × 40","Small 2D grid. Granular matter settles around a solid obstacle."],
  ["02","Fluid barrier","96 × 1 × 48","Water and sand share a basin. Remove a barrier cell to change the flow."],
@@ -295,6 +296,7 @@ function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance
  $("play").title=value?"Pause simulation":"Play simulation";
  $("play").classList.toggle("playing",value);refreshAtmosphere()}
 async function call(args){
+ if(hosted&&!hostedConnected&&!pairing)throw Error("Connect the native engine to run simulations.");
  const response=await fetch(labEndpoint,{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)});
  // Preserve exact u64 counts beyond the JavaScript safe integer range.
  const result=(args.op.startsWith("micro_")||args.op==="resolution")?JSON.parse((await response.text()).replace(/("(?:occupied|logical_capacity)"\s*:\s*)(\d{16,})/g,'$1"$2"')):await response.json();
@@ -445,7 +447,16 @@ function tool(next){
   button.classList.toggle("active",selected);button.setAttribute("aria-pressed",String(selected));
  }
 }
-function load(i){return action(()=>resetScene(i))}
+function previewScene(i){
+ scene=i;
+ for(const b of $("scenes").children){const selected=Number(b.dataset.scenario)===i;b.classList.toggle("active",selected);b.setAttribute("aria-current",String(selected));b.setAttribute("aria-pressed",String(selected))}
+ $("sceneName").textContent=scenarios[i][1];$("description").textContent=scenarios[i][3];
+ const img=$("offlineSceneImage");
+ img.hidden=i===16;
+ if(i!==16){img.src=(worlds.has(i)?"previews/":"thumbnails/")+String(i).padStart(2,"0")+".webp";img.alt="Native Blood render of "+scenarios[i][1]}
+ $("offlineSceneNote").textContent=i===16?"Planar workshop · connect to view the live simulation.":"Recorded native frame · connect to interact";
+}
+function load(i){if(hosted&&!hostedConnected){previewScene(i);return Promise.resolve()}return action(()=>resetScene(i))}
 async function resetScene(i){
  status("Building scene in Blood…");
  const profile=i!==16&&prefs.edge?{edge_dmm:Math.round(prefs.edge*10),gravity_mm:prefs.gravity}:{};
@@ -1056,20 +1067,25 @@ $("microView").onclick=e=>{
  microCommand({op:e.altKey?"micro_activate":"micro_set",...pos,material:Number($("microMaterial").value)});
 };
 if(hosted){
- const dialog=$("pairDialog");
- dialog.showModal();
- dialog.addEventListener("cancel",e=>e.preventDefault());
+ const dialog=$("pairDialog"),button=$("connectEngine");
+ const controls=[...document.querySelectorAll("aside section button,aside section select,aside #viscosity,.controls button,.controls select,.camera button,#belt button,#settings")];
+ const markDisconnected=()=>{controls.forEach(el=>el.disabled=true);document.body.classList.add("offline-lab");$("offlinePreview").hidden=false;button.hidden=false;$("engineState").textContent="Preview · offline";status("Browse the world library. Connect a native engine to simulate.");previewScene(scene)};
+ markDisconnected();
+ button.onclick=()=>{ $("pairStatus").textContent=""; dialog.showModal(); };
+ $("pairCancel").onclick=()=>dialog.close();
  $("pairForm").addEventListener("submit",async e=>{
   e.preventDefault();
   const key=$("pairToken").value.trim();const port=Number($("pairPort").value);
   if(!/^[A-Za-z0-9_-]{24,64}$/.test(key)||!Number.isInteger(port)||port<1024||port>65535){$("pairStatus").textContent="Enter the token printed by the lab and a valid port.";return}
-  token=key;labEndpoint="http://127.0.0.1:"+port+"/api/lab";$("pairConnect").disabled=true;
+  token=key;labEndpoint="http://127.0.0.1:"+port+"/api/lab";$("pairConnect").disabled=true;pairing=true;
   try{
    await call({op:"snapshot"});
-   $("pairToken").value="";dialog.close();
+   hostedConnected=true;controls.forEach(el=>el.disabled=false);
+   document.body.classList.remove("offline-lab");$("offlinePreview").hidden=true;
+   $("pairToken").value="";dialog.close();button.hidden=true;$("engineState").textContent="Blood 0.0.26 / Native CPU";
    status("Connected to your native Blood process");load(scene);
   }catch(error){token="__PAGES_PAIRING__";$("pairStatus").textContent="Cannot connect: start the local lab with --allow-pages, check the token, and allow local-network access if asked."}
-  finally{$("pairConnect").disabled=false}
+  finally{$("pairConnect").disabled=false;pairing=false}
  });
 }else load(scene);
 
