@@ -29,3 +29,7 @@ Actual native M2 `blood profile --lines --alloc --heap-live` on pressure-buffer 
 ### Latest pressure/allocated-scratch candidate experiment
 
 Exact 2c5edfe target M2 repeated PGO experiment under the same physical workload: LTO p50 8.826 / p95 12.927 ms, PGO p50 7.844 / p95 11.754 ms. All six complete snapshots/checkpoints and conservation/contact ledgers remain identical. The median physics time is now within 8.33 ms, but p95 is not; no 120 Hz guarantee. Compiler warns of 249 live unprofiled functions across 26/94 units. [Raw latest figures](../benchmarks/results/m2-blood-native-pgo-pressure-latest-2026-12-29.json).
+
+### Astra independent thermal-cache experiment (rejected on target timing)
+
+The Orca Astra agent produced a 16-entry per-pass material property cache in native `mixed_thermal.blood`, reused constant liquid mass/reach, and preserved every physical interaction. VM regressions passed, and all six actual M2 600-tick runs reproduced exact state/checkpoint/ledger. Matched median baseline p50 20.904 / p95 22.408 ms, candidate 21.410 / 22.834 ms, same allocations and bytes. No convincing sustained performance benefit, so the code is **not shipped**; preserve the evidence and use phase-specific profiling before another candidate. [Raw M2 experiment](../benchmarks/results/m2-astra-thermal-cache-experiment-2026-12-29.json).

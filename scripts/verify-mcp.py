@@ -304,7 +304,7 @@ result = subprocess.run([server], input="\n".join(map(json.dumps,requests))+"\n"
 replies = {r["id"]:r for r in map(json.loads,result.stdout.splitlines()) if "id" in r}
 assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {"tools","resources","prompts"} <= replies[1]["result"]["capabilities"].keys()
-assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks","vloodx_cuboid","vloodx_xpbd","vloodx_oriented"}
+assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks","vloodx_cuboid","vloodx_xpbd","vloodx_oriented","vloodx_stream"}
 a,b,c = [replies[i]["result"]["structuredContent"] for i in (3,4,5)]
 assert a == b
 assert a["pixels"] != c["pixels"]
