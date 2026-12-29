@@ -16,3 +16,31 @@ Observed on Apple M2, 16 GiB, macOS 26.6.2 arm64, Blood 0.0.26, release build:
 
 [Raw samples](results/m2-scalar-2026-12-29.json).
 This is one local run, not a comparative or GPU benchmark. No live FPS claim.
+
+## Interactive voxel lab
+
+Native release build, same M2, 21 one-step requests per solver/scenario; first
+step omitted as warm-up, 20 actual samples per mode. Exact RLE state and movement
+counts match between modes on every tick. [Raw samples](results/m2-lab-2026-12-29.json).
+
+| Scenario | Grid capacity | Occupied | Dense median step | Active median step | Dense / active motion visits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Granular | 2,880 | 516 | 0.023 ms | 0.020 ms | 2,880 / 420 |
+| Fluid barrier | 4,608 | 1,147 | 0.039 ms | 0.043 ms | 4,608 / 976 |
+| Structures | 26,624 | 1,919 | 0.149 ms | below timer resolution | 26,624 / 0 |
+| Bridge | 32,448 | 3,052 | 0.159 ms | below timer resolution | 32,448 / 0 |
+| City | 131,072 | 14,323 | 0.473 ms | 0.00054 ms | 131,072 / 8 |
+| City stress | 368,640 | 32,064 | 1.046 ms | 0.00104 ms | 368,640 / 20 |
+
+The active solver does not guarantee a speedup: sorting adds overhead in the
+small fluid scenario, and unsupported structure movement falls back to a full
+sweep. City measurements concern a grounded city with only small active water
+pools, not all 32,064 voxels falling. Native timing excludes the support-cache
+warm-up and browser work. Rendering remains a bottleneck when the larger city
+changes significantly.
+
+Real browser (Ego Lite Chromium, same stress scene, repeated Fit with no state
+change): Canvas CPU draw submission [124,117.4,125.6,105.7,115,133.3] ms;
+WebGL2 CPU mesh build/submission [64.6,57.6,38.7,33.3,71.7,80.8] ms.
+These are isolated interactive observations, not GPU execution measurements,
+frame-pacing measurements, or a cross-browser FPS claim.

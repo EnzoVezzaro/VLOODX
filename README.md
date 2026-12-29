@@ -6,7 +6,7 @@ It treats pixels as physical matter: independently addressable elements that can
 
 Vloodx is an engine, not a game and not a falling-sand toy. It is infrastructure for developers building games, interactive worlds, and physical simulations.
 
-> Project status: experimental native Blood 0.0.26 scalar CPU engine. The reusable discrete world core, continuous-motion SoA prototype with pairwise free-contact solver, CLI and MCP adapter compile and run. Full continuous collision, rigid/deformable structures, chunk scheduling, thermal reactions, C ABI, production rendering and GPU are not implemented.
+> Project status: experimental native Blood 0.0.26 scalar CPU engine. The reusable discrete 2D and 3D voxel world cores, continuous-motion SoA prototype with pairwise free-contact solver, CLI and MCP adapter compile and run. Full continuous collision, rigid/deformable structures, chunk scheduling, thermal reactions, C ABI, production rendering and GPU physics are not implemented. The local Matter Lab renders native voxel snapshots via WebGL2 or Canvas.
 
 ## Principles
 
@@ -52,7 +52,11 @@ blood build vloodx.benchmark.main --release -o build/vloodx-bench
 
 GitHub Actions runs the same checks on pushes and pull requests. See [the toolchain decision](docs/decisions/0001-blood-toolchain.md).
 
-## Inspect a real simulation
+## Interactive Matter Lab
+
+Run `./scripts/validate.sh` then `python3 studio/serve.py --port 4193`. Open http://127.0.0.1:4193/. Six live scenarios, pixel-by-pixel edits, support collapse, camera controls and native timing. See [technical contract](docs/VOXEL-LAB.md) and [measured benchmarks](benchmarks/README.md).
+
+## Inspect a recorded simulation
 
 After building, run `python3 examples/export_replay.py` and open `build/replay.html`. The frames come from the native engine; playback is a recorded raster replay, not a browser simulation.
 

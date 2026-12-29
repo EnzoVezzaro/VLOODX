@@ -18,3 +18,5 @@ When a public API, CLI command, MCP tool, or workflow changes, update the releva
 
 - [vloodx-pixel-physics](vloodx-pixel-physics/SKILL.md): use the native world APIs.
 - [vloodx-testing](vloodx-testing/SKILL.md): exercise the native CLI, MCP and benchmark.
+
+- [vloodx-world-building](vloodx-world-building/SKILL.md): create and inspect native voxel worlds using the Matter Lab.

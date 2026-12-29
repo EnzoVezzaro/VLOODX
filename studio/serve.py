@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Local-only HTTP adapter to the real native Blood MCP lab process."""
+from __future__ import annotations
+import argparse
+import http.server
+import json
+import pathlib
+import secrets
+import select
+import subprocess
+import threading
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+STUDIO = ROOT / "studio"
+
+class NativeLab:
+    def __init__(self):
+        self.proc = subprocess.Popen([ROOT / "build/vloodx-lab"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.lock = threading.Lock()
+        self.n = 0
+        self.rpc("initialize", {"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"vloodx-studio","version":"0.1"}})
+        self.send({"jsonrpc":"2.0","method":"notifications/initialized"})
+
+    def send(self, msg):
+        self.proc.stdin.write(json.dumps(msg,separators=(",",":"))+"\n")
+        self.proc.stdin.flush()
+
+    def rpc(self,method,params):
+        self.n += 1
+        self.send({"jsonrpc":"2.0","id":self.n,"method":method,"params":params})
+        if not select.select([self.proc.stdout],[],[],10)[0]:
+            self.proc.kill()
+            raise RuntimeError("Native engine response timed out")
+        line=self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError("Native engine stopped")
+        reply=json.loads(line)
+        if reply.get("id")!=self.n:
+            raise RuntimeError("Unexpected native protocol response")
+        if "error" in reply:
+            raise ValueError(reply["error"]["message"])
+        return reply["result"]
+
+    def command(self,args):
+        with self.lock:
+            started=time.perf_counter_ns()
+            result=self.rpc("tools/call",{"name":"vloodx_lab","arguments":args})
+            elapsed=(time.perf_counter_ns()-started)/1e6
+            if result.get("isError"):
+                raise ValueError(result["content"][0]["text"])
+            return {"state":result["structuredContent"],"roundtrip_ms":elapsed}
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.stdin.close()
+            try: self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired: self.proc.kill();self.proc.wait()
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--port",type=int,default=4193)
+    args=parser.parse_args()
+    if not (1024<=args.port<=65535): parser.error("port must be 1024..65535")
+    lab=NativeLab()
+    token=secrets.token_urlsafe(24)
+    hosts={f"127.0.0.1:{args.port}",f"localhost:{args.port}"}
+    origins={"http://"+h for h in hosts}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def reply(self,status,body,content_type):
+            self.send_response(status)
+            self.send_header("Content-Type",content_type)
+            self.send_header("Content-Length",str(len(body)))
+            self.send_header("Cache-Control","no-store")
+            self.send_header("X-Content-Type-Options","nosniff")
+            self.send_header("Referrer-Policy","no-referrer")
+            self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            if self.headers.get("Host") not in hosts:
+                return self.reply(403,b"Local host only","text/plain")
+            if self.path=="/":
+                content=(STUDIO/"index.html").read_text().replace("__SESSION_TOKEN__",token)
+                return self.reply(200,content.encode(),"text/html; charset=utf-8")
+            files={"/lab.js":("lab.js","text/javascript"),"/style.css":("style.css","text/css")}
+            if self.path in files:
+                f,typ=files[self.path]
+                return self.reply(200,(STUDIO/f).read_bytes(),typ)
+            self.reply(404,b"Not found","text/plain")
+        def do_POST(self):
+            if self.path!="/api/lab" or self.headers.get("Host") not in hosts or self.headers.get("Origin") not in origins or not secrets.compare_digest(self.headers.get("X-Vloodx-Token",""),token):
+                return self.reply(403,b"Denied","text/plain")
+            try:
+                n=int(self.headers.get("Content-Length","0"))
+                if n<1 or n>4096 or self.headers.get("Content-Type")!="application/json":
+                    raise ValueError("Expected bounded JSON body")
+                data=json.loads(self.rfile.read(n))
+                if not isinstance(data,dict): raise ValueError("Expected object")
+                result=lab.command(data)
+                self.reply(200,json.dumps(result,separators=(",",":")).encode(),"application/json")
+            except (ValueError,KeyError,TypeError,json.JSONDecodeError) as exc:
+                self.reply(400,json.dumps({"error":str(exc)}).encode(),"application/json")
+            except (RuntimeError,BrokenPipeError,OSError) as exc:
+                self.reply(503,json.dumps({"error":str(exc)}).encode(),"application/json")
+        def log_message(self,fmt,*args):
+            if args and str(args[0]).startswith("POST") and len(args)>1 and str(args[1])=="200":return
+            super().log_message(fmt,*args)
+    try:
+        with http.server.ThreadingHTTPServer(("127.0.0.1",args.port),Handler) as server:
+            print(f"Vloodx native studio: http://127.0.0.1:{args.port}",flush=True)
+            server.serve_forever()
+    finally: lab.close()
+
+if __name__=="__main__": main()

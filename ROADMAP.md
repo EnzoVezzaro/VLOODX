@@ -121,3 +121,6 @@ A milestone is complete only when its exit criteria are met, tests are reproduci
 - [ ] Complete M1 sparse chunk storage and general material registry.
 - [ ] Complete M2 continuous force/collision integration, support and structural solver.
 - [ ] C ABI, renderer, GPU/SIMD and production-grade physical effects remain open.
+
+- [x] Native 3D voxel world, six live scenarios, editable isometric city, connectivity collapse, dense and active-cell exact parity, and WebGL2/Canvas presentation.
+- [ ] Spatial chunked storage, chunk-local render updates, structural stress, more realistic fluids, C ABI and hardware-accelerated simulation.
