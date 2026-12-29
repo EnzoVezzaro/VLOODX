@@ -19,7 +19,8 @@ Support both grid-native worlds (2D pixels, 3D voxels, sparse microcells) and hy
 |---|---|---|
 | Blood 0.0.26 toolchain / CI | Implemented | Native check, test, lint, build and integration workflows. |
 | 2D pixel world | Partial | Bounded grid, stable IDs, stone/sand/water-like movement and conservation tests. |
-| Sparse granular solver | Partial | Native Blood cell-granular step with deterministic active-cell order, gravity/diagonal movement, settled-cell sleep and local neighbor wake-up; no continuous contact, fluid coupling or general granular friction model. |\n| 3D voxel world | Partial | Individually editable cells, authored bonds, connectivity support release and limited loose-cell motion. |
+| Sparse granular solver | Partial | Native Blood cell-granular step with deterministic active-cell order, gravity/diagonal movement, settled-cell sleep and local neighbor wake-up; no continuous contact, fluid coupling or general granular friction model. |
+| 3D voxel world | Partial | Individually editable cells, authored bonds, connectivity support release and limited loose-cell motion. |
 | Fine microcells | Partial | Sparse microcell prototype and Matter Lab microscope; not a general world storage backend. |
 | Materials | Partial | 24 typed starter material definitions; not yet wired into every solver. |
 | Continuous motion | Partial | SoA and uniform-grid collision prototype; limited contacts, not unified with grid solver. |
@@ -28,7 +29,8 @@ Support both grid-native worlds (2D pixels, 3D voxels, sparse microcells) and hy
 | Fluids / atmosphere | Partial | Separate shallow-water, particle-fluid, CFD and atmosphere prototypes; no complete coupled multiphase system. |
 | Thermal / reactions | Partial | Thermal experiments and material metadata; no complete coupled reaction lifecycle. |
 | Rendering | Partial | WebGL2/Canvas Matter Lab derived from native snapshots; not a production renderer. |
-| Fixed-step scheduler | Partial | Integer-nanosecond accumulator, bounded catch-up, interpolation remainder and dropped-time accounting; not yet wired into every solver. |\n| Chunk storage / streaming | Partial | New native 16³ sparse storage prototype has stable IDs, allocation quotas, dirty versions and explicit sleep/wake; it is not yet the authoritative storage for `voxel.World`; it now exposes a stable sorted active-chunk worklist but has no paging, halos or streaming. |
+| Fixed-step scheduler | Partial | Integer-nanosecond accumulator, bounded catch-up, interpolation remainder and dropped-time accounting; not yet wired into every solver. |
+| Chunk storage / streaming | Partial | New native 16³ sparse storage prototype has stable IDs, allocation quotas, dirty versions and explicit sleep/wake; it is not yet the authoritative storage for `voxel.World`; it now exposes a stable sorted active-chunk worklist but has no paging, halos or streaming. |
 | Game runtime | Planned | No complete entity/component runtime, scenes, input, animation, audio or navigation. |
 | Asset pipeline | Planned | No production VOX/glTF/image-slice import, asset registry or packaging. |
 | Multiplayer | Planned | No authoritative replication, rollback, prediction or interest management. |
@@ -182,7 +184,17 @@ These are module boundaries, not instructions to create empty files. Add code on
 
 Avoid duplicate solvers and premature separately-versioned packages. One clear owner per behavior; public handles must not expose internal array indices or chunk pointers.
 
-See [ALTERNATIVE-ENGINE-COMPARISON.md](ALTERNATIVE-ENGINE-COMPARISON.md) for the practical Godot + Voxel Tools + Jolt alternative, Luanti and Unity trade-offs.\n\n## First scheduler and active-region milestone\n\n`src/scheduler.blood` provides a fixed-step integer-nanosecond accumulator, bounded catch-up, interpolation remainder and explicit discarded-wall-time accounting. `src/chunks.blood` now maintains an O(1) active-chunk membership index and returns a deterministic key-sorted coordinate snapshot. These are tested utilities; the scheduler is not yet driving the existing dense voxel/rigid/fluid solvers, and adaptive 60/120/240 Hz solver islands are not implemented.\n\n## First native/non-Blood benchmark baseline\n\n`src/chunks.blood` is the first standalone Blood sparse chunk store. `benchmarks/reference/rust_sparse_voxels.rs` is a deliberately matched Rust reference kernel. Both run the same 128×128×64, 16³-chunk allocation, query, edit and checksum workload. CI compares final occupancy/chunk counts and deterministic checksums before reporting timing ratios. This is a language/runtime microbenchmark only: it is not yet a comparison against a complete alternative game engine, a physics-fidelity benchmark, or a GPU benchmark. See `benchmarks/README.md`.\n\n## World-step contract
+See [ALTERNATIVE-ENGINE-COMPARISON.md](ALTERNATIVE-ENGINE-COMPARISON.md) for the practical Godot + Voxel Tools + Jolt alternative, Luanti and Unity trade-offs.
+
+## First scheduler and active-region milestone
+
+`src/scheduler.blood` provides a fixed-step integer-nanosecond accumulator, bounded catch-up, interpolation remainder and explicit discarded-wall-time accounting. `src/chunks.blood` now maintains an O(1) active-chunk membership index and returns a deterministic key-sorted coordinate snapshot. These are tested utilities; the scheduler is not yet driving the existing dense voxel/rigid/fluid solvers, and adaptive 60/120/240 Hz solver islands are not implemented.
+
+## First native/non-Blood benchmark baseline
+
+`src/chunks.blood` is the first standalone Blood sparse chunk store. `benchmarks/reference/rust_sparse_voxels.rs` is a deliberately matched Rust reference kernel. Both run the same 128×128×64, 16³-chunk allocation, query, edit and checksum workload. CI compares final occupancy/chunk counts and deterministic checksums before reporting timing ratios. This is a language/runtime microbenchmark only: it is not yet a comparison against a complete alternative game engine, a physics-fidelity benchmark, or a GPU benchmark. See `benchmarks/README.md`.
+
+## World-step contract
 
 The eventual full world step should have explicit phases:
 
