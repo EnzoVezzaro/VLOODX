@@ -30,6 +30,10 @@ pub struct Frame {
     pub cells:u64
     pub faces:u64
     pub detail:u64
+    pub fine_axis:u64
+    pub fine_overrides:u64
+    pub fine_chunks:u64
+    pub fine_grains:u64
     pub edited_blocks:u64
     pub fine_faces:u64
     pub visible_pixels:u64
@@ -52,6 +56,7 @@ priv struct Film {
     cells:u64
     faces:u64
     edited_blocks:u64
+    fine_revision:u64
     linked_detail:bool
     fine_faces:u64
 }
@@ -71,8 +76,12 @@ priv fn camera(w:World,v:View)->Film {
     let view=v
     if flat { view.detail=1 }
     else if view.detail==0 { view.detail=if s>=3.6 { 4 } else if s>=1.6 { 2 } else { 1 } }
-    let linked_detail=w.linked && view.detail==4 && vloodx.microcells.stats(w.fine).cells_per_axis==4 && vloodx.microcells.stats(w.fine).edited_chunks>0
-    Film { water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:Vec.filled(v.width*v.height,-10000.0),
+    // Subpixel uniform surfaces use a cheaper LOD. Native edited blocks
+    // retain their actual pitch independently of the uniform surface LOD.
+    if view.detail>4 { view.detail=std.num.min(view.detail,if s>=8.0 { 16 } else if s>=4.0 { 8 } else { 4 }) }
+    let stats=vloodx.microcells.stats(w.fine)
+    let linked_detail=w.linked && !flat && stats.cells_per_axis<=16 && stats.edited_chunks>0
+    Film { fine_revision:vloodx.microcells.revision(w.fine),water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:Vec.filled(v.width*v.height,-10000.0),
         pixels:Vec.filled(v.width*v.height,0x101b28),cells:0,faces:0,fine_faces:0 }
 }
 
@@ -193,7 +202,7 @@ priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
     if center+f.scale<0.0 || center-f.scale>=f.view.width.to_f64() || edge+2.0*f.scale<0.0 || edge-f.scale>=f.view.height.to_f64() { return }
     let light=262+(x*17+y*31+z*47)%29
     if f.view.shadows && occluded(w,x,y,z) { light=light*68/100 }
-    if f.linked_detail && vloodx.microcells.edited_block(w.fine,i) {
+    if f.linked_detail && f.edited_blocks<256 && vloodx.microcells.edited_block(w.fine,i) {
         edited_tiles(w,mut f,x,y,z,u,v,owner,light)
         return
     }
@@ -205,9 +214,10 @@ priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
         // Supersample optical paths when the projected cell spans many
         // pixels. All rays originate on the same conserved column top.
         if f.scale>=6.0 && f.view.detail>1 && !f.view.grid {
-            let size=1.0/f.view.detail.to_f64()
-            for b in 0..f.view.detail {
-                for a in 0..f.view.detail {
+            let samples=std.num.min(4,f.view.detail)
+            let size=1.0/samples.to_f64()
+            for b in 0..samples {
+                for a in 0..samples {
                     let du=a.to_f64()*size
                     let dv=b.to_f64()*size
                     let sample=water_light(w,x,y,z,h,t,shade,du+size*0.5,dv+size*0.5)
@@ -221,10 +231,14 @@ priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
             let bit=if side==0 { 2u64 } else { 4u64 }
             let j=adjacent(w,col,dir)
             let floor=z.to_f64()
+            let side_light:u64=256
             if j!=col && w.water.surface[j]>0 && w.water.surface[col]==z+1 && wave_connected(w.water,col,j) {
                 floor=elevation_q(w.water,j).to_f64()/256.0
+                // The inter-column step belongs to this optical water
+                // sample. Cancel the solid block's baked side darkening.
+                side_light=if side==0 { 400 } else { 309 }
             } else if (mask&bit)==0 { continue }
-            if h>floor { cube(mut f,u,v,h,1.0,h-floor,bit,owner,water,256) }
+            if h>floor { cube(mut f,u,v,h,1.0,h-floor,bit,owner,water,side_light) }
         }
         return
     }
@@ -239,6 +253,12 @@ priv fn draw_world(w:World,mut f:Film,defer_water:bool) {
     let vb=[8u64,4u64,16u64,2u64]
     for i in 0..w.cells.len() {
         let raw=if w.depth==1 { if w.cells[i].material==0 { 0u64 } else { 1u64 } } else { w.mesh.masks[i].to_u64() }
+        // A carved interior block or a grain in an air parent may have
+        // no coarse mask. Reconcile from coordinates on every edited frame.
+        if f.linked_detail && f.edited_blocks<256 && vloodx.microcells.edited_block(w.fine,i) {
+            draw_cell(w,mut f,i,7)
+            continue
+        }
         if raw==0 { continue }
         let mask=(raw&1)+(if (raw&ub[t])!=0 { 2 } else { 0 })+(if (raw&vb[t])!=0 { 4 } else { 0 })
         if mask==0 { continue }
@@ -297,7 +317,7 @@ priv fn pack_film(f:Film,start:u64,history:FrameHistory,base:u64)->Frame {
         i=j
     }
     let pixels=std.bytes.Bytes.into_str(move out) ?? ""
-    Frame { delta,base:if delta { base } else { 0 },serial:history.serial%2147483647+1,reused:f.reused,width:f.view.width,height:f.view.height,turn:f.view.turn,tick:0,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,
+    Frame { fine_axis:0,fine_overrides:0,fine_chunks:0,fine_grains:0,delta,base:if delta { base } else { 0 },serial:history.serial%2147483647+1,reused:f.reused,width:f.view.width,height:f.view.height,turn:f.view.turn,tick:0,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,
         detail:f.view.detail,edited_blocks:f.edited_blocks,fine_faces:f.fine_faces,visible_pixels:visible,raster_ns:now-start,pack_ns:std.perf.now_ns()-now,pixels:move pixels }
 }
 
@@ -318,7 +338,7 @@ pub fn raster(mut w:World,v:View)->Option<Frame> {
 }
 
 pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> {
-    if v.detail!=0 && v.detail!=1 && v.detail!=2 && v.detail!=4 { return .None }
+    if v.detail!=0 && v.detail!=1 && v.detail!=2 && v.detail!=4 && v.detail!=8 && v.detail!=16 { return .None }
     if v.width<96 || v.height<96 || v.width>1920 || v.height>1280 || v.width*v.height>1200000 || v.turn>3 ||
         v.zoom<1 || v.zoom>16000 || v.pan_x< -100000 || v.pan_x>100000 || v.pan_y< -100000 || v.pan_y>100000 || rigid_scene(w) { return .None }
     let start=std.perf.now_ns()
@@ -336,6 +356,13 @@ pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<
     history.width=v.width
     history.height=v.height
     history.previous=move f.pixels
+    if w.linked {
+        let stats=vloodx.microcells.stats(w.fine)
+        result.fine_axis=stats.cells_per_axis
+        result.fine_overrides=stats.overrides
+        result.fine_chunks=stats.edited_chunks
+        result.fine_grains=stats.active_particles
+    }
     result.tick=w.tick
     .Some(move result)
 }
@@ -377,16 +404,16 @@ priv fn same_camera(f:Film,v:View)->bool {
 }
 
 priv fn clone_layer(f:Film,reused:bool)->Film {
-    Film { view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
+    Film { fine_revision:f.fine_revision,view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
         edited_blocks:f.edited_blocks,linked_detail:f.linked_detail,requested:f.requested,reused,
         water:f.water.clone(),depth:f.depth.clone(),pixels:f.pixels.clone() }
 }
 
 priv fn base_layer(mut w:World,v:View)->Film {
-    let retain=w.depth>1 && !w.linked && (w.resting || w.dynamic==0)
+    let retain=w.depth>1 && (w.resting || w.dynamic==0) && (!w.linked || vloodx.microcells.stats(w.fine).active_particles==0)
     if retain {
         if w.mesh.layer is .Some(saved) {
-            if same_camera(saved,v) { return clone_layer(saved,true) }
+            if same_camera(saved,v) && saved.fine_revision==vloodx.microcells.revision(w.fine) { return clone_layer(saved,true) }
         }
     }
     w.mesh.layer=.None

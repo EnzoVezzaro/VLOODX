@@ -6,6 +6,7 @@ namespace vloodx.microcells
 // material occupancy. Opted-in local grains advance independently under
 // bounded vertical gravity/contact. Uniform inactive matter remains compact.
 pub struct MicroWorld {
+    priv revision:u64
     priv divisions:u64
     priv volume:u64
     priv width:u64
@@ -92,7 +93,7 @@ pub fn new(width:u64,depth:u64,height:u64,max_chunks:u64,max_overrides:u64)->Opt
     }
     let capacity=width*depth*height
     if capacity>1048576 || max_chunks>1048576 || max_overrides>1048576 { return .None }
-    .Some(MicroWorld { divisions:100,volume:1000000,width,depth,height,chunks:Map.new(),occupied:0,overrides:0,edited_chunks:0,
+    .Some(MicroWorld { revision:0,divisions:100,volume:1000000,width,depth,height,chunks:Map.new(),occupied:0,overrides:0,edited_chunks:0,
         max_chunks:std.num.min(max_chunks,capacity),max_overrides,particles:[],active:Map.new(),
         sleepers:[],next_id:1,check_support:false,linked:false,edge_dmm:2500,gravity_mm:9810,physics_ticks:0,quota_stalls:0 })
 }
@@ -143,6 +144,7 @@ pub fn set_block(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
     if material!=0 && !world.chunks.contains(key) && world.chunks.len()>=world.max_chunks {
         return false
     }
+    world.revision+=1
     world.check_support=true
     if world.chunks.remove(key) is .Some(old) {
         world.occupied-=old.occupied
@@ -194,6 +196,8 @@ priv fn set_cell_raw(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
     if old==material { return true }
     if !world.chunks.contains(key) && world.chunks.len()>=world.max_chunks { return false }
     if !had_edit && material!=base && world.overrides>=world.max_overrides { return false }
+    world.revision+=1
+    world.check_support=true
     let chunk=world.chunks.remove(key) ?? uniform(world.volume,0)
     let old_edits=chunk.edits.len()
     if had_edit {
@@ -646,6 +650,7 @@ pub fn relocate(mut w:MicroWorld,src:u64,dst:u64)->bool {
         if c.base==0 { return false }
     }
     let .Some(chunk)=w.chunks.remove(src) else { return false }
+    w.revision+=1
     w.chunks.insert(dst,move chunk)
     w.check_support=true
     true
@@ -701,13 +706,92 @@ pub fn exchange_blocks(mut w:MicroWorld,a:u64,b:u64)->bool {
         w.chunks.insert(a,move first)
         return false
     }
+    w.revision+=1
+    w.check_support=true
     w.chunks.insert(a,move second)
     w.chunks.insert(b,move first)
     true
 }
 
-// Surface LOD can use exact 4³ exceptions without expanding uniform blocks.
+// Surface LOD can use exact exceptions through 16³ without expanding uniform blocks.
 pub fn edited_block(w:MicroWorld,key:u64)->bool {
     if w.chunks.get_view(key) is .Some(c) { return c.edits.len()>0 }
     false
 }
+
+// Transactional pitch change. Build a bounded replacement before publishing.
+// A grain cannot be split without changing its independent physical identity.
+pub fn regrid(mut w:MicroWorld,n:u64)->bool {
+    let old=w.divisions
+    if old==n { return true }
+    if n==0 || n>10000 || w.particles.len()!=0 || w.sleepers.len()!=0 { return false }
+    let expand=n>old
+    let factor=if expand { n/old } else { old/n }
+    let copies=factor*factor*factor
+    if w.overrides>0 {
+        if n%old!=0 && old%n!=0 { return false }
+        if expand && w.overrides>w.max_overrides/copies { return false }
+    }
+    let .Some(next)=new(w.width,w.depth,w.height,w.max_chunks,w.max_overrides) else { return false }
+    next.revision=w.revision+1
+    next.divisions=n
+    next.volume=n*n*n
+    next.linked=w.linked
+    next.edge_dmm=w.edge_dmm
+    next.gravity_mm=w.gravity_mm
+    next.physics_ticks=w.physics_ticks
+    next.quota_stalls=w.quota_stalls
+    next.next_id=w.next_id
+    for key in w.chunks.keys() {
+        let .Some(c)=w.chunks.get_view(key) else { return false }
+        let x=key%w.width*n
+        let y=key/w.width%w.depth*n
+        let z=key/(w.width*w.depth)*n
+        if c.base!=0 {
+            next.chunks.insert(key,uniform(next.volume,c.base))
+            next.occupied+=next.volume
+        }
+        for local in c.edits.keys() {
+            let a=local%old
+            let b=local/old%old
+            let d=local/(old*old)
+            let m=c.edits.lookup(local) ?? c.base
+            if expand {
+                for k in 0..copies {
+                    if !set_cell_raw(mut next,x+a*factor+k%factor,y+b*factor+k/factor%factor,z+d*factor+k/(factor*factor),m) { return false }
+                }
+            } else {
+                let tx=x+a/factor
+                let ty=y+b/factor
+                let tz=z+d/factor
+                let prior=material_at(next,tx,ty,tz) ?? c.base
+                if prior!=c.base && prior!=m { return false }
+                if !set_cell_raw(mut next,tx,ty,tz,m) { return false }
+            }
+        }
+    }
+    // Each output exception must have a complete, homogeneous source cube.
+    if !expand && next.overrides*copies!=w.overrides { return false }
+    w=move next
+    true
+}
+
+test "live sparse pitch changes are lossless or rejected atomically" {
+    let .Some(w)=new(17,1,1,17,128) else { assert false }
+    assert regrid(mut w,4)
+    assert set_block(mut w,15,0,0,1)
+    assert set_cell(mut w,63,2,1,11) && set_cell(mut w,62,0,3,0)
+    assert step_gravity(mut w,4)
+    assert regrid(mut w,16)
+    assert w.occupied==63*64 && w.physics_ticks==4
+    assert material_at(w,255,11,7)==.Some(11) && material_at(w,248,0,12)==.Some(0)
+    assert !regrid(mut w,32) && w.divisions==16
+    assert regrid(mut w,4) && w.overrides==2 && w.occupied==63
+    assert !regrid(mut w,2) && !regrid(mut w,5)
+    assert material_at(w,63,2,1)==.Some(11) && w.divisions==4
+}
+
+
+// This stamp survives deletion of the final chunk. Consumers must reconcile
+// the old and new coordinate sets whenever the stamp changes.
+pub fn revision(w:MicroWorld)->u64 { w.revision }

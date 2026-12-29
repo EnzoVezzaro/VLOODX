@@ -243,7 +243,7 @@ function requestFrame(){
    $("pixelScale").textContent=(f.scale*(transform.flat?1:2)).toFixed(1)+" buffer px / cell · "+renderMs.toFixed(1)+" ms frame";
    const pitch=state.cell_mm?metric(state.cell_mm/f.detail)+" mm surface pitch · "+metric(state.width*state.cell_mm/1000)+" m wide":"";
    $("frameReport").textContent=["Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px",f.detail+"× surface LOD · "+fmt(f.fine_faces)+" detail faces",pitch,(f.reused?"Solid layer reused":"Fresh raster")+" · "+(f.delta?"Δ ":"")+fmt(f.pixels.length)+" B",
-    f.edited_blocks?fmt(f.edited_blocks)+" edited 4³ blocks meshed":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
+    f.fine_axis?metric((state.cell_mm||250)/f.fine_axis)+" mm fine · "+fmt(f.edited_blocks)+"/"+fmt(f.fine_chunks)+" edited blocks drawn · "+fmt(f.fine_grains)+" active grains":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
    canvas.dataset.lod=f.detail;canvas.dataset.tick=f.tick;canvas.dataset.renderer="native";
    break;
   }
@@ -534,7 +534,7 @@ function draft(){
  return {divisions,edge,gravity:Number($("gravity").value),zoom:Number($("startZoom").value),shadows:$("shadows").checked,auto:$("autoPlay").checked};
 }
 function needsReset(p){
- return scene!==16&&(prefs.divisions!==p.divisions||prefs.edge!==p.edge||p.edge&&p.gravity!==prefs.gravity);
+ return scene!==16&&(prefs.edge!==p.edge||p.edge&&p.gravity!==prefs.gravity);
 }
 function describeSettings(){
  const p=draft(),edge=p.edge||250;
@@ -547,19 +547,27 @@ function describeSettings(){
  $("scaleReadout").textContent=scene===16?"The rigid workshop uses fixed SI geometry. Select a voxel scene to change cube size.":
   !$("customEdge").validity.valid||!$("customDivisions").validity.valid?"Use 0.0001–1 m in steps of 0.0001 m and 1–10000 whole divisions.":
   (p.edge||state.physical?[state.width,state.depth,state.height].map(v=>metric(v*edge/1000)).join(" × ")+" m world. ":"25 cm reference grid. ")+
-  metric(edge/p.divisions)+" mm per fine cube · "+fmt(p.divisions**3)+" per base cube. Subdivision preserves world size. Open the microscope to edit fine cubes.";
- $("settingsNotice").textContent=needsReset(p)?"Changing physics rebuilds this scene and clears its edits.":"Saved on this browser for future scenes.";
+  metric(edge/p.divisions)+" mm per fine cube · "+fmt(p.divisions**3)+" per base cube. Fixed extent. Edited blocks render through 16×, larger ratios use the microscope.";
+ $("settingsNotice").textContent=needsReset(p)?"Changing physics rebuilds this scene and clears its edits.":"Live changes keep time and compatible edits. Limit 1,048,576 overrides and 256 edited blocks per frame. Active or sleeping grains lock pitch.";
  $("saveSettings").textContent=needsReset(p)?"Apply & reset scene":"Apply";
 }
 function fillPrefs(p){
- $("divisions").value=[4,25,100,1000,2500].includes(p.divisions)?String(p.divisions):"custom";
+ $("divisions").value=[4,8,16,25,100,1000,2500].includes(p.divisions)?String(p.divisions):"custom";
  $("customDivisions").value=p.divisions;
  $("cubeSize").value=[0,.1,10,50,100,125,250,500,1000].includes(p.edge)?String(p.edge):"custom";
  $("customEdge").value=metric((p.edge||10)/1000);
  $("gravity").value=String(p.gravity);$("startZoom").value=String(p.zoom);
  $("shadows").checked=p.shadows;$("autoPlay").checked=p.auto;describeSettings();
 }
-$("settings").onclick=()=>action(()=>{fillPrefs(prefs);$("settingsDialog").showModal()});
+let resumeSettings=false;
+$("settings").onclick=()=>{
+ resumeSettings=playing;
+ action(()=>{fillPrefs(prefs);$("settingsDialog").showModal()});
+};
+$("settingsDialog").onclose=()=>{
+ if(resumeSettings)resume();
+ resumeSettings=false;
+};
 $("settingsForm").onchange=describeSettings;
 $("settingsForm").oninput=describeSettings;
 $("defaults").onclick=()=>fillPrefs(defaults);
@@ -569,12 +577,18 @@ $("settingsForm").onsubmit=e=>{
  action(async()=>{
   prefs=next;
   try{
-   if(reset)await resetScene(scene);
+   if(reset){await resetScene(scene);resumeSettings=false}
    else{
+    if(previous.divisions!==prefs.divisions&&scene!==16){
+     await call({op:"resolution",divisions:prefs.divisions});
+     document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
+     if([4,8,16].includes(prefs.divisions))$("detail").value=String(prefs.divisions);
+    }
     if(previous.zoom!==prefs.zoom){zoom=prefs.zoom;panX=panY=0}
     if(!nativeView())shadows=lightField(state);render();
    }
   }catch(error){prefs=previous;$("settingsNotice").textContent=error.message;return}
+  if(!prefs.auto&&previous.auto)resumeSettings=false;
   $("settingsDialog").close();
   try{localStorage.setItem(prefKey,JSON.stringify(prefs));status("Settings saved")}
   catch{status("Settings applied for this tab only")}
@@ -1005,3 +1019,17 @@ $("microView").onclick=e=>{
  microCommand({op:e.altKey?"micro_activate":"micro_set",...pos,material:Number($("microMaterial").value)});
 };
 load(scene);
+
+// This optional film is independent of the native scene clock.
+const reducedMotion=matchMedia("(prefers-reduced-motion: reduce)");
+function syncBrandFilm(){
+ const video=$("brandFilm");
+ if(reducedMotion.matches||document.hidden||!$("aboutBlood").open){
+  video.pause();return;
+ }
+ if(!video.hasAttribute("src"))video.src="/brand-motion.mp4";
+ video.play().catch(()=>{video.controls=true});
+}
+$("aboutBlood").addEventListener("toggle",syncBrandFilm);
+reducedMotion.addEventListener("change",syncBrandFilm);
+document.addEventListener("visibilitychange",syncBrandFilm);

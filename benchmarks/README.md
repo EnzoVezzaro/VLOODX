@@ -217,3 +217,23 @@ detail with the pump active measured 0.019 ms median step, 3.05 ms
 median raster, 0.55 ms median packing and 2,954 mean incremental run
 bytes on M2. The cold draw took 11.11 ms. The earlier plaza table
 predates the refracted water rays and explicit wet step faces.
+
+### Live material resolution and revised landscapes
+
+M2 release fixture on Blood 0.0.26, 1258 × 572. One plaza run used
+146,353 occupied parent records. Linking at 4× took 10.38 ms. Changing
+4× → 16× took 9.93 ms for 599,461,888 logical material cells and
+16× → 8× took 5.27 ms. No independent grains were active in this fixture.
+At 5.3× zoom, 16× detail with a painted exception submitted 2,735,916
+faces for 719,576 foreground pixels. The first draw was 119.75 ms.
+Eight of nine subsequent frames reused the solid layer. Median raster
+time was 0.81 ms. The static crop encoded as five bytes on average, so
+this result does not represent a moving camera or a water-heavy view.
+
+The revised 4× fit plaza submitted 903,643 faces and 180,396 foreground
+pixels. Median raster time was 2.06 ms for incremental frames, with
+54,414 mean run bytes. Chrome at 1560 × 990 measured 30.09 canvas
+writes/s, 35.6 ms p95 interval and 83,584 mean run bytes. Movement and
+edits can incur the cold cost. The fountain at 2× zoom measured 0.020 ms
+per native step and 2.95 ms median raster. The previous tables describe
+earlier geometry and shaders.

@@ -160,12 +160,15 @@ digit first, final four encode a face tag in the same order. Zero is the
 background. For voxel index i the tag is 4 × (i+1) plus 0 for top, 1 for
 the positive camera U face or 2 for the positive camera V face.
 
-frame detail accepts 0 (auto), 1 (default), 2 or 4. Auto selects 2× from
+frame detail accepts 0 (auto), 1 (default), 2, 4, 8 or 16. Auto selects 2× from
 1.6 and 4× from 3.6 projected half-width pixels. detail in the response
-is the chosen multiplier. fine_faces counts submitted solid detail faces
+is the chosen multiplier. Requested 8× or 16× is capped at 4× below
+four projected half-width pixels and 8× below eight. fine_faces counts submitted solid detail faces
 before depth rejection and is included in faces. edited_blocks counts
-visible candidate blocks meshed from linked 4³ material exceptions. Other
-pitches retain a separate microscope. reused indicates a retained native
+candidate blocks meshed from linked exceptions through 16× (256 max).
+fine_axis is the linked ratio or zero. fine_chunks, fine_overrides and
+fine_grains count edited parents, material exceptions and active grains.
+Larger ratios retain the separate microscope. reused indicates a retained native
 solid color/depth layer. The liquid surface is still drawn at every tick.
 
 Omit base or send zero for a self-contained frame. To request incremental
@@ -175,3 +178,11 @@ runs. ASCII 47 followed by four six-bit digits encodes a count of unchanged
 pixels to skip. Every other record overwrites both RGB and face owner.
 An unexpected base or a size change produces a full frame. Clients must
 reject malformed runs, missing bases and incomplete buffers.
+
+Use op `resolution` with integer `divisions` in 1–10000 for a live
+transaction. Success returns MicroStats and closes the previous slice.
+Reopen a parent with micro_open before editing. Uniform chunks can
+change to any allowed ratio. With exceptions use integer refinements
+or homogeneous integer reductions. The transaction rejects tracked grains,
+incompatible material edits and allocation overruns before replacing state.
+World dimensions, parent IDs and tick remain unchanged. A reset is separate.

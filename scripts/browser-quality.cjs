@@ -25,6 +25,19 @@ fs.mkdirSync("build/quality",{recursive:true});
  const inspect=async({x,y,z})=>(await(await p.request.post(origin+"/api/lab",{headers,data:{op:"inspect",x,y,z}})).json()).state;
  await ready();assert.equal(await p.inputValue("#renderer"),"native");
  await click("settings");if(await p.isChecked("#autoPlay"))await click("autoPlay");await click("saveSettings");
+ const about=p.locator("#aboutBlood summary");
+ assert.equal(await p.locator("#brandFilm").getAttribute("src"),null);
+ for(const [path,type] of [["brand.css","text/css"],["brand.svg","image/svg+xml"],["brand-motion.mp4","video/mp4"]]){
+  const asset=await p.request.get(origin+"/"+path);
+  assert.equal(asset.status(),200);assert.equal(asset.headers()["content-type"],type);
+ }
+ await p.emulateMedia({reducedMotion:"reduce"});await about.click();
+ assert.equal(await p.locator("#brandFilm").isVisible(),false);
+ await p.emulateMedia({reducedMotion:"no-preference"});
+ await p.waitForFunction(()=>document.querySelector("#brandFilm").currentTime>0);
+ await shot("crimson");await about.click();
+ await p.waitForFunction(()=>document.querySelector("#brandFilm").paused);
+ console.log("PASS brand assets, opt-in playback and reduced motion");
  const work=await scene(14);await click("fit");await ready();
  const box=await p.locator("#view").boundingBox();
  const x=box.x+box.width*.45,y=box.y+box.height*.67;
@@ -133,7 +146,7 @@ fs.mkdirSync("build/quality",{recursive:true});
  const flat=await run("frame",()=>click("fit"));await ready();
  assert.equal(flat.detail,4);
  await shot("fine-fit");
- await click("settings");await p.selectOption("#divisions","4");await run("reset",()=>click("saveSettings"));await ready();
+ await click("settings");await p.selectOption("#divisions","4");await run("resolution",()=>click("saveSettings"));await ready();
  await scene(14);await ready();
  await p.click('[data-mode="micro_open"]');
  const block=await run("micro_open",()=>p.mouse.click(x,y));
@@ -143,7 +156,35 @@ fs.mkdirSync("build/quality",{recursive:true});
  assert.equal(slice.stats.overrides,1);
  const edited=await run("frame",()=>click("microClose"));await ready();
  assert.equal(edited.edited_blocks,1);
+ const setDivisions=async n=>{
+  await click("settings");await p.selectOption("#divisions",String(n));
+  const stats=await run("resolution",()=>click("saveSettings"));await ready();
+  assert.equal(stats.cells_per_axis,n);return stats;
+ };
+ const up=await setDivisions(16);
+ assert.equal(up.overrides,64);assert.equal(up.occupied,slice.stats.occupied*64);
+ assert.equal((await setDivisions(4)).overrides,1);
  console.log("PASS detail faces, zoom, fixed scene and linked 4³ edit",fine.fine_faces,flat.fine_faces);
+ await scene(12);await ready();
+ await p.click('[data-mode="erase"]');
+ const terrain=await run("erase",()=>p.mouse.click(x,y));
+ await ready();
+ if(!(await p.textContent("#play")).includes("Pause"))await click("play");
+ await reply("step");
+ const start=ops.length;
+ const stats=await setDivisions(16);
+ assert.equal(stats.cell_um,15625);
+ const after=(await(await reply("step")).json()).state;
+ assert(after.tick>terrain.tick && after.removed===1 && after.occupied===terrain.occupied);
+ assert.equal(stats.occupied,after.occupied*4096);
+ assert(!ops.slice(start).some(op=>op.op==="reset"));
+ await click("play");await ready();
+ for(let k=0;k<8;k++){await click("zoomIn");await ready()}
+ assert.equal(await p.getAttribute("#view","data-lod"),"16");
+ await shot("live16");
+ assert.equal((await setDivisions(8)).occupied,after.occupied*512);
+ assert(!ops.slice(start).some(op=>op.op==="reset"));
+ console.log("PASS live refinement and coarsening, terrain edit retained",after.tick,stats.cell_um);
  await p.selectOption("#detail","0");await ready();
  for(let n=0;n<18;n++){
   const s=await scene(n);
@@ -154,6 +195,12 @@ fs.mkdirSync("build/quality",{recursive:true});
    await ready();
    assert.equal(await p.inputValue("#renderer"),"native");
    assert.equal(await p.getAttribute("#view","data-tick"),String(s.tick));
+   if([12,13,15].includes(n)){
+    await p.selectOption("#detail","16");await ready();
+    await click("fit");await ready();
+    await shot("landscape-"+n);
+    await p.selectOption("#detail","0");await ready();
+   }
   }
  }
  const coast=await scene(12);await ready();

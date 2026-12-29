@@ -72,7 +72,7 @@ the simulation snapshot and does not include the frame request.
 
 `blood build vloodx.lab.main --release -o build/vloodx-lab`
 runs the native MCP server standalone. It exposes one tool
-`vloodx_lab` with op reset/step/erase/paint/inspect/snapshot/effect/stop_effect/throw/drop/ripple/cut_column/resistance and the micro operations in agent/mcp/README.md. Reset requires
+`vloodx_lab` with op reset/resolution/step/erase/paint/inspect/snapshot/effect/stop_effect/throw/drop/ripple/cut_column/resistance and the micro operations in agent/mcp/README.md. Reset requires
 scenario 0..17; step 1..5; erase radius 0..3; coords bounded by world; material
 1..12. Changes affect only the ephemeral world, never project files.
 The original read-only `vloodx-mcp` server remains available for isolated
@@ -174,15 +174,15 @@ quarter-meter scale is separate from the projected screen-pixel size.
 
 ## Matter Lab 0.5: microscopic material editing, water and weather
 
-- Choose **Settings → Subdivisions per edge** to keep the landscape dimensions
+- Choose **Settings → Fine cubes · live** to keep the landscape dimensions
   fixed. Each 25 cm base block supports 1–10,000 subdivisions per edge.
   Choose 25 for 0.01 m or 2500 for 0.0001 m fine cubes. A uniform block uses one record. Individual edits
-  allocate sparse exceptions. Changing subdivisions resets the scene.
+  allocate sparse exceptions. Compatible subdivision changes preserve the scene.
 - Select **Microscope** and click a block to link the current world. Each
   native slice contains up to 100 × 100 cells. At 1000× choose X and Y ranges
   and a layer from 0 to 999. Click to paint or erase one fine cell.
-  The main view still draws the base mesh. The standalone grain test keeps
-  its original scale.
+  The native main view resolves bounded edits through 16×. The separate
+  grain test keeps its original scale.
 - Native water stores signed surface displacement and edge momentum.
   Conservative pairwise flux, damping, reflecting dry/solid boundaries and
   gravity-driven flow produce evolving waves. Only the connected seaward
@@ -258,8 +258,8 @@ native solver supports 64 simultaneous drops. Each applies a fictional
 impulse at contact. Gravity and swept collision determine travel.
 
 Settings saves the cube edge, gravity, starting zoom, sun shadows and
-play-after-edit preference in this browser. Changing a physical profile
-resets the scene. View settings leave material edits intact. The edge changes
+play-after-edit preference in this browser. Changing **World scale · reset** or the gravity profile
+rebuilds the scene and discards its edits. View settings leave material edits intact. The edge changes
 world dimensions and calibrated loose-body gravity at fixed cell count.
 Custom base edges span 0.0001–1 m in 0.0001 m increments. The ruler
 and material shading use the native edge. Fit frames the entire extent.
@@ -311,8 +311,8 @@ Whole-cell exchanges retain parcel IDs, heat, moisture and carved detail.
 
 In optimized mode a stable grid can report zero motion visits while the
 surface waves continue. Material edits, support loss, impulses and phase
-changes wake the grid. Linked microcell worlds and hydraulic transport with
-viscous credit continue to check motion each tick. Full traversal remains
+changes wake the grid. Linked grids wake on fine revision changes. The fine scheduler and
+hydraulic transport with viscous credit keep their own motion checks. Full traversal remains
 available to compare results.
 
 ### Hand and weather controls
@@ -332,25 +332,43 @@ removes the selected material for this session until scene reset.
 
 ### Native resolution and verification
 
-Choose **Surface detail** in the solver panel. Fine projects four solid
-surface tiles along each parent edge. A 25 cm parent has 62.5 mm surface
-pitch while the coastal scene stays 48 × 32 × 10 m. Auto selects 1×, 2×
-or 4× by projected width. Material relief on roof tiles and vegetation is
-derived geometry. The coarse collision envelopes remain unchanged. Water
-uses native column elevations. The 2D view uses a flat raster.
+**Fine cubes · live** under Settings changes Blood material storage without
+resetting the scene, camera, parent IDs, simulation tick or prior compatible
+edits. The scene clock pauses while the dialog is open. The default 25 cm
+parent supports 62.5 mm at 4×, 31.25 mm at 8× and 15.625 mm at 16×.
+The plaza stays 48 × 32 × 10 m. Open the microscope, paint a patch or erase
+a fine cell and close the dialog. A 4× exception becomes 64 entries at 16×.
+Coarsening requires each resulting group to be homogeneous. Non-integer
+ratios with existing exceptions, grain identity conflicts and quota overruns
+leave the old world intact. World scale and gravity remain a distinct reset.
 
-For an exact editable exception, choose **Settings → Subdivisions per
-edge → 4×**, use Fine, open the microscope on an exposed occupied block,
-paint or erase a fine cell and close the microscope. Blood samples its
-64 entries when meshing that block. This path does not draw independent
-grains in empty blocks or microscopic exceptions at other pitches. Hand
-selection and world sculpting still address the parent. The standalone
-microscope and planar rigid workshop have separate presentation paths.
+**Surface LOD** sets the maximum uniform surface subdivision. Adaptive
+16× uses 4× below four projected half-width pixels per parent and 8×
+below eight. Zoom changes projected width. It never changes stored pitch.
+Material relief, window bars, leaves and roof tiles are derived geometry.
+Edited blocks through 16× sample the actual linked material grid even
+when the uniform LOD is lower. At most 256 in-view edited blocks are
+resolved per frame in lattice order, with up to 4,096 scratch bytes per
+block reused sequentially. The other blocks use coarse occupancy.
+Above 16× the microscope presents exact edits. Coarse collision envelopes,
+hand selection and world sculpting still address parents. Only activated
+air grains have independent fine gravity and contacts. The 2D workshop,
+microscope and planar rigid view have separate presentation paths.
+
+There are at most 1,048,576 chunk records and 1,048,576 exceptions per
+grid, plus up to 10,000 tracked grains. Regridding briefly holds both
+grids and key lists until the new grid is accepted. These are count limits,
+not a byte cap on hash-table overhead. Support edits flag a sleeper check
+before the next fine substep, across every chunk. Deleted air keys vanish
+from the next native scan. A revision counter survives empty chunk deletion. Changed revisions invalidate the solid layer. A
+complete depth/owner rebuild and comparison against prior pixels clears
+deleted faces, including the last edit at a coordinate. No PR #5 chunk
+version or wake behavior is assumed.
 
 The HUD distinguishes occupied cells, candidate surface cells, submitted
 faces, detail faces before depth rejection and final visible pixels.
 Reused layers carry their original submission counts. The framebuffer is
-bounded to 1.2 million pixels. A stationary unlinked scene retains at most
+bounded to 1.2 million pixels. A stationary scene retains at most
 one solid color/depth layer plus liquid indices. The incremental stream
 keeps one previous packed pixel buffer. Each color/owner or depth array
 uses eight bytes per pixel in Blood. Camera changes invalidate the layer.
