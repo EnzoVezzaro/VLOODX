@@ -1,0 +1,24 @@
+const {chromium}=require("playwright"),assert=require("node:assert/strict");
+(async()=>{const b=await chromium.launch({channel:"chrome"});try{
+ const p=await b.newPage({viewport:{width:1280,height:900},deviceScaleFactor:1});
+ const weather=[],ticks=[],errors=[];
+ p.on("pageerror",e=>errors.push(e.message));
+ p.on("response",async r=>{if(!r.url().endsWith("/api/lab"))return;try{const req=r.request().postDataJSON(),res=await r.json();if(req.op==="weather_start")weather.push({req,res,at:Date.now()});if(req.op==="step_frame")ticks.push(res.state?.snapshot?.environment||res.state?.environment||res.state?.material?.environment)}catch{}});
+ await p.goto("http://127.0.0.1:"+(process.argv[2]||4195)+"/");
+ await p.waitForSelector('#view[data-renderer="native"][aria-busy="false"]');
+ await p.selectOption("#weather","1");
+ await p.click("#effect");
+ await p.waitForFunction(()=>document.querySelector("#effect span").textContent.includes("3s"));
+ assert.equal(await p.locator("#effect").isDisabled(),true);
+ await p.waitForFunction(()=>document.querySelector("#play span").textContent==="Pause");
+ await p.waitForFunction(()=>!document.getElementById("effect").disabled,{},{timeout:10000});
+ const second=Date.now();assert(weather.length>=1);assert(second-weather[0].at>=2850);
+ await p.selectOption("#weather","2");await p.click("#effect");
+ await p.waitForFunction(()=>document.querySelector("#effect span").textContent.includes("3s"));
+ assert.equal(weather.length,2);
+ assert.equal(weather[0].req.kind,1);assert.equal(weather[1].req.kind,2);
+ assert(weather[0].res.state.environment.weather_ticks>0);assert(weather[1].res.state.environment.weather_ticks>0);
+ assert.equal(weather[1].res.state.environment.weather_mode,2);
+ assert(ticks.length>0);assert.deepEqual(errors,[]);
+ console.log(JSON.stringify({launches:weather.map(x=>({kind:x.req.kind,ticks:x.res.state.environment.weather_ticks,rate:x.res.state.environment.weather_hz})),cooldownMs:weather[1].at-weather[0].at,actualStepFrames:ticks.length,noExtraPlay:true,errors}));
+}finally{await b.close()}})().catch(e=>{console.error(e);process.exit(1)});
