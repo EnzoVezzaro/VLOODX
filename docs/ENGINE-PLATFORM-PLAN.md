@@ -28,7 +28,7 @@ Support both grid-native worlds (2D pixels, 3D voxels, sparse microcells) and hy
 | Fluids / atmosphere | Partial | Separate shallow-water, particle-fluid, CFD and atmosphere prototypes; no complete coupled multiphase system. |
 | Thermal / reactions | Partial | Thermal experiments and material metadata; no complete coupled reaction lifecycle. |
 | Rendering | Partial | WebGL2/Canvas Matter Lab derived from native snapshots; not a production renderer. |
-| Chunk storage / streaming | Partial | New native 16³ sparse storage prototype has stable IDs, allocation quotas, dirty versions and explicit sleep/wake; it is not yet the authoritative storage for `voxel.World`; it now exposes a stable sorted active-chunk worklist but has no paging, halos or streaming. |
+| Fixed-step scheduler | Partial | Integer-nanosecond accumulator, bounded catch-up, interpolation remainder and dropped-time accounting; not yet wired into every solver. |\n| Chunk storage / streaming | Partial | New native 16³ sparse storage prototype has stable IDs, allocation quotas, dirty versions and explicit sleep/wake; it is not yet the authoritative storage for `voxel.World`; it now exposes a stable sorted active-chunk worklist but has no paging, halos or streaming. |
 | Game runtime | Planned | No complete entity/component runtime, scenes, input, animation, audio or navigation. |
 | Asset pipeline | Planned | No production VOX/glTF/image-slice import, asset registry or packaging. |
 | Multiplayer | Planned | No authoritative replication, rollback, prediction or interest management. |
