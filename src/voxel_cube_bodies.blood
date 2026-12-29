@@ -57,6 +57,7 @@ pub fn resize_blocks(mut w:World,edge_dmm:u64)->bool {
     }
     if replacement.len()!=w.live {return false}
     w.cube_bodies=move replacement
+    w.cube_layout=.None
     w.cube_mode=true
     w.cube_edge_dmm=edge_dmm
     reset_cube_link_multipliers(mut w)
@@ -167,14 +168,18 @@ priv fn step_cube_columns(mut w:World,layout:CubeColumnLayout) {
     let r=edge*0.5
     let dv=w.gravity_mm.to_f64()/1000.0*dt
     let count=w.cube_bodies.len()
-    let start:Vec<f64>=Vec.filled(count,0.0)
-    for i in 0..count {start[i]=w.cube_bodies[i].body.position.z}
+    let start:Vec<f64>=Vec.filled(layout.tallest,0.0)
+    let moved:u64=0
     let scratch:Vec<ColumnContact>=Vec.filled(layout.tallest,ColumnContact{
         first:0,end:0,mass:0.0,weighted_q:0.0,weighted_v:0.0})
-    for _ in 0..2 {
-        for column in 0..layout.starts.len()-1 {
-            let first=layout.starts[column]
-            let end=layout.starts[column+1]
+    // Columns have no mutual contacts in this validated subspace; doing
+    // both fixed substeps locally preserves each exact arithmetic order,
+    // with one small initial-position scratch instead of a global scan.
+    for column in 0..layout.starts.len()-1 {
+        let first=layout.starts[column]
+        let end=layout.starts[column+1]
+        for k in first..end {start[k-first]=w.cube_bodies[layout.order[k]].body.position.z}
+        for _ in 0..2 {
             let groups:u64=0
             for k in first..end {
                 let i=layout.order[k]
@@ -206,9 +211,10 @@ priv fn step_cube_columns(mut w:World,layout:CubeColumnLayout) {
                 }
             }
         }
+        for k in first..end {
+            if std.f64.abs(w.cube_bodies[layout.order[k]].body.position.z-start[k-first])>0.00001 {moved+=1}
+        }
     }
-    let moved:u64=0
-    for i in 0..count {if std.f64.abs(w.cube_bodies[i].body.position.z-start[i])>0.00001 {moved+=1}}
     w.scanned=count
     w.last_moves=moved
 }
@@ -330,7 +336,23 @@ priv fn step_cube_bodies(mut w:World) {
     // Favor the exact separated-column contact subspace at any body count.
     // Lateral motion, off-grid XY or an overlapping horizontal extent still
     // takes the general AABB contact path.
-    if cube_column_layout(w) is .Some(layout) {step_cube_columns(mut w,layout);return}
+    // Only the large, unconstrained column authority is cached. Its
+    // solver changes Z only and produces monotonic, separated centers in
+    // the same column order. Resize, configure, successful hand edits and
+    // checkpoint restores invalidate/rebuild this derived index; general
+    // three-dimensional motion never retains it.
+    if w.cube_bodies.len()>4096 {
+        let cached=move w.cube_layout
+        w.cube_layout=.None
+        let layout=if cached.is_some() {move cached} else {cube_column_layout(w)}
+        if layout is .Some(l) {
+            step_cube_columns(mut w,l)
+            w.cube_layout=.Some(move l)
+            return
+        }
+    } else {
+        if cube_column_layout(w) is .Some(layout) {step_cube_columns(mut w,layout);return}
+    }
     if w.cube_bodies.len()<=128 {step_small_cube_bodies(mut w);return}
     step_larger_cube_bodies(mut w)
 }
@@ -519,4 +541,95 @@ test "public dry Highlands scene independently resizes all solid terrain without
     step(mut w,true)
     assert w.cube_bodies[count-1].body.position.z<p.z
     assert w.cube_bodies[count-1].id==id && w.live==count
+}
+
+priv fn reference_cube_columns(mut w:World,layout:CubeColumnLayout) {
+    let dt=1.0/120.0
+    let edge=w.cube_edge_dmm.to_f64()/10000.0
+    let r=edge*0.5
+    let dv=w.gravity_mm.to_f64()/1000.0*dt
+    let count=w.cube_bodies.len()
+    let start:Vec<f64>=Vec.filled(count,0.0)
+    for i in 0..count {start[i]=w.cube_bodies[i].body.position.z}
+    let scratch:Vec<ColumnContact>=Vec.filled(layout.tallest,ColumnContact{
+        first:0,end:0,mass:0.0,weighted_q:0.0,weighted_v:0.0})
+    for _ in 0..2 {
+        for column in 0..layout.starts.len()-1 {
+            let first=layout.starts[column]
+            let end=layout.starts[column+1]
+            let groups:u64=0
+            for k in first..end {
+                let i=layout.order[k]
+                let b=w.cube_bodies[i].body
+                let velocity=b.velocity.z-dv
+                let q=b.position.z+velocity*dt-(k-first).to_f64()*edge
+                let mass=1.0/b.inv_mass
+                scratch[groups]=ColumnContact{first:k,end:k+1,mass,weighted_q:q*mass,weighted_v:velocity*mass}
+                groups+=1
+                while groups>1 {
+                    let a=scratch[groups-2]
+                    let b=scratch[groups-1]
+                    if a.weighted_q/a.mass<=b.weighted_q/b.mass {break}
+                    scratch[groups-2]=ColumnContact{first:a.first,end:b.end,mass:a.mass+b.mass,
+                        weighted_q:a.weighted_q+b.weighted_q,weighted_v:a.weighted_v+b.weighted_v}
+                    groups-=1
+                }
+            }
+            for g in 0..groups {
+                let a=scratch[g]
+                let raw=a.weighted_q/a.mass
+                let q=std.num.max(r,raw)
+                let vz=a.weighted_v/a.mass
+                if raw<=r {vz=std.num.max(0.0,vz)}
+                for k in a.first..a.end {
+                    let i=layout.order[k]
+                    w.cube_bodies[i].body.position.z=q+(k-first).to_f64()*edge
+                    w.cube_bodies[i].body.velocity.z=vz
+                }
+            }
+        }
+    }
+    let moved:u64=0
+    for i in 0..count {if std.f64.abs(w.cube_bodies[i].body.position.z-start[i])>0.00001 {moved+=1}}
+    w.scanned=count
+    w.last_moves=moved
+}
+
+test "cached aligned columns exactly match original contact ordering across edits and resize" {
+    let .Some(a)=scenario(18) else {assert false;return}
+    let .Some(b)=scenario(18) else {assert false;return}
+    for edge in [2500u64,1250u64,500u64] {
+        assert resize_blocks(mut a,edge) && resize_blocks(mut b,edge)
+        assert a.cube_layout.is_none()
+        for _ in 0..3 {
+            step(mut a,true)
+            let .Some(layout)=cube_column_layout(b) else {assert false;return}
+            b.tick+=1
+            reference_cube_columns(mut b,layout)
+            assert a.cube_layout.is_some()
+            assert a.scanned==b.scanned && a.last_moves==b.last_moves
+            for i in 0..a.cube_bodies.len() {
+                let x=a.cube_bodies[i]
+                let y=b.cube_bodies[i]
+                assert x.id==y.id
+                assert x.body.position.x==y.body.position.x && x.body.position.y==y.body.position.y && x.body.position.z==y.body.position.z && x.body.velocity.x==y.body.velocity.x && x.body.velocity.y==y.body.velocity.y && x.body.velocity.z==y.body.velocity.z
+            }
+        }
+        let k=a.cube_bodies.len()-1
+        let c=a.cube_bodies[k]
+        let z=(a.height.to_f64()*a.edge_dmm.to_f64()/10000.0-0.5)*1000.0
+        let moved_a=move_cube_center(mut a,k,c.id,c.body.position.x*1000.0,c.body.position.y*1000.0,z)
+        let moved_b=move_cube_center(mut b,k,c.id,c.body.position.x*1000.0,c.body.position.y*1000.0,z)
+        assert moved_a.is_some() && moved_b.is_some()
+        assert a.cube_layout.is_none()
+        step(mut a,true)
+        let .Some(edited)=cube_column_layout(b) else {assert false;return}
+        b.tick+=1
+        reference_cube_columns(mut b,edited)
+        assert a.cube_layout.is_some() && a.last_moves==b.last_moves
+        for i in 0..a.cube_bodies.len() {
+            assert a.cube_bodies[i].body.position.z==b.cube_bodies[i].body.position.z
+            assert a.cube_bodies[i].body.velocity.z==b.cube_bodies[i].body.velocity.z
+        }
+    }
 }
