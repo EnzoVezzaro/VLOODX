@@ -1,0 +1,126 @@
+namespace vloodx.cuboid
+
+// The native solver is deterministic given this exact ordered body state:
+// no warm-start cache or host timing state is retained between ticks.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedSaveVec {x:f64,y:f64,z:f64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedSaveQuat {w:f64,x:f64,y:f64,z:f64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedSaveBody {
+    id:u64
+    fixed:bool
+    friction:f64
+    restitution:f64
+    position:OrientedSaveVec
+    velocity:OrientedSaveVec
+    orientation:OrientedSaveQuat
+    angular_momentum:OrientedSaveVec
+    half:OrientedSaveVec
+    mass:f64
+    inertia:OrientedSaveVec
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedSave {
+    version:u64
+    gravity:OrientedSaveVec
+    floor:bool
+    tick:u64
+    count:u64
+    residual:f64
+    bodies:Vec<OrientedSaveBody>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedEnvelope {payload:str,sha256:str}
+priv fn oriented_digest(s:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))}
+priv fn osv(a:vloodx.contact3d.Vec3)->OrientedSaveVec {OrientedSaveVec{x:a.x,y:a.y,z:a.z}}
+priv fn os_vec(a:OrientedSaveVec)->vloodx.contact3d.Vec3 {v(a.x,a.y,a.z)}
+priv fn oriented_capture(w:OrientedWorld)->OrientedSave {
+    let bodies:Vec<OrientedSaveBody>=[]
+    for a in w.bodies {
+        let b=a.body
+        let q=b.orientation
+        bodies.push(OrientedSaveBody{id:a.id,fixed:a.fixed,friction:a.friction,restitution:a.restitution,
+            position:osv(b.position),velocity:osv(b.velocity),angular_momentum:osv(b.angular_momentum),half:osv(b.half),mass:b.mass,inertia:osv(b.inertia),
+            orientation:OrientedSaveQuat{w:q.w,x:q.x,y:q.y,z:q.z}})
+    }
+    OrientedSave{version:1,gravity:osv(w.gravity),floor:w.floor,tick:w.tick,count:w.count,residual:w.residual,bodies:move bodies}
+}
+priv fn oriented_restore(p:OrientedSave)->Option<OrientedWorld> {
+    if p.version!=1 || p.tick>9223372036854775807 || p.count>4224 || p.bodies.len()>32 ||
+        !(p.residual>=0.0&&p.residual<1000000.0) {return .None}
+    let .Some(w)=oriented_new(os_vec(p.gravity),p.floor) else {return .None}
+    for a in p.bodies {
+        if a.id==0 || !(a.friction>=0.0&&a.friction<=2.0&&a.restitution>=0.0&&a.restitution<=1.0) {return .None}
+        for b in w.bodies {if b.id==a.id {return .None}}
+        let q=a.orientation
+        let body=RigidCuboid{position:os_vec(a.position),velocity:os_vec(a.velocity),angular_momentum:os_vec(a.angular_momentum),
+            orientation:Rotation{w:q.w,x:q.x,y:q.y,z:q.z},half:os_vec(a.half),mass:a.mass,inertia:os_vec(a.inertia)}
+        if !valid_vec(body.position)||!valid_vec(body.velocity)||!valid_vec(body.angular_momentum)||
+            !(body.mass>=0.001 && body.mass<=100000.0 && body.half.x>=0.01 && body.half.y>=0.01 && body.half.z>=0.01 &&
+                body.half.x<=2.0 && body.half.y<=2.0 && body.half.z<=2.0) {return .None}
+        if !(std.f64.abs(orientation_norm(body.orientation)-1.0)<0.000001) {return .None}
+        let h=body.half
+        let expected=mul(v(h.y*h.y+h.z*h.z,h.x*h.x+h.z*h.z,h.x*h.x+h.y*h.y),body.mass/3.0)
+        if !(body.inertia.x>0.0&&body.inertia.y>0.0&&body.inertia.z>0.0&&
+            norm(sub(expected,body.inertia))<0.00000001*std.num.max(1.0,norm(expected))) {return .None}
+        if a.fixed && (norm(body.velocity)>0.00000001||norm(body.angular_momentum)>0.00000001) {return .None}
+        // Do not recreate/normalize the physical orientation or recalculate
+        // inertia: both would change exact continuation. Store validated bits.
+        w.bodies.push(OrientedBody{id:a.id,body:move body,fixed:a.fixed,friction:a.friction,restitution:a.restitution})
+    }
+    w.tick=p.tick
+    w.count=p.count
+    w.residual=p.residual
+    .Some(move w)
+}
+pub fn oriented_save_checkpoint(w:OrientedWorld)->Option<str> {
+    let p=oriented_capture(w)
+    if !oriented_restore(p).is_some() {return .None}
+    let payload=std.json.encode(p)
+    let text=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload})
+    if std.bytes.of_str(text).len()>262144 {return .None}
+    .Some(move text)
+}
+pub fn oriented_load_checkpoint(text:str)->Option<OrientedWorld> {
+    if std.bytes.of_str(text).len()>262144 {return .None}
+    let e=try {std.json.decode<OrientedEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if e.sha256!=oriented_digest(e.payload) {return .None}
+    let p=try {std.json.decode<OrientedSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    oriented_restore(p)
+}
+test "oriented checkpoint exact rotating stack and pin continuation" {
+    let .Some(a)=stack_fixture() else {assert false;return}
+    for _ in 0..20 {assert oriented_step(mut a)}
+    assert oriented_pin(mut a,10,true)
+    let .Some(text)=oriented_save_checkpoint(a) else {assert false;return}
+    let .Some(b)=oriented_load_checkpoint(text) else {assert false;return}
+    assert std.json.encode(oriented_snapshot(a))==std.json.encode(oriented_snapshot(b))
+    assert oriented_save_checkpoint(b)==.Some(text)
+    assert oriented_pin(mut a,10,false) && oriented_pin(mut b,10,false)
+    for _ in 0..120 {
+        assert oriented_step(mut a) && oriented_step(mut b)
+        assert oriented_save_checkpoint(a)==oriented_save_checkpoint(b)
+    }
+}
+test "oriented checkpoint rejects corrupt duplicate identities and invalid inertia" {
+    let .Some(a)=stack_fixture() else {assert false;return}
+    let p=oriented_capture(a)
+    let payload=std.json.encode(p)
+    let bad=std.json.encode(OrientedEnvelope{sha256:"invalid",payload})
+    assert !oriented_load_checkpoint(bad).is_some()
+    p.bodies[1].id=p.bodies[0].id
+    let payload=std.json.encode(p)
+    let duplicate=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload})
+    assert !oriented_load_checkpoint(duplicate).is_some()
+    p.bodies[1].id=11
+    p.bodies[1].inertia.x= -1.0
+    let payload=std.json.encode(p)
+    let invalid=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload})
+    assert !oriented_load_checkpoint(invalid).is_some()
+}

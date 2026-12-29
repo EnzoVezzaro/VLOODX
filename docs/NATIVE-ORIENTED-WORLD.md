@@ -66,3 +66,31 @@ The integration test compares exact native JSON snapshots from an independent
 linked foreign C host and local MCP process across a rotated stack, 90 native
 ticks, pin/release and managed admission/retirement. No renderer or UI is
 involved.
+
+## Exact checkpoint and restart
+
+The standalone oriented authority supports native
+`oriented_save_checkpoint(world)` / `oriented_load_checkpoint(text)`.
+Schema 1 is a bounded 256 KiB UTF-8 JSON envelope with SHA-256 over its exact
+payload. The payload includes actual quaternion, translational velocity,
+world angular momentum (which determines angular velocity), unchanged
+anisotropic inertia, physical size/mass, contact materials, stable IDs and
+ordering, gravity, floor, pins, completed ticks and the last contact report.
+It does not renormalize the saved quaternion or reconstruct inertia through
+a new body creation. No warm-start state is retained between native ticks.
+
+Product MCP `vloodx_oriented checkpoint` returns caller-owned `text`;
+`restore` takes that text and atomically replaces only the isolated oriented
+world on valid input. Native C SDK `vloodx_oriented_save_checkpoint(handle,out,len)`
+uses the usual length query/short-buffer contract.
+`vloodx_oriented_load_checkpoint(input,len)` returns a new typed world handle;
+`vloodx_session_oriented_load(ctx,input,len)` reserves the same aggregate
+65,536 units before restoring a managed child. Neither path writes a file.
+The caller owns storage and authentication; SHA-256 detects corruption, not
+provenance. Duplicate/zero IDs, invalid pose/inertia, out-of-range
+configuration and malformed or corrupted content are rejected.
+
+Native tests verify exact restart through 120 continuing ticks. The external
+gate restarts a live rotating/pinned C world in a fresh MCP process, rejects
+bad digest and duplicate IDs without changing its state, then verifies
+byte-identical checkpoint and continuation after another 30 native ticks.

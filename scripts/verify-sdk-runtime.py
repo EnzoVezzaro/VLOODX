@@ -476,3 +476,64 @@ for i,state in expected:
     assert not replies[i]["result"].get("isError"),replies[i]
     assert replies[i]["result"]["structuredContent"]==state,(i,replies[i]["result"]["structuredContent"],state)
 print("PASS native oriented SDK↔MCP exact multi-body snapshots, ordinary rotated stack, stable pin/release, 90 ticks, managed admission/retirement.")
+
+# Portable native oriented state is a caller-owned SHA-256 envelope. A
+# separate process can resume the same moving quaternion/stack/pins;
+# invalid or forged duplicate IDs must not replace its live world.
+oriented_save=bind("vloodx_oriented_save_checkpoint",u64,u64,C.POINTER(C.c_uint8),C.c_size_t)
+oriented_load=bind("vloodx_oriented_load_checkpoint",u64,C.POINTER(C.c_uint8),C.c_size_t)
+oriented_managed_load=bind("vloodx_session_oriented_load",u64,u64,C.POINTER(C.c_uint8),C.c_size_t)
+def get_oriented_text(handle):
+    size=oriented_save(handle,None,0)
+    assert 0<size<=262144
+    out=(C.c_uint8*size)()
+    assert oriented_save(handle,out,size)==size
+    return bytes(out).decode("utf-8")
+def ctext(text):
+    data=text.encode("utf-8")
+    return (C.c_uint8*len(data)).from_buffer_copy(data)
+assert enter()==0
+s=session(2,131072)
+h=oriented_managed(s,0,0,-9.81,1)
+assert h
+for id, z, angle, wy in ((71,.25,0,0),(72,.95,.24,.2)):
+    values=(f64*19)(0,0,z,0,0,0,.25,.25,.25,800,0,1,0,angle,0,wy,0,.8,0)
+    assert oriented_add(h,id,values,19,0)==1
+assert oriented_pin(h,71,1)==1 and oriented_step(h,10)==10
+saved=get_oriented_text(h)
+payload=json.loads(json.loads(saved)["payload"])
+assert payload["tick"]==10 and payload["bodies"][0]["fixed"] and payload["bodies"][1]["orientation"]["y"]!=0
+assert payload["bodies"][1]["angular_momentum"]["y"]!=0
+copy=oriented_managed_load(s,ctext(saved),len(saved.encode()))
+assert copy and get_oriented_text(copy)==saved
+assert ledger(s)==[2,2,131072,131072]
+# Even a valid checkpoint cannot bypass aggregate admission.
+assert oriented_managed_load(s,ctext(saved),len(saved.encode()))==0
+for child in (h,copy):
+    assert oriented_pin(child,71,0)==1 and oriented_step(child,30)==30
+continued=get_oriented_text(h)
+assert continued==get_oriented_text(copy)
+assert close_session(s)==1
+# Forged digest is deliberately recomputed to exercise semantic validation,
+# not only corruption detection.
+payload["bodies"][1]["id"]=payload["bodies"][0]["id"]
+duplicate_payload=json.dumps(payload,separators=(",",":"))
+duplicate=json.dumps({"payload":duplicate_payload,"sha256":hashlib.sha256(duplicate_payload.encode()).hexdigest()},separators=(",",":"))
+corrupt=saved.replace('"sha256":"','"sha256":"bad',1)
+assert corrupt!=saved
+assert oriented_load(ctext(duplicate),len(duplicate.encode()))==0
+assert oriented_load(ctext(corrupt),len(corrupt.encode()))==0
+s=session(1,65536)
+assert oriented_managed_load(s,ctext(duplicate),len(duplicate.encode()))==0 and ledger(s)==[0,1,0,65536]
+assert close_session(s)==1
+leave()
+req=requests[:2]
+for i,(op,args) in enumerate((("restore",{"text":saved}),("checkpoint",{}),("restore",{"text":corrupt}),("restore",{"text":duplicate}),
+    ("checkpoint",{}),("pin",{"id":71,"fixed":False}),("step",{"steps":30}),("checkpoint",{})),1200):
+    req.append({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"vloodx_oriented","arguments":{"op":op,**args}}})
+p=subprocess.run([root/"build/vloodx-mcp"],input="\n".join(map(json.dumps,req))+"\n",text=True,capture_output=True,check=True,timeout=60)
+replies={r["id"]:r["result"] for r in map(json.loads,p.stdout.splitlines()) if "result" in r}
+assert replies[1202]["isError"] and replies[1203]["isError"]
+assert replies[1201]["structuredContent"]["text"]==saved==replies[1204]["structuredContent"]["text"]
+assert replies[1207]["structuredContent"]["text"]==continued
+print("PASS oriented native C/MCP checkpoint: byte-exact moving quaternion, angular momentum, pins, stable IDs and cross-process continuation; corrupt/duplicate envelope rejected transactionally.")

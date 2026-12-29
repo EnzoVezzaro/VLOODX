@@ -200,6 +200,7 @@ ledger before allocation:
 | `vloodx_session_sparse_load(ctx,input,len)` | 1,048,576 |
 | `vloodx_session_mixed_create(ctx,bx,by,bz,spacing)` | 65,536 |
 | `vloodx_session_oriented_create(ctx,gx,gy,gz,floor)` | 65,536 |
+| `vloodx_session_oriented_load(ctx,input,len)` | 65,536 |
 
 Child handles are the exact same typed native handles used by all existing world
 APIs. Both count and capacity are enforced across models. Invalid or over-budget
