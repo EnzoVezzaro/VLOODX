@@ -37,7 +37,7 @@ vloodx-agent setup claude
 ```
 
 For other MCP-capable clients, use the emitted command path and the bundled `agent/skills/vloodx-integrate/SKILL.md`. The setup helper only modifies the selected agent's configuration when explicitly invoked; it preserves an existing skill. 
-The product MCP exposes thirteen implemented tools:
+The product MCP exposes fourteen implemented tools:
 - `vloodx_simulate`: isolated deterministic 2D CPU scenario (12–128 per side, 0–600 steps).
 - `vloodx_world`: one isolated 3D scratch world per process. Create (1–64 per axis), put/erase one valid voxel, inspect, snapshot, step 1–5 ticks, configure an empty metric grid, start or stop ordinary weather, or request a bounded native framebuffer (`frame` up to 320×240, opt-in `frame_full` up to 1920×1080); also load ordinary scenario fixtures, move grid cells by stable ID, resize independent dry cube bodies, inspect/move their metric centers, and configure ordinary water/temperature. It calls the same native voxel core. Direct checkpoint/restore is available for supported ordinary dense grid state without prior history. No project file writes or arbitrary shell execution.
 - `vloodx_journal`: separate deterministic native GRID session with ordinary edits and steps, caller-owned save/restore JSON, and explicit publish of a reconstructed copy into the active world. It does not capture arbitrary existing scenarios/cube states.
@@ -47,6 +47,7 @@ The product MCP exposes thirteen implemented tools:
 - `vloodx_hydro`: separate bounded shallow-water columns, physical spacing/depth/velocity/bed and native CFL-controlled time.
 - `vloodx_thermal`: separate ordinary water/dirt conductive thermal reference and actual phase/energy ledger.
 - `vloodx_materials`: read-only native built-in catalogue, ordinary names and physical metadata.
+- `vloodx_oriented`: separate 32-body oriented native World with true box manifold contacts, physical inertia, pin/release, fixed 120 Hz ticks and stable native snapshots. See [Native oriented world](NATIVE-ORIENTED-WORLD.md).
 - `vloodx_capabilities`: read-only actual supported tool scopes and remaining source-only/unimplemented gaps. It does not enable arbitrary native symbol calls.
 - `vloodx_chunks`: separate native sparse 16³ cell region authority, stable IDs, exact halo reads, wake/sleep, ordinary granular stepping, fixed host-clock planning and caller-owned sparse checkpoint.
 - `vloodx_cuboid`: separate bounded native oriented body reference; inspect real anisotropic inertia and quaternion/velocity, free rotation, stationary floor contact, true OBB overlap. Not a full angular voxel world or all-body contact solver.
@@ -86,7 +87,7 @@ cc -Iinclude examples/sdk/native_consumer.c -Llib -lvloodx \
 | ABI 1 function | Contract |
 |---|---|
 | `vloodx_sdk_version()` | 1, experimental ABI revision |
-| `vloodx_sdk_capabilities()` | 16383: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission, bit 12 native dry cube constraints, bit 13 atomic sparse region transitions; additive ABI 1 exports |
+| `vloodx_sdk_capabilities()` | 32767: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission, bit 12 native dry cube constraints, bit 13 atomic sparse region transitions, bit 14 bounded native oriented multi-body world; additive ABI 1 exports |
 | `vloodx_world_create(w,d,h)` | uint64 handle or 0; bounded by native core |
 | `vloodx_world_destroy(handle)` | 1 success, 0 invalid/retired/wrong-thread |
 | `vloodx_world_put/erase(...)` | 1 success; 0 rejected; single voxel |
@@ -198,6 +199,7 @@ ledger before allocation:
 | `vloodx_session_sparse_create(ctx,width,depth,height,max_chunks)` | 4096 × max_chunks |
 | `vloodx_session_sparse_load(ctx,input,len)` | 1,048,576 |
 | `vloodx_session_mixed_create(ctx,bx,by,bz,spacing)` | 65,536 |
+| `vloodx_session_oriented_create(ctx,gx,gy,gz,floor)` | 65,536 |
 
 Child handles are the exact same typed native handles used by all existing world
 APIs. Both count and capacity are enforced across models. Invalid or over-budget

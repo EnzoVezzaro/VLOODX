@@ -415,3 +415,64 @@ for i in range(64):
     assert child and close_session(h)==1 and tick(child)==2**64-1
 leave()
 print("PASS managed native SDK context: aggregate weighted reservation and handle limits, allocation rollback, wrong-thread/type/retired rejection, independent context ownership, checkpoint load, deterministic close and 64 lifecycle churn cycles.")
+
+# Same native oriented multi-body authority through a managed C host and
+# a separate stdio MCP session; actual rotating stack, real pin/release.
+oriented_create=bind("vloodx_oriented_create",u64,f64,f64,f64,u32)
+oriented_managed=bind("vloodx_session_oriented_create",u64,u64,f64,f64,f64,u32)
+oriented_destroy=bind("vloodx_oriented_destroy",u32,u64)
+oriented_add=bind("vloodx_oriented_add",u32,u64,u64,C.POINTER(f64),C.c_size_t,u32)
+oriented_pin=bind("vloodx_oriented_pin",u32,u64,u64,u32)
+oriented_step=bind("vloodx_oriented_step",u32,u64,u32)
+oriented_snapshot=bind("vloodx_oriented_snapshot",u64,u64,C.POINTER(C.c_uint8),C.c_size_t)
+assert enter()==0
+s=session(2,65536)
+h=oriented_managed(s,0,0,-9.81,1)
+assert h and ledger(s)==[1,2,65536,65536] and oriented_managed(s,0,0,-9.81,1)==0
+assert oriented_destroy(s)==0 and destroy(h)==0
+def fetch_oriented():
+    n=oriented_snapshot(h,None,0)
+    assert n
+    buf=(C.c_uint8*n)()
+    assert oriented_snapshot(h,buf,n)==n
+    return json.loads(bytes(buf))
+expected=[]
+requests_o=requests[:2]
+def op_oriented(op,**args):
+    reqid=1000+len(expected)
+    requests_o.append({"jsonrpc":"2.0","id":reqid,"method":"tools/call","params":{"name":"vloodx_oriented","arguments":{"op":op,**args}}})
+    expected.append((reqid,fetch_oriented()))
+op_oriented("create",gravity=9.81,floor=True)
+for id, x,y,z, angle in ((61,0,0,.25,0),(62,.01,.01,.75,.21)):
+    values=(f64*19)(x,y,z,0,0,0,.25,.25,.25,800,0,0,1,angle,0,0,0,.8,0)
+    assert oriented_add(h,id,values,19,0)==1
+    op_oriented("add",id=id,x=x,y=y,z=z,hx=.25,hy=.25,hz=.25,density=800,axis_x=0,axis_z=1,angle=angle)
+before=fetch_oriented()
+assert oriented_add(h,62,values,19,0)==0 and oriented_add(h,64,values,18,0)==0 and oriented_pin(h,999,1)==0
+assert fetch_oriented()==before
+assert oriented_step(h,30)==30
+op_oriented("step",steps=30)
+assert oriented_pin(h,61,1)==1
+op_oriented("pin",id=61,fixed=True)
+assert oriented_step(h,30)==30
+op_oriented("step",steps=30)
+pinned=fetch_oriented()
+assert pinned["bodies"][0]["fixed"] and pinned["bodies"][0]["velocity"]=={"x":0,"y":0,"z":0}
+assert oriented_pin(h,61,0)==1
+op_oriented("pin",id=61,fixed=False)
+assert oriented_step(h,30)==30
+op_oriented("step",steps=30)
+final=fetch_oriented()
+assert final["tick"]==90 and final["physics_hz"]==120 and final["contacts"]>=4
+assert final["maximum_penetration_m"]<.0001
+assert close_session(s)==1 and oriented_snapshot(h,None,0)==0
+# Explicit unmanaged compatibility remains the same typed authority.
+h=oriented_create(0,0,0,0)
+assert h and oriented_destroy(h)==1 and oriented_destroy(h)==0
+leave()
+p=subprocess.run([root/"build/vloodx-mcp"],input="\n".join(map(json.dumps,requests_o))+"\n",text=True,capture_output=True,check=True,timeout=60)
+replies={r["id"]:r for r in map(json.loads,p.stdout.splitlines()) if "id" in r}
+for i,state in expected:
+    assert not replies[i]["result"].get("isError"),replies[i]
+    assert replies[i]["result"]["structuredContent"]==state,(i,replies[i]["result"]["structuredContent"],state)
+print("PASS native oriented SDK↔MCP exact multi-body snapshots, ordinary rotated stack, stable pin/release, 90 ticks, managed admission/retirement.")

@@ -11,7 +11,7 @@ Create with `oriented_new(gravity,floor)`, add validated oriented cuboids with
 read `oriented_report(world)` for completed ticks, actual contact count,
 penetration residual, kinetic energy and total mobile-body momenta. All spatial
 and physical quantities use SI units. A failed step leaves the prior world
-unchanged. This source-level API is currently independent of MCP/SDK.
+unchanged. The source-level API is exposed by the product MCP and native SDK as a separate world.
 
 - At most 32 bodies, half-extents 0.01–2 m, mass 0.001–100,000 kg, bounded
   initial velocity/angular velocity, gravity magnitude ≤25 m/s². Fixed bodies
@@ -39,3 +39,30 @@ detection, warm-start cache, arbitrary mesh colliders, large-scene broadphase,
 fluid coupling, joints, general fracture or GPU claim. High-speed tunneling and
 deeply interpenetrating initial conditions remain limitations; the documented
 stack tolerance is 0.1 mm penetration, not a universal guarantee.
+
+
+## Local product integration
+
+The product MCP tool `vloodx_oriented` operates its own isolated native world:
+`create`, `add`, `inspect`, `pin`, `step` and `snapshot`. Create sets
+vertical gravity and optional stationary floor. Add supplies an ID, metric
+position/extents, density, orientation axis/angle, velocities, friction and
+restitution. Pin sets `fixed=true` (explicitly stops motion); `fixed=false`
+releases the same stable body. The snapshot returns real quaternion and
+momentum data, shape, mass, fixed flag, tick, contact count and residual.
+A request advances at most 30 native 120 Hz ticks.
+
+Native C SDK capability bit 14 exposes `vloodx_oriented_create(gx,gy,gz,floor)`,
+`vloodx_oriented_destroy(handle)`, `vloodx_oriented_add(handle,id,values,len,fixed)`,
+`vloodx_oriented_pin(handle,id,pinned)`, `vloodx_oriented_step(handle,steps)`
+(actual committed ticks) and `vloodx_oriented_snapshot(handle,out,len)` (UTF-8
+JSON length query and copy). Add accepts exactly 19 doubles: position xyz,
+velocity xyz, half-extents xyz, density, rotation axis xyz, angle in radians,
+angular velocity xyz, friction, restitution. The managed session variant
+`vloodx_session_oriented_create(ctx,gx,gy,gz,floor)` reserves 65,536 aggregate
+units and retires the child with the owning context.
+
+The integration test compares exact native JSON snapshots from an independent
+linked foreign C host and local MCP process across a rotated stack, 90 native
+ticks, pin/release and managed admission/retirement. No renderer or UI is
+involved.
