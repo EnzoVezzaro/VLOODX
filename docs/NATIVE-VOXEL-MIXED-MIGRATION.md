@@ -1,0 +1,25 @@
+# Transactional mixed-world delegation
+
+Native `vloodx.voxel.World` now has an explicit continuous mixed authority. `migrate_mixed(world, edge_dmm)` is an engine API rather than a visual conversion. It builds a complete replacement in the existing `mixed_world` module before committing, then deallocates the old voxel material array, active slots, support bits and mesh state. Old grid dimensions/pitch survive only as domain metadata.
+
+## Admission boundary
+
+- Ordinary three-dimensional domain of at least three base spacings on every axis, at most 5 m per axis, original and requested nominal physical spacing 20–400 mm.
+- At most 128 solid cubes and 2,048 liquid parcels. At least one ordinary liquid parcel.
+- Standard 9.81 m/s² gravity. No linked micro geometry, assembly, active environment/flow/retained rain, nonzero surface-wave momentum, authored open sea/basin/viscosity modes, grid ice/vapor state, or unsupported owner/soil moisture metadata.
+- Import stable IDs, physical centers including Q8 fractional carry, linear velocities using the source model's tick rate, and specific enthalpy. Ordinary grid cells become independent native contact bodies; the conversion deliberately leaves authored grid bond constraints behind and does not claim general assembly migration.
+- Candidate body/parcel extent changes preserve positions, and ledger explicit mass and thermal energy differences. A candidate that cannot preserve centers, valid states or bounds fails before any source mutation.
+
+## Authority contract
+
+Once migrated, `World.step` delegates exactly one 120 Hz step to the existing mixed component. The global voxel tick is not reset. `mixed_origin_tick` and `mixed_origin_hz` identify the previous clock boundary; `mixed.ticks` counts actual continuous steps after migration. For a fixed pre-migration source rate, elapsed time is origin tick / origin rate + mixed ticks / 120. World diagnostics expose actual mixed authority state in `Snapshot.mixed`; grid material/surface runs are empty. Grid address reads and writes, fine edits, legacy hydrology/weather controls and grid checkpoint operations reject the mixed authority. `resize_blocks` delegates live physical resizing to the same mixed world. `mixed_heat(world,id,delta_j)` uses the same stable-identity native thermal state.
+
+The renderer initially rejects mixed authority until a distinct actual-pose native raster path is available. It must never fall back to a stale or empty legacy grid. Independent dry cube and grid-native worlds remain unchanged.
+
+## Native evidence
+
+- A real ordinary grid fixture migrates two solids and two liquid parcels in one transaction. Old grid/active arrays are absent, IDs and metric centers remain unchanged, actual physical extent changes. The live world advances 120 steps at 120 Hz with floor/water motion and conserved mixed mass/energy ledgers. Grid edits/weather/checkpoint are rejected.
+- A bad enlargement that cannot preserve a boundary cube's center leaves grid state, surfaces, IDs, enthalpy and tick unchanged.
+- Nonzero source clock origin, Q8 fractional position and SI velocity survive migration. A second physical size edit in the live mixed authority preserves its body/parcel centers and velocities, and the next delegated step advances both global and mixed tick counts exactly once.
+
+This is an explicit bounded backend integration, not landscape-wide liquid migration, validated continuum CFD or GPU/render performance evidence. Typed persistence, full thermal/gas/advection and supported dynamic rigid assemblies remain further milestones.

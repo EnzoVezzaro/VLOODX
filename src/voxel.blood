@@ -24,6 +24,10 @@ pub struct World {
     priv mesh:MeshCache
     priv rigid:vloodx.rigid.Scene
     priv cube_mode:bool
+    priv mixed_mode:bool
+    priv mixed_origin_tick:u64
+    priv mixed_origin_hz:u64
+    priv mixed:vloodx.mixed_world.World
     priv cube_edge_dmm:u64
     priv cube_bodies:Vec<vloodx.contact3d.CubeBody>
     pub fine:vloodx.microcells.MicroWorld
@@ -90,7 +94,8 @@ pub fn new(width: u64, depth: u64, height: u64) -> Option<World> {
     let size = width * depth * height
     if size>1048576 { return .None }
     let .Some(fine)=vloodx.microcells.new(width,depth,height,size,1048576) else { return .None }
-    .Some(World { env:environment_new(),author:0,mesh:mesh_new(width,depth,height),rigid:vloodx.rigid.new(),cube_mode:false,cube_edge_dmm:0,cube_bodies:[],fine:move fine,last_fine_revision:0,linked:false,
+    let .Some(mixed)=vloodx.mixed_world.new(vloodx.contact3d.v(1.0,1.0,1.0),0.1) else {return .None}
+    .Some(World { env:environment_new(),author:0,mesh:mesh_new(width,depth,height),rigid:vloodx.rigid.new(),cube_mode:false,mixed_mode:false,mixed_origin_tick:0,mixed_origin_hz:0,mixed:move mixed,cube_edge_dmm:0,cube_bodies:[],fine:move fine,last_fine_revision:0,linked:false,
         edge_dmm:2500,gravity_mm:9810,physical:false, width, depth, height,
         cells: Vec.filled(size, empty()), supported: Vec.filled(size, 0),
         dynamic_ix: [], dynamic_slots: Vec.filled(size, 0),
@@ -105,7 +110,7 @@ pub fn new(width: u64, depth: u64, height: u64) -> Option<World> {
 }
 
 priv fn in_bounds(w: World, x: i64, y: i64, z: i64) -> bool {
-    x >= 0 && y >= 0 && z >= 0 && x.to_u64() < w.width && y.to_u64() < w.depth && z.to_u64() < w.height
+    !w.mixed_mode && x >= 0 && y >= 0 && z >= 0 && x.to_u64() < w.width && y.to_u64() < w.depth && z.to_u64() < w.height
 }
 
 priv fn ix(w: World, x: i64, y: i64, z: i64) -> u64 {
@@ -227,6 +232,15 @@ pub fn step(mut w: World, cached: bool) {
     w.last_moves = 0
     w.released_step=0
     w.scanned = 0
+    if w.mixed_mode {
+        let ok=vloodx.mixed_world.step(mut w.mixed,1)
+        if !ok {w.tick-=1;return}
+        w.scanned=vloodx.mixed_world.solid_count(w.mixed)+vloodx.mixed_world.liquid_count(w.mixed)
+        w.last_moves=vloodx.mixed_world.moving_count(w.mixed)
+        w.contacts=vloodx.mixed_world.contacts(w.mixed)
+        w.step_ns=std.perf.now_ns()-begin
+        return
+    }
     if w.cube_mode {
         step_cube_bodies(mut w)
         w.step_ns=std.perf.now_ns()-begin
@@ -316,6 +330,10 @@ pub struct Snapshot {
     pub planes:Vec<vloodx.rigid.Plane>
     pub rigid_ticks:u64
     pub cube_mode:bool
+    pub mixed_mode:bool
+    pub mixed_origin_tick:u64
+    pub mixed_origin_hz:u64
+    pub mixed:Option<vloodx.mixed_world.Snapshot>
     pub cube_size_mm:f64
     pub cube_resize_supported:bool
     pub cube_count:u64
@@ -386,9 +404,9 @@ pub struct PlaybackSnapshot {
     pub material_delta:bool
 }
 pub fn playback_snapshot(w:World,mut prior:Vec<u8>,delta:bool)->PlaybackSnapshot {
-    let incremental=delta && !w.cube_mode && prior.len()==w.cells.len()
+    let incremental=delta && !w.cube_mode && !w.mixed_mode && prior.len()==w.cells.len()
     if !incremental {
-        prior=if w.cube_mode { [] } else { Vec.filled(w.cells.len(),0) }
+        prior=if w.cube_mode || w.mixed_mode { [] } else { Vec.filled(w.cells.len(),0) }
     }
     let patch:Vec<u64>=[]
     let state=pack_snapshot_core(w,true,true,true,mut prior,mut patch,incremental)
@@ -414,7 +432,7 @@ priv fn pack_snapshot(w:World,cached:bool,compact:bool)->Snapshot {
 }
 priv fn pack_snapshot_core(w:World,cached:bool,compact:bool,playback:bool,mut prior:Vec<u8>,mut patch:Vec<u64>,delta:bool)->Snapshot {
     let runs: Vec<u64> = []
-    let material: u8 = w.cells[0].material
+    let material:u8=if w.mixed_mode {0} else {w.cells[0].material}
     let n: u64 = 0
     let drops:Vec<Drop>=[]
     for d in w.drops { drops.push(d) }
@@ -425,7 +443,9 @@ priv fn pack_snapshot_core(w:World,cached:bool,compact:bool,playback:bool,mut pr
     let airborne_loose:u64=0
     let plane=w.width*w.depth
     let reuse=cached && w.mesh.reusable && !playback
-    if w.cube_mode {
+    if w.mixed_mode {
+        loose_cells=vloodx.mixed_world.solid_count(w.mixed)
+    } else if w.cube_mode {
         // Independent body poses, not this old lattice, are authoritative.
         loose_cells=w.cube_bodies.len()
     } else if reuse {
@@ -460,7 +480,7 @@ priv fn pack_snapshot_core(w:World,cached:bool,compact:bool,playback:bool,mut pr
         if !delta {runs.push(n);runs.push(material.to_u64())}
     }
     let mesh_begin=std.perf.now_ns()
-    let mesh:Vec<u64>=if compact || w.cube_mode { [] } else if reuse { w.mesh.surfaces.clone() } else { encode_mesh(w,cached) }
+    let mesh:Vec<u64>=if compact || w.cube_mode || w.mixed_mode { [] } else if reuse { w.mesh.surfaces.clone() } else { encode_mesh(w,cached) }
     let surface_ns=if compact { 0 } else { std.perf.now_ns()-mesh_begin }
     let bodies:Vec<vloodx.rigid.Body>=[]
     let planes:Vec<vloodx.rigid.Plane>=[]
@@ -469,8 +489,8 @@ priv fn pack_snapshot_core(w:World,cached:bool,compact:bool,playback:bool,mut pr
     Snapshot {
         impacts:w.impacts,drops:move drops,flow_samples:if playback {[]} else {flow_samples(w)},wind:w.env.wind.clone(),rain_hits:move hits,
         environment:report_environment(w.env.report),phase_marks:move marks,water_transfers:w.water.transfers,water_resistance:w.water.resistance,
-        bodies:move bodies,planes:move planes,rigid_ticks:w.rigid.ticks,cube_mode:w.cube_mode,cube_size_mm:if w.cube_mode {w.cube_edge_dmm.to_f64()/10.0} else {w.edge_dmm.to_f64()/10.0},cube_resize_supported:can_resize_blocks(w),cube_count:w.cube_bodies.len(),
-        physical:w.physical||w.cube_mode,gravity_mm:if w.physical||w.cube_mode { w.gravity_mm } else { 0 },cell_mm:if w.physical||w.cube_mode { w.edge_dmm.to_f64()/10.0 } else { 0.0 },physics_hz:model_hz(w),
+        bodies:move bodies,planes:move planes,rigid_ticks:w.rigid.ticks,cube_mode:w.cube_mode,mixed_mode:w.mixed_mode,mixed_origin_tick:w.mixed_origin_tick,mixed_origin_hz:w.mixed_origin_hz,mixed:mixed_snapshot(w),cube_size_mm:if w.mixed_mode {vloodx.mixed_world.nominal_edge(w.mixed)*1000.0} else if w.cube_mode {w.cube_edge_dmm.to_f64()/10.0} else {w.edge_dmm.to_f64()/10.0},cube_resize_supported:can_resize_blocks(w),cube_count:w.cube_bodies.len(),
+        physical:w.physical||w.cube_mode||w.mixed_mode,gravity_mm:if w.physical||w.cube_mode||w.mixed_mode { w.gravity_mm } else { 0 },cell_mm:if w.physical||w.cube_mode||w.mixed_mode { w.edge_dmm.to_f64()/10.0 } else { 0.0 },physics_hz:model_hz(w),
         width: w.width, depth: w.depth, height: w.height, tick: w.tick,
         occupied: w.live, removed: w.removed, moves: w.last_moves, scanned: w.scanned,
         step_ns: w.step_ns,released_total:w.released_total,released_step:w.released_step,loose_cells,airborne_loose,contacts:w.contacts,contact_id:w.contact_id,effect_kind: w.effect_kind, effect_age: w.effect_age,
@@ -478,7 +498,7 @@ priv fn pack_snapshot_core(w:World,cached:bool,compact:bool,playback:bool,mut pr
         effect_z: w.effect_z, effect_moves: w.effect_moves, effect_total: w.effect_total,
         assembly_state: w.assembly_state, assembly_fragments: w.assembly_fragments, assembly_moves: w.assembly_moves, fracture_tick: w.fracture_tick,
         orb_state: w.orb_state, orb_age: w.orb_age, orb_x: w.orb_x, orb_y: w.orb_y, orb_z: w.orb_z,orb_hit_id:w.orb_hit_id,
-        mesh_tiles:0,runs: move runs,surface_runs:move mesh,surface_ns,water_runs:if playback {[]} else {water_runs(w)},water_balance_q:water_balance(w),water_amplitude_q:water_amplitude(w)
+        mesh_tiles:0,runs: move runs,surface_runs:move mesh,surface_ns,water_runs:if playback || w.mixed_mode {[]} else {water_runs(w)},water_balance_q:water_balance(w),water_amplitude_q:water_amplitude(w)
     }
 }
 
@@ -498,6 +518,7 @@ pub fn refine(mut w:World)->bool {
 }
 
 pub fn refine_at(mut w:World,n:u64)->bool {
+    if w.mixed_mode {return false}
     if w.linked { return vloodx.microcells.stats(w.fine).cells_per_axis==n }
     let packet=snapshot(w)
     let .Some(fine)=vloodx.microcells.from_runs_at(w.width,w.depth,w.height,packet.runs,w.cells.len(),1048576,n) else { return false }
@@ -572,6 +593,7 @@ priv fn liquid_cell(c:Voxel)->bool { c.material==3 && c.mode==0 }
 
 // Resolution edits preserve the existing coarse world and its clock.
 pub fn resize_fine(mut w:World,n:u64)->bool {
+    if w.mixed_mode {return false}
     if !w.linked { return refine_at(mut w,n) }
     if !vloodx.microcells.regrid(mut w.fine,n) { return false }
     invalidate_packet(mut w)
