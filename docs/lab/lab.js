@@ -157,7 +157,7 @@ function updateStats(result){
  if(s.cube_mode){
   $("environment").hidden=true;document.querySelector(".powers").hidden=true;
   for(const id of ["solver","grid","radius","material","viscosity","microDemoOpen","settings","detail"])$(id).disabled=true;
-  for(const el of document.querySelectorAll("[data-mode]"))el.disabled=el.dataset.mode!=="pan";
+  for(const el of document.querySelectorAll("[data-mode]"))el.disabled=!["pan","hand","inspect"].includes(el.dataset.mode);
   $("effectState").textContent="INDEPENDENT NATIVE CUBES";$("effectMoves").textContent=fmt(s.cube_count)+" bodies · "+metric(s.cube_size_mm)+" mm edge";
  }
  const env=s.environment;
@@ -440,20 +440,27 @@ function resize(){
 new ResizeObserver(resize).observe(canvas);
 function render(){
  if(!state||!grid||width<1||height<1)return;
- $("detail").disabled=state.depth===1;
+ $("detail").disabled=state.depth===1||state.cube_mode;
  requestFrame();
 }
 function pick(px,py){
- if(state?.bodies?.length||state?.cube_mode)return null;
+ if(state?.bodies?.length)return null;
  const f=nativeImage;if(!f||px<0||py<0||px>=width||py>=height)return null;
- const hit=faceAt(f.owners[Math.floor(py*f.height/height)*f.width+Math.floor(px*f.width/width)],state,f.turn);
+ const owner=f.owners[Math.floor(py*f.height/height)*f.width+Math.floor(px*f.width/width)];
+ if(state.cube_mode){const index=(owner>>>2)-1;return owner&&index>=0&&index<state.cube_count?{bodyIndex:index}:null;}
+ const hit=faceAt(owner,state,f.turn);
  if(hit)hit.material=cell(hit.x,hit.y,hit.z);
  return hit;
 }
 function edit(px,py,openAir=false){
- if(!state||state.bodies?.length||state.cube_mode)return;
+ if(!state||state.bodies?.length)return;
  const hit=pick(px,py);
  if(!hit){status("Click a visible voxel");return}
+ if(state.cube_mode){
+  if(mode==="inspect")action(async()=>{const c=(await call({op:"cube_inspect",body_index:hit.bodyIndex})).state;
+   $("inspector").textContent=names[c.material]+" #"+c.id+" · "+c.edge_mm+" mm · ("+[c.x_mm,c.y_mm,c.z_mm].map(v=>v.toFixed(1)).join(", ")+") mm";status("Native body inspected");});
+  return;
+ }
  editHit(hit,mode,openAir);
 }
 function editHit(hit,op,openAir=false){
@@ -520,8 +527,8 @@ canvas.addEventListener("pointerdown",e=>{
  if(hit){
   const {x,y,z}=hit;
   action(async()=>{
-   const s=(await call({op:"inspect",x,y,z})).state;
-   d.id=s.id;d.hit.material=s.material;if(drag!==d)return;
+   const s=(await call(state.cube_mode?{op:"cube_inspect",body_index:hit.bodyIndex}:{op:"inspect",x,y,z})).state;
+   d.id=s.id;d.hit.material=s.material;if(state.cube_mode)d.air=true;if(drag!==d)return;
    status("Holding "+names[s.material]+" #"+s.id+(d.air?" · lift to drop · wheel for depth":" · release on a face"));
 
   });
@@ -552,6 +559,13 @@ canvas.addEventListener("pointerup",e=>{
   if(!d.reach&&Math.hypot(e.clientX-d.x,e.clientY-d.y)<3){
    status(names[d.hit.material]+" #"+d.id+" · drag to a different face");
    if(d.playing)resume();return;
+  }
+  if(state.cube_mode){
+   const dx=Math.round((e.clientX-d.x)*1000/d.scale),dy=Math.round((e.clientY-d.y)*1000/d.scale);
+   const c=(await call({op:"cube_release",body_index:d.hit.bodyIndex,id:d.id,dx,dy,reach:d.reach,turn:d.turn})).state;
+   apply(await call({op:"snapshot"}),true);
+   $("inspector").textContent="Released #"+c.id+" · "+c.z_mm.toFixed(1)+" mm altitude";
+   status("Released native body under gravity");if(d.playing||prefs.auto)resume();return;
   }
   if(d.air){
    const dx=Math.round((e.clientX-d.x)*1000/d.scale),dy=Math.round((e.clientY-d.y)*1000/d.scale);
@@ -590,7 +604,7 @@ function applyCubeSize(){
  closeCubeEditor();
  action(async()=>{
   const result=await call({op:"resize_blocks",edge_dmm:Math.round(mm*10)});
-  apply(result,true);$("tickRate").value="30";tool("pan");status("Centers preserved · native cube contact and gravity");resume();
+  apply(result,true);$("tickRate").value="30";tool("hand");status("Centers preserved · native cube contact and gravity");resume();
  });
 }
 $("applyCubeSize").onclick=applyCubeSize;
