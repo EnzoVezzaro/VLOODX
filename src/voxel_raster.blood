@@ -40,6 +40,7 @@ pub struct Frame {
     pub fine_faces:u64
     pub visible_pixels:u64
     pub raster_ns:u64
+    pub raster_workers:u64
     pub reused:bool
     pub pack_ns:u64
     pub pixels:str
@@ -61,6 +62,7 @@ priv struct CellFragments { key:u64
     ty1:u64
 }
 priv struct Film {
+    raster_workers:u64
     recording:bool
     fragments:Vec<RasterFragment>
     water:Vec<u64>
@@ -105,7 +107,7 @@ priv fn camera_geometry(w:World,v:View)->Film {
     if view.detail>4 { view.detail=std.num.min(view.detail,if s>=8.0 { 16 } else if s>=4.0 { 8 } else { 4 }) }
     let stats=vloodx.microcells.stats(w.fine)
     let linked_detail=w.linked && !flat && stats.cells_per_axis<=16 && stats.edited_chunks>0
-    Film { recording:false,fragments:[],fine_revision:vloodx.microcells.revision(w.fine),water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:[],
+    Film { raster_workers:1,recording:false,fragments:[],fine_revision:vloodx.microcells.revision(w.fine),water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:[],
         pixels:[],cells:0,faces:0,fine_faces:0 }
 }
 
@@ -519,7 +521,7 @@ priv fn pack_film(f:Film,start:u64,history:FrameHistory,base:u64)->Frame {
     }
     let pixels=std.bytes.Bytes.into_str(move out) ?? ""
     Frame { fine_axis:0,fine_overrides:0,fine_chunks:0,fine_grains:0,delta,base:if delta { base } else { 0 },serial:history.serial%2147483647+1,reused:f.reused,width:f.view.width,height:f.view.height,turn:f.view.turn,tick:0,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,
-        detail:f.view.detail,edited_blocks:f.edited_blocks,fine_faces:f.fine_faces,visible_pixels:visible,raster_ns:now-start,pack_ns:std.perf.now_ns()-now,pixels:move pixels }
+        detail:f.view.detail,edited_blocks:f.edited_blocks,fine_faces:f.fine_faces,visible_pixels:visible,raster_ns:now-start,raster_workers:f.raster_workers,pack_ns:std.perf.now_ns()-now,pixels:move pixels }
 }
 
 pub struct FrameHistory {
@@ -599,6 +601,7 @@ pub struct NativeRaster {
     pub detail:u64
     pub faces:u64
     pub raster_ns:u64
+    pub raster_workers:u64
     pub pixels:Vec<u64>
 }
 // Original independent-body raster retained only as a parity-test oracle.
@@ -665,6 +668,128 @@ priv fn independent_cube(mut f:Film,u:f64,v:f64,top:f64,size:f64,owner:u64,roof_
             if d>f.depth[k] || (d==f.depth[k] && pixel>f.pixels[k]) {f.depth[k]=d;f.pixels[k]=pixel}
         }
     }
+}
+// Native CPU strips have disjoint pixel buffers; each receives every
+// actual body whose projected extent overlaps it. No stale body positions,
+// approximated visibility, reduced sampling, or cross-thread depth races.
+@derive(Copy)
+priv struct StripCube {
+    cx:f64
+    cy:f64
+    base:f64
+    size:f64
+    roof:u64
+    a:u64
+    b:u64
+}
+priv struct BodyStrip {
+    width:u64
+    height:u64
+    y0:u64
+    y1:u64
+    scale:f64
+    grid:bool
+    cubes:Vec<StripCube>
+}
+priv struct RenderedStrip {
+    pixels:Vec<u64>
+    depth:Vec<f64>
+}
+priv fn body_strip_draw(s:BodyStrip)->RenderedStrip {
+    let width=s.width
+    let scale=s.scale
+    let n=width*(s.y1-s.y0)
+    let depth:Vec<f64>=Vec.filled(n,-10000.0)
+    let pixels:Vec<u64>=Vec.filled(n,0x101b28)
+    for c in s.cubes {
+        let size=c.size
+        let span=scale*size
+        let left=std.num.max(0,(c.cx-span).to_i64()).to_u64()
+        let right=std.num.min(width,(c.cx+span+1.0).to_u64())
+        let grid=s.grid && span>4.0
+        for x in left..right {
+            let q=(x.to_f64()+0.5-c.cx)/span
+            let r=if q<0.0 {-q} else {q}
+            if r>=1.0 {continue}
+            let start=c.cy+r*0.49*span
+            let seam=c.cy+(2.0-r)*0.49*span
+            let end=seam+size*0.94*scale
+            if end<=s.y0.to_f64() || start>=s.y1.to_f64() {continue}
+            let y0=std.num.max(s.y0.to_i64(),(start-0.5).ceil().to_i64()).to_u64()
+            let y1=std.num.min(s.y1,(end-0.5).ceil().to_u64())
+            let far=c.base+(2.0-r)*size
+            let bound=far+0.00000001
+            let side=if q>=0.0 {c.a} else {c.b}
+            for y in y0..y1 {
+                let k=(y-s.y0)*width+x
+                if depth[k]>bound {continue}
+                let py=y.to_f64()+0.5
+                if py<start || py>=end {continue}
+                let d=if py<seam {c.base+(py-c.cy)/(0.49*scale)} else {far-(py-seam)*0.98/(0.94*0.94*scale)}
+                let pixel=if py<seam {c.roof} else {side}
+                if grid && (py-start<0.85 || (py>=seam && py-seam<0.85)) {pixel=(pixel>>24<<24)+0x243446}
+                if d>depth[k] || (d==depth[k] && pixel>pixels[k]) {depth[k]=d;pixels[k]=pixel}
+            }
+        }
+    }
+    RenderedStrip {pixels:move pixels,depth:move depth}
+}
+priv fn independent_body_strips(w:World,v:View)->Film needs {std.tasks.Tasks} {
+    let f=camera_geometry(w,v)
+    let count=w.cube_bodies.len()
+    let strips:Vec<BodyStrip>=[]
+    let rows=(v.height+7)/8
+    let n=(v.height+rows-1)/rows
+    for i in 0..n {
+        strips.push(BodyStrip {width:v.width,height:v.height,y0:i*rows,y1:std.num.min(v.height,(i+1)*rows),
+            scale:f.scale,grid:v.grid,cubes:Vec.with_capacity(count/n*2)})
+    }
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let roof:Vec<u64>=Vec.filled(13,0)
+    let a:Vec<u64>=Vec.filled(13,0)
+    let b:Vec<u64>=Vec.filled(13,0)
+    for m in 0..13 {
+        let c=empty()
+        c.material=m.to_u8()
+        let color=pigment(c)
+        roof[m]=tint(color,270)
+        a[m]=tint(color,270*64/100)
+        b[m]=tint(color,270*83/100)
+    }
+    for rank in 0..count {
+        let k=count-1-rank
+        let c=w.cube_bodies[k]
+        let size=vloodx.contact3d.cube_edge(c)/pitch
+        let x=c.body.position.x/pitch-size*0.5
+        let y=c.body.position.y/pitch-size*0.5
+        let top=c.body.position.z/pitch+size*0.5
+        let u=if v.turn==0 {x} else if v.turn==1 {y} else if v.turn==2 {w.width.to_f64()-x-size} else {w.depth.to_f64()-y-size}
+        let vv=if v.turn==0 {y} else if v.turn==1 {w.width.to_f64()-x-size} else if v.turn==2 {w.depth.to_f64()-y-size} else {x}
+        let m=c.material.to_u64()
+        let span=f.scale*size
+        let cx=f.ox+(u-vv)*f.scale
+        let cy=f.oy+((u+vv)*0.49-top*0.94)*f.scale
+        if cx+span<0.0 || cx-span>=v.width.to_f64() || cy>=v.height.to_f64() || cy+span+size*f.scale<0.0 {continue}
+        f.faces+=3
+        let first=std.num.max(0,cy.to_i64()).to_u64()/rows
+        let end=std.num.min(v.height,(cy+span+size*f.scale+1.0).to_u64())
+        if end==0 {continue}
+        let last=(end-1)/rows
+        let base=u+vv+top*0.98/0.94
+        let paint=((k+1)*4)<<24
+        let cube=StripCube {cx,cy,base,size,roof:paint+roof[m],a:paint+(1u64<<24)+a[m],b:paint+(2u64<<24)+b[m]}
+        for j in first..last+1 {strips[j].cubes.push(cube)}
+    }
+    f.raster_workers=std.num.min(n,std.tasks.Tasks.width())
+    let results=std.tasks.par_map_dynamic(strips,1,|s|body_strip_draw(s))
+    f.depth=Vec.with_capacity(v.width*v.height)
+    f.pixels=Vec.with_capacity(v.width*v.height)
+    for result in results {
+        f.depth.append_copy(result.depth)
+        f.pixels.append_copy(result.pixels)
+    }
+    f.cells=count
+    move f
 }
 priv fn independent_body_film(w:World,v:View)->Film {
     let f=camera(w,v)
@@ -733,18 +858,29 @@ priv fn draw_native_film(mut w:World,v:View)->Option<Film> {
     transient_objects(w,mut f)
     .Some(move f)
 }
+// Optional native task-host raster. Scalar renderer remains the exact
+// fallback for hosts without a scheduler and for small/unrelated worlds.
+priv fn body_parallel_supported(w:World,v:View)->bool needs {std.tasks.Tasks} {
+    w.cube_mode && w.cube_bodies.len()>4096 && w.cube_edge_dmm<=w.edge_dmm &&
+        v.width*v.height>=262144 && v.zoom<=2000 && std.tasks.Tasks.width()>1
+}
+pub fn raster_buffer_parallel(mut w:World,v:View)->Option<NativeRaster> needs {std.tasks.Tasks} {
+    if !view_valid(v) {return .None}
+    if !body_parallel_supported(w,v) {return raster_buffer(mut w,v)}
+    let start=std.perf.now_ns()
+    let f=independent_body_strips(w,v)
+    .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,raster_workers:f.raster_workers,pixels:move f.pixels})
+}
 pub fn raster_buffer(mut w:World,v:View)->Option<NativeRaster> {
     let start=std.perf.now_ns()
     let .Some(f)=draw_native_film(mut w,v) else {return .None}
-    .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,pixels:move f.pixels})
+    .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,raster_workers:f.raster_workers,pixels:move f.pixels})
 }
-pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> {
-    let start=std.perf.now_ns()
-    let .Some(f)=draw_native_film(mut w,v) else { return .None }
+priv fn finish_native_frame(w:World,move f:Film,mut history:FrameHistory,base:u64,start:u64)->Frame {
     let result=pack_film(f,start,history,base)
     history.serial=result.serial
-    history.width=v.width
-    history.height=v.height
+    history.width=f.view.width
+    history.height=f.view.height
     history.previous=move f.pixels
     if w.linked {
         let stats=vloodx.microcells.stats(w.fine)
@@ -754,7 +890,19 @@ pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<
         result.fine_grains=stats.active_particles
     }
     result.tick=w.tick
-    .Some(move result)
+    move result
+}
+pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> {
+    let start=std.perf.now_ns()
+    let .Some(f)=draw_native_film(mut w,v) else {return .None}
+    .Some(finish_native_frame(w,move f,mut history,base,start))
+}
+pub fn next_frame_parallel(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> needs {std.tasks.Tasks} {
+    if !view_valid(v) {return .None}
+    if !body_parallel_supported(w,v) {return next_frame(mut w,v,mut history,base)}
+    let start=std.perf.now_ns()
+    let f=independent_body_strips(w,v)
+    .Some(finish_native_frame(w,move f,mut history,base,start))
 }
 test "direct native framebuffer equals the transported native framebuffer" {
     let .Some(w)=scenario(13) else {assert false;return}
@@ -805,7 +953,7 @@ priv fn same_camera(f:Film,v:View)->bool {
 }
 
 priv fn clone_layer(f:Film,reused:bool)->Film {
-    Film { recording:false,fragments:[],fine_revision:f.fine_revision,view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
+    Film { raster_workers:f.raster_workers,recording:false,fragments:[],fine_revision:f.fine_revision,view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
         edited_blocks:f.edited_blocks,linked_detail:f.linked_detail,requested:f.requested,reused,
         water:f.water.clone(),depth:f.depth.clone(),pixels:f.pixels.clone() }
 }
@@ -939,5 +1087,30 @@ test "independent cube fast raster exactly preserves natural terrain pixels dept
                 assert actual.pixels==reference.pixels && actual.depth==reference.depth
             }
         }
+    }
+}
+
+test "native parallel independent body strips match exact full frame and depth across turns and sizes" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=scenario(18) else {assert false;return}
+        for edge in [1000u64,1250u64,1750u64] {
+            assert resize_blocks(mut w,edge)
+            for _ in 0..2 {step(mut w,true)}
+            for turn in 0..4 {
+                let v=View {width:1920,height:1080,turn,zoom:if turn%2==0 {1000} else {1370},
+                    pan_x:if turn%2==0 {0} else {-17},pan_y:5,grid:turn%2==1,shadows:true,detail:8}
+                let actual=independent_body_strips(w,v)
+                let ref=independent_body_reference(w,v)
+                assert actual.faces==ref.faces && actual.cells==ref.cells
+                assert actual.pixels==ref.pixels && actual.depth==ref.depth
+            }
+        }
+        // A real host uses the same path for packet/RGB/owner rendering.
+        let v=View {width:1920,height:1080,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:8}
+        let .Some(raw)=raster_buffer_parallel(mut w,v) else {assert false;return}
+        let h=empty_history()
+        let .Some(frame)=next_frame_parallel(mut w,v,mut h,0) else {assert false;return}
+        assert raw.tick==frame.tick && raw.pixels==h.previous
+        assert raw.raster_workers==frame.raster_workers
     }
 }
