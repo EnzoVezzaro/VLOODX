@@ -4,7 +4,7 @@ Native `vloodx.voxel.World` now has an explicit continuous mixed authority. `mig
 
 ## Admission boundary
 
-- Ordinary three-dimensional domain of at least three base spacings on every axis, at most 5 m per axis, original and requested nominal physical spacing 20–400 mm.
+- Ordinary three-dimensional domain of at least three base spacings on every axis, at most 80 m per axis (occupied material quotas unchanged), original and requested nominal physical spacing 20–400 mm.
 - At most 512 solid cubes and 2,048 liquid parcels. At least one ordinary liquid parcel.
 - Standard 9.81 m/s² gravity. No linked micro geometry, assembly, active environment/flow/retained rain, nonzero surface-wave momentum, authored open sea/basin/viscosity modes, grid ice/vapor state, or unsupported owner/soil moisture metadata.
 - Import stable IDs, physical centers including Q8 fractional carry, linear velocities using the source model's tick rate, and specific enthalpy. Ordinary grid cells become independent native contact bodies; the conversion deliberately leaves authored grid bond constraints behind and does not claim general assembly migration.
@@ -29,3 +29,5 @@ This is an explicit bounded backend integration, not landscape-wide liquid migra
 Apple Silicon / Blood release build: a 20³ grid (4 m domain, 200 mm base cells) with 2,048 ordinary liquid parcels and 16 ordinary wooden solids migrates and resizes to nominal 100 mm, then receives an external cooling input on one water parcel. Its actual stable-ID liquid becomes an independent ice body. Sixty 120 Hz outer `World.step` calls perform both component motion and thermal/contact coupling. Migration 7.625 ms; median solver step 5.672 ms; p95 6.767 ms, below 8.333 ms in this particular bounded fixture. 3,027 thermal contacts and 5,427 fluid contacts; mass residual 3.64e-12 kg, energy residual 9.54e-7 J. The final world contains 2,047 liquid parcels and 17 solid bodies with no duplicate backing grid.
 
 Reproduce: `blood build vloodx.mixed_migration_benchmark.main --release -o build/mixed-migration-benchmark`, then run that executable. This is engine-only timing; no raster, transport, display FPS or larger authored landscape claim. It does not imply all 2,048-particle configurations meet the 120 Hz budget (compact water-only particle benchmark has a higher p95).
+
+The larger sparse 32 m × 32 m × 4 m authored-terrain fixture and indexed import contract are documented in [native wide mixed terrain](NATIVE-WIDE-MIXED-TERRAIN.md). This wider spatial admission limit is not a higher matter quota or dense landscape claim.

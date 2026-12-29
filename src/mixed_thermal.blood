@@ -62,29 +62,16 @@ priv fn energy_total(w:World)->f64 {
 // that would require vapor or unsupported thermochemical material states.
 pub fn apply_heat(mut w:World,id:u64,delta_j:f64)->bool {
     if !std.f64.is_finite(delta_j) || !std.f64.is_finite(w.external_heat_j+delta_j) {return false}
-    for i in 0..w.water_ids.len() {
-        if w.water_ids[i]!=id {continue}
-        let a=water_sample(w,i)
-        let (lo,hi)=energy_limits(a)
-        let next=a.energy+delta_j
-        if next<lo || next>hi {return false}
-        w.water_energy[i]=next
-        w.external_heat_j+=delta_j
-        w.thermal_active=true
-        return true
-    }
-    for i in 0..w.solids.len() {
-        if w.solids[i].id!=id {continue}
-        let a=solid_sample(w,i)
-        let (lo,hi)=energy_limits(a)
-        let next=a.energy+delta_j
-        if next<lo || next>hi {return false}
-        w.solid_energy[i]=next
-        w.external_heat_j+=delta_j
-        w.thermal_active=true
-        return true
-    }
-    false
+    let .Some(slot)=identity_slot(w,id) else {return false}
+    let i=slot.index
+    let a=if slot.liquid {water_sample(w,i)} else {solid_sample(w,i)}
+    let (lo,hi)=energy_limits(a)
+    let next=a.energy+delta_j
+    if next<lo || next>hi {return false}
+    if slot.liquid {w.water_energy[i]=next} else {w.solid_energy[i]=next}
+    w.external_heat_j+=delta_j
+    w.thermal_active=true
+    true
 }
 
 // Thermal contact conduction uses a bounded characteristic contact area
@@ -206,13 +193,17 @@ priv fn freeze_parcel(mut w:World,i:u64)->bool {
     // and lower density are represented by the actual solid contact body.
     let .Some(body)=vloodx.contact3d.cube_body(w.water_ids[i],3,vloodx.contact3d.v(p.x,p.y,p.z),vloodx.contact3d.v(v.x,v.y,v.z),edge,917.0) else {return false}
     let .Some(_pose)=vloodx.particle_fluid.take_at(mut w.water,i) else {return false}
+    let id=w.water_ids[i]
     let last=w.water_ids.len()-1
     w.water_ids[i]=w.water_ids[last]
+    if i!=last {index_identity(mut w,w.water_ids[i],true,i)}
     w.water_energy[i]=w.water_energy[last]
     let _=w.water_ids.pop() ?? 0
     let _=w.water_energy.pop() ?? 0.0
+    let index=w.solids.len()
     w.solids.push(move body)
     w.solid_energy.push(heat.energy)
+    index_identity(mut w,id,false,index)
     if w.freeze_count<std.u64.MAX {w.freeze_count+=1}
     true
 }
@@ -227,10 +218,14 @@ priv fn thaw_cube(mut w:World,i:u64)->bool {
     // on the solid authority until the migration can succeed.
     if !vloodx.particle_fluid.add(mut w.water,pvec(c.body.position),pvec(c.body.velocity)) {return false}
     let fallback=vloodx.contact3d.copy_cube(c)
-    w.water_ids.push(c.id)
+    let id=c.id
+    let index=w.water_ids.len()
+    w.water_ids.push(id)
+    index_identity(mut w,id,true,index)
     w.water_energy.push(heat.energy)
     let last=w.solids.len()-1
     w.solids[i]=vloodx.contact3d.copy_cube(w.solids[last])
+    if i!=last {index_identity(mut w,w.solids[i].id,false,i)}
     w.solid_energy[i]=w.solid_energy[last]
     let _=w.solids.pop() ?? move fallback
     let _=w.solid_energy.pop() ?? 0.0
@@ -351,4 +346,36 @@ test "mixed phase migration swaps actual parcel arrays without misassigning neig
     assert after.water[0].id==1 && after.water[1].id==3
     assert std.f64.abs(after.total_water_mass_kg-before.total_water_mass_kg)<0.000000001
     assert std.f64.abs(after.energy_residual_j)<0.000001 && std.f64.abs(after.mass_residual_kg)<0.000000001
+}
+
+test "stable mixed identity index follows both swap-removals and routes heat to exact live records" {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_solid(mut w,101,4,vloodx.contact3d.v(0.3,0.3,1.0),zero,0.1,1900.0)
+    assert add_water(mut w,201,vloodx.contact3d.v(0.5,1.0,1.0),zero)
+    assert add_water(mut w,202,vloodx.contact3d.v(1.0,1.0,1.0),zero)
+    assert add_water(mut w,203,vloodx.contact3d.v(1.5,1.0,1.0),zero)
+    let before=snapshot(w)
+    assert apply_heat(mut w,202,-before.water[1].enthalpy_j)
+    assert step(mut w,1)
+    let .Some(swapped)=identity_slot(w,203) else {assert false;return}
+    let .Some(frozen)=identity_slot(w,202) else {assert false;return}
+    assert swapped.liquid && swapped.index==1 && !frozen.liquid
+    let after=snapshot(w)
+    assert apply_heat(mut w,203,-500.0)
+    let cooled=snapshot(w)
+    assert cooled.water[1].id==203 && cooled.water[1].enthalpy_j==after.water[1].enthalpy_j-500.0
+    assert cooled.water[0].enthalpy_j==after.water[0].enthalpy_j
+    assert add_solid(mut w,102,4,vloodx.contact3d.v(0.3,1.6,1.0),zero,0.1,1900.0)
+    assert apply_heat(mut w,202,334000.0001*cooled.ice_mass_kg)
+    assert step(mut w,1)
+    let .Some(solid)=identity_slot(w,102) else {assert false;return}
+    let .Some(liquid)=identity_slot(w,202) else {assert false;return}
+    assert !solid.liquid && solid.index==1 && liquid.liquid && liquid.index==2
+    let done=snapshot(w)
+    assert apply_heat(mut w,102,10.0)
+    let next=snapshot(w)
+    assert next.solids[1].id==102 && next.solids[1].enthalpy_j==done.solids[1].enthalpy_j+10.0
+    assert w.identity_slots.len()==5 && !apply_heat(mut w,999,10.0)
+    assert std.f64.abs(next.mass_residual_kg)<0.000000001 && std.f64.abs(next.energy_residual_j)<0.000001
 }

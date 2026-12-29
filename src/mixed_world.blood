@@ -6,8 +6,14 @@ namespace vloodx.mixed_world
 // One 120 Hz scheduler advances each component once, then couples contacts.
 // Domain, shapes and solver constraints are documented in NATIVE-MIXED-WORLD.
 
+@derive(Copy)
+priv struct IdentitySlot { liquid:bool
+    index:u64
+}
+
 pub struct World {
     priv bounds:vloodx.contact3d.Vec3
+    priv identity_slots:Map<u64,IdentitySlot>
     priv water:vloodx.particle_fluid.Fluid
     priv water_ids:Vec<u64>
     priv water_energy:Vec<f64>
@@ -89,14 +95,20 @@ priv fn pvec(p:vloodx.contact3d.Vec3)->vloodx.particle_fluid.Vec3 {
 
 pub fn new(bounds:vloodx.contact3d.Vec3,spacing:f64)->Option<World> {
     let .Some(water)=vloodx.particle_fluid.new(pvec(bounds),spacing) else {return .None}
-    .Some(World {bounds,water:move water,water_ids:[],water_energy:[],solids:[],solid_energy:[],materials:vloodx.materials.defaults(),thermal_active:false,placed_energy_j:0.0,external_heat_j:0.0,resize_energy_j:0.0,freeze_count:0,thaw_count:0,thermal_contacts:0,ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
+    .Some(World {bounds,identity_slots:Map.new(),water:move water,water_ids:[],water_energy:[],solids:[],solid_energy:[],materials:vloodx.materials.defaults(),thermal_active:false,placed_energy_j:0.0,external_heat_j:0.0,resize_energy_j:0.0,freeze_count:0,thaw_count:0,thermal_contacts:0,ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
 }
 
-priv fn contains_id(w:World,id:u64)->bool {
-    if id==0 {return true}
-    for i in w.water_ids {if i==id {return true}}
-    for c in w.solids {if c.id==id {return true}}
-    false
+priv fn contains_id(w:World,id:u64)->bool {id==0 || w.identity_slots.contains(id)}
+
+// Derived index only: native solid/particle arrays continue to own poses,
+// IDs and thermal data. Swap-removal updates the one displaced identity.
+priv fn identity_slot(w:World,id:u64)->Option<IdentitySlot> {
+    let .Some(slot)=w.identity_slots.get_view(id) else {return .None}
+    .Some(slot)
+}
+
+priv fn index_identity(mut w:World,id:u64,liquid:bool,index:u64) {
+    w.identity_slots.insert(id,IdentitySlot {liquid,index})
 }
 
 priv fn cube_inside(w:World,c:vloodx.contact3d.CubeBody)->bool {
@@ -135,7 +147,9 @@ pub fn add_solid(mut w:World,id:u64,material:u8,position:vloodx.contact3d.Vec3,v
     w.initial_mass_kg+=mass
     w.placed_energy_j+=energy
     w.solid_energy.push(energy)
+    let index=w.solids.len()
     w.solids.push(move c)
+    index_identity(mut w,id,false,index)
     true
 }
 
@@ -145,7 +159,9 @@ pub fn add_water(mut w:World,id:u64,position:vloodx.contact3d.Vec3,velocity:vloo
     let radius=vloodx.particle_fluid.spacing(w.water)*0.35
     for c in w.solids {if occupied_water(c,p,radius) {return false}}
     if !vloodx.particle_fluid.add(mut w.water,p,pvec(velocity)) {return false}
+    let index=w.water_ids.len()
     w.water_ids.push(id)
+    index_identity(mut w,id,true,index)
     let mass=vloodx.particle_fluid.parcel_mass(w.water)
     let energy=mass*417680.0
     w.water_energy.push(energy)
@@ -285,29 +301,16 @@ pub fn moving_count(w:World)->u64 {
 // pretending the old material was heated or cooled during migration.
 pub fn seed_enthalpy(mut w:World,id:u64,h_j_kg:f64)->bool {
     if w.ticks!=0 || !std.f64.is_finite(h_j_kg) {return false}
-    for i in 0..w.water_ids.len() {
-        if w.water_ids[i]!=id {continue}
-        let a=water_sample(w,i)
-        let (lo,hi)=energy_limits(a)
-        let energy=h_j_kg*a.mass
-        if energy<lo || energy>hi {return false}
-        w.placed_energy_j+=energy-a.energy
-        w.water_energy[i]=energy
-        if std.f64.abs(energy-a.energy)>0.0000001 {w.thermal_active=true}
-        return true
-    }
-    for i in 0..w.solids.len() {
-        if w.solids[i].id!=id {continue}
-        let a=solid_sample(w,i)
-        let (lo,hi)=energy_limits(a)
-        let energy=h_j_kg*a.mass
-        if energy<lo || energy>hi {return false}
-        w.placed_energy_j+=energy-a.energy
-        w.solid_energy[i]=energy
-        if std.f64.abs(energy-a.energy)>0.0000001 {w.thermal_active=true}
-        return true
-    }
-    false
+    let .Some(slot)=identity_slot(w,id) else {return false}
+    let i=slot.index
+    let a=if slot.liquid {water_sample(w,i)} else {solid_sample(w,i)}
+    let (lo,hi)=energy_limits(a)
+    let energy=h_j_kg*a.mass
+    if energy<lo || energy>hi {return false}
+    w.placed_energy_j+=energy-a.energy
+    if slot.liquid {w.water_energy[i]=energy} else {w.solid_energy[i]=energy}
+    if std.f64.abs(energy-a.energy)>0.0000001 {w.thermal_active=true}
+    true
 }
 
 pub fn snapshot(w:World)->Snapshot {

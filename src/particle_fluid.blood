@@ -26,6 +26,8 @@ pub struct Fluid {
     priv volume:f64
     priv positions:Vec<Vec3>
     priv velocities:Vec<Vec3>
+    priv seed_index:Map<u64,Vec<u64>>
+    priv seed_valid:bool
     priv tick:u64
     priv contacts:u64
     priv velocity_clamps:u64
@@ -94,10 +96,10 @@ pub fn new(bounds:Vec3,spacing:f64)->Option<Fluid> {
         return .None
     }
     if bounds.x<spacing*3.0 || bounds.y<spacing*3.0 || bounds.z<spacing*3.0 ||
-       bounds.x>5.0 || bounds.y>5.0 || bounds.z>5.0 { return .None }
+       bounds.x>80.0 || bounds.y>80.0 || bounds.z>80.0 { return .None }
     .Some(Fluid {
         bounds,spacing,h:spacing*2.0,radius:spacing*0.35,volume:spacing*spacing*spacing,
-        positions:[],velocities:[],tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0
+        positions:[],velocities:[],seed_index:Map.new(),seed_valid:false,tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0
     })
 }
 
@@ -111,12 +113,56 @@ pub fn add(mut f:Fluid,position:Vec3,velocity:Vec3)->bool {
     if f.positions.len()>=2048 || !finite(position) || !finite(velocity) ||
        !inside(f,position) || length2(velocity)>2304.0*f.spacing*f.spacing { return false }
     // Reject degenerate coincident seeds (vanishing radial kernel gradient).
-    for p in f.positions {
-        if length2(minus(p,position))<f.spacing*f.spacing*0.0256 { return false }
-    }
+    // In migration or bulk insertion the positions have not stepped since the
+    // last insertion. Index that actual geometry once and insert incrementally
+    // instead of scanning every already-imported parcel for each new identity.
+    if !seed_clear(mut f,position) {return false}
+    let i=f.positions.len()
     f.positions.push(position)
     f.velocities.push(velocity)
+    if f.seed_valid {seed_insert(mut f,i)}
     true
+}
+
+// The seed threshold is 0.16 × nominal spacing. Width equals that threshold;
+// any potentially invalid close neighbor lies in one of the 27 bins.
+priv fn seed_insert(mut f:Fluid,i:u64) {
+    let (x,y,z)=bucket_at(f.positions[i],f.spacing*0.160000001)
+    let k=bucket_key(x,y,z)
+    let ids=f.seed_index.remove(k) ?? []
+    ids.push(i)
+    f.seed_index.insert(k,move ids)
+}
+
+priv fn seed_clear(mut f:Fluid,position:Vec3)->bool {
+    let limit=f.spacing*f.spacing*0.0256
+    if f.positions.len()<32 {
+        for p in f.positions {if length2(minus(p,position))<limit {return false}}
+        return true
+    }
+    if !f.seed_valid {
+        f.seed_index=Map.new()
+        for i in 0..f.positions.len() {seed_insert(mut f,i)}
+        f.seed_valid=true
+    }
+    let (x,y,z)=bucket_at(position,f.spacing*0.160000001)
+    for dz in 0..3 {
+        for dy in 0..3 {
+            for dx in 0..3 {
+                let k=bucket_key(x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)
+                let .Some(ids)=f.seed_index.get_view(k) else {continue}
+                for j in ids {if length2(minus(f.positions[j],position))<limit {return false}}
+            }
+        }
+    }
+    true
+}
+
+priv fn invalidate_seed_index(mut f:Fluid) {
+    if f.seed_valid {
+        f.seed_index=Map.new()
+        f.seed_valid=false
+    }
 }
 
 // Fixed support h=2*spacing. Poly6 kernel multiplied by particle nominal
@@ -138,8 +184,10 @@ priv fn gradient(f:Fluid,r:Vec3)->Vec3 {
     scaled(r,-6.0*coeff*q*q/h2)
 }
 
-// Support radius is the bucket edge. A valid domain is <128 buckets per
-// axis; one surrounding bucket on each side includes every possible
+// Support radius is the neighborhood bucket edge. The insertion threshold
+// uses smaller 0.16×spacing buckets. At 80m and minimum 20mm spacing the
+// largest bucket coordinate is 25,000, so 16 bits per axis (including
+// neighbor padding) is collision-free. One surrounding bucket on each side includes every possible
 // compact-kernel neighbor exactly once, including bucket boundaries.
 // Sorted particle indices preserve the original scalar summation order.
 priv fn bucket_at(p:Vec3,h:f64)->(i64,i64,i64) {
@@ -147,7 +195,7 @@ priv fn bucket_at(p:Vec3,h:f64)->(i64,i64,i64) {
 }
 
 priv fn bucket_key(x:i64,y:i64,z:i64)->u64 {
-    (x+1).to_u64()+((y+1).to_u64()<<9)+((z+1).to_u64()<<18)
+    (x+1).to_u64()+((y+1).to_u64()<<16)+((z+1).to_u64()<<32)
 }
 
 priv fn neighbors(f:Fluid)->Vec<Vec<u64>> {
@@ -279,6 +327,7 @@ priv fn damp_walls(f:Fluid,p:Vec3,v:Vec3)->Vec3 {
 }
 
 priv fn tick(mut f:Fluid) {
+    invalidate_seed_index(mut f)
     let n=f.positions.len()
     let previous:Vec<Vec3>=[]
     let dt=1.0/120.0
@@ -367,6 +416,7 @@ priv fn couple_pair(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>,i:u64,j
     let .Some(hit)=vloodx.contact3d.sphere_cube(body,cubes[j],0.0,0.0) else {return false}
     let next=hit.sphere.position
     let speed=hit.sphere.velocity
+    invalidate_seed_index(mut f)
     f.positions[i]=bounded(mut f,vec(next.x,next.y,next.z))
     f.velocities[i]=damp_walls(f,f.positions[i],vec(speed.x,speed.y,speed.z))
     cubes[j]=move hit.cube
@@ -427,6 +477,7 @@ pub fn resize_spacing(mut f:Fluid,spacing:f64)->bool {
     for p in f.positions {
         if p.x<radius || p.x>f.bounds.x-radius || p.y<radius || p.y>f.bounds.y-radius || p.z<radius || p.z>f.bounds.z-radius {return false}
     }
+    invalidate_seed_index(mut f)
     f.spacing=spacing
     f.radius=radius
     f.h=spacing*2.0
@@ -446,6 +497,7 @@ pub fn take_at(mut f:Fluid,i:u64)->Option<ParcelPose> {
     let n=f.positions.len()
     if i>=n {return .None}
     let result=ParcelPose {position:f.positions[i],velocity:f.velocities[i]}
+    invalidate_seed_index(mut f)
     f.positions[i]=f.positions[n-1]
     f.velocities[i]=f.velocities[n-1]
     let _=f.positions.pop() ?? result.position
@@ -659,4 +711,37 @@ test "expanded sparse liquid world stores and moves more than the old 512 parcel
     let after=stats(f)
     assert after.particles==before.particles && after.mass_kg==before.mass_kg && after.nominal_volume_m3==before.nominal_volume_m3
     assert after.min_z_m<before.min_z_m
+}
+
+test "large sparse liquid domain keeps distant bucket keys unique and rebuilds insertion index after motion and removal" {
+    assert bucket_key(513,0,0)!=bucket_key(1,1,0)
+    assert bucket_key(25000,25000,25000)!=bucket_key(25000,25000,24999)
+    let .Some(f)=new(vec(80.0,80.0,10.0),0.02) else {assert false;return}
+    for offset in [0.0f64,30.0] {
+        for x in 0..8 {
+            for y in 0..4 {
+                let p=vec(1.0+offset+x.to_f64()*0.02,1.0+y.to_f64()*0.02,0.2)
+                assert add(mut f,p,vec(0.0,0.0,0.0))
+            }
+        }
+    }
+    assert f.positions.len()==64 && f.seed_valid
+    assert !add(mut f,vec(31.001,1.0,0.2),vec(0.0,0.0,0.0))
+    let indexed=neighbors(f)
+    for i in 0..64 {
+        let reference:Vec<u64>=[]
+        for j in 0..64 {
+            if i!=j && length2(minus(f.positions[i],f.positions[j]))<f.h*f.h {reference.push(j)}
+        }
+        assert indexed[i]==reference && indexed[i].len()>0
+    }
+    assert step(mut f,1) && !f.seed_valid
+    let .Some(p)=position_at(f,33) else {assert false;return}
+    assert !add(mut f,p,vec(0.0,0.0,0.0)) && f.seed_valid
+    let .Some(removed)=take_at(mut f,33) else {assert false;return}
+    assert !f.seed_valid && add(mut f,removed.position,removed.velocity)
+    assert resize_spacing(mut f,0.03) && !f.seed_valid
+    let .Some(q)=position_at(f,0) else {assert false;return}
+    assert !add(mut f,vec(q.x+0.004,q.y,q.z),vec(0.0,0.0,0.0))
+    assert f.positions.len()==64
 }

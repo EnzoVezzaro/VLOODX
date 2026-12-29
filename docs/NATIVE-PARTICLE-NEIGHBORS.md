@@ -2,7 +2,7 @@
 
 The pressure projection, density evaluation and velocity smoothing now gather only support-radius neighbors from a transient sparse native bucket index. Bucket width equals the compact-support radius; each potential neighbor lies in the 27 adjacent buckets. Distance filtering and canonical ascending particle index order retain the original floating-point accumulation order. Neighbor lists are shared between density and the first projection, and between the final density and velocity smoothing, without using stale positions. The small-particle reference path builds the same ordered lists directly.
 
-The existing fixed ordinary-water tank now admits 2,048 particles rather than 512. This is a bounded continuous component, not a full-world CFD or large terrain claim. Worst-case clustering and rigid coupling remain explicit limits.
+The existing fixed ordinary-water tank now admits 2,048 particles rather than 512. The [wide-domain sparse import](NATIVE-WIDE-MIXED-TERRAIN.md) extends coordinate bounds without increasing parcel capacity, widens bucket keys to avoid aliasing, and uses a separate transient insertion lookup. This is a bounded continuous component, not a full-world CFD or large terrain claim. Worst-case clustering and rigid coupling remain explicit limits.
 
 ## Matched native evidence
 
