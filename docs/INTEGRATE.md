@@ -37,7 +37,7 @@ vloodx-agent setup claude
 ```
 
 For other MCP-capable clients, use the emitted command path and the bundled `agent/skills/vloodx-integrate/SKILL.md`. The setup helper only modifies the selected agent's configuration when explicitly invoked; it preserves an existing skill. 
-The product MCP exposes eleven implemented tools:
+The product MCP exposes twelve implemented tools:
 - `vloodx_simulate`: isolated deterministic 2D CPU scenario (12–128 per side, 0–600 steps).
 - `vloodx_world`: one isolated 3D scratch world per process. Create (1–64 per axis), put/erase one valid voxel, inspect, snapshot, step 1–5 ticks, configure an empty metric grid, start or stop ordinary weather, or request a bounded native framebuffer; also load ordinary scenario fixtures, move grid cells by stable ID, resize independent dry cube bodies, inspect/move their metric centers, and configure ordinary water/temperature. It calls the same native voxel core. Direct checkpoint/restore is available for supported ordinary dense grid state without prior history. No project file writes or arbitrary shell execution.
 - `vloodx_journal`: separate deterministic native GRID session with ordinary edits and steps, caller-owned save/restore JSON, and explicit publish of a reconstructed copy into the active world. It does not capture arbitrary existing scenarios/cube states.
@@ -49,6 +49,7 @@ The product MCP exposes eleven implemented tools:
 - `vloodx_materials`: read-only native built-in catalogue, ordinary names and physical metadata.
 - `vloodx_capabilities`: read-only actual supported tool scopes and remaining source-only/unimplemented gaps. It does not enable arbitrary native symbol calls.
 - `vloodx_chunks`: separate native sparse 16³ cell region authority, stable IDs, exact halo reads, wake/sleep, ordinary granular stepping, fixed host-clock planning and caller-owned sparse checkpoint.
+- `vloodx_cuboid`: separate bounded native oriented body reference; inspect real anisotropic inertia and quaternion/velocity, free rotation, stationary floor contact, true OBB overlap. Not a full angular voxel world or all-body contact solver.
 
 Example agent prompt: “Read the Vloodx integration skill. Discover tools with tools/list. Create an 8 × 8 × 8 scratch world, build a small stone floor, add a sand voxel, step five ticks and inspect its stable identity. Report actual state and limitations.”
 

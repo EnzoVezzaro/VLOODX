@@ -30,6 +30,8 @@ def mats(i,op,**arguments):
     return message(i,"tools/call",{"name":"vloodx_materials","arguments":{"op":op,**arguments}})
 def chunks(i,op,**arguments):
     return message(i,"tools/call",{"name":"vloodx_chunks","arguments":{"op":op,**arguments}})
+def cuboid(i,op,**arguments):
+    return message(i,"tools/call",{"name":"vloodx_cuboid","arguments":{"op":op,**arguments}})
 
 args = {"width": 48, "height": 32, "steps": 120}
 requests = [
@@ -215,6 +217,15 @@ requests = [
     world(436,"advance_time",elapsed_ns=100000000),
     world(437,"clock_configure",max_steps=4),
     world(438,"advance_time",elapsed_ns=100000000),
+    cuboid(470,"create"),
+    cuboid(471,"add",x=0,y=0,z=0.3,hx=0.2,hy=0.15,hz=0.1,density=1000,angle=0.3,wx=0.8),
+    cuboid(472,"add",x=0.1,y=0,z=0.3,hx=0.15,hy=0.1,hz=0.1),
+    cuboid(473,"overlap",index=0,other=1),
+    cuboid(474,"free_step",index=0,steps=10),
+    cuboid(475,"floor_step",index=0,steps=30),
+    cuboid(476,"inspect",index=0),
+    cuboid(477,"overlap",index=0,other=0),
+
 
 
 
@@ -230,7 +241,7 @@ result = subprocess.run([server], input="\n".join(map(json.dumps,requests))+"\n"
 replies = {r["id"]:r for r in map(json.loads,result.stdout.splitlines()) if "id" in r}
 assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {"tools","resources","prompts"} <= replies[1]["result"]["capabilities"].keys()
-assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks"}
+assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks","vloodx_cuboid"}
 a,b,c = [replies[i]["result"]["structuredContent"] for i in (3,4,5)]
 assert a == b
 assert a["pixels"] != c["pixels"]
@@ -366,6 +377,13 @@ p=subprocess.run([server],input="\n".join(map(json.dumps,extra))+"\n",capture_ou
 ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in (463,464)}
 assert ret[463]==result(425) and ret[464]["pixels"]==result(426)["pixels"]
 print("PASS: exact rational model clock retains every outstanding tick; different frame sizes and wall-time partition equal explicit native ticks.")
+assert result(473)["overlap"] and result(473)["penetration_m"]>0
+before=result(471)["bodies"][0]
+assert result(474)["body"]["position"]["z"]<before["position"]["z"]
+assert result(474)["body"]["orientation"]!=before["orientation"]
+assert result(475)["contact_count"]>0 and result(475)["final_penetration_m"]<1e-6
+assert abs(result(476)["orientation_norm"]-1.0)<1e-8 and replies[477]["result"]["isError"]
+print("PASS: actual native anisotropic oriented cuboid rotates, falls, contacts stationary floor and reads exact OBB overlap.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")
