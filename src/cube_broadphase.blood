@@ -1,0 +1,117 @@
+namespace vloodx.cube_broadphase
+
+// Native sparse center buckets for ordinary continuous cube contacts.
+// Each collider's radius is bounded by half the largest edge. Because bucket
+// width covers every queried contact reach, any touching pair belongs to the
+// same bucket or one of the 26 immediate neighbors. Sorted candidate indices
+// preserve the original narrow-phase order. The index is disposable and
+// rebuilt from live authoritative poses before every contact pass; it is
+// never a second body store.
+pub struct Index {
+    priv pitch:f64
+    priv bins:Map<(i64,i64,i64),Vec<u64>>
+    priv cache:Map<(i64,i64,i64),Vec<u64>>
+    priv low:vloodx.contact3d.Vec3
+    priv high:vloodx.contact3d.Vec3
+    priv count:u64
+}
+
+pub fn solid_capacity()->u64 {512}
+
+pub fn threshold()->u64 {48}
+
+priv fn key(p:vloodx.contact3d.Vec3,pitch:f64)->(i64,i64,i64) {
+    ((p.x/pitch).floor().to_i64(),(p.y/pitch).floor().to_i64(),(p.z/pitch).floor().to_i64())
+}
+
+pub fn build(cubes:Vec<vloodx.contact3d.CubeBody>,query_radius:f64,tolerance:f64)->Index {
+    let pitch=0.001
+    for c in cubes {
+        let edge=vloodx.contact3d.cube_edge(c)
+        pitch=std.num.max(pitch,std.num.max(edge+tolerance,c.body.radius+query_radius+tolerance))
+    }
+    let bins:Map<(i64,i64,i64),Vec<u64>>=Map.new()
+    let low=vloodx.contact3d.v(1000000.0,1000000.0,1000000.0)
+    let high=vloodx.contact3d.v(-1000000.0,-1000000.0,-1000000.0)
+    for i in 0..cubes.len() {
+        let p=cubes[i].body.position
+        low=vloodx.contact3d.v(std.num.min(low.x,p.x),std.num.min(low.y,p.y),std.num.min(low.z,p.z))
+        high=vloodx.contact3d.v(std.num.max(high.x,p.x),std.num.max(high.y,p.y),std.num.max(high.z,p.z))
+        let k=key(p,pitch)
+        let ids=bins.remove(k) ?? []
+        ids.push(i)
+        bins.insert(k,move ids)
+    }
+    Index {pitch,bins:move bins,cache:Map.new(),low,high,count:cubes.len()}
+}
+
+pub fn candidates(mut index:Index,center:vloodx.contact3d.Vec3)->Vec<u64> {
+    let out:Vec<u64>=[]
+    let pitch=index.pitch
+    if index.count==0 || center.x<index.low.x-pitch || center.x>index.high.x+pitch ||
+        center.y<index.low.y-pitch || center.y>index.high.y+pitch || center.z<index.low.z-pitch || center.z>index.high.z+pitch {return move out}
+    let k0=key(center,pitch)
+    if index.cache.get_view(k0) is .Some(prior) {return prior.to_owned()}
+    let (x,y,z)=k0
+    for dz in 0..3 {
+        for dy in 0..3 {
+            for dx in 0..3 {
+                let k=(x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)
+                let .Some(ids)=index.bins.get_view(k) else {continue}
+                for i in ids {out.push(i)}
+            }
+        }
+    }
+    out.sort()
+    index.cache.insert(k0,out.clone())
+    move out
+}
+
+test "sparse cube broadphase contains every exact touching pair and rounded liquid contact across bucket boundaries" {
+    let cubes:Vec<vloodx.contact3d.CubeBody>=[]
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    for z in 0..4 {
+        for y in 0..8 {
+            for x in 0..8 {
+                let i=x+y*8+z*64
+                let edge=if i%7==0 {0.19} else {0.1}
+                let p=vloodx.contact3d.v(0.1+x.to_f64()*0.1,0.1+y.to_f64()*0.1,0.1+z.to_f64()*0.1)
+                let .Some(c)=vloodx.contact3d.cube_body(i+1,4,p,zero,edge,1600.0) else {assert false;return}
+                cubes.push(move c)
+            }
+        }
+    }
+    let radius=0.035
+    let idx=build(cubes,radius,0.0005)
+    for i in 0..cubes.len() {
+        let p=cubes[i].body.position
+        let near=candidates(mut idx,p)
+        let prior:u64=0
+        for k in 0..near.len() {
+            if k>0 {assert near[k]>prior}
+            prior=near[k]
+        }
+        for j in 0..cubes.len() {
+            let c=cubes[j]
+            let d=vloodx.contact3d.sub(c.body.position,p)
+            let reach=c.body.radius+cubes[i].body.radius+0.0005
+            if std.f64.abs(d.x)<=reach && std.f64.abs(d.y)<=reach && std.f64.abs(d.z)<=reach {
+                let found=false
+                for k in near {if k==j {found=true;break}}
+                assert found
+            }
+        }
+        let q=vloodx.contact3d.add(p,vloodx.contact3d.v(0.07,0.04,-0.01))
+        let liquid_near=candidates(mut idx,q)
+        for j in 0..cubes.len() {
+            let c=cubes[j]
+            let d=vloodx.contact3d.sub(c.body.position,q)
+            let reach=c.body.radius+radius+0.0005
+            if std.f64.abs(d.x)<=reach && std.f64.abs(d.y)<=reach && std.f64.abs(d.z)<=reach {
+                let found=false
+                for k in liquid_near {if k==j {found=true;break}}
+                assert found
+            }
+        }
+    }
+}

@@ -120,7 +120,7 @@ priv fn occupied_water(c:vloodx.contact3d.CubeBody,p:vloodx.particle_fluid.Vec3,
 }
 
 pub fn add_solid(mut w:World,id:u64,material:u8,position:vloodx.contact3d.Vec3,velocity:vloodx.contact3d.Vec3,edge:f64,density:f64)->bool {
-    if w.solids.len()>=128 || contains_id(w,id) || material==3 || edge<0.02 || edge>0.4 ||
+    if w.solids.len()>=vloodx.cube_broadphase.solid_capacity() || contains_id(w,id) || material==3 || edge<0.02 || edge>0.4 ||
        vloodx.contact3d.norm(velocity)>edge*48.0 {return false}
     let .Some(c)=vloodx.contact3d.cube_body(id,material,position,velocity,edge,density) else {return false}
     if !cube_inside(w,c) {return false}
@@ -165,17 +165,30 @@ priv fn constrain(mut c:vloodx.contact3d.CubeBody,bounds:vloodx.contact3d.Vec3) 
     if c.body.position.z>bounds.z-r {c.body.position.z=bounds.z-r;c.body.velocity.z=std.num.min(0.0,c.body.velocity.z)}
 }
 
+priv fn resolve_solid_pair(mut w:World,i:u64,j:u64) {
+    let .Some(hit)=vloodx.contact3d.cube_contact(w.solids[i],w.solids[j],0.0,0.0) else {return}
+    w.solids[i]=move hit.a
+    w.solids[j]=move hit.b
+    constrain(mut w.solids[i],w.bounds)
+    constrain(mut w.solids[j],w.bounds)
+    if w.solid_contacts<std.u64.MAX {w.solid_contacts+=1}
+}
+
 priv fn support(mut w:World,passes:u64) {
     let count=w.solids.len()
     for _ in 0..passes {
-        for i in 0..count {
-            for j in i+1..count {
-                let .Some(hit)=vloodx.contact3d.cube_contact(w.solids[i],w.solids[j],0.0,0.0) else {continue}
-                w.solids[i]=move hit.a
-                w.solids[j]=move hit.b
-                constrain(mut w.solids[i],w.bounds)
-                constrain(mut w.solids[j],w.bounds)
-                if w.solid_contacts<std.u64.MAX {w.solid_contacts+=1}
+        if count<vloodx.cube_broadphase.threshold() {
+            for i in 0..count {
+                for j in i+1..count {resolve_solid_pair(mut w,i,j)}
+            }
+        } else {
+            // A new candidate index on every pass also discovers contacts
+            // introduced by earlier projections. Candidate indices are sorted
+            // so deterministic narrow-phase order is unchanged.
+            let index=vloodx.cube_broadphase.build(w.solids,0.0,0.000001)
+            for i in 0..count {
+                let near=vloodx.cube_broadphase.candidates(mut index,w.solids[i].body.position)
+                for j in near {if j>i {resolve_solid_pair(mut w,i,j)}}
             }
         }
     }
@@ -232,17 +245,20 @@ pub fn step(mut w:World,steps:u64)->bool {
             constrain(mut w.solids[i],w.bounds)
         }
         support(mut w,4)
-        let .Some(contacts)=vloodx.particle_fluid.step_with_cubes(mut w.water,mut w.solids) else {return false}
+        let .Some(contacts)=vloodx.particle_fluid.step_with_cubes_deferred(mut w.water,mut w.solids) else {return false}
+        let touched=contacts>0
         w.fluid_contacts+=std.num.min(std.u64.MAX-w.fluid_contacts,contacts)
         for _ in 0..3 {
             for i in 0..w.solids.len() {constrain(mut w.solids[i],w.bounds)}
             support(mut w,2)
-            let .Some(extra)=vloodx.particle_fluid.couple_cubes(mut w.water,mut w.solids) else {return false}
+            let .Some(extra)=vloodx.particle_fluid.couple_cubes_deferred(mut w.water,mut w.solids) else {return false}
+            if extra>0 {touched=true}
             w.fluid_contacts+=std.num.min(std.u64.MAX-w.fluid_contacts,extra)
         }
         for i in 0..w.solids.len() {constrain(mut w.solids[i],w.bounds)}
         support(mut w,2)
-        if w.thermal_active {thermal_step(mut w)}
+        let phase_moved=if w.thermal_active {thermal_step(mut w)} else {false}
+        if touched || phase_moved {vloodx.particle_fluid.refresh_contact_density(mut w.water)}
         w.ticks+=1
     }
     true
@@ -417,4 +433,37 @@ test "mixed resize that cannot preserve a liquid center leaves solids and ledger
     assert after.solids[0].edge_m==before.solids[0].edge_m && after.solids[0].position.z==before.solids[0].position.z
     assert after.water[0].nominal_edge_m==before.water[0].nominal_edge_m && after.water[0].position.z==before.water[0].position.z
     assert after.resize_mass_delta_kg==0.0 && after.mass_residual_kg==before.mass_residual_kg && after.ticks==0
+}
+
+priv fn broadphase_fixture()->Option<World> {
+    let .Some(w)=new(vloodx.contact3d.v(2.5,2.5,2.5),0.1) else {return .None}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    for y in 0..8 {
+        for x in 0..8 {
+            let id=1+y*8+x
+            let center=vloodx.contact3d.v(0.5+x.to_f64()*0.12,0.5+y.to_f64()*0.12,0.05)
+            if !add_solid(mut w,id,12,center,zero,0.1,650.0) {return .None}
+            let water_center=vloodx.contact3d.v(center.x,center.y,0.26)
+            if !add_water(mut w,100+id,water_center,zero) {return .None}
+        }
+    }
+    if !apply_heat(mut w,101,-100.0) {return .None}
+    .Some(move w)
+}
+
+test "large mixed contact buckets conserve stable native bodies and replay in a shared thermal clock" {
+    let .Some(a)=broadphase_fixture() else {assert false;return}
+    let .Some(b)=broadphase_fixture() else {assert false;return}
+    assert step(mut a,40)
+    assert step(mut b,15) && step(mut b,25)
+    let x=snapshot(a)
+    let y=snapshot(b)
+    assert x.solids.len()==64 && x.water.len()==64 && x.ticks==40
+    assert x.fluid_contacts>0 && x.thermal_contacts>0
+    assert std.f64.abs(x.mass_residual_kg)<0.000000001 && std.f64.abs(x.energy_residual_j)<0.00001
+    assert std.json.encode(x)==std.json.encode(y)
+    for i in 0..64 {
+        assert x.solids[i].id==i+1 && x.water[i].id==i+101
+        assert x.solids[i].position.z>=0.049999
+    }
 }

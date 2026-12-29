@@ -5,7 +5,7 @@ Native `vloodx.voxel.World` now has an explicit continuous mixed authority. `mig
 ## Admission boundary
 
 - Ordinary three-dimensional domain of at least three base spacings on every axis, at most 5 m per axis, original and requested nominal physical spacing 20–400 mm.
-- At most 128 solid cubes and 2,048 liquid parcels. At least one ordinary liquid parcel.
+- At most 512 solid cubes and 2,048 liquid parcels. At least one ordinary liquid parcel.
 - Standard 9.81 m/s² gravity. No linked micro geometry, assembly, active environment/flow/retained rain, nonzero surface-wave momentum, authored open sea/basin/viscosity modes, grid ice/vapor state, or unsupported owner/soil moisture metadata.
 - Import stable IDs, physical centers including Q8 fractional carry, linear velocities using the source model's tick rate, and specific enthalpy. Ordinary grid cells become independent native contact bodies; the conversion deliberately leaves authored grid bond constraints behind and does not claim general assembly migration.
 - Candidate body/parcel extent changes preserve positions, and ledger explicit mass and thermal energy differences. A candidate that cannot preserve centers, valid states or bounds fails before any source mutation.

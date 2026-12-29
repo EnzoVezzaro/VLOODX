@@ -339,37 +339,65 @@ pub fn step(mut f:Fluid,steps:u64)->bool {
 // a disposable obstruction map. This O(particles * solids) reference is not
 // yet suitable for a landscape or a replacement for native grid hydrology.
 pub fn step_with_cubes(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>)->Option<u64> {
-    if cubes.len()>128 || f.tick==std.u64.MAX {return .None}
-    tick(mut f)
-    couple_cubes(mut f,mut cubes)
+    if cubes.len()>vloodx.cube_broadphase.solid_capacity() || f.tick==std.u64.MAX {return .None}
+    let .Some(contacts)=step_with_cubes_deferred(mut f,mut cubes) else {return .None}
+    if contacts>0 {refresh_contact_density(mut f)}
+    .Some(contacts)
 }
+
+// The shared mixed scheduler may project solid/liquid constraints multiple
+// times; evaluate pressure diagnostics once on its final physical state.
+pub fn step_with_cubes_deferred(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>)->Option<u64> {
+    if cubes.len()>vloodx.cube_broadphase.solid_capacity() || f.tick==std.u64.MAX {return .None}
+    tick(mut f)
+    couple_cubes_deferred(mut f,mut cubes)
+}
+
+pub fn refresh_contact_density(mut f:Fluid) {f.pressure_after=density(f).mean_compression}
 
 // Additional shared contact projection without a second gravity/density tick.
 // A mixed scheduler may interleave this with solid support constraints.
+priv fn couple_pair(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>,i:u64,j:u64,mass:f64)->bool {
+    let p=f.positions[i]
+    let center=cubes[j].body.position
+    let reach=f.radius+cubes[j].body.radius
+    if std.f64.abs(p.x-center.x)>reach || std.f64.abs(p.y-center.y)>reach || std.f64.abs(p.z-center.z)>reach {return false}
+    let v=f.velocities[i]
+    let .Some(body)=vloodx.contact3d.sphere(vloodx.contact3d.v(p.x,p.y,p.z),vloodx.contact3d.v(v.x,v.y,v.z),f.radius,mass) else {return false}
+    let .Some(hit)=vloodx.contact3d.sphere_cube(body,cubes[j],0.0,0.0) else {return false}
+    let next=hit.sphere.position
+    let speed=hit.sphere.velocity
+    f.positions[i]=bounded(mut f,vec(next.x,next.y,next.z))
+    f.velocities[i]=damp_walls(f,f.positions[i],vec(speed.x,speed.y,speed.z))
+    cubes[j]=move hit.cube
+    true
+}
+
 pub fn couple_cubes(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>)->Option<u64> {
-    if cubes.len()>128 {return .None}
+    let .Some(contacts)=couple_cubes_deferred(mut f,mut cubes) else {return .None}
+    if contacts>0 {refresh_contact_density(mut f)}
+    .Some(contacts)
+}
+
+pub fn couple_cubes_deferred(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>)->Option<u64> {
+    if cubes.len()>vloodx.cube_broadphase.solid_capacity() {return .None}
+    if cubes.len()==0 || f.positions.len()==0 {return .Some(0)}
     let contacts:u64=0
     let mass=f.volume*1000.0
     for _ in 0..2 {
-        for i in 0..f.positions.len() {
-            for j in 0..cubes.len() {
+        if cubes.len()<vloodx.cube_broadphase.threshold() {
+            for i in 0..f.positions.len() {
+                for j in 0..cubes.len() {if couple_pair(mut f,mut cubes,i,j,mass) {contacts+=1}}
+            }
+        } else {
+            let index=vloodx.cube_broadphase.build(cubes,f.radius,0.000001)
+            for i in 0..f.positions.len() {
                 let p=f.positions[i]
-                let center=cubes[j].body.position
-                let reach=f.radius+cubes[j].body.radius
-                if std.f64.abs(p.x-center.x)>reach || std.f64.abs(p.y-center.y)>reach || std.f64.abs(p.z-center.z)>reach {continue}
-                let v=f.velocities[i]
-                let .Some(body)=vloodx.contact3d.sphere(vloodx.contact3d.v(p.x,p.y,p.z),vloodx.contact3d.v(v.x,v.y,v.z),f.radius,mass) else {continue}
-                let .Some(hit)=vloodx.contact3d.sphere_cube(body,cubes[j],0.0,0.0) else {continue}
-                let next=hit.sphere.position
-                let speed=hit.sphere.velocity
-                f.positions[i]=bounded(mut f,vec(next.x,next.y,next.z))
-                f.velocities[i]=damp_walls(f,f.positions[i],vec(speed.x,speed.y,speed.z))
-                cubes[j]=move hit.cube
-                contacts+=1
+                let near=vloodx.cube_broadphase.candidates(mut index,vloodx.contact3d.v(p.x,p.y,p.z))
+                for j in near {if couple_pair(mut f,mut cubes,i,j,mass) {contacts+=1}}
             }
         }
     }
-    if contacts>0 { f.pressure_after=density(f).mean_compression }
     .Some(contacts)
 }
 
