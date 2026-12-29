@@ -50,3 +50,25 @@ All retain native support without unsupported releases. Scene occupancy,
 IDs and render/checkpoint hashes legitimately change for these authored
 landscapes; previously frozen benchmark scene hashes must not be
 treated as the new physical result without rerunning the fixture.
+
+## Corrected native inventory
+
+Measured from the actual native scenario constructors after the geometry
+correction (continuation base 02314d7 plus tree fix), before stepping:
+
+| Scene | Slots | Matter | Solid | Liquid | Leaves | Timber |
+|---|---:|---:|---:|---:|---:|---:|
+| 12 Coastal | 983040 | 144820 | 134818 | 10002 | 1445 | 1831 |
+| 13 Wet Highlands | 995328 | 217010 | 215768 | 1242 | 11825 | 2405 |
+| 15 Archipelago | 768000 | 179926 | 163277 | 16649 | 1740 | 360 |
+| 18 Dry Highlands | 995328 | 215768 | 215768 | 0 | 11825 | 2405 |
+
+These are measured fixture facts, not enforced as immutable art counts.
+The live dry resize and checkpoint acceptance now checks the actual
+initial inventory (at least 200,000 matter elements) against every
+resized and continued state, with all existing size, tick, rate, raster
+and deterministic checkpoint gates. The coastal segmented checkpoint
+acceptance retains its exact slot dimensions and meaningful >100,000
+solid/>=10,000 liquid scale, and compares the restored actual per-material
+inventory and exact native continuation. Historical release evidence
+and thumbnail manifests are intentionally not rewritten.
