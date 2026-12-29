@@ -14,6 +14,9 @@ priv struct IdentitySlot { liquid:bool
 pub struct World {
     priv bounds:vloodx.contact3d.Vec3
     priv identity_slots:Map<u64,IdentitySlot>
+    priv seed_bins:Map<(i64,i64,i64),Vec<IdentitySlot>>
+    priv seed_pitch:f64
+    priv seed_valid:bool
     priv water:vloodx.particle_fluid.Fluid
     priv water_ids:Vec<u64>
     priv water_energy:Vec<f64>
@@ -95,7 +98,7 @@ priv fn pvec(p:vloodx.contact3d.Vec3)->vloodx.particle_fluid.Vec3 {
 
 pub fn new(bounds:vloodx.contact3d.Vec3,spacing:f64)->Option<World> {
     let .Some(water)=vloodx.particle_fluid.new(pvec(bounds),spacing) else {return .None}
-    .Some(World {bounds,identity_slots:Map.new(),water:move water,water_ids:[],water_energy:[],solids:[],solid_energy:[],materials:vloodx.materials.defaults(),thermal_active:false,placed_energy_j:0.0,external_heat_j:0.0,resize_energy_j:0.0,freeze_count:0,thaw_count:0,thermal_contacts:0,ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
+    .Some(World {bounds,identity_slots:Map.new(),seed_bins:Map.new(),seed_pitch:0.0,seed_valid:false,water:move water,water_ids:[],water_energy:[],solids:[],solid_energy:[],materials:vloodx.materials.defaults(),thermal_active:false,placed_energy_j:0.0,external_heat_j:0.0,resize_energy_j:0.0,freeze_count:0,thaw_count:0,thermal_contacts:0,ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
 }
 
 priv fn contains_id(w:World,id:u64)->bool {id==0 || w.identity_slots.contains(id)}
@@ -136,11 +139,13 @@ pub fn add_solid(mut w:World,id:u64,material:u8,position:vloodx.contact3d.Vec3,v
        vloodx.contact3d.norm(velocity)>edge*48.0 {return false}
     let .Some(c)=vloodx.contact3d.cube_body(id,material,position,velocity,edge,density) else {return false}
     if !cube_inside(w,c) {return false}
-    for body in w.solids {if overlaps(body,c) {return false}}
     let radius=vloodx.particle_fluid.spacing(w.water)*0.35
-    for i in 0..vloodx.particle_fluid.count(w.water) {
-        let .Some(p)=vloodx.particle_fluid.position_at(w.water,i) else {return false}
-        if occupied_water(c,p,radius) {return false}
+    prepare_seed_index(mut w,edge)
+    for slot in seed_candidates(w,c.body.position) {
+        if slot.liquid {
+            let .Some(p)=vloodx.particle_fluid.position_at(w.water,slot.index) else {return false}
+            if occupied_water(c,p,radius) {return false}
+        } else {if overlaps(w.solids[slot.index],c) {return false}}
     }
     let mass=1.0/c.body.inv_mass
     let energy=mass*solid_cp(w,material)*20.0
@@ -150,6 +155,7 @@ pub fn add_solid(mut w:World,id:u64,material:u8,position:vloodx.contact3d.Vec3,v
     let index=w.solids.len()
     w.solids.push(move c)
     index_identity(mut w,id,false,index)
+    insert_seed(mut w,position,IdentitySlot{liquid:false,index})
     true
 }
 
@@ -157,11 +163,17 @@ pub fn add_water(mut w:World,id:u64,position:vloodx.contact3d.Vec3,velocity:vloo
     if contains_id(w,id) {return false}
     let p=pvec(position)
     let radius=vloodx.particle_fluid.spacing(w.water)*0.35
-    for c in w.solids {if occupied_water(c,p,radius) {return false}}
+    if !std.f64.is_finite(position.x) || !std.f64.is_finite(position.y) || !std.f64.is_finite(position.z) ||
+        position.x<0.0 || position.y<0.0 || position.z<0.0 || position.x>w.bounds.x || position.y>w.bounds.y || position.z>w.bounds.z {return false}
+    prepare_seed_index(mut w,0.0)
+    for slot in seed_candidates(w,position) {
+        if !slot.liquid && occupied_water(w.solids[slot.index],p,radius) {return false}
+    }
     if !vloodx.particle_fluid.add(mut w.water,p,pvec(velocity)) {return false}
     let index=w.water_ids.len()
     w.water_ids.push(id)
     index_identity(mut w,id,true,index)
+    insert_seed(mut w,position,IdentitySlot{liquid:true,index})
     let mass=vloodx.particle_fluid.parcel_mass(w.water)
     let energy=mass*417680.0
     w.water_energy.push(energy)
@@ -244,6 +256,7 @@ pub fn resize_all(mut w:World,edge:f64)->bool {
         w.solid_energy[i]*=w.solids[i].body.inv_mass/replacement[i].body.inv_mass
     }
     w.solids=move replacement
+    w.seed_valid=false
     w.edit_mass_kg+=solid_mass(w)+water_mass(w)-before
     w.resize_energy_j+=energy_total(w)-energy_before
     true
@@ -254,6 +267,7 @@ pub fn resize_all(mut w:World,edge:f64)->bool {
 // coupled support projection (with no advancement of either component).
 pub fn step(mut w:World,steps:u64)->bool {
     if steps<1 || steps>120 || w.ticks>std.u64.MAX-steps {return false}
+    w.seed_valid=false
     for _ in 0..steps {
         for i in 0..w.solids.len() {
             let .Some(next)=vloodx.contact3d.cube_ground_step(w.solids[i],1.0/120.0,0.0,0.0) else {return false}
