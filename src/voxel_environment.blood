@@ -14,6 +14,12 @@ pub struct EnvironmentReport {
     pub projected:bool
     pub divergence:f64
     pub rain_ticks:u64
+    // Authored ambient boundary, independent of temporary weather.
+    // 0 = no external forcing, 1 = exposed maritime, 2 = exposed river.
+    pub ambient_kind:u64=0
+    pub ambient_ticks:u64=0
+    pub ambient_momentum_q:u64=0
+    pub ambient_wet_edges:u64=0
     pub weather_mode:u64
     pub weather_ticks:u64
     pub weather_hz:u64
@@ -72,7 +78,7 @@ priv struct Environment {
 
 priv fn environment_new()->Environment {
     Environment { report:EnvironmentReport { x0:0,y0:0,flow:false,detailed:false,wet:0,hydro_steps:0,
-        flux_q:0,cfd_steps:0,projected:false,divergence:0.0,rain_ticks:0,weather_mode:0,weather_ticks:0,weather_hz:0,weather_heat_mj:0,weather_wave_steps:0,weather_cooling_mj:0,weather_evaporated_nl:0,weather_condensed_nl:0,weather_vapor_nl:0,weather_snow_cells:0,weather_wind_transfers:0,weather_wind_momentum_q:0,weather_samples:0,weather_affected:0,weather_wave_transfers:0,weather_gravity_steps:0,weather_gravity_previous_mm:0,weather_ember_cells:0,weather_ember_heat_mj:0,ember_cells_total:0,ember_volume_nl_total:0,ember_heat_mj_total:0,ember_contacts_total:0,ember_contact_mj_total:0,air_nl:0,supply_nl:0,
+        flux_q:0,cfd_steps:0,projected:false,divergence:0.0,rain_ticks:0,ambient_kind:0,ambient_ticks:0,ambient_momentum_q:0,ambient_wet_edges:0,weather_mode:0,weather_ticks:0,weather_hz:0,weather_heat_mj:0,weather_wave_steps:0,weather_cooling_mj:0,weather_evaporated_nl:0,weather_condensed_nl:0,weather_vapor_nl:0,weather_snow_cells:0,weather_wind_transfers:0,weather_wind_momentum_q:0,weather_samples:0,weather_affected:0,weather_wave_transfers:0,weather_gravity_steps:0,weather_gravity_previous_mm:0,weather_ember_cells:0,weather_ember_heat_mj:0,ember_cells_total:0,ember_volume_nl_total:0,ember_heat_mj_total:0,ember_contacts_total:0,ember_contact_mj_total:0,air_nl:0,supply_nl:0,
         retained_nl:0,soil_nl:0,runoff_cells:0,runoff_transport_nl:0,runoff_moves:0,removed_soil_nl:0,eroded:0,thermal_contacts:0 },
         u:Vec.filled(64,0.0),v:Vec.filled(64,0.0),breeze:0,wind:[],fronts:[],zones:[],rain_hits:[],heat_hits:[],store:[],runoff_cursor:0,ember_tracks:Map.new() }
 }
@@ -142,7 +148,7 @@ priv fn surface_flux(mut w:World,h:vloodx.hydro.World,k:u64,j:u64,ratio:f64,g:f6
     if north { w.water.north_q[a]=momentum } else { w.water.east_q[a]=momentum }
 }
 
-priv fn solve_surface(mut w:World)->bool {
+priv fn solve_surface(mut w:World,focus:Vec<i64>)->bool {
     w.env.report.projected=false
     w.env.report.divergence=0.0
     w.env.report.wet=0
@@ -152,6 +158,10 @@ priv fn solve_surface(mut w:World)->bool {
     let .Some(h)=vloodx.hydro.new(8,8,dx,dx,g) else { return false }
     let plane=w.width*w.depth
     let level=w.water.surface[flow_index(w,0)]
+    let hz=vloodx.microcells.rate(w.edge_dmm).to_f64()
+    // Q8 height per tick (eight extra bits offshore) times cell width
+    // gives discharge in m²/s. Split it evenly over the two wet columns.
+    let half_flux=0.5*dx*dx*hz/(if w.water.open_sea {65536.0} else {256.0})
     let full=true
     for k in 0..64 {
         let i=flow_index(w,k)
@@ -164,11 +174,17 @@ priv fn solve_surface(mut w:World)->bool {
         let bed=z
         while bed>0 && liquid_cell(w.cells[(bed-1)*plane+i]) { bed-=1 }
         let depth=((z-bed).to_f64()+w.water.height_q[i].to_f64()/256.0)*dx
-        if !vloodx.hydro.set(mut h,k%8,k/8,depth,w.env.u[k],w.env.v[k],bed.to_f64()*dx) { return false }
+        let u=w.env.u[k]
+        let v=w.env.v[k]
+        if focus.len()!=0 && focus[k]!=0 && depth>0.0 {
+            let speed=focus[k].to_f64()*half_flux/depth
+            if w.env.report.ambient_kind==1 {u+=speed} else {v+=speed}
+        }
+        if !vloodx.hydro.set(mut h,k%8,k/8,depth,u,v,bed.to_f64()*dx) { return false }
         w.env.report.wet+=1
     }
     if w.env.report.wet==0 { return false }
-    let .Some(report)=vloodx.hydro.step(mut h,1.0/vloodx.microcells.rate(w.edge_dmm).to_f64()) else { return false }
+    let .Some(report)=vloodx.hydro.step(mut h,1.0/hz) else { return false }
     let drag=0.99-w.water.resistance.to_f64()/8192.0
     for k in 0..64 {
         let .Some(c)=vloodx.hydro.at(h,k%8,k/8) else { return false }
@@ -209,7 +225,7 @@ test "coastal and river patches exchange conservative surface flux and project o
 priv fn report_environment(r:EnvironmentReport)->EnvironmentReport {
     EnvironmentReport { x0:r.x0,y0:r.y0,flow:r.flow,detailed:r.detailed,wet:r.wet,
         hydro_steps:r.hydro_steps,flux_q:r.flux_q,cfd_steps:r.cfd_steps,projected:r.projected,
-        divergence:r.divergence,rain_ticks:r.rain_ticks,weather_mode:r.weather_mode,weather_ticks:r.weather_ticks,weather_hz:r.weather_hz,weather_heat_mj:r.weather_heat_mj,weather_wave_steps:r.weather_wave_steps,weather_cooling_mj:r.weather_cooling_mj,weather_evaporated_nl:r.weather_evaporated_nl,weather_condensed_nl:r.weather_condensed_nl,weather_vapor_nl:r.weather_vapor_nl,weather_snow_cells:r.weather_snow_cells,weather_wind_transfers:r.weather_wind_transfers,weather_wind_momentum_q:r.weather_wind_momentum_q,weather_samples:r.weather_samples,weather_affected:r.weather_affected,weather_wave_transfers:r.weather_wave_transfers,weather_gravity_steps:r.weather_gravity_steps,weather_gravity_previous_mm:r.weather_gravity_previous_mm,weather_ember_cells:r.weather_ember_cells,weather_ember_heat_mj:r.weather_ember_heat_mj,ember_cells_total:r.ember_cells_total,ember_volume_nl_total:r.ember_volume_nl_total,ember_heat_mj_total:r.ember_heat_mj_total,ember_contacts_total:r.ember_contacts_total,ember_contact_mj_total:r.ember_contact_mj_total,air_nl:r.air_nl,supply_nl:r.supply_nl,
+        divergence:r.divergence,rain_ticks:r.rain_ticks,ambient_kind:r.ambient_kind,ambient_ticks:r.ambient_ticks,ambient_momentum_q:r.ambient_momentum_q,ambient_wet_edges:r.ambient_wet_edges,weather_mode:r.weather_mode,weather_ticks:r.weather_ticks,weather_hz:r.weather_hz,weather_heat_mj:r.weather_heat_mj,weather_wave_steps:r.weather_wave_steps,weather_cooling_mj:r.weather_cooling_mj,weather_evaporated_nl:r.weather_evaporated_nl,weather_condensed_nl:r.weather_condensed_nl,weather_vapor_nl:r.weather_vapor_nl,weather_snow_cells:r.weather_snow_cells,weather_wind_transfers:r.weather_wind_transfers,weather_wind_momentum_q:r.weather_wind_momentum_q,weather_samples:r.weather_samples,weather_affected:r.weather_affected,weather_wave_transfers:r.weather_wave_transfers,weather_gravity_steps:r.weather_gravity_steps,weather_gravity_previous_mm:r.weather_gravity_previous_mm,weather_ember_cells:r.weather_ember_cells,weather_ember_heat_mj:r.weather_ember_heat_mj,ember_cells_total:r.ember_cells_total,ember_volume_nl_total:r.ember_volume_nl_total,ember_heat_mj_total:r.ember_heat_mj_total,ember_contacts_total:r.ember_contacts_total,ember_contact_mj_total:r.ember_contact_mj_total,air_nl:r.air_nl,supply_nl:r.supply_nl,
         retained_nl:r.retained_nl,soil_nl:r.soil_nl,runoff_cells:r.runoff_cells,runoff_transport_nl:r.runoff_transport_nl,runoff_moves:r.runoff_moves,
         removed_soil_nl:r.removed_soil_nl,eroded:r.eroded,thermal_contacts:r.thermal_contacts }
 }

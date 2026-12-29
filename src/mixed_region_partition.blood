@@ -1,0 +1,81 @@
+namespace vloodx.mixed_world
+
+// Strict initial independent native region frontier proof. All motion still
+// uses the real mixed solver. No alternate regional equations or hidden
+// halo copy of physical matter. Preserve zero pressure diagnostics so a
+// bounded native merge can combine actual checkpoint metadata exactly.
+pub fn region_partition_swept(w:World)->Option<Vec<StreamBox>> {
+    let .Some(boxes)=stream_swept_boxes(w) else {return .None}
+    if w.baffle.is_some()||w.water_ids.len()>512 {return .None}
+    let p=vloodx.particle_fluid.checkpoint(w.water)
+    if p.pressure_before!=0.0||p.pressure_after!=0.0 {return .None}
+    let gap=nominal_edge(w)*4.4+0.000001
+    for i in 0..p.positions.len() {for j in 0..i {
+        let a=p.positions[i];let b=p.positions[j]
+        if std.f64.abs(a.x-b.x)<=gap&&std.f64.abs(a.y-b.y)<=gap&&std.f64.abs(a.z-b.z)<=gap {return .None}
+    }}
+    .Some(move boxes)
+}
+priv fn region_shift(p:vloodx.particle_fluid.Vec3,ox:f64,oy:f64,nx:f64,ny:f64)->Option<vloodx.particle_fluid.Vec3> {
+    let x=p.x+ox;let y=p.y+oy
+    let local=vloodx.particle_fluid.Vec3{x:x-nx,y:y-ny,z:p.z}
+    if local.x+nx!=x||local.y+ny!=y {return .None}
+    .Some(local)
+}
+@derive(std.Json)
+priv struct RegionLiquidRecord {id:u64,position:vloodx.particle_fluid.Vec3,velocity:vloodx.particle_fluid.Vec3,energy:f64}
+// Consuming merge primitive: two disjoint qualified local native solvers,
+// same native tick/spacing. Actual solids, water IDs, poses, velocities,
+// inertia, energy and additive native diagnostic ledgers are transferred.
+// No active live source survives a successful owning wrapper transition.
+priv fn build_merge_region_partition(a:World,b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64)->Option<World> {
+    if !sleeping_scope(a)||!sleeping_scope(b)||a.ticks!=b.ticks||nominal_edge(a)!=nominal_edge(b)||a.solids.len()+b.solids.len()>64||a.water_ids.len()+b.water_ids.len()>512 {return .None}
+    let p=capture(a);let q=capture(b)
+    if p.fluid.pressure_before!=0.0||p.fluid.pressure_after!=0.0||q.fluid.pressure_before!=0.0||q.fluid.pressure_after!=0.0 {return .None}
+    // Both original regions retain only cold independent material; combine
+    // exact additive counters with bounds before native checkpoint validation.
+    if p.fluid.contacts>1000000000000000000-q.fluid.contacts||p.fluid.velocity_clamps>1000000000000000000-q.fluid.velocity_clamps||
+        p.solid_contacts>1000000000000000000-q.solid_contacts||p.fluid_contacts>1000000000000000000-q.fluid_contacts {return .None}
+    let solids:Vec<SolidSave>=[];let liquids:Vec<RegionLiquidRecord>=[];let ids:Vec<u64>=[]
+    for s in p.solids {
+        let .Some(pos)=region_shift(s.position,ax,ay,nx,ny) else {return .None}
+        let c=s.clone();c.position=pos;solids.push(move c);ids.push(s.id)
+    }
+    for s in q.solids {
+        let .Some(pos)=region_shift(s.position,bx,by,nx,ny) else {return .None}
+        let c=s.clone();c.position=pos;solids.push(move c);ids.push(s.id)
+    }
+    for i in 0..p.water_ids.len() {
+        let .Some(pos)=region_shift(p.fluid.positions[i],ax,ay,nx,ny) else {return .None}
+        liquids.push(RegionLiquidRecord{id:p.water_ids[i],position:pos,velocity:p.fluid.velocities[i],energy:p.water_energy[i]});ids.push(p.water_ids[i])
+    }
+    for i in 0..q.water_ids.len() {
+        let .Some(pos)=region_shift(q.fluid.positions[i],bx,by,nx,ny) else {return .None}
+        liquids.push(RegionLiquidRecord{id:q.water_ids[i],position:pos,velocity:q.fluid.velocities[i],energy:q.water_energy[i]});ids.push(q.water_ids[i])
+    }
+    ids.sort()
+    for i in 1..ids.len() {if ids[i]==ids[i-1] {return .None}}
+    // Stable canonical global ID order independent of merge request order.
+    let ordered:Vec<SolidSave>=[];let water:Vec<u64>=[];let energy:Vec<f64>=[];let positions:Vec<vloodx.particle_fluid.Vec3>=[];let velocities:Vec<vloodx.particle_fluid.Vec3>=[]
+    for id in ids {
+        for s in solids {if s.id==id {ordered.push(s.clone());break}}
+        for r in liquids {if r.id==id {water.push(r.id);positions.push(r.position);velocities.push(r.velocity);energy.push(r.energy);break}}
+    }
+    p.solids=move ordered;p.water_ids=move water;p.water_energy=move energy
+    p.fluid.bounds=pvec(bounds);p.fluid.positions=move positions;p.fluid.velocities=move velocities
+    p.fluid.contacts+=q.fluid.contacts;p.fluid.velocity_clamps+=q.fluid.velocity_clamps
+    p.initial_mass_kg+=q.initial_mass_kg;p.placed_energy_j+=q.placed_energy_j;p.edit_mass_kg+=q.edit_mass_kg;p.external_heat_j+=q.external_heat_j;p.resize_energy_j+=q.resize_energy_j
+    p.solid_contacts+=q.solid_contacts;p.fluid_contacts+=q.fluid_contacts;p.thermal_contacts+=q.thermal_contacts
+    restore(p)
+}
+
+pub fn region_partition_committed(w:World)->bool {
+    if !sleeping_scope(w) {return false}
+    let p=vloodx.particle_fluid.checkpoint(w.water)
+    p.pressure_before==0.0&&p.pressure_after==0.0
+}
+pub struct RegionMergeFailure {pub first:World,pub second:World}
+pub fn consume_merge_region_partition(move a:World,move b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64)->Result<World,RegionMergeFailure> {
+    let .Some(out)=build_merge_region_partition(a,b,bounds,ax,ay,bx,by,nx,ny) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
+    .Ok(move out)
+}

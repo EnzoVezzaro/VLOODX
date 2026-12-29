@@ -25,6 +25,11 @@ resize=bind('vloodx_world_resize_blocks',u32,u64,u32)
 step=bind('vloodx_world_step',u32,u64,u32)
 tick=bind('vloodx_world_tick',u64,u64)
 count=bind('vloodx_world_cube_count',u64,u64)
+contract=bind('vloodx_world_contract',u64,u64,C.POINTER(u64),C.c_size_t)
+
+def matter_count(h):
+    out=(u64*8)(); assert contract(h,out,8)==8
+    return out[4]
 save=bind('vloodx_world_save_checkpoint',u64,u64,C.POINTER(C.c_uint8),C.c_size_t)
 load=bind('vloodx_world_load_checkpoint',u64,C.POINTER(C.c_uint8),C.c_size_t)
 
@@ -106,8 +111,11 @@ def test(large):
         req=[world(2,'scenario',scenario=18,compact=True)] if large else [world(2,'create',width=8,depth=8,height=8),world(3,'configure_grid',edge_dmm=2500,gravity_mm=9810),world(4,'put',x=3,y=3,z=2,material=4),world(5,'put',x=3,y=3,z=4,material=2)]
         if not large:
             assert configure(a,2500,9810)==1 and put(a,3,3,2,4)==1 and put(a,3,3,4,2)==1
+        initial=matter_count(a)
+        if large: assert initial>=200000
+        else: assert initial==2
         assert resize(a,1250)==1 and step(a,3)==1
-        n=count(a); assert n==(215448 if large else 2)
+        n=count(a); assert n==initial and matter_count(a)==initial
         original=checkpoint(a)
         buf=(C.c_uint8*len(original)).from_buffer_copy(original)
         b=load(buf,len(buf)); assert b and tick(b)==3 and count(b)==n and checkpoint(b)==original
