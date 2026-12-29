@@ -24,7 +24,7 @@ impl World {
         self.chunks[self.key(x,y,z)].as_ref().map_or(Cell::default(),|c|c.cells[Self::local(x,y,z)])
     }
     fn put(&mut self,x:usize,y:usize,z:usize,m:u8)->bool {
-        if x>=self.dims[0]||y>=self.dims[1]||z>=self.dims[2]||m==0||m>12{return false}
+        if x>=self.dims[0]||y>=self.dims[1]||z>=self.dims[2]||m==0||m>12||self.get(x,y,z).material!=0{return false}
         let id=self.next_id; if !self.write(x,y,z,Cell{id,material:m}){return false}
         self.next_id+=1; true
     }
@@ -51,7 +51,7 @@ impl World {
     fn checksum(&self)->u64{
         let mut h=0xcbf29ce484222325u64;
         for z in 0..self.dims[2]{for y in 0..self.dims[1]{for x in 0..self.dims[0]{
-            let c=self.get(x,y,z);h=(h^c.id.wrapping_mul(257)^c.material as u64).wrapping_mul(0x100000001b3);
+            let c=self.get(x,y,z);h=(h*65599+c.id*257+c.material as u64)%2147483647;
         }}}h
     }
 }
