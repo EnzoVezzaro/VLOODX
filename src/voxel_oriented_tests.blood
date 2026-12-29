@@ -1,0 +1,191 @@
+namespace vloodx.voxel
+
+test "owning oriented native migration preserves dry identities mass velocity inertia and clock" {
+    let .Some(a)=new(12,12,12) else {assert false;return}
+    assert configure_edge(mut a,1000,9810)
+    assert put(mut a,2,2,4,20) && put(mut a,5,5,6,25)
+    assert resize_blocks(mut a,1000)
+    a.cube_bodies[0].body.velocity=vloodx.contact3d.v(0.1,0.0,-0.2)
+    a.cube_bodies[0].body.omega=vloodx.contact3d.v(0.0,0.1,0.2)
+    for _ in 0..2 {step(mut a,true)}
+    let .Some(old)=inspect_cube(a,0) else {assert false;return}
+    let .Some(before)=save_world(a) else {assert false;return}
+    let count=a.live
+    let id=a.next_id
+    assert can_migrate_oriented(a)
+    assert save_world(a)==.Some(before)
+    assert migrate_oriented(mut a,false)
+    assert oriented_authority(a) && !independent_cubes(a) && !mixed_authority(a)
+    assert a.cells.len()==0 && a.cube_bodies.len()==0 && a.live==count && a.next_id==id && a.tick==2
+    let .Some(s)=owned_oriented_snapshot(a) else {assert false;return}
+    assert s.origin_tick==2 && s.origin_hz==60 && s.world_tick==2 && s.state.tick==0 && s.state.physics_hz==120
+    assert !s.open_sides && s.closed_bounds.is_some()
+    let body=s.state.bodies[0]
+    assert body.id==old.id && s.materials[0].material==20 && s.materials[1].material==25
+    assert body.mass_kg==old.mass_kg && body.inertia.x==old.inertia_kg_m2 && body.inertia.y==old.inertia_kg_m2
+    assert std.f64.abs(body.position.x-old.x_mm/1000.0)<0.000000001
+    assert std.f64.abs(body.position.z-old.z_mm/1000.0)<0.000000001
+    assert body.velocity.x==old.vx_mps && body.velocity.z==old.vz_mps
+    assert std.f64.abs(body.angular_velocity.y-old.omega_y_rps)<0.000000001
+    assert !host_grid_active(a) && !put(mut a,1,1,1,1) && !erase(mut a,2,2,4) && !refine_at(mut a,4)
+    assert !resize_blocks(mut a,500) && !migrate_mixed(mut a,1000) && !start_weather(mut a,1)
+    assert !water_ripple(mut a,2,2) && !focus_flow(mut a,2,2,true) && !breeze(mut a)
+    let contract=host_world_contract(a)
+    assert contract.kind==5 && contract.native_hz==120 && contract.grid_cells==0 && (contract.operations&16384)!=0
+    assert (contract.operations&1)==0 && (contract.operations&256)==0 && (contract.operations&16)!=0
+    assert snapshot(a).occupied==2 && cached_snapshot(mut a).occupied==2
+    let .Some(saved)=save_world(a) else {assert false;return}
+    let .Some(b)=load_world(saved) else {assert false;return}
+    assert save_world(b)==.Some(saved)
+    let c=vloodx.cuboid.OrientedCamera{width:320,height:240,turn:0,pixels_per_m:160.0,target:vloodx.contact3d.v(0.35,0.35,0.5)}
+    let .Some(fa)=owned_oriented_frame(a,c) else {assert false;return}
+    let .Some(fb)=owned_oriented_frame(b,c) else {assert false;return}
+    assert fa.frame.pixels==fb.frame.pixels && fa.frame.visible_pixels>0
+    assert fa.materials[0].material==20 && fa.materials[1].material==25
+    assert fa.frame.owner_ids==["1","2"]
+    let .Some(generic)=vloodx.cuboid.oriented_frame(a.oriented,c) else {assert false;return}
+    assert generic.pixels!=fa.frame.pixels
+    for _ in 0..60 {step(mut a,true);step(mut b,true)}
+    assert save_world(a)==save_world(b)
+    let .Some(after)=owned_oriented_snapshot(a) else {assert false;return}
+    assert after.state.tick==60 && after.world_tick==62 && model_hz(a)==120
+    assert after.state.bodies[0].orientation.w<1.0
+}
+
+test "owning oriented native migration rejects topology wet and linked worlds without mutation" {
+    let .Some(a)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut a,1000,9810)
+    assert put(mut a,3,3,1,4) && put(mut a,3,3,2,4)
+    let .Some(s)=save_world(a) else {assert false;return}
+    assert !migrate_oriented(mut a,true) && save_world(a)==.Some(s)
+    assert erase(mut a,3,3,2)
+    assert migrate_oriented(mut a,true)
+    let .Some(b)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut b,1000,9810)
+    assert put(mut b,1,1,1,3) && put(mut b,4,4,4,1)
+    let .Some(wet)=save_world(b) else {assert false;return}
+    assert !migrate_oriented(mut b,true) && save_world(b)==.Some(wet)
+    assert erase(mut b,1,1,1) && refine_at(mut b,4)
+    assert !migrate_oriented(mut b,true) && b.linked && b.live==1
+    let .Some(d)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut d,1000,9810)
+    assert put(mut d,1,1,1,4) && resize_blocks(mut d,1000)
+    assert pin_cube(mut d,1,true)
+    let .Some(pinned)=save_world(d) else {assert false;return}
+    assert !migrate_oriented(mut d,true) && save_world(d)==.Some(pinned)
+}
+
+test "owning oriented native migration explicit open side carries ordinary body beyond prior domain" {
+    let .Some(a)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut a,1000,9810)
+    assert put(mut a,6,3,4,4)
+    // An ordinary moving dry parcel. Q8 per native grid tick is translated
+    // to SI once, before the original storage is retired.
+    let i=ix(a,6,3,4)
+    a.cells[i].vx=64
+    let expected=64.0*0.1*model_hz(a).to_f64()/256.0
+    assert migrate_oriented(mut a,true)
+    let .Some(s)=owned_oriented_snapshot(a) else {assert false;return}
+    assert s.state.bodies[0].velocity.x==expected && s.open_sides
+    for _ in 0..60 {step(mut a,true)}
+    let .Some(end)=owned_oriented_snapshot(a) else {assert false;return}
+    assert end.state.bodies[0].id==1 && end.state.bodies[0].position.x>0.8
+    assert end.state.bodies[0].position.z<0.45
+    assert end.state.maximum_penetration_m<0.00001
+    let .Some(saved)=save_world(a) else {assert false;return}
+    let env=try {std.json.decode<GridEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let p=try {std.json.decode<OrientedOwningCheckpoint>(env.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    p.materials[0].density_kg_m3=17.0
+    let payload=std.json.encode(p)
+    let bad=std.json.encode(GridEnvelope{sha256:grid_digest(payload),payload:move payload})
+    assert load_world(bad).is_none()
+    let .Some(large)=new(12,12,12) else {assert false;return}
+    assert configure_edge(mut large,1000,9810)
+    for k in 0..33 {
+        assert put(mut large,(2*(k%6)).to_i64(),(2*(k/6)).to_i64(),4,4)
+    }
+    assert large.live==33 && !can_migrate_oriented(large) && !migrate_oriented(mut large,true)
+    assert host_grid_active(large) && large.cells.len()==1728
+}
+
+test "owning oriented closed domain rejects source beyond ceiling and confines actual dry body" {
+    let .Some(a)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut a,1000,9810)
+    assert put(mut a,6,3,4,4)
+    assert resize_blocks(mut a,1000)
+    a.cube_bodies[0].body.position.z=1.0
+    let .Some(outside)=save_world(a) else {assert false;return}
+    assert !migrate_oriented(mut a,false) && save_world(a)==.Some(outside)
+    assert migrate_oriented(mut a,true)
+    let .Some(open)=owned_oriented_snapshot(a) else {assert false;return}
+    assert open.open_sides && open.closed_bounds.is_none()
+    let .Some(b)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut b,1000,9810)
+    assert put(mut b,6,3,4,4)
+    b.cells[ix(b,6,3,4)].vx=64
+    assert migrate_oriented(mut b,false)
+    let .Some(initial)=owned_oriented_snapshot(b) else {assert false;return}
+    assert !initial.open_sides && initial.closed_bounds.is_some()
+    let .Some(saved)=save_world(b) else {assert false;return}
+    let .Some(after)=load_world(saved) else {assert false;return}
+    for _ in 0..60 {step(mut b,true);step(mut after,true)}
+    assert save_world(b)==save_world(after) && b.tick==60
+    let .Some(state)=owned_oriented_snapshot(b) else {assert false;return}
+    assert state.state.bodies[0].position.x<=0.75+0.00000001
+    assert state.state.bodies[0].position.z<0.45
+    assert state.state.maximum_penetration_m<0.000001
+}
+
+test "owning native oriented center XPBD retains fixed support and exact owning checkpoint" {
+    let .Some(w)=new(16,16,16) else {assert false;return}
+    assert configure_edge(mut w,1000,9810)
+    assert put(mut w,5,5,10,4) && put(mut w,5,5,6,4)
+    assert migrate_oriented(mut w,false)
+    assert owned_oriented_pin(mut w,1,true)
+    assert owned_oriented_distance_add(mut w,9,1,2,0.4,0.0)
+    let c=host_world_contract(w)
+    assert c.kind==5 && (c.operations&32768)!=0
+    for _ in 0..60 {step(mut w,true)}
+    assert w.tick==60
+    let .Some(s)=owned_oriented_constraints(w) else {assert false;return}
+    assert s.pins==1 && s.links.len()==1 && s.maximum_xpbd_residual_m<0.00001
+    let .Some(saved)=save_world(w) else {assert false;return}
+    let .Some(restored)=load_world(saved) else {assert false;return}
+    assert save_world(restored)==.Some(saved)
+    for _ in 0..60 {step(mut w,true);step(mut restored,true);assert save_world(w)==save_world(restored)}
+    assert w.tick==120 && w.oriented_mode && w.cells.len()==0 && w.cube_bodies.len()==0
+    let .Some(v)=owned_oriented_snapshot(w) else {assert false;return}
+    let pinned_found=false
+    for body in v.state.bodies {if body.id==1 {pinned_found=body.fixed && std.f64.abs(body.position.z-1.05)<0.000000001}}
+    assert pinned_found
+    assert owned_oriented_distance_remove(mut w,9)
+    assert owned_oriented_pin(mut w,1,false)
+}
+
+test "owning native oriented local anchor preserves sole authority and exact continuation" {
+    let .Some(w)=new(16,16,16) else {assert false;return}
+    assert configure_edge(mut w,1000,9810)
+    assert put(mut w,6,5,10,4) && put(mut w,5,5,6,4)
+    let z=vloodx.contact3d.v(0.0,0.0,0.0)
+    let r=vloodx.contact3d.v(0.04,0.0,0.0)
+    assert !owned_oriented_anchor_add(mut w,9,1,2,z,r,0.404,0.0001)
+    assert migrate_oriented(mut w,false)
+    // Anchor IDs are derived from owning state, not from world-cell indexes.
+    let .Some(initial)=owned_oriented_snapshot(w) else {assert false;return}
+    let fixed:u64=0;let moving:u64=0
+    for body in initial.state.bodies {if body.position.z>0.8 {fixed=body.id} else {moving=body.id}}
+    assert fixed!=0 && moving!=0 && owned_oriented_pin(mut w,fixed,true)
+    assert owned_oriented_anchor_add(mut w,9,fixed,moving,z,r,0.404,0.0001)
+    for _ in 0..60 {step(mut w,true)}
+    assert w.tick==60 && w.cells.len()==0 && w.cube_bodies.len()==0
+    let .Some(s)=owned_oriented_anchor(w,9) else {assert false;return}
+    assert s.second_local.x==0.04 && s.distance.first_id==fixed && s.distance.second_id==moving
+    let .Some(saved)=save_world(w) else {assert false;return}
+    let .Some(copy)=load_world(saved) else {assert false;return}
+    assert save_world(copy)==save_world(w)
+    for _ in 0..60 {step(mut w,true);step(mut copy,true);assert save_world(copy)==save_world(w)}
+    assert w.tick==120
+    let .Some(after)=owned_oriented_snapshot(w) else {assert false;return}
+    for b in after.state.bodies {if b.id==moving {assert std.f64.abs(b.orientation.y)>0.0001}}
+    assert owned_oriented_distance_remove(mut w,9)
+}

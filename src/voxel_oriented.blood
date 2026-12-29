@@ -1,0 +1,179 @@
+namespace vloodx.voxel
+
+// Metadata only. No pose, momentum, mass or independently stepped bodies
+// exist in this table; the native oriented solver owns every physical body.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OwnedOrientedMaterial {pub id:u64,pub material:u8,pub density_kg_m3:f64}
+@derive(std.Json)
+pub struct OwnedOrientedSnapshot {
+    pub world_tick:u64
+    pub origin_tick:u64
+    pub origin_hz:u64
+    pub open_sides:bool
+    pub closed_bounds:Option<vloodx.cuboid.OrientedVector>
+    pub materials:Vec<OwnedOrientedMaterial>
+    pub state:vloodx.cuboid.OrientedSnapshot
+}
+@derive(std.Json)
+pub struct OwnedOrientedFrame {
+    pub world_tick:u64
+    pub materials:Vec<OwnedOrientedMaterial>
+    pub frame:vloodx.cuboid.OrientedFrame
+}
+pub fn oriented_authority(w:World)->bool {w.oriented_mode}
+
+priv struct OrientedCandidate {
+    world:vloodx.cuboid.OrientedWorld
+    materials:Vec<OwnedOrientedMaterial>
+}
+
+priv fn add_oriented_import(mut out:OrientedCandidate,c:vloodx.contact3d.CubeBody)->bool {
+    let edge=vloodx.contact3d.cube_edge(c)
+    let h=vloodx.contact3d.v(edge*0.5,edge*0.5,edge*0.5)
+    // Exact mass and inertia from the source collider, including its native
+    // rounding. Identity orientation and I*omega preserve angular momentum.
+    let mass=1.0/c.body.inv_mass
+    let inertia=1.0/c.body.inv_inertia
+    let b=vloodx.cuboid.RigidCuboid{position:c.body.position,velocity:c.body.velocity,
+        orientation:vloodx.cuboid.identity(),angular_momentum:vloodx.contact3d.mul(c.body.omega,inertia),
+        half:h,mass,inertia:vloodx.contact3d.v(inertia,inertia,inertia)}
+    if b.position.z<h.z {return false}
+    let f=0.25
+    let e=0.0
+    if vloodx.materials.expanded_dry_solid(c.material) is .Some(m) {
+        f=m.dynamic_friction_permille.to_f64()/1000.0
+        e=m.restitution_permille.to_f64()/1000.0
+    }
+    if !vloodx.cuboid.oriented_add(mut out.world,c.id,b,false,f,e) {return false}
+    out.materials.push(OwnedOrientedMaterial{id:c.id,material:c.material,density_kg_m3:c.density})
+    true
+}
+
+priv fn prepare_oriented(w:World)->Option<OrientedCandidate> {
+    if w.oriented_mode || w.mixed_mode || w.linked || rigid_scene(w) || w.live==0 || w.live>32 ||
+        w.depth<2 || constrained_cube_authority(w) || (!w.cube_mode && !w.physical) ||
+        !can_checkpoint_world(w) || !can_resize_blocks(w) || w.author!=0 || w.env.report.weather_mode!=0 ||
+        w.env.report.weather_ticks!=0 || w.env.report.supply_nl!=0 || w.env.report.flow || w.env.breeze!=0 ||
+        w.env.fronts.len()!=0 || w.env.zones.len()!=0 || w.water.wet_count!=0 || w.water.open_sea ||
+        w.water.basin || w.water.resistance!=0 || w.water.entries.len()!=0 || w.assembly_state!=0 ||
+        w.effect_kind!=0 || w.effect_running || w.drops.len()!=0 || w.orb_state!=0 {return .None}
+    for v in w.fields {if v!=0 {return .None}}
+    for v in w.water.height_q {if v!=0 {return .None}}
+    for v in w.water.east_q {if v!=0 {return .None}}
+    for v in w.water.north_q {if v!=0 {return .None}}
+    let .Some(next)=vloodx.cuboid.oriented_new(vloodx.contact3d.v(0.0,0.0,-w.gravity_mm.to_f64()/1000.0),true) else {return .None}
+    let out=OrientedCandidate{world:move next,materials:[]}
+    if w.cube_mode {
+        for c in w.cube_bodies {if !add_oriented_import(mut out,c) {return .None}}
+    } else {
+        let pitch=w.edge_dmm.to_f64()/10000.0
+        let hz=model_hz(w).to_f64()
+        for i in 0..w.cells.len() {
+            let c=w.cells[i]
+            if c.material==0 {continue}
+            // Explicit topology cannot silently become unlinked bodies.
+            if c.bonds!=0 || c.owner!=0 || c.material==3 || c.moisture!=0 || c.heat!=ambient_heat(c.material) || (c.mode!=0 && c.mode!=2) {return .None}
+            let p=vloodx.contact3d.v(((i%w.width).to_f64()+0.5+c.rx.to_f64()/256.0)*pitch,
+                ((i/w.width%w.depth).to_f64()+0.5+c.ry.to_f64()/256.0)*pitch,
+                ((i/(w.width*w.depth)).to_f64()+0.5+c.rz.to_f64()/256.0)*pitch)
+            let v=vloodx.contact3d.v(c.vx.to_f64()*pitch*hz/256.0,c.vy.to_f64()*pitch*hz/256.0,c.vz.to_f64()*pitch*hz/256.0)
+            let .Some(body)=vloodx.contact3d.dry_cube_body(c.id,c.material,p,v,pitch,solid_density(c.material)) else {return .None}
+            if !add_oriented_import(mut out,body) {return .None}
+        }
+    }
+    if out.materials.len()!=w.live {return .None}
+    .Some(move out)
+}
+
+pub fn can_migrate_oriented(w:World)->bool {prepare_oriented(w).is_some()}
+
+// Default false creates real six-plane closed containment, provided every
+// source collider fits. Explicit true retains the legacy floor-only route.
+pub fn migrate_oriented(mut w:World,allow_open_sides:bool)->bool {
+    let .Some(next)=prepare_oriented(w) else {return false}
+    if !allow_open_sides {
+        let pitch=w.edge_dmm.to_f64()/10000.0
+        let bounds=vloodx.contact3d.v(w.width.to_f64()*pitch,w.depth.to_f64()*pitch,w.height.to_f64()*pitch)
+        if !vloodx.cuboid.oriented_close_domain(mut next.world,bounds) {return false}
+    }
+    w.oriented_origin_tick=w.tick
+    w.oriented_origin_hz=model_hz(w)
+    retire_dry_grid(mut w)
+    w.cube_bodies=[];w.cube_layout=.None;w.cube_mode=false;w.cube_edge_dmm=0
+    w.oriented=move next.world;w.oriented_materials=move next.materials
+    w.oriented_mode=true;w.resting=false
+    true
+}
+
+priv fn step_owned_oriented(mut w:World)->bool {
+    if w.tick==std.u64.MAX {return false}
+    let start=std.perf.now_ns()
+    let previous=vloodx.cuboid.oriented_snapshot(w.oriented)
+    if !vloodx.cuboid.oriented_step(mut w.oriented) {return false}
+    let r=vloodx.cuboid.oriented_report(w.oriented)
+    w.tick+=1;w.scanned=r.bodies;w.last_moves=0;w.released_step=0
+    let current=vloodx.cuboid.oriented_snapshot(w.oriented)
+    for i in 0..current.bodies.len() {
+        let a=previous.bodies[i]
+        let b=current.bodies[i]
+        if a.position.x!=b.position.x || a.position.y!=b.position.y || a.position.z!=b.position.z ||
+           a.orientation.w!=b.orientation.w || a.orientation.x!=b.orientation.x || a.orientation.y!=b.orientation.y || a.orientation.z!=b.orientation.z {w.last_moves+=1}
+    }
+    w.contacts=r.contacts;w.contact_id=0
+    w.step_ns=std.perf.now_ns()-start
+    true
+}
+
+pub fn owned_oriented_snapshot(w:World)->Option<OwnedOrientedSnapshot> {
+    if !w.oriented_mode {return .None}
+    .Some(OwnedOrientedSnapshot{world_tick:w.tick,origin_tick:w.oriented_origin_tick,origin_hz:w.oriented_origin_hz,
+        open_sides:vloodx.cuboid.oriented_domain(w.oriented).is_none(),closed_bounds:vloodx.cuboid.oriented_domain_view(w.oriented),materials:w.oriented_materials.clone(),state:vloodx.cuboid.oriented_snapshot(w.oriented)})
+}
+
+pub fn owned_oriented_frame(w:World,c:vloodx.cuboid.OrientedCamera)->Option<OwnedOrientedFrame> {
+    if !w.oriented_mode {return .None}
+    let ids:Vec<u64>=[]
+    for m in w.oriented_materials {ids.push(m.id)}
+    ids.sort()
+    let rows:Vec<OwnedOrientedMaterial>=[]
+    let palette:Vec<u64>=[]
+    for id in ids {
+        for m in w.oriented_materials {
+            if m.id!=id {continue}
+            rows.push(m)
+            let cell=empty()
+            cell.material=m.material
+            palette.push(pigment(cell))
+        }
+    }
+    let .Some(frame)=vloodx.cuboid.oriented_material_frame(w.oriented,c,palette) else {return .None}
+    .Some(OwnedOrientedFrame{world_tick:w.tick,materials:move rows,frame:move frame})
+}
+
+// Same-body authority: these are native owning edits, never a separate
+// scratch assembly. Existing dry grid and mixed modes reject explicitly.
+pub fn owned_oriented_pin(mut w:World,id:u64,pinned:bool)->bool {
+    w.oriented_mode && vloodx.cuboid.oriented_pin(mut w.oriented,id,pinned)
+}
+pub fn owned_oriented_distance_add(mut w:World,id:u64,first_id:u64,second_id:u64,rest_m:f64,compliance_m_per_n:f64)->bool {
+    w.oriented_mode && vloodx.cuboid.oriented_distance_add(mut w.oriented,id,first_id,second_id,rest_m,compliance_m_per_n)
+}
+pub fn owned_oriented_distance_remove(mut w:World,id:u64)->bool {
+    w.oriented_mode && vloodx.cuboid.oriented_distance_remove(mut w.oriented,id)
+}
+pub fn owned_oriented_distance(w:World,id:u64)->Option<vloodx.cuboid.OrientedDistanceState> {
+    if !w.oriented_mode {return .None}
+    vloodx.cuboid.oriented_distance(w.oriented,id)
+}
+pub fn owned_oriented_constraints(w:World)->Option<vloodx.cuboid.OrientedConstraintReport> {
+    if !w.oriented_mode {return .None}
+    .Some(vloodx.cuboid.oriented_constraint_report(w.oriented))
+}
+pub fn owned_oriented_anchor_add(mut w:World,id:u64,first_id:u64,second_id:u64,first_local:vloodx.contact3d.Vec3,second_local:vloodx.contact3d.Vec3,rest_m:f64,compliance_m_per_n:f64)->bool {
+    w.oriented_mode && vloodx.cuboid.oriented_anchor_add(mut w.oriented,id,first_id,second_id,first_local,second_local,rest_m,compliance_m_per_n)
+}
+pub fn owned_oriented_anchor(w:World,id:u64)->Option<vloodx.cuboid.OrientedAnchorState> {
+    if !w.oriented_mode {return .None}
+    vloodx.cuboid.oriented_anchor(w.oriented,id)
+}

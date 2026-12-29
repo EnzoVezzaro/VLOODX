@@ -1,0 +1,460 @@
+namespace vloodx.cuboid
+
+// Bounded stand-alone oriented rigid-body authority in SI units. All poses,
+// angular momentum, contact locations and impulses are native. It does not
+// change the legacy voxel representation.
+pub struct OrientedBody {
+    pub id:u64
+    pub body:RigidCuboid
+    pub fixed:bool
+    pub friction:f64
+    pub restitution:f64
+}
+pub struct OrientedWorld {
+    priv bodies:Vec<OrientedBody>
+    priv gravity:vloodx.contact3d.Vec3
+    priv floor:bool
+    priv bounds:Option<vloodx.contact3d.Vec3>
+    priv links:Vec<CenterLink>
+    priv link_work_j:f64
+    priv link_iterations:u64
+    priv tick:u64
+    priv count:u64
+    priv residual:f64
+}
+@derive(Copy)
+pub struct OrientedReport {
+    pub tick:u64
+    pub bodies:u64
+    pub contacts:u64
+    pub maximum_penetration_m:f64
+    pub kinetic_j:f64
+    pub linear_momentum:vloodx.contact3d.Vec3
+    pub angular_momentum:vloodx.contact3d.Vec3
+}
+@derive(Copy)
+priv struct WorldContact {
+    a:u64
+    b:u64
+    point:vloodx.contact3d.Vec3
+    normal:vloodx.contact3d.Vec3
+    target:f64
+    friction:f64
+    normal_lambda:f64
+    tangent_lambda:vloodx.contact3d.Vec3
+}
+
+pub fn oriented_new(gravity:vloodx.contact3d.Vec3,floor:bool)->Option<OrientedWorld> {
+    if !valid_vec(gravity)||norm(gravity)>25.0 {return .None}
+    .Some(OrientedWorld{bodies:[],gravity,floor,bounds:.None,links:[],link_work_j:0.0,link_iterations:0,tick:0,count:0,residual:0.0})
+}
+pub fn oriented_add(mut w:OrientedWorld,id:u64,body:RigidCuboid,fixed:bool,friction:f64,restitution:f64)->bool {
+    if id==0 || w.bodies.len()>=32 || !(friction>=0.0&&friction<=2.0&&restitution>=0.0&&restitution<=1.0) {return false}
+    if !valid_vec(body.position) || !valid_vec(body.velocity) || !valid_vec(body.angular_momentum) ||
+        !(body.mass>=0.001 && body.mass<=100000.0 && body.half.x>=0.01 && body.half.y>=0.01 && body.half.z>=0.01 &&
+        body.half.x<=2.0 && body.half.y<=2.0 && body.half.z<=2.0) {return false}
+    if !(std.f64.abs(orientation_norm(body.orientation)-1.0)<0.000001) {return false}
+    let h=body.half
+    let inertia=mul(v(h.y*h.y+h.z*h.z,h.x*h.x+h.z*h.z,h.x*h.x+h.y*h.y),body.mass/3.0)
+    if !(norm(sub(inertia,body.inertia))<0.00000001*std.num.max(1.0,norm(inertia))) {return false}
+    if !(norm(body.velocity)<=100.0 && norm(angular_velocity(body))<=100.0) {return false}
+    if fixed && (norm(body.velocity)>0.00000001||norm(body.angular_momentum)>0.00000001) {return false}
+    for b in w.bodies {if b.id==id {return false}}
+    if w.bounds is .Some(bounds) {if !domain_body_fits(body,bounds) {return false}}
+    w.bodies.push(OrientedBody{id,body:copy_body(body),fixed,friction,restitution})
+    true
+}
+pub fn oriented_body(w:OrientedWorld,id:u64)->Option<OrientedBody> {
+    for b in w.bodies {
+        if b.id==id {return .Some(OrientedBody{id,body:copy_body(b.body),fixed:b.fixed,friction:b.friction,restitution:b.restitution})}
+    }
+    .None
+}
+priv fn inv_mass(b:OrientedBody)->f64 {if b.fixed {0.0} else {1.0/b.body.mass}}
+priv fn velocity_at(b:OrientedBody,p:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {
+    if b.fixed {return v(0.0,0.0,0.0)}
+    at_contact(b.body,sub(p,b.body.position))
+}
+priv fn inv_effective(b:OrientedBody,p:vloodx.contact3d.Vec3,n:vloodx.contact3d.Vec3)->f64 {
+    if b.fixed {return 0.0}
+    effective_mass(b.body,sub(p,b.body.position),n)
+}
+priv fn apply(mut b:OrientedBody,p:vloodx.contact3d.Vec3,j:vloodx.contact3d.Vec3) {
+    if !b.fixed {apply_point_impulse(mut b.body,sub(p,b.body.position),j)}
+}
+priv fn coord(a:vloodx.contact3d.Vec3,i:u64)->f64 {if i==0 {a.x} else if i==1 {a.y} else {a.z}}
+
+// Segment clipping against a rotated cuboid's three local slab intervals.
+// Intersection vertices are real OBB geometry, including edge-edge cases
+// where no corner of either box lies inside the other.
+priv fn clipped_segment(a:vloodx.contact3d.Vec3,b:vloodx.contact3d.Vec3,other:RigidCuboid)->Option<[vloodx.contact3d.Vec3;2]> {
+    let local=unrotate(other.orientation,sub(a,other.position))
+    let delta=unrotate(other.orientation,sub(b,a))
+    let lo:f64=0.0
+    let hi:f64=1.0
+    for i in 0..3 {
+        let p=coord(local,i)
+        let d=coord(delta,i)
+        let h=coord(other.half,i)
+        if std.f64.abs(d)<0.000000000001 {
+            if p< -h-0.000000001 || p>h+0.000000001 {return .None}
+            continue
+        }
+        let t1=(-h-p)/d
+        let t2=(h-p)/d
+        lo=std.num.max(lo,std.num.min(t1,t2))
+        hi=std.num.min(hi,std.num.max(t1,t2))
+        if lo>hi+0.000000001 {return .None}
+    }
+    .Some([add(a,mul(sub(b,a),lo)),add(a,mul(sub(b,a),hi))])
+}
+priv fn append_unique(mut points:Vec<vloodx.contact3d.Vec3>,p:vloodx.contact3d.Vec3,n:vloodx.contact3d.Vec3,plane:f64) {
+    let p=add(p,mul(n,plane-dot(p,n)))
+    for q in points {if norm(sub(p,q))<0.0000001 {return}}
+    points.push(p)
+}
+priv fn collect_clipped(mut points:Vec<vloodx.contact3d.Vec3>,a:RigidCuboid,b:RigidCuboid,n:vloodx.contact3d.Vec3,plane:f64) {
+    for i in 0..8 {
+        let p=add(a.position,corner_offset(a,i))
+        for bit in [1u64,2u64,4u64] {
+            if i&bit!=0 {continue}
+            let end=add(a.position,corner_offset(a,i|bit))
+            if clipped_segment(p,end,b) is .Some(pair) {
+                append_unique(mut points,pair[0],n,plane)
+                append_unique(mut points,pair[1],n,plane)
+            }
+        }
+    }
+}
+// Clip both sets of real edges; project contact patch onto the middle of
+// the overlap slab. Limit to eight deterministic samples (widely spaced
+// along the patch by selecting extremal directions).
+priv fn patch(a:RigidCuboid,b:RigidCuboid,geom:BoxOverlap)->Vec<vloodx.contact3d.Vec3> {
+    let n=geom.normal
+    let plane=(dot(a.position,n)+projected_radius(a,n)+dot(b.position,n)-projected_radius(b,n))*0.5
+    let points:Vec<vloodx.contact3d.Vec3>=[]
+    collect_clipped(mut points,a,b,n,plane)
+    collect_clipped(mut points,b,a,n,plane)
+    if points.len()<=8 {return move points}
+    let first=if std.f64.abs(n.z)<0.8 {v(0.0,0.0,1.0)} else {v(1.0,0.0,0.0)}
+    let t0=cross(n,first)
+    let t=mul(t0,1.0/norm(t0))
+    let u=cross(n,t)
+    let result:Vec<vloodx.contact3d.Vec3>=[]
+    for d in [t,u,mul(t,-1.0),mul(u,-1.0),add(t,u),sub(t,u),sub(u,t),mul(add(t,u),-1.0)] {
+        let best=points[0]
+        for p in points {if dot(p,d)>dot(best,d) {best=p}}
+        append_unique(mut result,best,n,plane)
+    }
+    move result
+}
+priv fn relative(w:OrientedWorld,c:WorldContact)->vloodx.contact3d.Vec3 {
+    let bv=if c.b<w.bodies.len() {velocity_at(w.bodies[c.b],c.point)} else {v(0.0,0.0,0.0)}
+    sub(bv,velocity_at(w.bodies[c.a],c.point))
+}
+priv fn mass_at(w:OrientedWorld,c:WorldContact,n:vloodx.contact3d.Vec3)->f64 {
+    inv_effective(w.bodies[c.a],c.point,n)+if c.b<w.bodies.len() {inv_effective(w.bodies[c.b],c.point,n)} else {0.0}
+}
+priv fn impulse(mut w:OrientedWorld,c:WorldContact,j:vloodx.contact3d.Vec3) {
+    apply(mut w.bodies[c.a],c.point,mul(j,-1.0))
+    if c.b<w.bodies.len() {apply(mut w.bodies[c.b],c.point,j)}
+}
+priv fn make_contact(w:OrientedWorld,a:u64,b:u64,p:vloodx.contact3d.Vec3,n:vloodx.contact3d.Vec3)->WorldContact {
+    let friction=w.bodies[a].friction
+    let restitution=w.bodies[a].restitution
+    if b<w.bodies.len() {
+        friction=(friction*w.bodies[b].friction).sqrt()
+        restitution=std.num.min(restitution,w.bodies[b].restitution)
+    }
+    let c=WorldContact{a,b,point:p,normal:n,target:0.0,friction,normal_lambda:0.0,tangent_lambda:v(0.0,0.0,0.0)}
+    let speed=dot(relative(w,c),n)
+    if speed< -0.1 {c.target= -restitution*speed}
+    c
+}
+priv fn constraints(w:OrientedWorld)->Vec<WorldContact> {
+    let out:Vec<WorldContact>=[]
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].fixed && w.bounds.is_some() {
+            let .Some(bounds)=w.bounds else {return move out}
+            append_domain_contacts(w,mut out,i,bounds)
+        } else if w.floor && !w.bodies[i].fixed {
+            let b=w.bodies[i].body
+            for k in 0..8 {
+                let p=add(b.position,corner_offset(b,k))
+                if p.z<=0.00000001 {
+                    let c=make_contact(w,i,w.bodies.len(),v(p.x,p.y,0.0),v(0.0,0.0,-1.0))
+                    out.push(c)
+                }
+            }
+        }
+        for j in i+1..w.bodies.len() {
+            if w.bodies[i].fixed && w.bodies[j].fixed {continue}
+            let a=w.bodies[i].body
+            let b=w.bodies[j].body
+            let .Some(geom)=overlap(a,b) else {continue}
+            for p in patch(a,b,geom) {out.push(make_contact(w,i,j,p,geom.normal))}
+        }
+    }
+    move out
+}
+priv fn correct_positions(mut w:OrientedWorld) {
+    // Separate bounded positional projection, not a velocity impulse.
+    // Deep overlap is corrected progressively; no hidden kinetic boost.
+    for _ in 0..12 {correct_positions_pass(mut w)}
+}
+priv fn correct_positions_pass(mut w:OrientedWorld) {
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].fixed && w.bounds.is_some() {
+            let .Some(bounds)=w.bounds else {return}
+            correct_domain(mut w.bodies[i].body,bounds)
+        } else if w.floor && !w.bodies[i].fixed {
+            let d=minimum_plane_distance(w.bodies[i].body,v(0.0,0.0,1.0),0.0)
+            if d< -0.00000001 {w.bodies[i].body.position.z-=d}
+        }
+        for j in i+1..w.bodies.len() {
+            let ia=inv_mass(w.bodies[i])
+            let ib=inv_mass(w.bodies[j])
+            if ia+ib==0.0 {continue}
+            let .Some(g)=overlap(w.bodies[i].body,w.bodies[j].body) else {continue}
+            let depth=std.num.max(0.0,g.penetration_m-0.000001)*0.8
+            let d=mul(g.normal,depth/(ia+ib))
+            w.bodies[i].body.position=sub(w.bodies[i].body.position,mul(d,ia))
+            w.bodies[j].body.position=add(w.bodies[j].body.position,mul(d,ib))
+        }
+    }
+}
+priv fn penetration(w:OrientedWorld)->f64 {
+    let residual=0.0
+    for i in 0..w.bodies.len() {
+        if w.bounds is .Some(bounds) {residual=std.num.max(residual,domain_penetration(w.bodies[i].body,bounds))}
+        else if w.floor && !w.bodies[i].fixed {residual=std.num.max(residual,-minimum_plane_distance(w.bodies[i].body,v(0.0,0.0,1.0),0.0))}
+        for j in i+1..w.bodies.len() {
+            if w.bodies[i].fixed && w.bodies[j].fixed {continue}
+            if overlap(w.bodies[i].body,w.bodies[j].body) is .Some(g) {residual=std.num.max(residual,g.penetration_m)}
+        }
+    }
+    residual
+}
+pub fn oriented_step(mut w:OrientedWorld)->bool {
+    // Work on a detached candidate, committing only complete finite native
+    // state. 120Hz model clock; no rendering/host delta enters the solver.
+    if w.tick>=9223372036854775807 {return false}
+    let next=OrientedWorld{bodies:[],gravity:w.gravity,floor:w.floor,bounds:w.bounds,links:w.links.clone(),link_work_j:0.0,link_iterations:0,tick:w.tick+1,count:0,residual:0.0}
+    for a in w.bodies {
+        let b=if a.fixed {copy_body(a.body)} else {
+            let .Some(body)=free_step(a.body,1.0/120.0,w.gravity,v(0.0,0.0,0.0)) else {return false}
+            move body
+        }
+        next.bodies.push(OrientedBody{id:a.id,body:move b,fixed:a.fixed,friction:a.friction,restitution:a.restitution})
+    }
+    if !project_oriented_links(mut next) {return false}
+    let contacts=constraints(next)
+    next.count=contacts.len()
+    for _ in 0..32 {
+        for i in 0..contacts.len() {
+            let c=contacts[i]
+            let n=c.normal
+            let d=mass_at(next,c,n)
+            if d<=0.0 {continue}
+            let nv=dot(relative(next,c),n)
+            let updated=std.num.max(0.0,c.normal_lambda+(c.target-nv)/d)
+            impulse(mut next,c,mul(n,updated-c.normal_lambda))
+            c.normal_lambda=updated
+            let rv=relative(next,c)
+            let tangent=sub(rv,mul(n,dot(rv,n)))
+            let speed=norm(tangent)
+            let friction=c.tangent_lambda
+            if speed>0.000000001 {
+                let unit=mul(tangent,1.0/speed)
+                friction=sub(friction,mul(unit,speed/mass_at(next,c,unit)))
+            }
+            let limit=c.friction*c.normal_lambda
+            let size=norm(friction)
+            if size>limit && size>0.0 {friction=mul(friction,limit/size)}
+            impulse(mut next,c,sub(friction,c.tangent_lambda))
+            c.tangent_lambda=friction
+            contacts[i]=c
+        }
+    }
+    correct_positions(mut next)
+    // The last pair separation can move a body into a wall. Prioritize
+    // actual wall containment with one final positional-only projection;
+    // the reported residual still includes any remaining pair overlap.
+    if next.bounds is .Some(bounds) {
+        for i in 0..next.bodies.len() {if !next.bodies[i].fixed {correct_domain(mut next.bodies[i].body,bounds)}}
+    }
+    next.residual=penetration(next)
+    // If the proposed rotation or coupled contacts cannot fit in the closed
+    // domain at this bounded solver budget, keep the entire prior tick.
+    if next.bounds is .Some(bounds) {if !domain_fits(next,bounds) {return false}}
+    for b in next.bodies {
+        if !valid_vec(b.body.position)||!valid_vec(b.body.velocity)||!valid_vec(b.body.angular_momentum) {return false}
+    }
+    if !oriented_links_valid(next) {return false}
+    w=move next
+    true
+}
+pub fn oriented_report(w:OrientedWorld)->OrientedReport {
+    let kinetic=0.0
+    let linear=v(0.0,0.0,0.0)
+    let angular=v(0.0,0.0,0.0)
+    for a in w.bodies {
+        let b=a.body
+        kinetic+=kinetic_energy(b)
+        let p=mul(b.velocity,b.mass)
+        linear=add(linear,p)
+        angular=add(angular,add(b.angular_momentum,cross(b.position,p)))
+    }
+    OrientedReport{tick:w.tick,bodies:w.bodies.len(),contacts:w.count,maximum_penetration_m:w.residual,kinetic_j:kinetic,linear_momentum:linear,angular_momentum:angular}
+}
+
+test "oriented World has actual clipped contact manifold and conserves paired linear momentum" {
+    let .Some(w)=oriented_new(v(0.0,0.0,0.0),false) else {assert false;return}
+    let .Some(q)=axis_angle(v(0.0,0.0,1.0),0.31) else {assert false;return}
+    let .Some(a)=create(v(-0.4,0.0,1.0),v(0.3,0.0,0.0),v(0.25,0.35,0.3),1000.0,q,v(0.0,0.0,0.1)) else {assert false;return}
+    let .Some(b)=create(v(0.4,0.04,1.0),v(-0.3,0.0,0.0),v(0.25,0.35,0.3),1000.0,identity(),v(0.0,0.0,0.0)) else {assert false;return}
+    assert oriented_add(mut w,1,a,false,0.1,0.3)
+    assert oriented_add(mut w,2,b,false,0.1,0.3)
+    assert !oriented_add(mut w,2,b,false,0.1,0.3)
+    let before=oriented_report(w)
+    let seen=false
+    for _ in 0..120 {
+        assert oriented_step(mut w)
+        let r=oriented_report(w)
+        if r.contacts>0 {seen=true}
+    }
+    assert seen
+    let after=oriented_report(w)
+    assert norm(sub(after.linear_momentum,before.linear_momentum))<0.00000001
+    assert norm(sub(after.angular_momentum,before.angular_momentum))<0.2
+    assert after.kinetic_j<before.kinetic_j*1.01
+    let .Some(newa)=oriented_body(w,1) else {assert false;return}
+    let .Some(newb)=oriented_body(w,2) else {assert false;return}
+    assert std.f64.abs(orientation_norm(newa.body.orientation)-1.0)<0.000000001
+    assert std.f64.abs(orientation_norm(newb.body.orientation)-1.0)<0.000000001
+    assert norm(newb.body.angular_momentum)>0.00001
+}
+
+priv fn stack_fixture()->Option<OrientedWorld> {
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {return .None}
+    let .Some(q)=axis_angle(v(0.0,0.0,1.0),0.21) else {return .None}
+    let .Some(a)=create(v(0.0,0.0,0.25),v(0.0,0.0,0.0),v(0.25,0.25,0.25),800.0,identity(),v(0.0,0.0,0.0)) else {return .None}
+    let .Some(b)=create(v(0.01,0.01,0.75),v(0.0,0.0,0.0),v(0.2,0.2,0.25),800.0,q,v(0.0,0.0,0.0)) else {return .None}
+    if !oriented_add(mut w,10,a,false,0.8,0.0) || !oriented_add(mut w,11,b,false,0.8,0.0) {return .None}
+    .Some(move w)
+}
+test "oriented World supports a two-body rotated ordinary stack deterministically" {
+    let .Some(w)=stack_fixture() else {assert false;return}
+    let .Some(copy)=stack_fixture() else {assert false;return}
+    for _ in 0..240 {
+        assert oriented_step(mut w) && oriented_step(mut copy)
+        let r=oriented_report(w)
+        let s=oriented_report(copy)
+        assert r.tick==s.tick && r.kinetic_j==s.kinetic_j && r.maximum_penetration_m==s.maximum_penetration_m
+        assert r.maximum_penetration_m<0.0001
+    }
+    let .Some(a)=oriented_body(w,10) else {assert false;return}
+    let .Some(b)=oriented_body(w,11) else {assert false;return}
+    assert std.f64.abs(a.body.position.z-0.25)<0.015
+    assert std.f64.abs(b.body.position.z-0.75)<0.015
+    assert norm(a.body.velocity)<0.02 && norm(b.body.velocity)<0.02
+    assert oriented_report(w).contacts>=4
+    assert norm(a.body.angular_momentum)<0.1 && norm(b.body.angular_momentum)<0.1
+}
+test "oriented World rotating placement settles on genuine fixed cuboid support" {
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),false) else {assert false;return}
+    let .Some(q)=axis_angle(v(0.0,1.0,0.0),0.24) else {assert false;return}
+    let .Some(f)=create(v(0.0,0.0,0.25),v(0.0,0.0,0.0),v(1.0,1.0,0.25),800.0,identity(),v(0.0,0.0,0.0)) else {assert false;return}
+    let .Some(b)=create(v(0.0,0.0,0.95),v(0.0,0.0,0.0),v(0.25,0.25,0.25),800.0,q,v(0.0,0.2,0.0)) else {assert false;return}
+    assert oriented_add(mut w,20,f,true,0.8,0.0) && oriented_add(mut w,21,b,false,0.8,0.0)
+    for _ in 0..360 {assert oriented_step(mut w)}
+    let .Some(a)=oriented_body(w,20) else {assert false;return}
+    let .Some(c)=oriented_body(w,21) else {assert false;return}
+    assert a.body.position.z==0.25
+    assert c.body.position.z>0.74 && c.body.position.z<0.78
+    assert norm(c.body.velocity)<0.02
+    assert std.f64.abs(c.body.orientation.y)<0.05
+    assert oriented_report(w).maximum_penetration_m<0.0001
+}
+
+// Pinning is an explicit host edit; it stops motion and removes the body
+// from inverse-mass/impulse response while retaining its geometry and ID.
+// Release resumes from the same pose with zero velocity.
+pub fn oriented_pin(mut w:OrientedWorld,id:u64,pinned:bool)->bool {
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].id!=id {continue}
+        if pinned && !linked_pin_allowed(w,i) {return false}
+        if pinned {
+            w.bodies[i].body.velocity=v(0.0,0.0,0.0)
+            w.bodies[i].body.angular_momentum=v(0.0,0.0,0.0)
+        }
+        w.bodies[i].fixed=pinned
+        reset_oriented_links(mut w)
+        return true
+    }
+    false
+}
+@derive(std.Json)
+pub struct OrientedVector {pub x:f64
+    pub y:f64
+    pub z:f64}
+@derive(std.Json)
+pub struct OrientedRotation {pub w:f64
+    pub x:f64
+    pub y:f64
+    pub z:f64}
+@derive(std.Json)
+pub struct OrientedBodyView {
+    pub id:u64
+    pub fixed:bool
+    pub position:OrientedVector
+    pub velocity:OrientedVector
+    pub half_m:OrientedVector
+    pub inertia:OrientedVector
+    pub mass_kg:f64
+    pub angular_momentum:OrientedVector
+    pub angular_velocity:OrientedVector
+    pub orientation:OrientedRotation
+    pub kinetic_j:f64
+    pub friction:f64
+    pub restitution:f64
+}
+@derive(std.Json)
+pub struct OrientedSnapshot {
+    pub tick:u64
+    pub physics_hz:u64
+    pub gravity:OrientedVector
+    pub floor:bool
+    pub contacts:u64
+    pub maximum_penetration_m:f64
+    pub kinetic_j:f64
+    pub linear_momentum:OrientedVector
+    pub angular_momentum:OrientedVector
+    pub bodies:Vec<OrientedBodyView>
+}
+priv fn ov(a:vloodx.contact3d.Vec3)->OrientedVector {OrientedVector{x:a.x,y:a.y,z:a.z}}
+pub fn oriented_view(a:OrientedBody)->OrientedBodyView {
+    let b=a.body
+    let q=b.orientation
+    OrientedBodyView{id:a.id,fixed:a.fixed,position:ov(b.position),velocity:ov(b.velocity),half_m:ov(b.half),inertia:ov(b.inertia),
+        mass_kg:b.mass,angular_momentum:ov(b.angular_momentum),angular_velocity:ov(angular_velocity(b)),
+        orientation:OrientedRotation{w:q.w,x:q.x,y:q.y,z:q.z},kinetic_j:kinetic_energy(b),friction:a.friction,restitution:a.restitution}
+}
+pub fn oriented_snapshot(w:OrientedWorld)->OrientedSnapshot {
+    let rows:Vec<OrientedBodyView>=[]
+    for a in w.bodies {rows.push(oriented_view(a))}
+    let r=oriented_report(w)
+    OrientedSnapshot{tick:r.tick,physics_hz:120,gravity:ov(w.gravity),floor:w.floor,contacts:r.contacts,maximum_penetration_m:r.maximum_penetration_m,
+        kinetic_j:r.kinetic_j,linear_momentum:ov(r.linear_momentum),angular_momentum:ov(r.angular_momentum),bodies:move rows}
+}
+// Shared external construction contract: [position xyz, velocity xyz,
+// half-extents xyz, density, rotation axis xyz, angle, angular velocity xyz,
+// friction, restitution]. Exactly 19 finite inputs, SI units.
+pub fn oriented_add_values(mut w:OrientedWorld,id:u64,values:[f64],fixed:bool)->bool {
+    if values.len()!=19 {return false}
+    for x in values {if !valid(x) {return false}}
+    let .Some(q)=axis_angle(v(values[10],values[11],values[12]),values[13]) else {return false}
+    let .Some(body)=create(v(values[0],values[1],values[2]),v(values[3],values[4],values[5]),v(values[6],values[7],values[8]),
+        values[9],q,v(values[14],values[15],values[16])) else {return false}
+    oriented_add(mut w,id,body,fixed,values[17],values[18])
+}

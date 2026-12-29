@@ -22,6 +22,7 @@ pub fn surface_mask(w:World,i:u64)->u64 {
 pub fn surface_runs(w:World)->Vec<u64> { encode_mesh(w,false) }
 
 priv fn encode_mesh(w:World,cached:bool)->Vec<u64> {
+    if w.oriented_mode {return []}
     let runs:Vec<u64>=[]
     if w.depth==1 { return move runs }
     let prev:u64=0
@@ -47,6 +48,11 @@ priv fn encode_mesh(w:World,cached:bool)->Vec<u64> {
 // Keep a byte per lattice address for face visibility. The cache is lazy.
 // Dirty flags are 8³ tiles; changing a boundary also affects the adjacent tile.
 priv struct MeshCache {
+    fragment_view:View
+    fragment_entries:Map<u64,CellFragments>
+    fragment_total:u64
+    fragment_depth:Vec<f64>
+    fragment_pixels:Vec<u64>
     priv layer:Option<Film>
     priv reusable:bool
     priv materials:Vec<u64>
@@ -55,6 +61,7 @@ priv struct MeshCache {
     priv loose:u64
     priv airborne:u64
     priv masks:Vec<u8>
+    priv mask_groups:Vec<u8>
     priv dirty:Vec<u8>
     priv nx:u64
     priv ny:u64
@@ -65,7 +72,7 @@ priv fn mesh_new(width:u64,depth:u64,height:u64)->MeshCache {
     let nx=(width+7)/8
     let ny=(depth+7)/8
     let n=nx*ny*((height+7)/8)
-    MeshCache { layer:.None,reusable:false,materials:[],surfaces:[],marks:[],loose:0,airborne:0,masks:[],dirty:Vec.filled(n,1),nx,ny,count:n }
+    MeshCache { fragment_view:View {width:0,height:0,turn:0,zoom:0,pan_x:0,pan_y:0,shadows:false,grid:false,detail:0},fragment_entries:Map.new(),fragment_total:0,fragment_depth:[],fragment_pixels:[],layer:.None,reusable:false,materials:[],surfaces:[],marks:[],loose:0,airborne:0,masks:[],mask_groups:[],dirty:Vec.filled(n,1),nx,ny,count:n }
 }
 
 priv fn mark_tile(mut c:MeshCache,k:u64) {
@@ -100,7 +107,10 @@ priv fn invalidate(mut w:World,i:u64) {
 priv fn rebuild(mut w:World)->u64 {
     if w.depth==1 || w.mesh.count==0 { return 0 }
     let total=w.mesh.count
-    if w.mesh.masks.len()==0 { w.mesh.masks=Vec.filled(w.cells.len(),0) }
+    if w.mesh.masks.len()==0 {
+        w.mesh.masks=Vec.filled(w.cells.len(),0)
+        w.mesh.mask_groups=Vec.filled(w.mesh.nx*w.depth*w.height,0)
+    }
     for k in 0..w.mesh.dirty.len() {
         if w.mesh.dirty[k]==0 { continue }
         let x0=k%w.mesh.nx*8
@@ -108,11 +118,16 @@ priv fn rebuild(mut w:World)->u64 {
         let z0=k/(w.mesh.nx*w.mesh.ny)*8
         for z in z0..std.num.min(z0+8,w.height) {
             for y in y0..std.num.min(y0+8,w.depth) {
+                let nonempty:u8=0
                 for x in x0..std.num.min(x0+8,w.width) {
                     let i=(z*w.depth+y)*w.width+x
                     let mask=surface_mask(w,i)
                     w.mesh.masks[i]=mask.to_u8()
+                    if mask>0 {nonempty=1}
                 }
+                // Each dirty tile covers exactly one x-group in the row.
+                // Empty groups can safely skip all eight masks in raster.
+                w.mesh.mask_groups[(z*w.depth+y)*w.mesh.nx+x0/8]=nonempty
             }
         }
         w.mesh.dirty[k]=0
@@ -122,6 +137,7 @@ priv fn rebuild(mut w:World)->u64 {
 }
 
 pub fn cached_snapshot(mut w:World)->Snapshot {
+    if w.oriented_mode || w.mixed_mode || w.cube_mode {return snapshot(w)}
     let start=std.perf.now_ns()
     let tiles=rebuild(mut w)
     let elapsed=std.perf.now_ns()-start

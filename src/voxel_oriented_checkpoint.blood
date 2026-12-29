@@ -1,0 +1,94 @@
+namespace vloodx.voxel
+
+// Separate owning schema 5. Existing grid, cube, constrained and mixed
+// checkpoint serializers are untouched; standalone OBB schema 1 is nested.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedOwningCheckpoint {
+    version:u64
+    width:u64
+    depth:u64
+    height:u64
+    edge_dmm:u64
+    gravity_mm:u64
+    physical:bool
+    origin_tick:u64
+    origin_hz:u64
+    tick:u64
+    next_id:u64
+    removed:u64
+    released_total:u64
+    released_step:u64
+    contacts:u64
+    contact_id:u64
+    scanned:u64
+    last_moves:u64
+    open_sides:bool
+    materials:Vec<OwnedOrientedMaterial>
+    oriented:str
+}
+
+priv fn can_checkpoint_oriented(w:World)->bool {
+    if !w.oriented_mode || w.mixed_mode || w.cube_mode || w.linked || w.cells.len()!=0 || w.dynamic_ix.len()!=0 ||
+        w.cube_bodies.len()!=0 || w.live==0 || w.live>32 || w.live!=w.oriented_materials.len() || w.tick<w.oriented_origin_tick {return false}
+    let r=vloodx.cuboid.oriented_report(w.oriented)
+    r.bodies==w.live && r.tick==w.tick-w.oriented_origin_tick
+}
+
+priv fn save_oriented_owning(w:World)->Option<str> {
+    if !can_checkpoint_oriented(w) {return .None}
+    let .Some(oriented)=vloodx.cuboid.oriented_save_checkpoint(w.oriented) else {return .None}
+    let p=OrientedOwningCheckpoint{version:5,width:w.width,depth:w.depth,height:w.height,edge_dmm:w.edge_dmm,
+        gravity_mm:w.gravity_mm,physical:w.physical,origin_tick:w.oriented_origin_tick,origin_hz:w.oriented_origin_hz,
+        tick:w.tick,next_id:w.next_id,removed:w.removed,released_total:w.released_total,released_step:w.released_step,
+        contacts:w.contacts,contact_id:w.contact_id,scanned:w.scanned,last_moves:w.last_moves,open_sides:vloodx.cuboid.oriented_domain(w.oriented).is_none(),
+        materials:w.oriented_materials.clone(),oriented:move oriented}
+    let payload=std.json.encode(p)
+    let text=std.json.encode(GridEnvelope{sha256:grid_digest(payload),payload:move payload})
+    if std.bytes.of_str(text).len()>WORLD_CHECKPOINT_BYTES {return .None}
+    .Some(move text)
+}
+
+priv fn load_oriented_owning(payload:str)->Option<World> {
+    let p=try {std.json.decode<OrientedOwningCheckpoint>(payload)?} catch {std.json.Bad{..}=>return .None}
+    if p.version!=5 || p.width<1 || p.width>192 || p.depth<2 || p.depth>128 || p.height<1 || p.height>96 ||
+        p.width*p.depth*p.height>1048576 || p.edge_dmm<1 || p.edge_dmm>10000 || p.gravity_mm<1000 || p.gravity_mm>25000 ||
+        p.origin_tick>p.tick || p.tick>1000000000 || (p.origin_hz!=60 && p.origin_hz!=vloodx.microcells.rate(p.edge_dmm)) ||
+        p.next_id<1 || p.next_id>1000000000000 || p.contact_id>=p.next_id || p.materials.len()<1 || p.materials.len()>32 ||
+        p.scanned>p.width*p.depth*p.height || p.last_moves>p.width*p.depth*p.height {return .None}
+    for n in [p.removed,p.released_total,p.released_step,p.contacts] {if n>COUNTER_LIMIT {return .None}}
+    let .Some(o)=vloodx.cuboid.oriented_load_checkpoint(p.oriented) else {return .None}
+    let s=vloodx.cuboid.oriented_snapshot(o)
+    let pitch=p.edge_dmm.to_f64()/10000.0
+    if p.open_sides {if vloodx.cuboid.oriented_domain(o).is_some() {return .None}}
+    else {
+        let .Some(bounds)=vloodx.cuboid.oriented_domain(o) else {return .None}
+        if bounds.x!=p.width.to_f64()*pitch || bounds.y!=p.depth.to_f64()*pitch || bounds.z!=p.height.to_f64()*pitch {return .None}
+    }
+    if s.bodies.len()!=p.materials.len() || s.tick!=p.tick-p.origin_tick || !s.floor ||
+        s.gravity.x!=0.0 || s.gravity.y!=0.0 || s.gravity.z!= -p.gravity_mm.to_f64()/1000.0 {return .None}
+    for i in 0..p.materials.len() {
+        let m=p.materials[i]
+        let b=s.bodies[i]
+        if m.id==0 || m.id>=p.next_id || m.id!=b.id || m.material==3 ||
+           !vloodx.materials.grid_supported(m.material.to_u32()) || m.density_kg_m3!=solid_density(m.material) {return .None}
+        let edge=2.0*b.half_m.x
+        let mass=m.density_kg_m3*edge*edge*edge
+        if b.half_m.y!=b.half_m.x || b.half_m.z!=b.half_m.x ||
+            std.f64.abs(mass-b.mass_kg)>0.000000001*std.num.max(1.0,mass) {return .None}
+        let f=0.25
+        let e=0.0
+        if vloodx.materials.expanded_dry_solid(m.material) is .Some(x) {
+            f=x.dynamic_friction_permille.to_f64()/1000.0
+            e=x.restitution_permille.to_f64()/1000.0
+        }
+        if b.friction!=f || b.restitution!=e {return .None}
+    }
+    let .Some(w)=new_body_storage(p.width,p.depth,p.height) else {return .None}
+    w.oriented_mode=true;w.oriented=move o;w.oriented_materials=move p.materials
+    w.oriented_origin_tick=p.origin_tick;w.oriented_origin_hz=p.origin_hz
+    w.edge_dmm=p.edge_dmm;w.gravity_mm=p.gravity_mm;w.physical=p.physical
+    w.tick=p.tick;w.next_id=p.next_id;w.removed=p.removed;w.released_total=p.released_total;w.released_step=p.released_step
+    w.live=s.bodies.len();w.contacts=p.contacts;w.contact_id=p.contact_id;w.scanned=p.scanned;w.last_moves=p.last_moves
+    .Some(move w)
+}

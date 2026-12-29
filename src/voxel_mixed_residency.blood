@@ -1,0 +1,269 @@
+namespace vloodx.voxel
+
+// Whole-world residency retirement. A staged native checkpoint is the only
+// physical payload. The receipt owns no solver state or retained checkpoint.
+// Hosts must prove durable write/readback and enforce a single-owner lease;
+// this native API cannot fsync a caller's filesystem or police copied bytes.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MixedSuspensionInfo {
+    pub schema_version:u64
+    pub checkpoint_sha256:str
+    pub checkpoint_bytes:u64
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+    pub edge_dmm:u64
+    pub tick:u64
+    pub origin_tick:u64
+    pub origin_hz:u64
+    pub native_hz:u64
+    pub next_id:u64
+    pub matter_count:u64
+    pub solids:u64
+    pub liquid:u64
+    pub vapor:u64
+    pub retained:u64
+    pub mass_kg:f64
+    pub enthalpy_j:f64
+    pub mass_residual_kg:f64
+    pub energy_residual_j:f64
+    pub clock:Option<vloodx.scheduler.ExactClockState>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SuspensionEnvelope {
+    info:MixedSuspensionInfo
+    token:str
+}
+pub struct SuspendedMixedWorld {
+    priv info:MixedSuspensionInfo
+    priv token:str
+}
+pub struct MixedSuspendPlan {
+    pub info:MixedSuspensionInfo
+    pub token:str
+    pub checkpoint:str
+    pub receipt:str
+}
+pub struct ResumedMixedWorld {
+    pub world:World
+    pub clock:Option<vloodx.scheduler.ExactClock>
+}
+priv const RECEIPT_LIMIT:u64=4096
+priv fn valid_sha(s:str)->bool {
+    let bytes=std.bytes.of_str(s)
+    if bytes.len()!=64 {return false}
+    for b in bytes {
+        if !((b>=48&&b<=57)||(b>=97&&b<=102)) {return false}
+    }
+    true
+}
+priv fn valid_suspension_info(i:MixedSuspensionInfo)->bool {
+    if i.schema_version!=1 || !valid_sha(i.checkpoint_sha256) || i.checkpoint_bytes==0 || i.checkpoint_bytes>WORLD_CHECKPOINT_BYTES ||
+       i.width<1 || i.width>192 || i.depth<2 || i.depth>128 || i.height<1 || i.height>96 ||
+       i.width*i.depth*i.height>1048576 || i.edge_dmm<200 || i.edge_dmm>4000 || i.tick>1000000000 ||
+       i.origin_tick>i.tick || i.origin_hz<1 || i.origin_hz>1000 || i.native_hz!=120 || i.next_id==0 ||
+       i.matter_count==0 || i.matter_count>i.width*i.depth*i.height ||
+       i.solids>vloodx.cube_broadphase.solid_capacity() || i.liquid>vloodx.particle_fluid.liquid_capacity() ||
+       i.vapor>vloodx.particle_fluid.liquid_capacity() || i.retained>vloodx.particle_fluid.liquid_capacity() ||
+       i.liquid+i.vapor+i.retained>vloodx.particle_fluid.liquid_capacity() ||
+       i.solids+i.liquid+i.vapor+i.retained!=i.matter_count {return false}
+    if !std.f64.is_finite(i.mass_kg)||i.mass_kg<=0.0||!std.f64.is_finite(i.enthalpy_j)||
+       !std.f64.is_finite(i.mass_residual_kg)||!std.f64.is_finite(i.energy_residual_j) {return false}
+    if i.clock is .Some(c) {
+        if c.hz!=120 || c.committed_ticks>i.tick || !vloodx.scheduler.restore_exact_clock_state(c).is_some() {return false}
+    }
+    true
+}
+priv fn suspension_token(i:MixedSuspensionInfo)->str {
+    let raw=std.json.encode(i)
+    grid_digest("vloodx-owning-mixed-suspension-1:$raw")
+}
+priv fn suspension_info(w:World,clock:Option<vloodx.scheduler.ExactClockState>,checkpoint:str)->Option<MixedSuspensionInfo> {
+    if !can_checkpoint_mixed(w) {return .None}
+    let q=vloodx.mixed_world.snapshot(w.mixed)
+    let gas=vloodx.mixed_world.vapor_snapshot(w.mixed)
+    let moisture=vloodx.mixed_world.moisture_snapshot(w.mixed)
+    // q.solid_mass_kg is effective wet-body mass, already including
+    // retained pore water. Do not add moisture a second time.
+    let i=MixedSuspensionInfo{schema_version:1,checkpoint_sha256:grid_digest(checkpoint),checkpoint_bytes:std.bytes.of_str(checkpoint).len(),
+        width:w.width,depth:w.depth,height:w.height,edge_dmm:w.edge_dmm,tick:w.tick,
+        origin_tick:w.mixed_origin_tick,origin_hz:w.mixed_origin_hz,native_hz:model_hz(w),next_id:w.next_id,matter_count:w.live,
+        solids:q.solids.len(),liquid:q.water.len(),vapor:gas.parcels.len(),retained:moisture.parcels.len(),
+        mass_kg:q.solid_mass_kg+q.water_mass_kg+gas.mass_kg,enthalpy_j:q.stored_energy_j,
+        mass_residual_kg:q.mass_residual_kg,energy_residual_j:q.energy_residual_j,clock}
+    if !valid_suspension_info(i) {return .None}
+    .Some(move i)
+}
+pub fn save_mixed_suspension(s:SuspendedMixedWorld)->Option<str> {
+    if !valid_suspension_info(s.info) || s.token!=suspension_token(s.info) {return .None}
+    let raw=std.json.encode(SuspensionEnvelope{info:s.info.clone(),token:s.token.clone()})
+    if std.bytes.of_str(raw).len()>RECEIPT_LIMIT {return .None}
+    .Some(move raw)
+}
+pub fn load_mixed_suspension(text:str)->Option<SuspendedMixedWorld> {
+    if std.bytes.of_str(text).len()>RECEIPT_LIMIT {return .None}
+    let e=try {std.json.decode<SuspensionEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if !valid_suspension_info(e.info) || e.token!=suspension_token(e.info) {return .None}
+    .Some(SuspendedMixedWorld{info:move e.info,token:move e.token})
+}
+pub fn mixed_suspension_info(s:SuspendedMixedWorld)->MixedSuspensionInfo {s.info.clone()}
+
+// Prepare both durable payload and compact receipt, without changing the
+// owning World. The host writes and reads both back before asking to retire.
+pub fn prepare_mixed_suspend(w:World,clock:Option<vloodx.scheduler.ExactClock>)->Option<MixedSuspendPlan> {
+    let clock_state:Option<vloodx.scheduler.ExactClockState>=if clock is .Some(c) {.Some(vloodx.scheduler.exact_clock_state(c))} else {.None}
+    if !can_checkpoint_mixed(w) {return .None}
+    let .Some(checkpoint)=save_world(w) else {return .None}
+    let .Some(info)=suspension_info(w,clock_state,checkpoint) else {return .None}
+    // A future restore is actually admitted before allowing retirement.
+    let .Some(restored)=load_world(checkpoint) else {return .None}
+    if save_world(restored)!=.Some(checkpoint.clone()) {return .None}
+    let token=suspension_token(info)
+    let lease=SuspendedMixedWorld{info:info.clone(),token:token.clone()}
+    let .Some(receipt)=save_mixed_suspension(lease) else {return .None}
+    .Some(MixedSuspendPlan{info:move info,token:move token,checkpoint:move checkpoint,receipt:move receipt})
+}
+
+// The original World is returned unchanged for any stale plan, bad readback,
+// or mismatched clock. Success consumes all live physical runtime state.
+pub fn consume_mixed_suspend(move w:World,clock:Option<vloodx.scheduler.ExactClock>,token:str,
+    stored_checkpoint:str,stored_receipt:str)->Result<SuspendedMixedWorld,World> {
+    if std.bytes.of_str(stored_checkpoint).len()>WORLD_CHECKPOINT_BYTES || std.bytes.of_str(stored_receipt).len()>RECEIPT_LIMIT {
+        return .Err(move w)
+    }
+    let .Some(p)=prepare_mixed_suspend(w,clock) else {return .Err(move w)}
+    if p.token!=token || p.checkpoint!=stored_checkpoint || p.receipt!=stored_receipt {return .Err(move w)}
+    .Ok(SuspendedMixedWorld{info:move p.info,token:move p.token})
+}
+
+// Consume dormant metadata and reconstruct exactly one live owning World
+// if the caller's stored checkpoint matches. Failed reads preserve the
+// receipt for retry. No suspension elapsed wall time is injected.
+pub fn resume_mixed_suspend(move s:SuspendedMixedWorld,stored_checkpoint:str)->Result<ResumedMixedWorld,SuspendedMixedWorld> {
+    if !valid_suspension_info(s.info) || s.token!=suspension_token(s.info) ||
+        std.bytes.of_str(stored_checkpoint).len()!=s.info.checkpoint_bytes || grid_digest(stored_checkpoint)!=s.info.checkpoint_sha256 {
+        return .Err(move s)
+    }
+    let .Some(w)=load_world(stored_checkpoint) else {return .Err(move s)}
+    let .Some(info)=suspension_info(w,s.info.clock,stored_checkpoint) else {return .Err(move s)}
+    if std.json.encode(info)!=std.json.encode(s.info) || save_world(w)!=.Some(stored_checkpoint.clone()) {return .Err(move s)}
+    let clock:Option<vloodx.scheduler.ExactClock>=.None
+    if s.info.clock is .Some(c) {
+        let .Some(restored)=vloodx.scheduler.restore_exact_clock_state(c) else {return .Err(move s)}
+        clock=.Some(restored)
+    }
+    .Ok(ResumedMixedWorld{world:move w,clock})
+}
+
+test "native mixed residency suspends wet soil liquid ice vapor and exact fractional host clock" {
+    let .Some(w)=new(20,20,20) else {assert false;return}
+    assert configure_edge(mut w,500,9810)
+    assert put(mut w,6,6,10,3) && migrate_mixed(mut w,500)
+    let soil=mixed_add_solid(mut w,8,vloodx.contact3d.v(0.325,0.325,0.1),0.2)
+    assert soil==2
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(0.525,0.325,0.1),0.2)==3
+    assert mixed_add_water(mut w,vloodx.contact3d.v(0.35,0.325,0.65))==4
+    for _ in 0..120 {step(mut w,true)}
+    let .Some(wet)=mixed_moisture_snapshot(w) else {assert false;return}
+    assert wet.parcels.len()>=1 && wet.parcels[0].host_id==soil
+    let gasid=mixed_add_water(mut w,vloodx.contact3d.v(0.85,0.85,0.8))
+    let iceid=mixed_add_water(mut w,vloodx.contact3d.v(0.75,0.75,0.6))
+    let liquidid=mixed_add_water(mut w,vloodx.contact3d.v(0.8,0.2,0.8))
+    assert gasid==5 && iceid==6 && liquidid==7
+    let .Some(q)=mixed_snapshot(w) else {assert false;return}
+    for p in q.water {
+        if p.id==gasid {assert mixed_heat(mut w,p.id,3050000.0*p.mass_kg-p.enthalpy_j)}
+        if p.id==iceid {assert mixed_heat(mut w,p.id,-p.enthalpy_j)}
+    }
+    let .Some(clock)=vloodx.scheduler.exact_clock(120,2) else {assert false;return}
+    let .Some(advanced)=vloodx.scheduler.advance_voxel(mut clock,mut w,50000001,true) else {assert false;return}
+    assert advanced.steps==2 && w.tick==122
+    let raw=vloodx.scheduler.exact_clock_state(clock)
+    assert raw.credit_units==4000000120 && raw.committed_ticks==2
+    let .Some(state)=mixed_snapshot(w) else {assert false;return}
+    let ice_seen=false
+    for c in state.solids {if c.id==iceid && c.material==3 && c.phase=="ice" {ice_seen=true}}
+    let .Some(gas)=mixed_vapor_snapshot(w) else {assert false;return}
+    assert ice_seen && gas.parcels.len()==1 && gas.parcels[0].id==gasid
+    let .Some(plan)=prepare_mixed_suspend(w,.Some(clock)) else {assert false;return}
+    assert std.f64.abs(plan.info.mass_kg-state.placed_mass_kg-state.resize_mass_delta_kg)<0.000000001
+    assert plan.info.tick==122 && plan.info.matter_count==7 && plan.info.retained>=1 && plan.info.vapor==1 && plan.info.liquid>=1
+    assert plan.info.clock==.Some(raw) && std.bytes.of_str(plan.receipt).len()<4096 && std.bytes.of_str(plan.receipt).len()<std.bytes.of_str(plan.checkpoint).len()
+    let checkpoint=plan.checkpoint
+    let receipt=plan.receipt
+    let token=plan.token
+    // Client readback mismatch may not consume the live authority.
+    let .Err(w)=consume_mixed_suspend(move w,.Some(clock),token,checkpoint,"${receipt}x") else {assert false;return}
+    assert save_world(w)==.Some(checkpoint.clone())
+    let .Err(w)=consume_mixed_suspend(move w,.Some(clock),token,"${checkpoint}x",receipt) else {assert false;return}
+    assert save_world(w)==.Some(checkpoint.clone())
+    let .Ok(s)=consume_mixed_suspend(move w,.Some(clock),token,checkpoint,receipt) else {assert false;return}
+    assert save_mixed_suspension(s)==.Some(receipt.clone())
+    assert mixed_suspension_info(s).tick==122
+    let .Err(s)=resume_mixed_suspend(move s,"${checkpoint}x") else {assert false;return}
+    assert save_mixed_suspension(s)==.Some(receipt.clone())
+    // Retire the in-memory receipt; reconstruct metadata as a fresh host
+    // process would from its durable bytes. It contains no physical payload.
+    let _=move s
+    let .Some(restart)=load_mixed_suspension(receipt) else {assert false;return}
+    let .Ok(resumed)=resume_mixed_suspend(move restart,checkpoint) else {assert false;return}
+    let a=move resumed.world
+    let .Some(ac)=resumed.clock else {assert false;return}
+    assert vloodx.scheduler.exact_clock_state(ac)==raw
+    assert save_world(a)==.Some(checkpoint.clone()) && a.cells.len()==0
+    // A separate native test reference loaded from the same durable state
+    // proves exact continuation including the saved sub-tick rational credit.
+    let .Some(b)=load_world(checkpoint) else {assert false;return}
+    let .Some(bc)=vloodx.scheduler.restore_exact_clock_state(raw) else {assert false;return}
+    for elapsed in [0u64,0u64,8333333u64,2u64,16666666u64] {
+        let .Some(pa)=vloodx.scheduler.advance_voxel(mut ac,mut a,elapsed,true) else {assert false;return}
+        let .Some(pb)=vloodx.scheduler.advance_voxel(mut bc,mut b,elapsed,true) else {assert false;return}
+        assert pa.steps==pb.steps && vloodx.scheduler.exact_clock_state(ac)==vloodx.scheduler.exact_clock_state(bc)
+        assert save_world(a)==save_world(b)
+    }
+    let .Some(after)=mixed_snapshot(a) else {assert false;return}
+    assert std.f64.abs(after.mass_residual_kg)<0.000000001 && std.f64.abs(after.energy_residual_j)<0.000001
+    assert a.next_id==8 && a.live==7
+}
+
+test "native mixed residency stale state or host clock and forged receipt cannot retire or resume authority" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut w,2000,9810)
+    assert put(mut w,2,2,1,1) && put(mut w,5,5,2,3)
+    assert migrate_mixed(mut w,1000)
+    let .Some(wrong)=vloodx.scheduler.exact_clock(60,4) else {assert false;return}
+    assert prepare_mixed_suspend(w,.Some(wrong)).is_none()
+    let .Some(clock)=vloodx.scheduler.exact_clock(120,4) else {assert false;return}
+    let .Some(old)=prepare_mixed_suspend(w,.Some(clock)) else {assert false;return}
+    let .Some(pending)=vloodx.scheduler.advance_exact(mut clock,1) else {assert false;return}
+    assert pending.steps==0
+    let .Err(w)=consume_mixed_suspend(move w,.Some(clock),old.token,old.checkpoint,old.receipt) else {assert false;return}
+    assert save_world(w)==.Some(old.checkpoint.clone())
+    let .Some(now)=prepare_mixed_suspend(w,.Some(clock)) else {assert false;return}
+    assert now.token!=old.token
+    assert mixed_heat(mut w,1,1.0)
+    let .Some(changed)=save_world(w) else {assert false;return}
+    let .Err(w)=consume_mixed_suspend(move w,.Some(clock),now.token,now.checkpoint,now.receipt) else {assert false;return}
+    assert save_world(w)==.Some(changed.clone())
+    // Explicit fixed-tick mode: no host clock inferred or silently reset.
+    let .Some(fixed)=prepare_mixed_suspend(w,.None) else {assert false;return}
+    let .Ok(s)=consume_mixed_suspend(move w,.None,fixed.token,fixed.checkpoint,fixed.receipt) else {assert false;return}
+    assert !load_mixed_suspension("${fixed.receipt}x").is_some()
+    let e=try {std.json.decode<SuspensionEnvelope>(fixed.receipt)?} catch {std.json.Bad{..}=>{assert false;return}}
+    e.info.next_id+=1
+    let tampered=std.json.encode(e)
+    assert !load_mixed_suspension(tampered).is_some()
+    // Even a recomputed digest cannot make mismatched metadata agree with
+    // the actual native checkpoint. Tokens are integrity checks, not signatures.
+    e.token=suspension_token(e.info)
+    let forged=std.json.encode(e)
+    let .Some(bad)=load_mixed_suspension(forged) else {assert false;return}
+    let .Err(returned)=resume_mixed_suspend(move bad,changed) else {assert false;return}
+    assert save_mixed_suspension(returned)==.Some(forged)
+    let .Ok(restored)=resume_mixed_suspend(move s,changed) else {assert false;return}
+    assert restored.clock.is_none() && save_world(restored.world)==.Some(changed)
+    let .Some(grid)=new(8,8,8) else {assert false;return}
+    assert prepare_mixed_suspend(grid,.None).is_none()
+}

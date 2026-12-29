@@ -1,0 +1,245 @@
+namespace vloodx.voxel
+
+// Canonical native dry-body checkpoint. The former lattice is no longer
+// authoritative: store exact collider positions/velocities and stable IDs,
+// not the old cells. Compact aligned-column format covers large dry worlds.
+// Active material fields and other authorities fail closed; constraint
+// topology uses a separate schema-3 envelope below.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CubeCheckpoint {
+    version:u64
+    width:u64
+    depth:u64
+    height:u64
+    physical:bool
+    edge_dmm:u64
+    cube_edge_dmm:u64
+    gravity_mm:u64
+    next_id:u64
+    tick:u64
+    removed:u64
+    scanned:u64
+    last_moves:u64
+    resting:bool
+    released_total:u64
+    contacts:u64
+    contact_id:u64
+    ids:Vec<u64>
+    materials:Vec<u8>
+    columns:Vec<u64>
+    state:Vec<f64>
+}
+
+// Large aligned native worlds encode their exact lattice column, z and
+// vertical velocity. Arbitrary dry poses use all nine SI coordinates.
+priv fn checkpoint_aligned(w:World)->bool {
+    if w.cube_edge_dmm>w.edge_dmm {return false}
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    for c in w.cube_bodies {
+        let b=c.body
+        let x=(b.position.x/pitch).floor().to_i64()
+        let y=(b.position.y/pitch).floor().to_i64()
+        if x<0 || y<0 || x>=w.width.to_i64() || y>=w.depth.to_i64() || b.position.x!=(x.to_f64()+0.5)*pitch || b.position.y!=(y.to_f64()+0.5)*pitch || b.velocity.x!=0.0 || b.velocity.y!=0.0 || b.omega.x!=0.0 || b.omega.y!=0.0 || b.omega.z!=0.0 {return false}
+    }
+    true
+}
+
+priv fn can_checkpoint_cubes(w:World)->bool {
+    let n=w.cube_bodies.len()
+    if !w.cube_mode || w.mixed_mode || w.linked || n==0 || n!=w.live || n>262144 || w.width*w.depth*w.height>1048576 || w.water.wet_count!=0 || w.water.open_sea || w.water.basin || w.water.entries.len()!=0 || w.env.report.supply_nl!=0 || w.env.report.weather_ticks!=0 || w.env.report.flow || w.env.fronts.len()!=0 || w.env.zones.len()!=0 || w.env.breeze!=0 || w.assembly_state!=0 || w.effect_running || w.effect_kind!=0 || w.drops.len()!=0 || w.orb_state!=0 {return false}
+    for f in w.fields {if f!=0 {return false}}
+    if n>65536 && !checkpoint_aligned(w) {return false}
+    // Ensure restoring shape-derived inertia/density is lossless.
+    let edge=w.cube_edge_dmm.to_f64()/10000.0
+    for c in w.cube_bodies {
+        if n>128 && vloodx.materials.expanded_dry_solid(c.material).is_some() {return false}
+        if c.density!=solid_density(c.material) || vloodx.contact3d.cube_edge(c)!=edge {return false}
+        let m=c.density*edge*edge*edge
+        if c.body.inv_mass!=1.0/m || c.body.inv_inertia!=6.0/(m*edge*edge) {return false}
+    }
+    true
+}
+
+priv fn save_cube_checkpoint(w:World)->Option<str> {
+    if !can_checkpoint_cubes(w) {return .None}
+    let compact=checkpoint_aligned(w)
+    let ids:Vec<u64>=[]
+    let materials:Vec<u8>=[]
+    let columns:Vec<u64>=[]
+    let state:Vec<f64>=[]
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    for c in w.cube_bodies {
+        ids.push(c.id);materials.push(c.material)
+        let p=c.body.position
+        let v=c.body.velocity
+        let o=c.body.omega
+        if compact {
+            columns.push((p.y/pitch).floor().to_u64()*w.width+(p.x/pitch).floor().to_u64())
+            state.push(p.z);state.push(v.z)
+        } else {
+            for f in [p.x,p.y,p.z,v.x,v.y,v.z,o.x,o.y,o.z] {state.push(f)}
+        }
+    }
+    let data=CubeCheckpoint{version:2,width:w.width,depth:w.depth,height:w.height,physical:w.physical,edge_dmm:w.edge_dmm,cube_edge_dmm:w.cube_edge_dmm,gravity_mm:w.gravity_mm,next_id:w.next_id,tick:w.tick,removed:w.removed,scanned:w.scanned,last_moves:w.last_moves,resting:w.resting,released_total:w.released_total,contacts:w.contacts,contact_id:w.contact_id,ids:move ids,materials:move materials,columns:move columns,state:move state}
+    let payload=std.json.encode(data)
+    let text=std.json.encode(GridEnvelope{sha256:grid_digest(payload),payload:move payload})
+    if std.bytes.of_str(text).len()>WORLD_CHECKPOINT_BYTES {return .None}
+    .Some(move text)
+}
+
+priv fn load_cube_checkpoint(payload:str)->Option<World> {
+    let p=try {std.json.decode<CubeCheckpoint>(payload)?} catch {std.json.Bad{..}=>return .None}
+    if p.version!=2 || p.width<1 || p.width>192 || p.depth<2 || p.depth>128 || p.height<1 || p.height>96 || p.width*p.depth*p.height>1048576 || p.edge_dmm<1 || p.edge_dmm>10000 || p.cube_edge_dmm<10 || p.cube_edge_dmm>10000 || p.gravity_mm<1000 || p.gravity_mm>25000 || p.tick>1000000000 || p.next_id<1 || p.next_id>1000000000000 || p.contact_id>=p.next_id {return .None}
+    let n=p.ids.len()
+    let compact=p.columns.len()>0
+    if n==0 || n>262144 || n>p.width*p.depth*p.height || p.materials.len()!=n || p.scanned>n || p.last_moves>n || p.removed>COUNTER_LIMIT || p.released_total>COUNTER_LIMIT || p.contacts>COUNTER_LIMIT {return .None}
+    if compact {if p.columns.len()!=n || p.state.len()!=2*n || p.cube_edge_dmm>p.edge_dmm {return .None}}
+    else {if n>65536 || p.state.len()!=9*n {return .None}}
+    let pitch=p.edge_dmm.to_f64()/10000.0
+    let edge=p.cube_edge_dmm.to_f64()/10000.0
+    if edge>p.width.to_f64()*pitch || edge>p.depth.to_f64()*pitch || edge>p.height.to_f64()*pitch {return .None}
+    let ids:Map<u64,bool>=Map.new()
+    let bodies:Vec<vloodx.contact3d.CubeBody>=[]
+    for i in 0..n {
+        let id=p.ids[i]
+        let material=p.materials[i]
+        if id==0 || id>=p.next_id || ids.contains(id) || !vloodx.materials.grid_supported(material.to_u32()) || material==3 {return .None}
+        if n>128 && vloodx.materials.expanded_dry_solid(material).is_some() {return .None}
+        ids.insert(id,true)
+        let pos=vloodx.contact3d.v(0.0,0.0,0.0)
+        let vel=vloodx.contact3d.v(0.0,0.0,0.0)
+        let omega=vloodx.contact3d.v(0.0,0.0,0.0)
+        if compact {
+            let col=p.columns[i]
+            if col>=p.width*p.depth {return .None}
+            pos=vloodx.contact3d.v(((col%p.width).to_f64()+0.5)*pitch,((col/p.width).to_f64()+0.5)*pitch,p.state[2*i])
+            vel.z=p.state[2*i+1]
+        } else {
+            pos=vloodx.contact3d.v(p.state[9*i],p.state[9*i+1],p.state[9*i+2])
+            vel=vloodx.contact3d.v(p.state[9*i+3],p.state[9*i+4],p.state[9*i+5])
+            omega=vloodx.contact3d.v(p.state[9*i+6],p.state[9*i+7],p.state[9*i+8])
+        }
+        if !(pos.x>=0.0 && pos.x<=p.width.to_f64()*pitch && pos.y>=0.0 && pos.y<=p.depth.to_f64()*pitch && pos.z>=0.0 && pos.z<=1000000.0 && std.f64.abs(omega.x)<=1000000.0 && std.f64.abs(omega.y)<=1000000.0 && std.f64.abs(omega.z)<=1000000.0) {return .None}
+        let .Some(body)=vloodx.contact3d.dry_cube_body(id,material,pos,vel,edge,solid_density(material)) else {return .None}
+        body.body.omega=omega
+        bodies.push(move body)
+    }
+    let .Some(w)=new_body_storage(p.width,p.depth,p.height) else {return .None}
+    w.physical=p.physical;w.edge_dmm=p.edge_dmm;w.cube_edge_dmm=p.cube_edge_dmm;w.gravity_mm=p.gravity_mm;w.cube_mode=true;w.cube_bodies=move bodies
+    w.live=n;w.next_id=p.next_id;w.tick=p.tick;w.removed=p.removed;w.scanned=p.scanned;w.last_moves=p.last_moves;w.resting=p.resting;w.released_total=p.released_total;w.contacts=p.contacts;w.contact_id=p.contact_id
+    .Some(move w)
+}
+
+test "native dry cube checkpoint restores exact moving identities poses and subsequent fixed ticks" {
+    let .Some(a)=new(8,8,8) else {assert false;return}
+    assert configure(mut a,250,9810)
+    assert put(mut a,3,3,2,4) && put(mut a,3,3,4,2)
+    assert resize_blocks(mut a,1250)
+    let id=a.cube_bodies[1].id
+    assert move_cube_center(mut a,1,id,840.0,850.0,1500.0).is_some()
+    for _ in 0..5 {step(mut a,true)}
+    let .Some(text)=save_world(a) else {assert false;return}
+    let .Some(b)=load_world(text) else {assert false;return}
+    assert independent_cubes(b) && b.tick==a.tick && b.cube_bodies[1].id==id && b.cube_edge_dmm==1250
+    assert save_world(b)==.Some(text)
+    let view=View{width:320,height:240,turn:1,zoom:1000,pan_x:0,pan_y:0,shadows:true,grid:false,detail:1}
+    let .Some(fa)=raster_buffer(mut a,view) else {assert false;return}
+    let .Some(fb)=raster_buffer(mut b,view) else {assert false;return}
+    assert fa.pixels==fb.pixels
+    for _ in 0..20 {step(mut a,true);step(mut b,true);assert save_world(a)==save_world(b)}
+    assert a.tick==25 && b.tick==25
+}
+
+test "native aligned dry cube checkpoint is compact and rejects corrupt duplicate IDs" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,250,9810)
+    for z in 0..3 {for y in 0..8 {for x in 0..8 {assert put(mut w,x.to_i64(),y.to_i64(),z.to_i64(),4)}}}
+    assert resize_blocks(mut w,1000)
+    assert checkpoint_aligned(w)
+    let .Some(text)=save_world(w) else {assert false;return}
+    let .Some(restored)=load_world(text) else {assert false;return}
+    assert save_world(restored)==.Some(text.clone())
+    let env=try {std.json.decode<GridEnvelope>(text)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let p=try {std.json.decode<CubeCheckpoint>(env.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    assert p.columns.len()==192 && p.state.len()==384
+    p.ids[1]=p.ids[0]
+    let modified=std.json.encode(p)
+    assert load_world(std.json.encode(GridEnvelope{sha256:grid_digest(modified),payload:move modified})).is_none()
+}
+
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavedDistance {
+    id:u64
+    first_id:u64
+    second_id:u64
+    rest_m:f64
+    compliance_m_per_n:f64
+    lambda:f64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ConstrainedCheckpoint {
+    version:u64
+    cubes:str
+    pins:Vec<u64>
+    links:Vec<SavedDistance>
+}
+
+// A constrained checkpoint wraps the same exact body packet and stores
+// only topology and the last valid substep's observable multipliers.
+// No second set of body poses exists during save or restoration.
+priv fn save_constrained_checkpoint(w:World)->Option<str> {
+    if !constrained_cube_authority(w) || w.cube_bodies.len()>128 || w.cube_links.len()>512 {return .None}
+    let .Some(cubes)=save_cube_checkpoint(w) else {return .None}
+    let links:Vec<SavedDistance>=[]
+    for l in w.cube_links {
+        if !std.f64.is_finite(l.lambda) || std.f64.abs(l.lambda)>1000000000000.0 {return .None}
+        links.push(SavedDistance{id:l.id,first_id:w.cube_bodies[l.first].id,second_id:w.cube_bodies[l.second].id,rest_m:l.rest_m,compliance_m_per_n:l.compliance_m_per_n,lambda:l.lambda})
+    }
+    let payload=std.json.encode(ConstrainedCheckpoint{version:3,cubes:move cubes,pins:w.cube_pins.clone(),links:move links})
+    let text=std.json.encode(GridEnvelope{sha256:grid_digest(payload),payload:move payload})
+    if std.bytes.of_str(text).len()>WORLD_CHECKPOINT_BYTES {return .None}
+    .Some(move text)
+}
+
+priv fn load_constrained_checkpoint(payload:str)->Option<World> {
+    let p=try {std.json.decode<ConstrainedCheckpoint>(payload)?} catch {std.json.Bad{..}=>return .None}
+    if p.version!=3 || p.pins.len()>128 || p.links.len()>512 || p.pins.len()+p.links.len()==0 {return .None}
+    let envelope=try {std.json.decode<GridEnvelope>(p.cubes)?} catch {std.json.Bad{..}=>return .None}
+    if grid_digest(envelope.payload)!=envelope.sha256 {return .None}
+    let .Some(w)=load_cube_checkpoint(envelope.payload) else {return .None}
+    if w.cube_bodies.len()>128 || w.resting {return .None}
+    for id in p.pins {
+        if cube_pinned(w,id) {return .None}
+        let .Some(i)=cube_index(w,id) else {return .None}
+        let body=w.cube_bodies[i].body
+        if vloodx.contact3d.norm(body.velocity)!=0.0 || vloodx.contact3d.norm(body.omega)!=0.0 || !pin_cube(mut w,id,true) {return .None}
+    }
+    for l in p.links {
+        if !std.f64.is_finite(l.lambda) || std.f64.abs(l.lambda)>1000000000000.0 || !add_cube_distance(mut w,l.id,l.first_id,l.second_id,l.rest_m,l.compliance_m_per_n) {return .None}
+    }
+    for i in 0..p.links.len() {w.cube_links[i].lambda=p.links[i].lambda}
+    .Some(move w)
+}
+
+test "native constrained checkpoint restores link force support and exact continuation" {
+    let .Some(a)=new(8,8,16) else {assert false;return}
+    assert configure(mut a,250,9810)
+    assert put(mut a,3,3,5,4) && put(mut a,3,3,6,1)
+    assert resize_blocks(mut a,1250)
+    let bottom=a.cube_bodies[0].id
+    let top=a.cube_bodies[1].id
+    assert pin_cube(mut a,top,true)
+    assert add_cube_distance(mut a,9,bottom,top,0.25,0.001)
+    for _ in 0..20 {step(mut a,true)}
+    let .Some(text)=save_world(a) else {assert false;return}
+    let .Some(b)=load_world(text) else {assert false;return}
+    assert constrained_cube_authority(b) && cube_pinned(b,top)
+    assert std.json.encode(cube_constraint(a,9))==std.json.encode(cube_constraint(b,9))
+    assert save_world(b)==.Some(text)
+    for _ in 0..20 {step(mut a,true);step(mut b,true);assert save_world(a)==save_world(b)}
+    assert a.tick==40 && b.tick==40
+}

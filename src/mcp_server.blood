@@ -20,19 +20,283 @@ pub struct WorldArgs {
     pub z:i64=0
     pub material:u8=1
     pub steps:u64=1
+    pub edge_dmm:u64=2500
+    pub gravity_mm:u64=9810
+    pub mode:u64=1
+    pub fw:u64=320
+    pub fh:u64=240
+    pub turn:u64=0
+    pub detail:u64=1
+    pub surface_materials:bool=false
+    pub scenario:u64=0
+    pub index:u64=0
+    pub id:u64=0
+    pub pinned:Option<bool>=.None
+    pub first_local:Option<AnchorOffset>=.None
+    pub second_local:Option<AnchorOffset>=.None
+    pub first_id:u64=0
+    pub second_id:u64=0
+    pub rest_m:Option<f64>=.None
+    pub compliance_m_per_n:Option<f64>=.None
+    pub tx:i64=0
+    pub ty:i64=0
+    pub tz:i64=0
+    pub x_mm:f64=0.0
+    pub y_mm:f64=0.0
+    pub z_mm:f64=0.0
+    pub value:u64=128
+    pub detailed:bool=false
+    pub compact:bool=false
+    pub text:str=""
+    pub transfer_id:u64=0
+    pub bytes:u64=0
+    pub offset:u64=0
+    pub sha256:str=""
+    pub elapsed_ns:u64=0
+    pub max_steps:u64=8
+    pub delta_j:f64=0.0
+    pub origin_x_m:f64=0.0
+    pub origin_y_m:f64=0.0
+    pub origin_z_m:f64=0.0
+    pub direction_x:f64=0.0
+    pub direction_y:f64=0.0
+    pub direction_z:f64=1.0
+    pub limit_m:f64=10.0
+    pub schema_version:u64=1
+    pub token:str=""
+    pub allow_open_sides:bool=false
+    pub baffle:Option<vloodx.cuboid.StaticBox>=.None
+    pub pixels_per_m:f64=100.0
+    pub camera_x_m:f64=0.0
+    pub camera_y_m:f64=0.0
+    pub camera_z_m:f64=1.0
 }
 
-pub struct AgentWorld { pub world:vloodx.voxel.World }
+@derive(std.Json)
+pub struct MixedAdded {pub id:u64}
+
+@derive(std.Json)
+pub struct CheckpointState {
+    pub tick:u64
+    pub text:str
+}
+@derive(std.Json)
+pub struct CheckpointCapability {pub supported:bool}
+@derive(std.Json)
+pub struct GeometryQuery {pub hit:Option<vloodx.voxel.GeometryHit>}
+
+@derive(std.Json)
+pub struct ModelClockReport {
+    pub world_tick:u64
+    pub native_rate_hz:u64
+    pub plan:vloodx.scheduler.ExactPlan
+}
+
+pub struct AgentWorld {
+    pub world:vloodx.voxel.World
+    pub suspended:Option<vloodx.voxel.SuspendedMixedWorld>
+    pub transfer:CheckpointTransfer
+    pub journal:vloodx.replay.Session
+    pub micro:vloodx.microcells.MicroWorld
+    pub rigid:vloodx.rigid.Scene
+    pub mixed:vloodx.mixed_world.World
+    pub hydro:vloodx.hydro.World
+    pub thermal:vloodx.thermal_elements.ThermalWorld
+    pub chunks:vloodx.chunks.World
+    pub chunk_clock:vloodx.scheduler.Fixed
+    pub world_clock:vloodx.scheduler.ExactClock
+    pub mixed_clock:vloodx.scheduler.ExactClock
+    pub cuboids:Vec<vloodx.cuboid.RigidCuboid>
+    pub oriented:vloodx.cuboid.OrientedWorld
+    pub assembly:vloodx.xpbd.Assembly
+    pub assembly_nodes:u64
+    pub assembly_constraints:u64
+}
 
 // One bounded scratch world per MCP session. Explicit operation names;
 // unknown fields and file paths are rejected before reaching the core.
-priv fn execute_world(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+priv fn execute_world(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result needs {std.tasks.Tasks} {
     let .Ok(a)=try call.decode<WorldArgs>() else { return mcp.Tool.Result.error("invalid_world_arguments") }
+    if a.surface_materials && a.op!="frame" && a.op!="frame_full" {return mcp.Tool.Result.error("surface_materials is a frame-only option")}
+    if a.op=="suspend_prepare" || a.op=="suspend_commit" || a.op=="suspension_status" || a.op=="suspension_load" || a.op=="resume_commit" {return execute_residency(mut state,a)}
+    if state.suspended.is_some() && a.op!="checkpoint_import_begin" && a.op!="checkpoint_import_append" && a.op!="checkpoint_transfer_abort" {return mcp.Tool.Result.error("owning native world suspended; resume or recover receipt first")}
+    if a.op=="checkpoint_prepare" || a.op=="checkpoint_export_chunk" || a.op=="checkpoint_import_begin" || a.op=="checkpoint_import_append" || a.op=="checkpoint_import_commit" || a.op=="checkpoint_transfer_abort" {return execute_transfer(mut state,a)}
+    if state.transfer.mode==2 && a.op!="snapshot" && a.op!="clock_inspect" && a.op!="checkpoint_supported" && a.op!="world_contract" {return mcp.Tool.Result.error("checkpoint import active; commit or abort before changing the world")}
+    if world_constraint_op(a.op) {return execute_world_constraint(mut state.world,a)}
+    let universal=a.op=="create" || a.op=="scenario" || a.op=="step" || a.op=="snapshot" || a.op=="frame" || a.op=="frame_full" || a.op=="checkpoint" || a.op=="checkpoint_supported" || a.op=="restore_checkpoint" || a.op=="clock_inspect" || a.op=="clock_configure" || a.op=="advance_time" || a.op=="mixed_snapshot" || a.op=="mixed_vapor_snapshot" || a.op=="mixed_moisture_snapshot" || a.op=="migrate_oriented" || a.op=="owned_oriented_snapshot" || a.op=="owned_oriented_frame" || a.op=="owned_oriented_pin" || a.op=="owned_oriented_anchor_add" || a.op=="owned_oriented_anchor_inspect" || a.op=="owned_oriented_distance_add" || a.op=="owned_oriented_distance_remove" || a.op=="owned_oriented_distance_inspect" || a.op=="owned_oriented_constraints" || a.op=="mixed_add_solid" || a.op=="mixed_add_water" || a.op=="mixed_region_plan" || a.op=="mixed_region_switch" || a.op=="mixed_baffle_set" || a.op=="mixed_baffle_clear" || a.op=="mixed_baffle_snapshot" || a.op=="mixed_heat" || a.op=="geometry_query" || a.op=="world_contract"
+    let cube_operation=a.op=="resize_blocks" || a.op=="cube_inspect" || a.op=="cube_move"
+    if !universal && !cube_operation && !vloodx.voxel.host_grid_active(state.world) {
+        return mcp.Tool.Result.error("grid operation unavailable in current body representation")
+    }
     match a.op {
+        "world_contract" => {return mcp.Tool.Result.structured(vloodx.voxel.host_world_contract(state.world)) ?? mcp.Tool.Result.error("world_contract_encoding_failed")},
+        "geometry_query" => {
+            if !vloodx.voxel.host_grid_active(state.world) && !vloodx.voxel.independent_cubes(state.world) && !vloodx.voxel.mixed_authority(state.world) {return mcp.Tool.Result.error("ordinary geometry query unsupported for current body authority")}
+            let origin=vloodx.contact3d.v(a.origin_x_m,a.origin_y_m,a.origin_z_m)
+            let direction=vloodx.contact3d.v(a.direction_x,a.direction_y,a.direction_z)
+            if !(vloodx.contact3d.norm(direction)>=0.000000000001 && a.limit_m>0.0 && a.limit_m<=1000.0) {return mcp.Tool.Result.error("invalid metric geometry query")}
+            let hit=vloodx.voxel.geometry_query(state.world,origin,direction,a.limit_m)
+            return mcp.Tool.Result.structured(GeometryQuery{hit:move hit}) ?? mcp.Tool.Result.error("geometry_encoding_failed")
+        },
+        "migrate_mixed" => {
+            let .Some(clock)=vloodx.scheduler.rebase_exact_empty(state.world_clock,120) else {return mcp.Tool.Result.error("pending fractional or whole native clock credit; rate change rejected")}
+            if !vloodx.voxel.migrate_mixed(mut state.world,a.edge_dmm) {return mcp.Tool.Result.error("mixed migration requires eligible bounded ordinary grid, water and solids; existing world unchanged")}
+            state.world_clock=clock
+        },
+        "mixed_heat" => {
+            if !(a.delta_j>= -100000000.0 && a.delta_j<=100000000.0) || !vloodx.voxel.mixed_heat(mut state.world,a.id,a.delta_j) {return mcp.Tool.Result.error("ordinary native mixed heat edit rejected")}
+        },
+        "migrate_oriented" => {
+            let .Some(clock)=vloodx.scheduler.rebase_exact_empty(state.world_clock,120) else {return mcp.Tool.Result.error("drain native clock credit before switching physical authority")}
+            if !vloodx.voxel.migrate_oriented(mut state.world,a.allow_open_sides) {return mcp.Tool.Result.error("bounded dry oriented migration rejected; closed bounds or explicit open-side opt-in required")}
+            state.world_clock=clock
+        },
+        "owned_oriented_pin" => {
+            let .Some(pinned)=a.pinned else {return mcp.Tool.Result.error("pinned must be explicitly supplied")}
+            if !vloodx.voxel.owned_oriented_pin(mut state.world,a.id,pinned) {return mcp.Tool.Result.error("oriented pin rejected")}
+        },
+        "owned_oriented_anchor_add" => {
+            let .Some(first)=a.first_local else {return mcp.Tool.Result.error("first local anchor required")}
+            let .Some(second)=a.second_local else {return mcp.Tool.Result.error("second local anchor required")}
+            let .Some(rest)=a.rest_m else {return mcp.Tool.Result.error("rest length required")}
+            let .Some(compliance)=a.compliance_m_per_n else {return mcp.Tool.Result.error("compliance required")}
+            if !vloodx.voxel.owned_oriented_anchor_add(mut state.world,a.id,a.first_id,a.second_id,anchor_offset(first),anchor_offset(second),rest,compliance) {return mcp.Tool.Result.error("owned oriented anchor rejected")}
+        },
+        "owned_oriented_anchor_inspect" => {
+            let .Some(s)=vloodx.voxel.owned_oriented_anchor(state.world,a.id) else {return mcp.Tool.Result.error("oriented link unavailable")}
+            return mcp.Tool.Result.structured(s) ?? mcp.Tool.Result.error("oriented anchor encode failed")
+        },
+        "owned_oriented_distance_add" => {
+            let .Some(rest)=a.rest_m else {return mcp.Tool.Result.error("rest length required")}
+            let .Some(compliance)=a.compliance_m_per_n else {return mcp.Tool.Result.error("compliance required")}
+            if !vloodx.voxel.owned_oriented_distance_add(mut state.world,a.id,a.first_id,a.second_id,rest,compliance) {return mcp.Tool.Result.error("oriented distance rejected")}
+        },
+        "owned_oriented_distance_remove" => {
+            if !vloodx.voxel.owned_oriented_distance_remove(mut state.world,a.id) {return mcp.Tool.Result.error("oriented link unavailable")}
+        },
+        "owned_oriented_distance_inspect" => {
+            let .Some(report)=vloodx.voxel.owned_oriented_distance(state.world,a.id) else {return mcp.Tool.Result.error("oriented link unavailable")}
+            return mcp.Tool.Result.structured(report) ?? mcp.Tool.Result.error("oriented distance encoding failed")
+        },
+        "owned_oriented_constraints" => {
+            let .Some(report)=vloodx.voxel.owned_oriented_constraints(state.world) else {return mcp.Tool.Result.error("owning oriented authority required")}
+            return mcp.Tool.Result.structured(report) ?? mcp.Tool.Result.error("oriented constraint encoding failed")
+        },
+        "owned_oriented_snapshot" => {
+            let .Some(m)=vloodx.voxel.owned_oriented_snapshot(state.world) else {return mcp.Tool.Result.error("owning oriented authority required")}
+            return mcp.Tool.Result.structured(m) ?? mcp.Tool.Result.error("oriented_snapshot_encoding_failed")
+        },
+        "owned_oriented_frame" => {
+            let camera=vloodx.cuboid.OrientedCamera{width:a.fw,height:a.fh,turn:a.turn,pixels_per_m:a.pixels_per_m,target:vloodx.contact3d.v(a.camera_x_m,a.camera_y_m,a.camera_z_m)}
+            let .Some(frame)=vloodx.voxel.owned_oriented_frame(state.world,camera) else {return mcp.Tool.Result.error("owning oriented frame unavailable or invalid camera")}
+            return mcp.Tool.Result.structured(frame) ?? mcp.Tool.Result.error("oriented_frame_encoding_failed")
+        },
+        "mixed_baffle_set" => {
+            let .Some(b)=a.baffle else {return mcp.Tool.Result.error("explicit rotated boundary geometry required")}
+            if !vloodx.voxel.mixed_set_baffle(mut state.world,b) {return mcp.Tool.Result.error("native mixed boundary invalid or occupied; world unchanged")}
+        },
+        "mixed_baffle_clear" => {
+            if !vloodx.voxel.mixed_clear_baffle(mut state.world,a.id) {return mcp.Tool.Result.error("native mixed boundary identity mismatch; world unchanged")}
+        },
+        "mixed_baffle_snapshot" => {
+            let .Some(p)=vloodx.voxel.mixed_baffle_snapshot(state.world) else {return mcp.Tool.Result.error("active world is not mixed authority")}
+            return mcp.Tool.Result.structured(p) ?? mcp.Tool.Result.error("mixed_boundary_encoding_failed")
+        },
+        "mixed_moisture_snapshot" => {
+            let .Some(m)=vloodx.voxel.mixed_moisture_snapshot(state.world) else {return mcp.Tool.Result.error("active world has not migrated to mixed authority")}
+            return mcp.Tool.Result.structured(m) ?? mcp.Tool.Result.error("moisture_encoding_failed")
+        },
+        "mixed_add_solid" | "mixed_add_water" => {
+            let p=vloodx.contact3d.v(a.x_mm/1000.0,a.y_mm/1000.0,a.z_mm/1000.0)
+            let id=if a.op=="mixed_add_solid" {vloodx.voxel.mixed_add_solid(mut state.world,a.material,p,a.edge_dmm.to_f64()/10000.0)}
+                else {vloodx.voxel.mixed_add_water(mut state.world,p)}
+            if id==0 {return mcp.Tool.Result.error("native mixed material edit rejected")}
+            return mcp.Tool.Result.structured(MixedAdded{id}) ?? mcp.Tool.Result.error("material_id_encoding_failed")
+        },
+        "mixed_region_plan" => {
+            let .Some(p)=vloodx.voxel.prepare_mixed_region(state.world,a.width,a.depth,a.height) else {return mcp.Tool.Result.error("invalid mixed domain or matter crosses proposed closed boundary")}
+            return mcp.Tool.Result.structured(p) ?? mcp.Tool.Result.error("mixed_region_encoding_failed")
+        },
+        "mixed_region_switch" => {
+            if !vloodx.voxel.switch_mixed_region(mut state.world,a.width,a.depth,a.height,a.schema_version,a.token) {return mcp.Tool.Result.error("mixed region token or bounds rejected; world unchanged")}
+        },
+        "mixed_vapor_snapshot" => {
+            let .Some(m)=vloodx.voxel.mixed_vapor_snapshot(state.world) else {return mcp.Tool.Result.error("active world has not migrated to mixed authority")}
+            return mcp.Tool.Result.structured(m) ?? mcp.Tool.Result.error("vapor_encoding_failed")
+        },
+        "mixed_snapshot" => {
+            let .Some(m)=vloodx.voxel.mixed_snapshot(state.world) else {return mcp.Tool.Result.error("active world has not migrated to mixed authority")}
+            return mcp.Tool.Result.structured(m) ?? mcp.Tool.Result.error("mixed_encoding_failed")
+        },
+        "clock_inspect" | "clock_configure" | "advance_time" => {
+            let rate=vloodx.voxel.model_hz(state.world)
+            if a.op=="clock_configure" {
+                if a.max_steps<1 || a.max_steps>8 {return mcp.Tool.Result.error("native model clock max 1..8 ticks per request")}
+                let .Some(c)=vloodx.scheduler.reconfigure_exact(state.world_clock,rate,a.max_steps) else {return mcp.Tool.Result.error("native_clock_unavailable_or_pending_credit")}
+                state.world_clock=c
+            }
+            let plan=vloodx.scheduler.exact_stats(state.world_clock)
+            if a.op=="advance_time" {
+                if a.elapsed_ns>1000000000 {return mcp.Tool.Result.error("wall elapsed request must be <=1 second; drain backlog with zero")}
+                let .Some(next)=vloodx.scheduler.advance_voxel(mut state.world_clock,mut state.world,a.elapsed_ns,true) else {return mcp.Tool.Result.error("model clock rate mismatch or advance invalid; explicitly configure clock for current world")}
+                plan=next
+            }
+            return mcp.Tool.Result.structured(ModelClockReport{world_tick:vloodx.voxel.world_tick(state.world),native_rate_hz:rate,plan}) ?? mcp.Tool.Result.error("clock_encoding_failed")
+        },
+        "checkpoint_supported" => {
+            return mcp.Tool.Result.structured(CheckpointCapability{supported:vloodx.voxel.can_checkpoint_world(state.world)}) ?? mcp.Tool.Result.error("checkpoint_encoding_failed")
+        },
+        "checkpoint" => {
+            let .Some(text)=vloodx.voxel.save_world(state.world) else {return mcp.Tool.Result.error("bounded ordinary grid or dry cube checkpoint unavailable for active world")}
+            return mcp.Tool.Result.structured(CheckpointState{tick:vloodx.voxel.world_tick(state.world),text:move text}) ?? mcp.Tool.Result.error("checkpoint_encoding_failed")
+        },
+        "restore_checkpoint" => {
+            let .Some(w)=vloodx.voxel.load_world(a.text) else {return mcp.Tool.Result.error("checkpoint validation failed; active world unchanged")}
+            let .Some(c)=vloodx.scheduler.exact_clock(vloodx.voxel.model_hz(w),8) else {return mcp.Tool.Result.error("native_clock_unavailable")}
+            state.world=move w
+            state.world_clock=c
+        },
+        "scenario" => {
+            let .Some(w)=vloodx.voxel.host_scenario(a.scenario) else {return mcp.Tool.Result.error("unsupported ordinary native fixture")}
+            let .Some(c)=vloodx.scheduler.exact_clock(vloodx.voxel.model_hz(w),8) else {return mcp.Tool.Result.error("native_clock_unavailable")}
+            state.world=move w
+            state.world_clock=c
+        },
+        "resize_blocks" => {
+            let rate:u64=if vloodx.voxel.mixed_authority(state.world) {120} else {60}
+            let .Some(clock)=vloodx.scheduler.rebase_exact_empty(state.world_clock,rate) else {return mcp.Tool.Result.error("pending fractional or whole native clock credit; rate change rejected")}
+            if !vloodx.voxel.resize_blocks(mut state.world,a.edge_dmm) {return mcp.Tool.Result.error("physical resize rejected; dry solid world and valid dimensions required")}
+            state.world_clock=clock
+        },
+        "cube_inspect" => {
+            let .Some(c)=vloodx.voxel.inspect_cube(state.world,a.index) else {return mcp.Tool.Result.error("cube index unavailable")}
+            return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("cube_encoding_failed")
+        },
+        "cube_move" => {
+            let .Some(c)=vloodx.voxel.move_cube_center(mut state.world,a.index,a.id,a.x_mm,a.y_mm,a.z_mm) else {return mcp.Tool.Result.error("invalid, blocked or unsupported cube center")}
+            return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("cube_encoding_failed")
+        },
+        "move" => {
+            if !vloodx.voxel.carry(mut state.world,a.x,a.y,a.z,a.tx,a.ty,a.tz,a.id) {return mcp.Tool.Result.error("invalid or blocked grid move")}
+        },
+        "temperature" => {
+            if !vloodx.voxel.climate_brush(mut state.world,a.x,a.y,a.z,a.mode) {return mcp.Tool.Result.error("temperature edit requires compatible soil or water and mode 1..4")}
+        },
+        "water_ripple" => {
+            if !vloodx.voxel.water_ripple(mut state.world,a.x,a.y) {return mcp.Tool.Result.error("water ripple requires wet column")}
+        },
+        "water_resistance" => {
+            if !vloodx.voxel.resistance(mut state.world,a.value) {return mcp.Tool.Result.error("water resistance requires 64..1024")}
+        },
+        "water_focus" => {
+            if a.x<0 || a.y<0 || !vloodx.voxel.focus_flow(mut state.world,a.x.to_u64(),a.y.to_u64(),a.detailed) {return mcp.Tool.Result.error("water focus requires valid 8x8 world patch")}
+        },
         "create" => {
             if a.width>64 || a.depth>64 || a.height>64 { return mcp.Tool.Result.error("session world limit: 1..64 per axis") }
             let .Some(w)=vloodx.voxel.new(a.width,a.depth,a.height) else { return mcp.Tool.Result.error("invalid_world_dimensions") }
+            let .Some(c)=vloodx.scheduler.exact_clock(vloodx.voxel.model_hz(w),8) else {return mcp.Tool.Result.error("native_clock_unavailable")}
             state.world=move w
+            state.world_clock=c
         },
         "put" => {
             if !vloodx.voxel.put(mut state.world,a.x,a.y,a.z,a.material) { return mcp.Tool.Result.error("invalid_or_occupied_cell") }
@@ -42,16 +306,113 @@ priv fn execute_world(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result 
         },
         "step" => {
             if a.steps<1 || a.steps>5 { return mcp.Tool.Result.error("steps must be 1..5") }
-            for _ in 0..a.steps { vloodx.voxel.step(mut state.world,true) }
+            for _ in 0..a.steps {
+                let before=vloodx.voxel.world_tick(state.world)
+                vloodx.voxel.step(mut state.world,true)
+                if vloodx.voxel.world_tick(state.world)!=before+1 {return mcp.Tool.Result.error("native tick rejected; inspect current committed world tick before retrying")}
+            }
         },
         "inspect" => {
             let .Some(c)=vloodx.voxel.at(state.world,a.x,a.y,a.z) else { return mcp.Tool.Result.error("outside_world") }
             return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("cell_encoding_failed")
         },
+        "configure_grid" => {
+            if a.edge_dmm<1 || a.edge_dmm>10000 {return mcp.Tool.Result.error("invalid metric grid pitch")}
+            let .Some(clock)=vloodx.scheduler.rebase_exact_empty(state.world_clock,vloodx.microcells.rate(a.edge_dmm)) else {return mcp.Tool.Result.error("pending fractional or whole native clock credit; rate change rejected")}
+            if !vloodx.voxel.configure_host_grid(mut state.world,a.edge_dmm,a.gravity_mm) { return mcp.Tool.Result.error("metric grid requires an empty, unstepped world and valid physical units") }
+            state.world_clock=clock
+        },
+        "weather_start" => {
+            if !vloodx.voxel.start_host_weather(mut state.world,a.mode) { return mcp.Tool.Result.error("ordinary weather mode 1..3 requires a 3D native world") }
+        },
+        "weather_stop" => {vloodx.voxel.stop_weather(mut state.world)},
+        "frame" | "frame_full" => {
+            let max_w=if a.op=="frame_full" {1920u64} else {320u64}
+            let max_h=if a.op=="frame_full" {1080u64} else {240u64}
+            if a.fw<96 || a.fw>max_w || a.fh<96 || a.fh>max_h || a.turn>3 || (a.detail!=1 && a.detail!=2 && a.detail!=4) {return mcp.Tool.Result.error("agent frame bounds: frame 96..320 x 96..240; frame_full 96..1920 x 96..1080; turn 0..3; detail 1,2,4")}
+            if a.surface_materials && !vloodx.voxel.surface_materials_supported(state.world) {return mcp.Tool.Result.error("surface_materials requires a 3D native grid authority")}
+            let v=vloodx.voxel.View{width:a.fw,height:a.fh,turn:a.turn,detail:a.detail,zoom:1000,pan_x:0,pan_y:0,shadows:true,grid:false,surface_materials:a.surface_materials}
+            let history=vloodx.voxel.empty_history()
+            let .Some(f)=vloodx.voxel.next_frame_parallel(mut state.world,v,mut history,0) else {return mcp.Tool.Result.error("native_frame_unavailable")}
+            return mcp.Tool.Result.structured(f) ?? mcp.Tool.Result.error("frame_encoding_failed")
+        },
         "snapshot" => (),
         _ => return mcp.Tool.Result.error("unknown_world_operation")
     }
-    mcp.Tool.Result.structured(vloodx.voxel.snapshot(state.world)) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
+    if a.compact || vloodx.voxel.host_large_world(state.world) {
+        mcp.Tool.Result.structured(vloodx.voxel.raster_snapshot(state.world)) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
+    } else {
+        mcp.Tool.Result.structured(vloodx.voxel.snapshot(state.world)) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct JournalArgs {
+    pub op:str
+    pub width:u64=8
+    pub depth:u64=8
+    pub height:u64=8
+    pub edge_dmm:u64=2500
+    pub gravity_mm:u64=9810
+    pub x:i64=0
+    pub y:i64=0
+    pub z:i64=0
+    pub tx:i64=0
+    pub ty:i64=0
+    pub tz:i64=0
+    pub id:u64=0
+    pub value:u32=1
+    pub text:str=""
+}
+
+@derive(std.Json)
+pub struct JournalState {
+    pub length:u64
+    pub text:str
+}
+
+// The journal owns its own authoritative world until explicitly published.
+// No paths accepted. Saves are caller-owned strings with native SHA integrity.
+priv fn execute_journal(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<JournalArgs>() else {return mcp.Tool.Result.error("invalid_journal_arguments")}
+    match a.op {
+        "create" => {
+            let config=vloodx.replay.Config{width:a.width,depth:a.depth,height:a.height,edge_dmm:a.edge_dmm,gravity_mm:a.gravity_mm}
+            let .Some(s)=vloodx.replay.new(config) else {return mcp.Tool.Result.error("invalid_or_oversized_journal_world")}
+            state.journal=move s
+        },
+        "restore" => {
+            let .Some(s)=vloodx.replay.restore(a.text) else {return mcp.Tool.Result.error("journal validation or replay failed; session unchanged")}
+            state.journal=move s
+        },
+        "save" => {
+            return mcp.Tool.Result.structured(JournalState{length:vloodx.replay.length(state.journal),text:vloodx.replay.save(state.journal)}) ?? mcp.Tool.Result.error("journal_encoding_failed")
+        },
+        "publish" => {
+            if state.suspended.is_some() || state.transfer.mode==2 {return mcp.Tool.Result.error("owning world suspended or import active; journal publication rejected")}
+            // Replay a verified copy rather than detach the journal from its world.
+            let save=vloodx.replay.save(state.journal)
+            let .Some(s)=vloodx.replay.restore(save) else {return mcp.Tool.Result.error("journal publication failed; session unchanged")}
+            let w=vloodx.replay.into_world(move s)
+            let .Some(c)=vloodx.scheduler.exact_clock(vloodx.voxel.model_hz(w),8) else {return mcp.Tool.Result.error("native_clock_unavailable")}
+            state.world=move w
+            state.world_clock=c
+            return mcp.Tool.Result.structured(vloodx.voxel.raster_snapshot(state.world)) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
+        },
+        "inspect" => {
+            let .Some(c)=vloodx.replay.at(state.journal,a.x,a.y,a.z) else {return mcp.Tool.Result.error("outside_journal_world")}
+            return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("cell_encoding_failed")
+        },
+        "snapshot" => (),
+        _ => {
+            let op:u8=match a.op {"put"=>1,"erase"=>2,"move"=>3,"step"=>4,"temperature"=>5,"weather_start"=>6,"weather_stop"=>7,_=>0}
+            if op==0 || (op==4 && a.value>5) {return mcp.Tool.Result.error("unsupported journal operation or step limit")}
+            let cmd=vloodx.replay.Command{op,x:a.x,y:a.y,z:a.z,tx:a.tx,ty:a.ty,tz:a.tz,id:a.id,value:a.value}
+            if !vloodx.replay.record(mut state.journal,cmd) {return mcp.Tool.Result.error("journal command rejected; not recorded")}
+        }
+    }
+    mcp.Tool.Result.structured(vloodx.replay.snapshot(state.journal)) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
 }
 
 priv fn execute(call: mcp.Tool.Call) -> mcp.Tool.Result {
@@ -71,16 +432,43 @@ priv fn execute(call: mcp.Tool.Call) -> mcp.Tool.Result {
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide {std.tasks.PoolTasks} { main_loop() }
+}
+priv fn main_loop() -> u8 needs {std.sys.Stdio,std.tasks.Tasks} {
     try {
         let schema = mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"width":{"type":"integer","minimum":12,"maximum":128},"height":{"type":"integer","minimum":12,"maximum":128},"steps":{"type":"integer","minimum":0,"maximum":600}},"required":["width","height","steps"]}"#)?
         let tool = mcp.Tool.new("vloodx_simulate", "Run an isolated deterministic scalar CPU scene; return actual cell raster and material counts.", move schema)
-        let world_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","put","erase","step","inspect","snapshot"]},"width":{"type":"integer","minimum":1,"maximum":64},"depth":{"type":"integer","minimum":1,"maximum":64},"height":{"type":"integer","minimum":1,"maximum":64},"x":{"type":"integer","minimum":0,"maximum":63},"y":{"type":"integer","minimum":0,"maximum":63},"z":{"type":"integer","minimum":0,"maximum":63},"material":{"type":"integer","minimum":1,"maximum":12},"steps":{"type":"integer","minimum":1,"maximum":5}},"required":["op"]}"#)?
-        let world_tool=mcp.Tool.new("vloodx_world","Create, inspect and edit one isolated 3D voxel scratch world; step real Blood physics. No persistent project writes.",move world_schema)
+        let world_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","scenario","put","erase","move","step","inspect","snapshot","configure_grid","resize_blocks","cube_inspect","cube_move","weather_start","weather_stop","temperature","water_ripple","water_resistance","water_focus","frame","frame_full","checkpoint_supported","checkpoint","restore_checkpoint","clock_inspect","clock_configure","advance_time","migrate_mixed","mixed_snapshot","mixed_heat","mixed_vapor_snapshot","geometry_query","world_contract","cube_pin","cube_pin_state","cube_distance_add","cube_distance_remove","cube_distance_inspect","cube_constraints","checkpoint_prepare","checkpoint_export_chunk","checkpoint_import_begin","checkpoint_import_append","checkpoint_import_commit","checkpoint_transfer_abort","medium_cube_contacts","mixed_moisture_snapshot","mixed_add_solid","mixed_add_water","mixed_region_plan","mixed_region_switch","migrate_oriented","owned_oriented_snapshot","owned_oriented_frame","owned_oriented_pin","owned_oriented_anchor_add","owned_oriented_anchor_inspect","owned_oriented_distance_add","owned_oriented_distance_remove","owned_oriented_distance_inspect","owned_oriented_constraints","mixed_baffle_set","mixed_baffle_clear","mixed_baffle_snapshot","suspend_prepare","suspend_commit","suspension_status","suspension_load","resume_commit"]},"width":{"type":"integer","minimum":1,"maximum":64},"depth":{"type":"integer","minimum":1,"maximum":64},"height":{"type":"integer","minimum":1,"maximum":64},"x":{"type":"integer","minimum":0,"maximum":191},"y":{"type":"integer","minimum":0,"maximum":127},"z":{"type":"integer","minimum":0,"maximum":95},"tx":{"type":"integer","minimum":0,"maximum":191},"ty":{"type":"integer","minimum":0,"maximum":127},"tz":{"type":"integer","minimum":0,"maximum":95},"material":{"type":"integer","enum":[1,2,3,4,5,6,7,8,9,10,11,12,20,25,26,27,28]},"steps":{"type":"integer","minimum":1,"maximum":5},"edge_dmm":{"type":"integer","minimum":1,"maximum":10000},"gravity_mm":{"type":"integer","minimum":1000,"maximum":25000},"mode":{"type":"integer","minimum":1,"maximum":4},"fw":{"type":"integer","minimum":96,"maximum":1920},"fh":{"type":"integer","minimum":96,"maximum":1080},"turn":{"type":"integer","minimum":0,"maximum":3},"scenario":{"type":"integer","enum":[0,1,2,3,4,5,8,9,10,11,12,13,14,15,16,17,18,19]},"index":{"type":"integer","minimum":0,"maximum":1048575},"id":{"type":"integer","minimum":0,"maximum":9007199254740991},"value":{"type":"integer","minimum":64,"maximum":1024},"detail":{"type":"integer","enum":[1,2,4]},"x_mm":{"type":"number","minimum":0,"maximum":192000},"y_mm":{"type":"number","minimum":0,"maximum":192000},"z_mm":{"type":"number","minimum":0,"maximum":192000},"detailed":{"type":"boolean"},"compact":{"type":"boolean"},"text":{"type":"string","maxLength":16777216},"elapsed_ns":{"type":"integer","minimum":0,"maximum":1000000000},"max_steps":{"type":"integer","minimum":1,"maximum":8},"delta_j":{"type":"number","minimum":-100000000,"maximum":100000000},"origin_x_m":{"type":"number","minimum":-1000000,"maximum":1000000},"origin_y_m":{"type":"number","minimum":-1000000,"maximum":1000000},"origin_z_m":{"type":"number","minimum":-1000000,"maximum":1000000},"direction_x":{"type":"number","minimum":-1,"maximum":1},"direction_y":{"type":"number","minimum":-1,"maximum":1},"direction_z":{"type":"number","minimum":-1,"maximum":1},"limit_m":{"type":"number","minimum":0.0001,"maximum":1000},"pinned":{"type":"boolean"},"first_local":{"type":"object","additionalProperties":false,"properties":{"x":{"type":"number","minimum":-2,"maximum":2},"y":{"type":"number","minimum":-2,"maximum":2},"z":{"type":"number","minimum":-2,"maximum":2}},"required":["x","y","z"]},"second_local":{"type":"object","additionalProperties":false,"properties":{"x":{"type":"number","minimum":-2,"maximum":2},"y":{"type":"number","minimum":-2,"maximum":2},"z":{"type":"number","minimum":-2,"maximum":2}},"required":["x","y","z"]},"first_id":{"type":"integer","minimum":0,"maximum":9007199254740991},"second_id":{"type":"integer","minimum":0,"maximum":9007199254740991},"rest_m":{"type":"number","minimum":0.001,"maximum":1000},"compliance_m_per_n":{"type":"number","minimum":0,"maximum":1000000},"transfer_id":{"type":"integer","minimum":1,"maximum":9007199254740991},"bytes":{"type":"integer","minimum":1,"maximum":16777216},"offset":{"type":"integer","minimum":0,"maximum":16777216},"sha256":{"type":"string","maxLength":64},"schema_version":{"type":"integer","minimum":1,"maximum":1},"token":{"type":"string","minLength":64,"maxLength":64},"allow_open_sides":{"type":"boolean"},"pixels_per_m":{"type":"number","minimum":1,"maximum":1000},"camera_x_m":{"type":"number","minimum":-1000,"maximum":1000},"camera_y_m":{"type":"number","minimum":-1000,"maximum":1000},"camera_z_m":{"type":"number","minimum":-1000,"maximum":1000},"baffle":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"integer","minimum":1,"maximum":9007199254740991},"position":{"type":"object","additionalProperties":false,"properties":{"x":{"type":"number","minimum":0,"maximum":80},"y":{"type":"number","minimum":0,"maximum":80},"z":{"type":"number","minimum":0,"maximum":80}},"required":["x","y","z"]},"half":{"type":"object","additionalProperties":false,"properties":{"x":{"type":"number","minimum":0.05,"maximum":2},"y":{"type":"number","minimum":0.05,"maximum":2},"z":{"type":"number","minimum":0.05,"maximum":2}},"required":["x","y","z"]},"rotation":{"type":"object","additionalProperties":false,"properties":{"w":{"type":"number","minimum":-1,"maximum":1},"x":{"type":"number","minimum":-1,"maximum":1},"y":{"type":"number","minimum":-1,"maximum":1},"z":{"type":"number","minimum":-1,"maximum":1}},"required":["w","x","y","z"]}},"required":["id","position","half","rotation"]},"surface_materials":{"type":"boolean"}},"required":["op"]}"#)?
+        let world_tool=mcp.Tool.new("vloodx_world","Create, inspect and edit one isolated 3D voxel scratch world; step real Blood physics, load ordinary native fixtures, edit grid/cube bodies in engine coordinates, configure a metric grid, edit water and temperature, apply natural weather sample a bounded native frame or frame_full at up to 1920x1080 (native strip workers when supported), advance exact native model time, migrate eligible grid into single mixed continuous or dry oriented authority, add actual heterogeneous matter, inspect vapor/moisture and oriented frames, change bounded mixed domain, query ordinary geometry in metric space, or save/restore a supported native owning-world checkpoint. No persistent project writes.",move world_schema)
+        let journal_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","put","erase","move","step","temperature","weather_start","weather_stop","inspect","snapshot","save","restore","publish"]},"width":{"type":"integer","minimum":1,"maximum":192},"depth":{"type":"integer","minimum":1,"maximum":128},"height":{"type":"integer","minimum":1,"maximum":96},"edge_dmm":{"type":"integer","minimum":1,"maximum":10000},"gravity_mm":{"type":"integer","minimum":1000,"maximum":25000},"x":{"type":"integer","minimum":0,"maximum":191},"y":{"type":"integer","minimum":0,"maximum":127},"z":{"type":"integer","minimum":0,"maximum":95},"tx":{"type":"integer","minimum":0,"maximum":191},"ty":{"type":"integer","minimum":0,"maximum":127},"tz":{"type":"integer","minimum":0,"maximum":95},"id":{"type":"integer","minimum":0,"maximum":9007199254740991},"value":{"type":"integer","minimum":0,"maximum":12},"text":{"type":"string","maxLength":2097152}},"required":["op"]}"#)?
+        let journal_tool=mcp.Tool.new("vloodx_journal","Bounded deterministic native grid journal. Create, record ordinary world edits/steps, save or restore caller-owned JSON, or explicitly publish a reconstructed copy into vloodx_world. No filesystem access or arbitrary code.",move journal_schema)
+        let micro_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","link","stats","set_block","set_cell","inspect","activate","step","configure","regrid","slice","vertical_slice"]},"target":{"type":"string","enum":["scratch","world"]},"width":{"type":"integer","minimum":1,"maximum":16},"depth":{"type":"integer","minimum":1,"maximum":16},"height":{"type":"integer","minimum":1,"maximum":16},"x":{"type":"integer","minimum":0,"maximum":192000},"y":{"type":"integer","minimum":0,"maximum":128000},"z":{"type":"integer","minimum":0,"maximum":96000},"material":{"type":"integer","minimum":0,"maximum":12},"divisions":{"type":"integer","minimum":1,"maximum":1000},"edge_dmm":{"type":"integer","minimum":1,"maximum":10000},"gravity_mm":{"type":"integer","minimum":1000,"maximum":25000},"steps":{"type":"integer","minimum":1,"maximum":120},"sw":{"type":"integer","minimum":1,"maximum":100},"sh":{"type":"integer","minimum":1,"maximum":100}},"required":["op"]}"#)?
+        let micro_tool=mcp.Tool.new("vloodx_microcells","Bounded native fine microcell storage, material queries, slices and local grain gravity. Explicit scratch or linked active world target; linked physics steps through vloodx_world.",move micro_schema)
+        let rigid_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","workshop","disk","plane","step","snapshot"]},"x":{"type":"number","minimum":-100,"maximum":100},"y":{"type":"number","minimum":-100,"maximum":100},"radius":{"type":"number","minimum":0.01,"maximum":5},"mass":{"type":"number","minimum":0.001,"maximum":100},"friction":{"type":"number","minimum":0,"maximum":2},"bounce":{"type":"number","minimum":0,"maximum":1},"nx":{"type":"number","minimum":-1,"maximum":1},"ny":{"type":"number","minimum":-1,"maximum":1},"offset":{"type":"number","minimum":-100,"maximum":100},"gravity":{"type":"number","minimum":0,"maximum":25},"steps":{"type":"integer","minimum":1,"maximum":60}},"required":["op"]}"#)?
+        let rigid_tool=mcp.Tool.new("vloodx_rigid","Independent native planar rigid disk scratch solver. Create ordinary disks and unit planes; inspect positions, rotations and fixed-step gravity. Not a coupled voxel world.",move rigid_schema)
+        let mixed_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","add_solid","add_water","heat","resize_all","step","snapshot","vapor_snapshot","checkpoint","restore_checkpoint","clock_inspect","clock_configure","advance_time","moisture_snapshot","region_plan","region_switch"]},"bx":{"type":"number","minimum":0.06,"maximum":80},"by":{"type":"number","minimum":0.06,"maximum":80},"bz":{"type":"number","minimum":0.06,"maximum":80},"spacing":{"type":"number","minimum":0.02,"maximum":0.4},"x":{"type":"number","minimum":0,"maximum":80},"y":{"type":"number","minimum":0,"maximum":80},"z":{"type":"number","minimum":0,"maximum":80},"vx":{"type":"number","minimum":-4,"maximum":4},"vy":{"type":"number","minimum":-4,"maximum":4},"vz":{"type":"number","minimum":-4,"maximum":4},"edge":{"type":"number","minimum":0.02,"maximum":0.4},"density":{"type":"number","minimum":1,"maximum":22000},"delta_j":{"type":"number","minimum":-100000000,"maximum":100000000},"id":{"type":"integer","minimum":1,"maximum":9007199254740991},"material":{"type":"integer","enum":[1,2,4,5,6,7,8,9,10,11,12,20,25,26,27,28]},"steps":{"type":"integer","minimum":1,"maximum":60},"elapsed_ns":{"type":"integer","minimum":0,"maximum":1000000000},"max_steps":{"type":"integer","minimum":1,"maximum":16},"text":{"type":"string","maxLength":2097152},"schema_version":{"type":"integer","minimum":1,"maximum":1},"token":{"type":"string","minLength":64,"maxLength":64}},"required":["op"]}"#)?
+        let mixed_tool=mcp.Tool.new("vloodx_mixed","Separate bounded coupled native continuous water/solid world. Create, add ordinary physical cubes or water parcels by stable ID, resize shared physical extent, step and inspect real mass/contact ledgers, water phases, soil moisture/drainage and closed-domain plans. No web or renderer dependency.",move mixed_schema)
+        let hydro_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","set_column","inspect","step","snapshot"]},"width":{"type":"integer","minimum":1,"maximum":32},"height":{"type":"integer","minimum":1,"maximum":32},"x":{"type":"integer","minimum":0,"maximum":31},"y":{"type":"integer","minimum":0,"maximum":31},"steps":{"type":"integer","minimum":1,"maximum":5},"dx_m":{"type":"number","minimum":0.05,"maximum":10},"dy_m":{"type":"number","minimum":0.05,"maximum":10},"gravity":{"type":"number","minimum":1,"maximum":25},"depth_m":{"type":"number","minimum":0,"maximum":2},"u_ms":{"type":"number","minimum":-2,"maximum":2},"v_ms":{"type":"number","minimum":-2,"maximum":2},"bed_m":{"type":"number","minimum":-2,"maximum":2},"dt_s":{"type":"number","minimum":0.0001,"maximum":0.1}},"required":["op"]}"#)?
+        let hydro_tool=mcp.Tool.new("vloodx_hydro","Separate bounded shallow-water native columns; set physical depth/velocity/bed, inspect and step through native CFL, return SI time and volume. Not coupled to voxel grid.",move hydro_schema)
+        let thermal_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","put_water","put_dirt","heat","inspect","step","snapshot"]},"width":{"type":"integer","minimum":2,"maximum":32},"height":{"type":"integer","minimum":2,"maximum":32},"x":{"type":"integer","minimum":0,"maximum":31},"y":{"type":"integer","minimum":0,"maximum":31},"mass_g":{"type":"integer","minimum":1,"maximum":1000},"energy_mj":{"type":"integer","minimum":-200000000,"maximum":4000000000},"delta_mj":{"type":"integer","minimum":-5000000,"maximum":5000000},"steps":{"type":"integer","minimum":1,"maximum":30}},"required":["op"]}"#)?
+        let thermal_tool=mcp.Tool.new("vloodx_thermal","Separate bounded ordinary water/dirt thermal reference; edit enthalpy and step conductive exchange with native phase and energy ledger. No reactive or pressure model.",move thermal_schema)
+        let materials_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["list","get"]},"id":{"type":"integer","minimum":1,"maximum":28}},"required":["op"]}"#)?
+        let materials_tool=mcp.Tool.new("vloodx_materials","Read-only native built-in material names, reference physical metadata and actual solver admission profiles. Not a universal calibrated material law.",move materials_schema)
+        let capability_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{}}"#)?
+        let capability_tool=mcp.Tool.new("vloodx_capabilities","Discover actual engine tool scopes, active-world vs separate native scratch models and remaining source-only module gaps. No mutation.",move capability_schema)
+        let chunks_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","put","erase","move","inspect","wake","sleep","dirty_version","list_chunks","halo","halo_sample","step","configure_clock","advance","checkpoint","restore_checkpoint","stream_stats","is_paged","evict_chunk","restore_chunk","heat","moisture","temperature","thermal_stats","thermal_step","coupled_step","stats","availability","current_region","prepare_region","switch_region","consume_mixed"]},"width":{"type":"integer","minimum":1,"maximum":1048576},"depth":{"type":"integer","minimum":1,"maximum":1048576},"height":{"type":"integer","minimum":1,"maximum":1048576},"x":{"type":"integer","minimum":0,"maximum":1048575},"y":{"type":"integer","minimum":0,"maximum":1048575},"z":{"type":"integer","minimum":0,"maximum":1048575},"tx":{"type":"integer","minimum":0,"maximum":1048575},"ty":{"type":"integer","minimum":0,"maximum":1048575},"tz":{"type":"integer","minimum":0,"maximum":1048575},"cx":{"type":"integer","minimum":0,"maximum":65535},"cy":{"type":"integer","minimum":0,"maximum":65535},"cz":{"type":"integer","minimum":0,"maximum":65535},"lx":{"type":"integer","minimum":-1,"maximum":16},"ly":{"type":"integer","minimum":-1,"maximum":16},"lz":{"type":"integer","minimum":-1,"maximum":16},"max_chunks":{"type":"integer","minimum":1,"maximum":256},"material":{"type":"integer","minimum":1,"maximum":12},"id":{"type":"integer","minimum":0,"maximum":9007199254740991},"steps":{"type":"integer","minimum":1,"maximum":5},"hz":{"type":"integer","minimum":1,"maximum":240},"max_steps":{"type":"integer","minimum":1,"maximum":8},"elapsed_ns":{"type":"integer","minimum":0,"maximum":1000000000},"delta_mj":{"type":"integer","minimum":-1000000,"maximum":1000000},"amount_mg":{"type":"integer","minimum":1,"maximum":1000},"dt_ms":{"type":"integer","minimum":1,"maximum":1000},"text":{"type":"string","maxLength":16777216},"schema_version":{"type":"integer","minimum":1,"maximum":1},"bounds":{"type":"object","additionalProperties":false,"properties":{"x0":{"type":"integer","minimum":0,"maximum":65535},"y0":{"type":"integer","minimum":0,"maximum":65535},"z0":{"type":"integer","minimum":0,"maximum":65535},"x1":{"type":"integer","minimum":0,"maximum":65535},"y1":{"type":"integer","minimum":0,"maximum":65535},"z1":{"type":"integer","minimum":0,"maximum":65535}},"required":["x0","y0","z0","x1","y1","z1"]},"world_version":{"type":"integer","minimum":0,"maximum":9007199254740991},"tick":{"type":"integer","minimum":0,"maximum":9007199254740991},"token":{"type":"string","minLength":64,"maxLength":64},"packets":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":1048576}},"pitch_dmm":{"type":"integer","minimum":200,"maximum":4000}},"required":["op"]}"#)?
+        let chunks_tool=mcp.Tool.new("vloodx_chunks","Separate native sparse 16³ chunk world with stable world-space cell IDs, exact halo queries, active/sleeping chunks, ordinary granular stepping, fixed-clock scheduling, portable chunk eviction/restoration, sensible heat and retained moisture with native ledger, and caller-owned checkpoint with atomic region window prepare/commit. No dense allocation or presentation dependency.",move chunks_schema)
+        let cuboid_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","add","inspect","overlap","free_step","floor_step","snapshot"]},"index":{"type":"integer","minimum":0,"maximum":7},"other":{"type":"integer","minimum":0,"maximum":7},"steps":{"type":"integer","minimum":1,"maximum":30},"x":{"type":"number","minimum":-20,"maximum":20},"y":{"type":"number","minimum":-20,"maximum":20},"z":{"type":"number","minimum":0,"maximum":20},"hx":{"type":"number","minimum":0.01,"maximum":2},"hy":{"type":"number","minimum":0.01,"maximum":2},"hz":{"type":"number","minimum":0.01,"maximum":2},"density":{"type":"number","minimum":1,"maximum":3000},"vx":{"type":"number","minimum":-2,"maximum":2},"vy":{"type":"number","minimum":-2,"maximum":2},"vz":{"type":"number","minimum":-2,"maximum":2},"wx":{"type":"number","minimum":-4,"maximum":4},"wy":{"type":"number","minimum":-4,"maximum":4},"wz":{"type":"number","minimum":-4,"maximum":4},"axis_x":{"type":"number","minimum":-1,"maximum":1},"axis_y":{"type":"number","minimum":-1,"maximum":1},"axis_z":{"type":"number","minimum":-1,"maximum":1},"angle":{"type":"number","minimum":-6.284,"maximum":6.284},"dt_s":{"type":"number","minimum":0.0001,"maximum":0.016666666666666666},"gravity":{"type":"number","minimum":0,"maximum":25},"restitution":{"type":"number","minimum":0,"maximum":1},"friction":{"type":"number","minimum":0,"maximum":2}},"required":["op"]}"#)?
+        let cuboid_tool=mcp.Tool.new("vloodx_cuboid","Separate ordinary oriented native cuboid reference. Add bounded rigid boxes with anisotropic inertia; inspect pose and energy, query true OBB overlap, step free gravity/rotation or native stationary floor contacts. Not integrated into voxel/mixed rigid authority.",move cuboid_schema)
+        let assembly_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","add_node","add_distance","add_bend","node","constraint","step","digest"]},"pinned":{"type":"boolean"},"id":{"type":"integer","minimum":0,"maximum":9007199254740991},"a":{"type":"integer","minimum":0,"maximum":9007199254740991},"b":{"type":"integer","minimum":0,"maximum":9007199254740991},"c":{"type":"integer","minimum":0,"maximum":9007199254740991},"x":{"type":"number","minimum":-20,"maximum":20},"y":{"type":"number","minimum":-20,"maximum":20},"z":{"type":"number","minimum":-20,"maximum":20},"vx":{"type":"number","minimum":-2,"maximum":2},"vy":{"type":"number","minimum":-2,"maximum":2},"vz":{"type":"number","minimum":-2,"maximum":2},"mass_kg":{"type":"number","minimum":0.01,"maximum":100},"rest":{"type":"number","minimum":0.001,"maximum":40},"compliance":{"type":"number","minimum":0,"maximum":1},"dt_s":{"type":"number","minimum":0.0001,"maximum":0.016666666666666666},"gravity":{"type":"number","minimum":0,"maximum":25},"iterations":{"type":"integer","minimum":1,"maximum":64},"steps":{"type":"integer","minimum":1,"maximum":5}},"required":["op"]}"#)?
+        let assembly_tool=mcp.Tool.new("vloodx_xpbd","Separate ordinary native XPBD elastic distance and bend assembly. Add nodes with stable IDs and pinned anchors, add constraints, inspect, step and read actual energy/residual/digest. No fracture, impact or automatic voxel coupling.",move assembly_schema)
+        let oriented_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","add","pin","inspect","step","snapshot","checkpoint","restore","frame","anchor_add","anchor_inspect","distance_add","distance_remove","distance_inspect","constraints"]},"first_local":{"type":"object","additionalProperties":false,"properties":{"x":{"type":"number","minimum":-2,"maximum":2},"y":{"type":"number","minimum":-2,"maximum":2},"z":{"type":"number","minimum":-2,"maximum":2}},"required":["x","y","z"]},"second_local":{"type":"object","additionalProperties":false,"properties":{"x":{"type":"number","minimum":-2,"maximum":2},"y":{"type":"number","minimum":-2,"maximum":2},"z":{"type":"number","minimum":-2,"maximum":2}},"required":["x","y","z"]},"first_id":{"type":"integer","minimum":1,"maximum":9007199254740991},"second_id":{"type":"integer","minimum":1,"maximum":9007199254740991},"rest_m":{"type":"number","minimum":0.02,"maximum":100},"compliance_m_per_n":{"type":"number","minimum":0,"maximum":1},"steps":{"type":"integer","minimum":1,"maximum":30},"fw":{"type":"integer","minimum":96,"maximum":640},"fh":{"type":"integer","minimum":96,"maximum":480},"turn":{"type":"integer","minimum":0,"maximum":3},"pixels_per_m":{"type":"number","minimum":4,"maximum":1024},"x":{"type":"number","minimum":-20,"maximum":20},"y":{"type":"number","minimum":-20,"maximum":20},"z":{"type":"number","minimum":-20,"maximum":20},"hx":{"type":"number","minimum":0.01,"maximum":2},"hy":{"type":"number","minimum":0.01,"maximum":2},"hz":{"type":"number","minimum":0.01,"maximum":2},"density":{"type":"number","minimum":1,"maximum":3000},"vx":{"type":"number","minimum":-2,"maximum":2},"vy":{"type":"number","minimum":-2,"maximum":2},"vz":{"type":"number","minimum":-2,"maximum":2},"wx":{"type":"number","minimum":-4,"maximum":4},"wy":{"type":"number","minimum":-4,"maximum":4},"wz":{"type":"number","minimum":-4,"maximum":4},"axis_x":{"type":"number","minimum":-1,"maximum":1},"axis_y":{"type":"number","minimum":-1,"maximum":1},"axis_z":{"type":"number","minimum":-1,"maximum":1},"angle":{"type":"number","minimum":-6.284,"maximum":6.284},"gravity":{"type":"number","minimum":0,"maximum":25},"restitution":{"type":"number","minimum":0,"maximum":1},"friction":{"type":"number","minimum":0,"maximum":2},"id":{"type":"integer","minimum":1,"maximum":9007199254740991},"fixed":{"type":"boolean"},"floor":{"type":"boolean"},"text":{"type":"string","maxLength":262144}},"required":["op"]}"#)?
+        let oriented_tool=mcp.Tool.new("vloodx_oriented","Standalone native bounded 3D oriented cuboid World: create, add, pin/release, inspect actual stable ID, step 120Hz real OBB contacts, center and body-local anchor XPBD distance constraints, snapshot, and true oriented native frame. Not coupled to voxel or fluid worlds.",move oriented_schema)
         let catalog = mcp.Catalog.new(
             tools: [tool.with_annotations(mcp.Tool.Annotations {
                 read_only_hint: .Some(true), destructive_hint: .Some(false),
                 idempotent_hint: .Some(true), open_world_hint: .Some(false)
-            }),world_tool.with_annotations(mcp.Tool.Annotations {read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)})],
+            }),world_tool.with_annotations(mcp.Tool.Annotations {read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),journal_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),micro_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),rigid_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),mixed_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),hydro_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),thermal_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),materials_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(true),destructive_hint:.Some(false),idempotent_hint:.Some(true),open_world_hint:.Some(false)}),capability_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(true),destructive_hint:.Some(false),idempotent_hint:.Some(true),open_world_hint:.Some(false)}),chunks_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),cuboid_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),assembly_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),oriented_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)})],
             resources: .Static([mcp.Resource {
                 uri: "vloodx://engine/contracts",
                 name: "Scalar world contracts",
@@ -93,12 +481,22 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         )?
         let session = mcp.Session.new(mcp.Session.Config.new("vloodx", "0.7.4"), move catalog)?
         let .Some(initial)=vloodx.voxel.new(8,8,8) else { return 1 }
-        let state=AgentWorld { world:move initial }
+        let .Some(journal)=vloodx.replay.new(vloodx.replay.Config{width:8,depth:8,height:8,edge_dmm:2500,gravity_mm:9810}) else {return 1}
+        let .Some(micro)=vloodx.microcells.new(2,2,2,8,65536) else {return 1}
+        let .Some(mixed)=vloodx.mixed_world.new(vloodx.contact3d.v(2.0,2.0,2.0),0.2) else {return 1}
+        let .Some(hydro)=vloodx.hydro.new(8,8,0.25,0.25,9.81) else {return 1}
+        let .Some(thermal)=vloodx.thermal_elements.new(8,8) else {return 1}
+        let .Some(chunks)=vloodx.chunks.new(128,128,128,64) else {return 1}
+        let .Some(chunk_clock)=vloodx.scheduler.new(60,8) else {return 1}
+        let .Some(world_clock)=vloodx.scheduler.exact_clock(vloodx.voxel.model_hz(initial),8) else {return 1}
+        let .Some(mixed_clock)=vloodx.scheduler.exact_clock(120,8) else {return 1}
+        let .Some(oriented)=vloodx.cuboid.oriented_new(vloodx.contact3d.v(0.0,0.0,-9.81),true) else {return 1}
+        let state=AgentWorld { world:move initial,suspended:.None,transfer:new_checkpoint_transfer(),journal:move journal,micro:move micro,rigid:vloodx.rigid.new(),mixed:move mixed,hydro:move hydro,thermal:move thermal,chunks:move chunks,chunk_clock,world_clock,mixed_clock,cuboids:[],oriented:move oriented,assembly:vloodx.xpbd.new(),assembly_nodes:0,assembly_constraints:0 }
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
             match move event {
                 .CallTool(call) => {
-                    let result = if call.name=="vloodx_world" { execute_world(mut state,call) } else { execute(call) }
+                    let result = if call.name=="vloodx_world" { execute_world(mut state,call) } else if call.name=="vloodx_journal" {execute_journal(mut state,call)} else if call.name=="vloodx_microcells" {execute_micro(mut state,call)} else if call.name=="vloodx_rigid" {execute_rigid(mut state,call)} else if call.name=="vloodx_mixed" {execute_mixed(mut state,call)} else if call.name=="vloodx_hydro" {execute_hydro(mut state,call)} else if call.name=="vloodx_thermal" {execute_thermal(mut state,call)} else if call.name=="vloodx_materials" {execute_materials(call)} else if call.name=="vloodx_capabilities" {execute_capabilities(call)} else if call.name=="vloodx_chunks" {execute_chunks(mut state,call)} else if call.name=="vloodx_cuboid" {execute_cuboid(mut state,call)} else if call.name=="vloodx_xpbd" {execute_assembly(mut state,call)} else if call.name=="vloodx_oriented" {execute_oriented(mut state,call)} else { execute(call) }
                     let _ = session.reply_tool(call.id, move result)
                 },
                 .ReadResource(request) => {
@@ -108,7 +506,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                     }
                     let _ = session.reply_resource_contents(request.id, [.Text {
                         uri: "vloodx://engine/contracts", mime_type: .Some("text/plain"),
-                        text: "Grid cells are authoritative. 0 empty, 1 stone, 2 sand, 3 water. Bottom-up deterministic scan, alternating horizontal direction, at most one cell transfer per tick. vloodx_world also edits a bounded scratch 3D world (one per MCP process), without filesystem writes. This is a CPU reference, not Navier-Stokes."
+                        text: "Grid cells are authoritative. 0 empty, 1 stone, 2 sand, 3 water. Bottom-up deterministic scan, alternating horizontal direction, at most one cell transfer per tick. vloodx_world also edits a bounded scratch 3D world (one per MCP process), without filesystem writes. Configure a metric grid only before editing or stepping; load ordinary fixtures, sample native frames, edit independent cubes by stable ID in physical millimeters, and apply ordinary weather. vloodx_journal stores bounded deterministic grid command histories in caller-owned JSON, and publish reconstructs a native world copy. Direct checkpoint/restore_checkpoint supports bounded active ordinary grid physical state without prior command history. Host owns save text; checkpoint reconstruction is independent of raster resolution. No implicit persistence. This is a CPU reference, not Navier-Stokes."
                     }])
                 },
                 .GetPrompt(request) => {

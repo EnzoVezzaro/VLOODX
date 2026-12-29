@@ -1,0 +1,221 @@
+namespace vloodx.mixed_world
+
+// Ordinary fixed-volume tank comparison against Archimedes equilibrium.
+// This is a measuring fixture, not a new force or visual proxy.
+@derive(std.Json)
+pub struct HydrostaticSample {
+    pub tick:u64
+    pub time_s:f64
+    pub center_z_m:f64
+    pub window_mean_center_z_m:f64
+    pub window_min_center_z_m:f64
+    pub window_mean_speed_m_s:f64
+    pub estimated_surface_m:f64
+    pub surface_columns:u64
+    pub estimated_submerged_fraction:f64
+    pub center_error_m:f64
+    pub submerged_fraction_error:f64
+    pub mean_non_gravity_support_n:f64
+    pub wall_free_window:bool
+    pub mean_kernel_compression:f64
+    pub mean_kernel_density_kg_m3:f64
+    pub water_mass_kg:f64
+    pub mass_residual_kg:f64
+    pub fluid_contacts:u64
+    pub criterion_met:bool
+}
+@derive(std.Json)
+pub struct HydrostaticCase {
+    pub kind:str
+    pub spacing_m:f64
+    pub parcels:u64
+    pub water_volume_m3:f64
+    pub body_density_kg_m3:f64
+    pub body_mass_kg:f64
+    pub ideal_water_height_m:f64
+    pub ideal_body_center_z_m:f64
+    pub ideal_submerged_fraction:f64
+    pub ideal_displaced_water_mass_kg:f64
+    pub reference_floor_gauge_pa:f64
+    pub samples:Vec<HydrostaticSample>
+    pub final_snapshot_sha256:str
+    pub final_checkpoint_sha256:str
+}
+
+priv fn tank_reference(density:f64)->(f64,f64,f64,f64) {
+    let edge=0.1
+    let body_volume=edge*edge*edge
+    let fraction=std.num.min(1.0,density/1000.0)
+    let displaced=body_volume*fraction
+    let height=(0.048+displaced)/0.16
+    let center=if density<1000.0 {height+edge*0.5-edge*fraction} else {edge*0.5}
+    (height,center,fraction,displaced*1000.0)
+}
+priv fn hydro_tank(n:u64,density:f64)->Option<World> {
+    if n!=4 && n!=8 && n!=12 {return .None}
+    if density!=0.0 && density!=600.0 && density!=1800.0 {return .None}
+    let spacing=0.4/n.to_f64()
+    let .Some(w)=new(vloodx.contact3d.v(0.4,0.4,0.6),spacing) else {return .None}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    for z in 0..n*3/4 {
+        for y in 0..n {
+            for x in 0..n {
+                let id=1+x+n*y+n*n*z
+                let pos=vloodx.contact3d.v((x.to_f64()+0.5)*spacing,(y.to_f64()+0.5)*spacing,(z.to_f64()+0.5)*spacing)
+                if !add_water(mut w,id,pos,zero) {return .None}
+            }
+        }
+    }
+    if density!=0.0 {
+        let material:u8=if density<1000.0 {12} else {4}
+        if !add_solid(mut w,10000,material,vloodx.contact3d.v(0.2,0.2,0.4),zero,0.1,density) {return .None}
+    }
+    .Some(move w)
+}
+
+// Surface proxy from actual liquid centers, not a pressure field or
+// reconstructed free surface. Highest center in each occupied horizontal
+// spacing column plus half a nominal parcel edge; report median and coverage.
+priv fn measured_surface(w:World,n:u64)->(f64,u64) {
+    let spacing=nominal_edge(w)
+    let tops:Vec<f64>=Vec.filled(n*n,-1.0)
+    for i in 0..w.water_ids.len() {
+        let .Some(p)=vloodx.particle_fluid.position_at(w.water,i) else {continue}
+        let x=std.num.min(n-1,(p.x/spacing).floor().to_u64())
+        let y=std.num.min(n-1,(p.y/spacing).floor().to_u64())
+        let k=x+n*y
+        tops[k]=std.num.max(tops[k],p.z+spacing*0.5)
+    }
+    let occupied:Vec<f64>=[]
+    for h in tops {if h>=0.0 {occupied.push(h)}}
+    occupied.sort()
+    let count=occupied.len()
+    if count==0 {return (0.0,0)}
+    (occupied[count/2],count)
+}
+pub fn hydrostatic_case(n:u64,density:f64,seconds:u64)->Option<HydrostaticCase> {
+    if seconds<1 || seconds>4 || density==0.0 {return .None}
+    let .Some(w)=hydro_tank(n,density) else {return .None}
+    let count=w.water_ids.len()
+    let initial=snapshot(w)
+    let mass=initial.water_mass_kg
+    let body_mass=initial.solids[0].mass_kg
+    let (height,center,fraction,displaced)=tank_reference(density)
+    let samples:Vec<HydrostaticSample>=[]
+    for second in 0..seconds {
+        let start_velocity=w.solids[0].body.velocity.z
+        let sum_z=0.0
+        let sum_speed=0.0
+        let min_z=1000000.0
+        let clear=true
+        for _ in 0..120 {
+            if !step(mut w,1) {return .None}
+            let c=w.solids[0]
+            let p=c.body.position
+            let r=c.body.radius+0.00001
+            sum_z+=p.z
+            sum_speed+=vloodx.contact3d.norm(c.body.velocity)
+            min_z=std.num.min(min_z,p.z)
+            if p.z<=r || p.x<=r || p.y<=r || p.z>=w.bounds.z-r || p.x>=w.bounds.x-r || p.y>=w.bounds.y-r {clear=false}
+        }
+        let q=snapshot(w)
+        if q.solids.len()!=1 || q.solids[0].id!=10000 || q.water.len()!=count || q.water_mass_kg!=mass ||
+            std.f64.abs(q.mass_residual_kg)>0.00000001 || std.f64.abs(q.energy_residual_j)>0.000001 {return .None}
+        let (surface,columns)=measured_surface(w,n)
+        let edge=0.1
+        let mean_z=sum_z/120.0
+        let mean_speed=sum_speed/120.0
+        let observed=std.num.max(0.0,std.num.min(1.0,(surface-(mean_z-edge*0.5))/edge))
+        let error=std.f64.abs(mean_z-center)
+        let fraction_error=std.f64.abs(observed-fraction)
+        // A disclosed diagnostic qualification, deliberately not a test that
+        // silently passes unsupported static buoyancy. Floating requires a
+        // wall-free last window; heavy sinking may rest on the floor.
+        let qualifies=if density<1000.0 {clear && error<=std.num.max(0.02,nominal_edge(w)*0.5) && fraction_error<=0.20 && mean_speed<=0.05}
+            else {error<=0.002 && mean_speed<=0.02}
+        let fluid=vloodx.particle_fluid.stats(w.water)
+        let c=w.solids[0]
+        samples.push(HydrostaticSample{tick:q.ticks,time_s:(second+1).to_f64(),center_z_m:c.body.position.z,window_mean_center_z_m:mean_z,window_min_center_z_m:min_z,
+          window_mean_speed_m_s:mean_speed,estimated_surface_m:surface,surface_columns:columns,estimated_submerged_fraction:observed,center_error_m:error,submerged_fraction_error:fraction_error,
+          mean_non_gravity_support_n:body_mass*(c.body.velocity.z-start_velocity+9.81),wall_free_window:clear,mean_kernel_compression:fluid.mean_compression_error,mean_kernel_density_kg_m3:fluid.mean_estimated_density_kg_m3,
+          water_mass_kg:q.water_mass_kg,mass_residual_kg:q.mass_residual_kg,fluid_contacts:q.fluid_contacts,criterion_met:qualifies})
+    }
+    let packet=std.json.encode(snapshot(w))
+    let .Some(checkpoint)=save_checkpoint(w) else {return .None}
+    .Some(HydrostaticCase{kind:"body",spacing_m:nominal_edge(w),parcels:count,water_volume_m3:mass/1000.0,body_density_kg_m3:density,body_mass_kg:body_mass,
+        ideal_water_height_m:height,ideal_body_center_z_m:center,ideal_submerged_fraction:fraction,ideal_displaced_water_mass_kg:displaced,reference_floor_gauge_pa:1000.0*9.81*height,
+        samples:move samples,final_snapshot_sha256:digest(packet),final_checkpoint_sha256:digest(checkpoint)})
+}
+
+test "native ordinary hydrostatic reference and actual short tank preserve physical water and solid identity" {
+    let (h,z,f,m)=tank_reference(600.0)
+    assert std.f64.abs(h-0.30375)<0.000000001
+    assert std.f64.abs(z-0.29375)<0.000000001
+    assert f==0.6 && std.f64.abs(m-0.6)<0.000000001
+    let .Some(a)=hydrostatic_case(4,600.0,1) else {assert false;return}
+    let .Some(b)=hydrostatic_case(4,1800.0,1) else {assert false;return}
+    assert a.parcels==48 && b.parcels==48
+    assert a.samples[0].fluid_contacts>0 && b.samples[0].fluid_contacts>0
+    assert std.f64.abs(a.samples[0].mass_residual_kg)<0.00000001 && std.f64.abs(b.samples[0].mass_residual_kg)<0.00000001
+    // The quantitative equilibrium verdict is reported separately; a
+    // conservation test is not evidence of correct buoyancy.
+}
+
+@derive(std.Json)
+pub struct HydrostaticControlSample {
+    pub tick:u64
+    pub surface_proxy_m:f64
+    pub surface_error_m:f64
+    pub represented_columns:u64
+    pub mean_kernel_density_kg_m3:f64
+    pub mean_kernel_compression:f64
+    pub mean_particle_speed_m_s:f64
+    pub water_mass_kg:f64
+    pub mass_residual_kg:f64
+}
+@derive(std.Json)
+pub struct HydrostaticControl {
+    pub kind:str
+    pub spacing_m:f64
+    pub parcels:u64
+    pub water_volume_m3:f64
+    pub ideal_water_height_m:f64
+    pub reference_floor_gauge_pa:f64
+    pub samples:Vec<HydrostaticControlSample>
+    pub final_snapshot_sha256:str
+    pub final_checkpoint_sha256:str
+}
+priv fn control_sample(w:World,n:u64)->HydrostaticControlSample {
+    let q=snapshot(w)
+    let f=vloodx.particle_fluid.stats(w.water)
+    let (h,columns)=measured_surface(w,n)
+    HydrostaticControlSample{tick:q.ticks,surface_proxy_m:h,surface_error_m:std.f64.abs(h-0.3),represented_columns:columns,
+        mean_kernel_density_kg_m3:f.mean_estimated_density_kg_m3,mean_kernel_compression:f.mean_compression_error,mean_particle_speed_m_s:f.mean_speed_m_s,
+        water_mass_kg:q.water_mass_kg,mass_residual_kg:q.mass_residual_kg}
+}
+pub fn hydrostatic_control(n:u64,seconds:u64)->Option<HydrostaticControl> {
+    if seconds<1 || seconds>4 {return .None}
+    let .Some(w)=hydro_tank(n,0.0) else {return .None}
+    let count=w.water_ids.len()
+    let initial=snapshot(w)
+    let samples:Vec<HydrostaticControlSample>=[]
+    samples.push(control_sample(w,n))
+    for _ in 0..seconds {
+        if !step(mut w,120) {return .None}
+        let q=snapshot(w)
+        if q.solids.len()!=0 || q.water.len()!=count || q.water_mass_kg!=initial.water_mass_kg ||
+            std.f64.abs(q.mass_residual_kg)>0.00000001 || std.f64.abs(q.energy_residual_j)>0.000001 {return .None}
+        samples.push(control_sample(w,n))
+    }
+    let packet=std.json.encode(snapshot(w))
+    let .Some(checkpoint)=save_checkpoint(w) else {return .None}
+    .Some(HydrostaticControl{kind:"water_only",spacing_m:nominal_edge(w),parcels:count,water_volume_m3:initial.water_mass_kg/1000.0,
+        ideal_water_height_m:0.3,reference_floor_gauge_pa:2943.0,samples:move samples,final_snapshot_sha256:digest(packet),final_checkpoint_sha256:digest(checkpoint)})
+}
+test "ordinary native water-only hydrostatic control retains fixed fill mass and distinguishes surface proxy from compression" {
+    let .Some(q)=hydrostatic_control(4,1) else {assert false;return}
+    assert q.parcels==48 && q.samples.len()==2
+    assert std.f64.abs(q.samples[0].surface_proxy_m-0.3)<0.000000001
+    assert q.samples[0].water_mass_kg==q.samples[1].water_mass_kg
+    assert std.f64.abs(q.samples[1].mass_residual_kg)<0.000000001
+}

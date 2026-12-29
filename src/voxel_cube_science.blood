@@ -1,0 +1,269 @@
+namespace vloodx.voxel
+
+// SI benchmark independent of rendering, frame pacing and all effects.
+// The material test bodies are ordinary tabletop cubes. The large case
+// uses isolated floor bodies solely to trigger the aligned contact solver.
+priv fn science_world(large:bool)->Option<World> {
+    let .Some(w)=new(if large {66} else {8},if large {64} else {8},32) else {return .None}
+    if !configure(mut w,250,9810) {return .None}
+    if large {
+        for y in 0..64 {for x in 0..64 {
+            if !put(mut w,x.to_i64(),y.to_i64(),0,1) {return .None}
+        }}
+    }
+    .Some(move w)
+}
+
+priv struct ScientificFall {
+    priv max_analytic_m:f64
+    priv max_discrete_m:f64
+    priv max_velocity_mps:f64
+    priv floor_error_m:f64
+    priv floor_velocity_mps:f64
+}
+
+priv fn science_fall(large:bool,offgrid:bool)->Option<ScientificFall> {
+    let .Some(w)=science_world(large) else {return .None}
+    let x:i64=if large {65} else {3}
+    if !put(mut w,x,3,20,4) || !resize_blocks(mut w,1250) {return .None}
+    let k=w.cube_bodies.len()-1
+    if offgrid {w.cube_bodies[k].body.position.x+=0.025}
+    let z0=w.cube_bodies[k].body.position.z
+    let report=ScientificFall{max_analytic_m:0.0,max_discrete_m:0.0,max_velocity_mps:0.0,floor_error_m:0.0,floor_velocity_mps:0.0}
+    // Exact analytical solution from rest, no contact during these 30
+    // world ticks. Check the actual chosen 120 Hz semi-implicit integrator.
+    for i in 1..31 {
+        step(mut w,true)
+        let t=i.to_f64()/60.0
+        let analytic=z0-0.5*9.81*t*t
+        let discrete=analytic-0.5*9.81*t/120.0
+        let b=w.cube_bodies[k].body
+        report.max_analytic_m=std.num.max(report.max_analytic_m,std.f64.abs(b.position.z-analytic))
+        report.max_discrete_m=std.num.max(report.max_discrete_m,std.f64.abs(b.position.z-discrete))
+        report.max_velocity_mps=std.num.max(report.max_velocity_mps,std.f64.abs(b.velocity.z+9.81*t))
+    }
+    for _ in 0..120 {step(mut w,true)}
+    report.floor_error_m=std.f64.abs(w.cube_bodies[k].body.position.z-0.0625)
+    report.floor_velocity_mps=std.f64.abs(w.cube_bodies[k].body.velocity.z)
+    .Some(move report)
+}
+
+priv struct ScientificContact {
+    priv momentum_error_kg_mps:f64
+    priv relative_v_mps:f64
+    priv gap_error_m:f64
+    priv energy_loss_error_j:f64
+}
+
+priv fn science_pair(large:bool,offgrid:bool)->Option<ScientificContact> {
+    let .Some(w)=science_world(large) else {return .None}
+    let x:i64=if large {65} else {3}
+    if !put(mut w,x,3,20,4) || !put(mut w,x,3,21,1) || !resize_blocks(mut w,2500) {return .None}
+    let a=w.cube_bodies.len()-2
+    let b=w.cube_bodies.len()-1
+    if offgrid {w.cube_bodies[a].body.position.x+=0.025;w.cube_bodies[b].body.position.x+=0.025}
+    let m1=1.0/w.cube_bodies[a].body.inv_mass
+    let m2=1.0/w.cube_bodies[b].body.inv_mass
+    let v1=0.0
+    let v2= -0.4
+    w.cube_bodies[b].body.velocity.z=v2
+    step(mut w,true)
+    // Remove precisely the common gravitational impulse across one tick.
+    // A perfectly inelastic contact conserves momentum and loses the
+    // kinetic energy associated with relative normal motion.
+    let u1=w.cube_bodies[a].body.velocity.z+9.81/60.0
+    let u2=w.cube_bodies[b].body.velocity.z+9.81/60.0
+    let p=m1*v1+m2*v2
+    let predicted_loss=0.5*(m1*m2/(m1+m2))*(v1-v2)*(v1-v2)
+    let measured_loss=0.5*(m1*v1*v1+m2*v2*v2)-0.5*(m1*u1*u1+m2*u2*u2)
+    .Some(ScientificContact{
+        momentum_error_kg_mps:std.f64.abs(m1*u1+m2*u2-p),
+        relative_v_mps:std.f64.abs(u1-u2),
+        gap_error_m:std.f64.abs(w.cube_bodies[b].body.position.z-w.cube_bodies[a].body.position.z-0.25),
+        energy_loss_error_j:std.f64.abs(measured_loss-predicted_loss)})
+}
+
+priv struct ScientificResize {
+    priv mass_before_kg:f64
+    priv mass_after_kg:f64
+    priv mass_error_kg:f64
+    priv inertia_error_kg_m2:f64
+    priv center_error_m:f64
+    priv velocity_error_mps:f64
+    priv mechanical_delta_j:f64
+    priv mechanical_delta_error_j:f64
+}
+
+priv fn science_resize()->Option<ScientificResize> {
+    let .Some(w)=science_world(false) else {return .None}
+    if !put(mut w,3,3,20,4) || !resize_blocks(mut w,2500) {return .None}
+    w.cube_bodies[0].body.velocity=vloodx.contact3d.v(0.75,0.0, -0.25)
+    w.cube_bodies[0].body.omega=vloodx.contact3d.v(0.0,0.5,0.0)
+    let a=vloodx.contact3d.copy_cube(w.cube_bodies[0])
+    let m1=1.0/a.body.inv_mass
+    let i1=1.0/a.body.inv_inertia
+    if !resize_blocks(mut w,1250) {return .None}
+    let b=w.cube_bodies[0]
+    if a.id!=b.id || a.material!=b.material || a.density!=b.density {return .None}
+    let m2=1.0/b.body.inv_mass
+    let i2=1.0/b.body.inv_inertia
+    let velocity2=vloodx.contact3d.dot(a.body.velocity,a.body.velocity)
+    let omega2=vloodx.contact3d.dot(a.body.omega,a.body.omega)
+    let e1=m1*(9.81*a.body.position.z+0.5*velocity2)+0.5*i1*omega2
+    let e2=m2*(9.81*b.body.position.z+0.5*vloodx.contact3d.dot(b.body.velocity,b.body.velocity))+
+        0.5*i2*vloodx.contact3d.dot(b.body.omega,b.body.omega)
+    // The prescribed resize exchanges material mass and mechanical energy
+    // with an external editor; it is not a closed-system conservation event.
+    // This is a measured state-energy jump, not computed thermodynamic work.
+    let expected=(m1/8.0-m1)*(9.81*a.body.position.z+0.5*velocity2)+
+        0.5*(i1/32.0-i1)*omega2
+    .Some(ScientificResize{mass_before_kg:m1,mass_after_kg:m2,mass_error_kg:std.f64.abs(m2-m1/8.0),
+        inertia_error_kg_m2:std.f64.abs(i2-i1/32.0),
+        center_error_m:vloodx.contact3d.norm(vloodx.contact3d.sub(b.body.position,a.body.position)),
+        velocity_error_mps:vloodx.contact3d.norm(vloodx.contact3d.sub(b.body.velocity,a.body.velocity)),
+        mechanical_delta_j:e2-e1,mechanical_delta_error_j:std.f64.abs(e2-e1-expected)})
+}
+
+priv struct ScientificStack {
+    priv penetration_m:f64
+    priv floor_error_m:f64
+    priv center_error_m:f64
+    priv residual_velocity_mps:f64
+    priv normal_closing_mps:f64
+    priv median_step_ms:f64
+    priv p95_step_ms:f64
+}
+
+priv fn science_stack(large:bool,offgrid:bool)->Option<ScientificStack> {
+    let .Some(w)=science_world(large) else {return .None}
+    let x:i64=if large {65} else {3}
+    for k in 0..8 {if !put(mut w,x,3,k.to_i64(),if k%2==0 {4} else {1}) {return .None}}
+    if !resize_blocks(mut w,1250) {return .None}
+    // There are 4,096 floor bodies in the large case, but its stack base
+    // appears at the end of the z=0 plane, before the other seven bodies.
+    let k=w.cube_bodies.len()-8
+    if offgrid {for i in 0..8 {w.cube_bodies[k+i].body.position.x+=0.025}}
+    let times:Vec<u64>=[]
+    for i in 0..180 {step(mut w,true);if i>0 {times.push(w.step_ns)}}
+    times.sort()
+    let report=ScientificStack{penetration_m:0.0,floor_error_m:0.0,center_error_m:0.0,residual_velocity_mps:0.0,normal_closing_mps:0.0,
+        median_step_ms:times[89].to_f64()/1000000.0,p95_step_ms:times[169].to_f64()/1000000.0}
+    report.floor_error_m=std.f64.abs(w.cube_bodies[k].body.position.z-0.0625)
+    for i in 0..8 {
+        let b=w.cube_bodies[k+i].body
+        let z=b.position.z
+        report.center_error_m=std.num.max(report.center_error_m,std.f64.abs(z-0.0625-i.to_f64()*0.125))
+        report.residual_velocity_mps=std.num.max(report.residual_velocity_mps,std.f64.abs(b.velocity.z))
+        if i>0 {
+            let below=w.cube_bodies[k+i-1].body.position.z
+            report.penetration_m=std.num.max(report.penetration_m,0.125-(z-below))
+        }
+    }
+    if !large {report.normal_closing_mps=small_cube_residual(w).closing_mps}
+    .Some(move report)
+}
+
+test "SI science free fall and floor agree with integrator in both native cube solvers" {
+    for variant in 0..3 {
+        let .Some(r)=science_fall(variant==2,variant==0) else {assert false;return}
+        // Euler's exact expected 20.4375 mm position error at 0.5s.
+        assert std.f64.abs(r.max_analytic_m-0.0204375)<0.000001
+        assert r.max_discrete_m<0.000001
+        assert r.max_velocity_mps<0.000001
+        assert r.floor_error_m<0.000001
+        assert r.floor_velocity_mps<0.000001
+    }
+}
+test "SI science inelastic contact conserves gravity adjusted momentum and expected kinetic energy loss" {
+    for variant in 0..3 {
+        let .Some(r)=science_pair(variant==2,variant==0) else {assert false;return}
+        assert r.momentum_error_kg_mps<0.000001
+        assert r.relative_v_mps<0.000001
+        assert r.gap_error_m<0.000001
+        assert r.energy_loss_error_j<0.000001
+    }
+}
+test "SI science density preserved resize accounts for external mass and mechanical energy change" {
+    let .Some(r)=science_resize() else {assert false;return}
+    assert std.f64.abs(r.mass_before_kg-29.6875)<0.000001
+    assert std.f64.abs(r.mass_after_kg-3.7109375)<0.000001
+    assert r.mass_error_kg<0.000001
+    assert r.inertia_error_kg_m2<0.000001
+    assert r.center_error_m<0.000001
+    assert r.velocity_error_mps<0.000001
+    assert r.mechanical_delta_error_j<0.000001
+}
+test "SI science aligned small and large stacks have exact support with no overlap after three seconds" {
+    for large in [false,true] {
+        let .Some(r)=science_stack(large,false) else {assert false;return}
+        assert r.floor_error_m<0.000001
+        assert r.penetration_m<0.000001
+        assert r.center_error_m<0.000001
+        assert r.residual_velocity_mps<0.000001
+    }
+}
+
+test "SI science adaptive small off-grid stack meets declared engineering overlap and velocity gates" {
+    let .Some(r)=science_stack(false,true) else {assert false;return}
+    assert r.floor_error_m<0.000001
+    assert r.penetration_m<=0.00125
+    assert r.center_error_m<=0.00125
+    assert r.residual_velocity_mps<=0.001
+    assert r.normal_closing_mps<=0.001
+}
+
+test "SI science adaptive contact uses zero sweeps when separated and checks actual final residual" {
+    let .Some(w)=science_world(false) else {assert false;return}
+    assert put(mut w,3,3,10,4) && put(mut w,3,3,11,1)
+    assert resize_blocks(mut w,1250)
+    w.cube_bodies[0].body.position.x+=0.025
+    w.cube_bodies[1].body.position.x+=0.025
+    let initial=solve_small_cube_contacts(mut w,2.0,2.0)
+    assert initial.passes==0 && initial.residual.penetration_m==0.0 && initial.residual.closing_mps==0.0
+    w.cube_bodies[1].body.position.z=w.cube_bodies[0].body.position.z+0.12
+    w.cube_bodies[1].body.velocity.z= -0.4
+    let hit=solve_small_cube_contacts(mut w,2.0,2.0)
+    assert hit.passes>0 && hit.passes<=128
+    assert hit.residual.penetration_m<=0.000001 && hit.residual.closing_mps<=0.00001
+    let actual=small_cube_residual(w)
+    assert hit.residual.penetration_m==actual.penetration_m && hit.residual.closing_mps==actual.closing_mps
+}
+
+pub fn scientific_cube_benchmark()->u8 needs {std.sys.Stdio} {
+    let pass=true
+    for variant in 0..3 {
+        let large=variant==2
+        let offgrid=variant==0
+        let .Some(f)=science_fall(large,offgrid) else {return 2}
+        let .Some(c)=science_pair(large,offgrid) else {return 2}
+        let .Some(s)=science_stack(large,offgrid) else {return 2}
+        let name=if large {"large aligned"} else if offgrid {"small off-grid AABB"} else {"small aligned"}
+        std.sys.Stdio.write_out("$name fall analytic_error_m=${f.max_analytic_m} discrete_error_m=${f.max_discrete_m} velocity_error_mps=${f.max_velocity_mps} floor_error_m=${f.floor_error_m} floor_velocity_mps=${f.floor_velocity_mps}\n") ?? ()
+        std.sys.Stdio.write_out("$name contact momentum_error_kg_mps=${c.momentum_error_kg_mps} relative_v_mps=${c.relative_v_mps} gap_error_m=${c.gap_error_m} energy_loss_error_j=${c.energy_loss_error_j}\n") ?? ()
+        std.sys.Stdio.write_out("$name stack3s floor_error_m=${s.floor_error_m} max_overlap_m=${s.penetration_m} max_center_error_m=${s.center_error_m} max_velocity_mps=${s.residual_velocity_mps} normal_closing_mps=${s.normal_closing_mps} median_step_ms=${s.median_step_ms} p95_step_ms=${s.p95_step_ms}\n") ?? ()
+        // Declared engineering gate: ≤1% of one 125mm edge penetration
+        // and accumulated center/stack-height error, ≤1mm/s residual.
+        if s.penetration_m>0.00125 || s.center_error_m>0.00125 || s.residual_velocity_mps>0.001 || s.normal_closing_mps>0.001 {pass=false}
+    }
+    let .Some(r)=science_resize() else {return 2}
+    std.sys.Stdio.write_out("resize mass_before_kg=${r.mass_before_kg} mass_after_kg=${r.mass_after_kg} mass_error_kg=${r.mass_error_kg} inertia_error_kg_m2=${r.inertia_error_kg_m2} center_error_m=${r.center_error_m} velocity_error_mps=${r.velocity_error_mps} editor_mechanical_delta_j=${r.mechanical_delta_j} delta_error_j=${r.mechanical_delta_error_j}\n") ?? ()
+    let .Some(w)=scenario(14) else {return 2}
+    if !resize_blocks(mut w,1250) {return 2}
+    let bodies=w.cube_bodies.len()
+    let times:Vec<u64>=[]
+    for i in 0..61 {step(mut w,true);if i>0 {times.push(w.step_ns)}}
+    times.sort()
+    let median=times[30].to_f64()/1000000.0
+    let p95=times[56].to_f64()/1000000.0
+    // Digest the complete ordered independent body state after the same
+    // number of native ticks; wall clock metrics are deliberately excluded.
+    let body_state=""
+    for c in w.cube_bodies {
+        let b=c.body
+        body_state.push("${c.id},${c.material},${c.density},${b.position.x},${b.position.y},${b.position.z},${b.velocity.x},${b.velocity.y},${b.velocity.z},${b.omega.x},${b.omega.y},${b.omega.z},${b.inv_mass},${b.inv_inertia},${b.radius};")
+    }
+    let hash=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body_state)))
+    std.sys.Stdio.write_out("workshop bodies=$bodies median_step_ms=$median p95_step_ms=$p95 body_sha256=$hash\n") ?? ()
+    std.sys.Stdio.write_out("engineering stack gate pass=$pass\n") ?? ()
+    if pass {0} else {1}
+}

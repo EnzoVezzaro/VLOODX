@@ -1,0 +1,239 @@
+namespace vloodx.mixed_world
+
+// Local dilute vapor thermal exchange. The actual transported vapor center
+// determines neighbors. Conductive flux uses an ordinary characteristic
+// area / separation approximation and the existing conserved heat exchange.
+// No pressure, gas density force, artificial vapor mass or dew-point model.
+priv struct VaporHeatIndex {bins:Map<u64,Vec<u64>>,pitch:f64}
+priv fn vapor_cell(p:vloodx.particle_fluid.Vec3,edge:f64)->(i64,i64,i64) {
+    ((p.x/edge).floor().to_i64(),(p.y/edge).floor().to_i64(),(p.z/edge).floor().to_i64())
+}
+priv fn vapor_cell_key(x:i64,y:i64,z:i64)->u64 {
+    (x+1).to_u64()+((y+1).to_u64()<<16)+((z+1).to_u64()<<32)
+}
+priv fn insert_heat_point(mut index:VaporHeatIndex,p:vloodx.particle_fluid.Vec3,i:u64) {
+    let (x,y,z)=vapor_cell(p,index.pitch)
+    let key=vapor_cell_key(x,y,z)
+    let row=index.bins.remove(key) ?? []
+    row.push(i)
+    index.bins.insert(key,move row)
+}
+priv fn heat_point_index(w:World,vapor:bool,reach:f64)->VaporHeatIndex {
+    let index=VaporHeatIndex{bins:Map.new(),pitch:reach}
+    if vapor {
+        for i in 0..w.vapor.len() {insert_heat_point(mut index,w.vapor[i].position,i)}
+    } else {
+        for i in 0..w.water_ids.len() {
+            let .Some(p)=vloodx.particle_fluid.position_at(w.water,i) else {continue}
+            insert_heat_point(mut index,p,i)
+        }
+    }
+    move index
+}
+priv fn heat_point_candidates(index:VaporHeatIndex,p:vloodx.particle_fluid.Vec3)->Vec<u64> {
+    let near:Vec<u64>=[]
+    let (x,y,z)=vapor_cell(p,index.pitch)
+    for dz in 0..3 {
+        for dy in 0..3 {
+            for dx in 0..3 {
+                let k=vapor_cell_key(x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)
+                let .Some(row)=index.bins.get_view(k) else {continue}
+                for j in row {near.push(j)}
+            }
+        }
+    }
+    near.sort()
+    move near
+}
+priv fn point_distance2(a:vloodx.particle_fluid.Vec3,b:vloodx.particle_fluid.Vec3)->f64 {
+    let d=vloodx.contact3d.sub(cv(a),cv(b))
+    vloodx.contact3d.dot(d,d)
+}
+priv fn point_solid_distance2(p:vloodx.particle_fluid.Vec3,c:vloodx.contact3d.CubeBody)->f64 {
+    let d=vloodx.contact3d.sub(cv(p),c.body.position)
+    let x=std.num.max(0.0,std.f64.abs(d.x)-c.body.radius)
+    let y=std.num.max(0.0,std.f64.abs(d.y)-c.body.radius)
+    let z=std.num.max(0.0,std.f64.abs(d.z)-c.body.radius)
+    x*x+y*y+z*z
+}
+priv fn closest_solid_point(p:vloodx.particle_fluid.Vec3,c:vloodx.contact3d.CubeBody)->vloodx.particle_fluid.Vec3 {
+    let b=c.body.position
+    let r=c.body.radius
+    vloodx.particle_fluid.Vec3{x:std.num.max(b.x-r,std.num.min(b.x+r,p.x)),y:std.num.max(b.y-r,std.num.min(b.y+r,p.y)),z:std.num.max(b.z-r,std.num.min(b.z+r,p.z))}
+}
+priv fn heat_path_open(w:World,p:vloodx.particle_fluid.Vec3,q:vloodx.particle_fluid.Vec3,blockers:Vec<u64>,ignore:u64)->bool {
+    for k in blockers {
+        if k!=ignore && segment_hits_cube(p,q,w.solids[k]) {return false}
+    }
+    true
+}
+priv fn vapor_heat_length(edge:f64,distance2:f64)->f64 {
+    // k A / L, with A=edge² and minimum characteristic gap=edge.
+    edge*edge/std.num.max(edge,std.f64.sqrt(distance2))
+}
+priv fn cap_source_flux(a:ThermalSample,q:f64,lo:f64,hi:f64)->f64 {
+    if q>0.0 {std.num.min(q,std.num.max(0.0,a.energy-lo*a.mass))}
+    else {-std.num.min(-q,std.num.max(0.0,hi*a.mass-a.energy))}
+}
+priv fn vapor_source_flux(a:ThermalSample,b:ThermalSample,length:f64)->f64 {
+    // A dilute vapor record cannot discharge past its declared latent
+    // condensation terminal boundary or gain above its admitted temperature.
+    cap_source_flux(a,exchange(a,b,length),752400.0,3209000.0)
+}
+priv fn vapor_to_vapor(mut w:World,i:u64,j:u64,length:f64) {
+    let a=vapor_sample(w,i)
+    let b=vapor_sample(w,j)
+    let q=vapor_source_flux(a,b,length)
+    let flux=-cap_source_flux(b,-q,752400.0,3209000.0)
+    if flux==0.0 {return}
+    w.vapor[i].energy-=flux
+    w.vapor[j].energy+=flux
+    thermal_count(mut w)
+}
+priv fn vapor_to_water(mut w:World,i:u64,j:u64,length:f64) {
+    let q=vapor_source_flux(vapor_sample(w,i),water_sample(w,j),length)
+    if q==0.0 {return}
+    w.vapor[i].energy-=q
+    w.water_energy[j]+=q
+    thermal_count(mut w)
+}
+priv fn vapor_to_solid(mut w:World,i:u64,j:u64,length:f64) {
+    let q=vapor_source_flux(vapor_sample(w,i),solid_sample(w,j),length)
+    if q==0.0 {return}
+    w.vapor[i].energy-=q
+    w.solid_energy[j]+=q
+    thermal_count(mut w)
+}
+priv fn vapor_to_moisture(mut w:World,i:u64,j:u64,length:f64) {
+    let b=moisture_sample(w,j)
+    let q=vapor_source_flux(vapor_sample(w,i),b,length)
+    // Pore phase conversion is not implemented: never silently freeze or
+    // vaporize retained liquid during an exchange.
+    let flux=-cap_source_flux(b,-q,334000.0,752400.0)
+    if flux==0.0 {return}
+    w.vapor[i].energy-=flux
+    w.moisture[j].energy+=flux
+    thermal_count(mut w)
+}
+
+priv fn conduct_vapor(mut w:World) {
+    if w.vapor.len()==0 {return}
+    let edge=nominal_edge(w)
+    let reach=edge*2.0
+    let vapor_index=heat_point_index(w,true,reach)
+    let water_index=heat_point_index(w,false,reach)
+    let solids=vloodx.cube_broadphase.build(w.solids,reach,0.0005)
+    for i in 0..w.vapor.len() {
+        let p=w.vapor[i].position
+        let local_solids=vloodx.cube_broadphase.candidates(mut solids,cv(p))
+        // Each pair once, deterministic ascending native storage order.
+        for j in heat_point_candidates(vapor_index,p) {
+            if j<=i {continue}
+            let d2=point_distance2(p,w.vapor[j].position)
+            if d2<=reach*reach && heat_path_open(w,p,w.vapor[j].position,local_solids,std.u64.MAX) {vapor_to_vapor(mut w,i,j,vapor_heat_length(edge,d2))}
+        }
+        for j in heat_point_candidates(water_index,p) {
+            let .Some(q)=vloodx.particle_fluid.position_at(w.water,j) else {continue}
+            let d2=point_distance2(p,q)
+            if d2<=reach*reach && heat_path_open(w,p,q,local_solids,std.u64.MAX) {vapor_to_water(mut w,i,j,vapor_heat_length(edge,d2))}
+        }
+        for j in local_solids {
+            let c=w.solids[j]
+            let d2=point_solid_distance2(p,c)
+            if d2>reach*reach || !heat_path_open(w,p,closest_solid_point(p,c),local_solids,j) {continue}
+            let len=vapor_heat_length(edge,d2)
+            let n=if c.material==8 {host_retained_count(w,c.id)} else {0u64}
+            if n==0 {vapor_to_solid(mut w,i,j,len);continue}
+            // Partition characteristic interface area, rather than apply
+            // the same full-area flux to dry soil and every retained parcel.
+            let saturation=std.num.min(1.0,n.to_f64()*vloodx.particle_fluid.parcel_mass(w.water)/pore_mass(vloodx.contact3d.cube_edge(c)))
+            let wet_fraction=0.35*saturation
+            vapor_to_solid(mut w,i,j,len*(1.0-wet_fraction))
+            for k in 0..w.moisture.len() {
+                if w.moisture[k].host_id==c.id {vapor_to_moisture(mut w,i,k,len*wet_fraction/n.to_f64())}
+            }
+        }
+    }
+}
+
+test "ordinary local vapor transfers heat to adjacent water and solid, not distant material, with exact checkpoint continuation" {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.05) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_solid(mut w,101,4,vloodx.contact3d.v(0.8,0.8,0.1),zero,0.2,1800.0)
+    assert add_solid(mut w,102,4,vloodx.contact3d.v(1.6,1.6,0.1),zero,0.2,1800.0)
+    assert add_water(mut w,201,vloodx.contact3d.v(0.8,0.8,0.25),zero)
+    assert add_water(mut w,202,vloodx.contact3d.v(0.86,0.8,0.25),zero)
+    let initial=snapshot(w)
+    let mass=initial.water[0].mass_kg
+    assert apply_heat(mut w,201,3030000.0*mass-initial.water[0].enthalpy_j)
+    assert step(mut w,1)
+    let gas=vapor_snapshot(w)
+    assert gas.parcels.len()==1 && gas.parcels[0].id==201
+    assert gas.domain_volume_m3==8.0 && std.f64.abs(gas.mean_vapor_loading_kg_m3-mass/8.0)<0.000000001
+    let a=w.solid_energy[0]
+    let far=w.solid_energy[1]
+    let water=w.water_energy[0]
+    let total=energy_total(w)
+    let ext=w.external_heat_j
+    let contacts=w.thermal_contacts
+    conduct_vapor(mut w)
+    assert w.solid_energy[0]>a && w.solid_energy[1]==far
+    assert w.water_energy[0]>water && w.water_ids[0]==202
+    assert w.vapor[0].energy<gas.energy_j && w.external_heat_j==ext && w.thermal_contacts>contacts
+    assert std.f64.abs(energy_total(w)-total)<0.000001
+    assert std.f64.abs(snapshot(w).mass_residual_kg)<0.000000001
+    let .Some(checkpoint)=save_checkpoint(w) else {assert false;return}
+    let .Some(b)=load_checkpoint(checkpoint) else {assert false;return}
+    assert step(mut w,40) && step(mut b,40)
+    assert save_checkpoint(w)==save_checkpoint(b)
+    assert std.f64.abs(snapshot(w).energy_residual_j)<0.000001
+}
+
+test "neighboring ordinary dilute vapor exchanges heat conservatively in canonical order with solid path obstruction" {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.05) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_water(mut w,1,vloodx.contact3d.v(0.95,0.7,0.7),zero)
+    assert add_water(mut w,2,vloodx.contact3d.v(1.03,0.7,0.7),zero)
+    let s=snapshot(w)
+    let mass=s.water[0].mass_kg
+    assert apply_heat(mut w,1,3050000.0*mass-s.water[0].enthalpy_j)
+    assert apply_heat(mut w,2,3010000.0*mass-s.water[1].enthalpy_j)
+    assert step(mut w,1)
+    assert w.vapor.len()==2
+    let a=w.vapor[0].energy
+    let b=w.vapor[1].energy
+    let total=energy_total(w)
+    conduct_vapor(mut w)
+    assert w.vapor[0].energy<a && w.vapor[1].energy>b
+    assert std.f64.abs(energy_total(w)-total)<0.000001
+    // A real small ordinary solid between the two centers obstructs direct
+    // exchange; it may itself receive heat through its exposed surface.
+    assert add_solid(mut w,30,4,vloodx.contact3d.v(0.99,0.7,w.vapor[0].position.z),zero,0.02,1800.0)
+    let solid_index=vloodx.cube_broadphase.build(w.solids,0.1,0.0005)
+    let local=vloodx.cube_broadphase.candidates(mut solid_index,cv(w.vapor[0].position))
+    assert !heat_path_open(w,w.vapor[0].position,w.vapor[1].position,local,std.u64.MAX)
+}
+
+test "vapor heat reaches real adjacent retained soil water without crossing the pore liquid phase bounds" {
+    let .Some(w)=wet_soil_fixture() else {assert false;return}
+    assert step(mut w,60) && w.moisture.len()==2
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let host=w.solids[0]
+    assert add_water(mut w,901,vloodx.contact3d.v(host.body.position.x,host.body.position.y,host.body.position.z+host.body.radius+0.045),zero)
+    let .Some(slot)=identity_slot(w,901) else {assert false;return}
+    let a=water_sample(w,slot.index)
+    assert apply_heat(mut w,901,3030000.0*a.mass-a.energy)
+    assert step(mut w,1)
+    assert vapor_count(w)==1
+    let initial_retained=moisture_snapshot(w)
+    let first=initial_retained.parcels[0]
+    assert apply_heat(mut w,first.id,752400.0*first.mass_kg-first.enthalpy_j-0.001)
+    let retained=moisture_snapshot(w)
+    let total=energy_total(w)
+    let ext=w.external_heat_j
+    conduct_vapor(mut w)
+    let after=moisture_snapshot(w)
+    assert after.energy_j>retained.energy_j && after.parcels.len()==2
+    assert std.f64.abs(energy_total(w)-total)<0.000001 && w.external_heat_j==ext
+    for p in after.parcels {assert p.temperature_c>=0.0 && p.temperature_c<=100.0 && p.enthalpy_j<=752400.0*p.mass_kg && p.enthalpy_j>=334000.0*p.mass_kg}
+}

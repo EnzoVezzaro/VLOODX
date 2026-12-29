@@ -1,0 +1,106 @@
+namespace vloodx.voxel
+
+priv fn mechanical_cube_energy(w:World)->f64 {
+    let energy=0.0
+    for c in w.cube_bodies {
+        let b=c.body
+        energy+=(w.gravity_mm.to_f64()/1000.0*b.position.z+0.5*vloodx.contact3d.dot(b.velocity,b.velocity))/b.inv_mass
+        energy+=0.5*vloodx.contact3d.dot(b.omega,b.omega)/b.inv_inertia
+    }
+    energy
+}
+priv fn medium_fixture(coaxial:bool)->Option<(u64,f64,f64,f64,f64,f64,f64,f64)> {
+    let .Some(w)=new(24,24,12) else {return .None}
+    if !(configure(mut w,250,9810)) {return .None}
+    for y in 0..5 {
+        for x in 0..5 {
+            for z in 0..(5+(x+y)%4) {
+                if !(put(mut w,(2+x*3).to_i64(),(2+y*3).to_i64(),z.to_i64(),if (x+y+z)%2==0 {4} else {1})) {return .None}
+            }
+        }
+    }
+    if !(resize_blocks(mut w,1250)) {return .None}
+    let count=w.cube_bodies.len()
+    if !(count>128 && count<4096) {return .None}
+    let ids:Vec<u64>=[]
+    let materials:Vec<u8>=[]
+    let z_targets:Vec<f64>=[]
+    for i in 0..count {
+        let b=vloodx.contact3d.copy_cube(w.cube_bodies[i])
+        ids.push(b.id)
+        materials.push(b.material)
+        z_targets.push(b.body.position.z/2.0)
+        b.body.position.x+=0.013+((b.body.position.y*4.0).floor().to_u64()%3).to_f64()*0.007
+        b.body.position.y+=0.017+((b.body.position.x*4.0).floor().to_u64()%3).to_f64()*0.009
+        if !coaxial {b.body.position.x+=(i%2).to_f64()*0.0005}
+        w.cube_bodies[i]=move b
+    }
+    if !cube_column_layout(w).is_none() || column_layout(w,true).is_some()!=coaxial {return .None}
+    let initial_energy=mechanical_cube_energy(w)
+    let times:Vec<u64>=[]
+    for i in 0..180 {step(mut w,true);if i>0 {times.push(w.step_ns)}}
+    times.sort()
+    let r=small_cube_residual(w)
+    let .Some(report)=medium_cube_contact_report(w) else {return .None}
+    if report.penetration_m!=r.penetration_m || report.closing_mps!=r.closing_mps || report.strict_converged!=(r.penetration_m<=0.000001 && r.closing_mps<=0.00001) {return .None}
+    let center_error=0.0
+    let speed=0.0
+    let mass_error=0.0
+    for i in 0..count {
+        let b=w.cube_bodies[i]
+        if !(b.id==ids[i] && b.material==materials[i] && b.body.position.z>=0.0625-0.000000001 && b.body.position.x>=0.0625-0.000000001 && b.body.position.x<=6.0-0.0625+0.000000001 && b.body.position.y>=0.0625-0.000000001 && b.body.position.y<=6.0-0.0625+0.000000001) {return .None}
+        center_error=std.num.max(center_error,std.f64.abs(b.body.position.z-z_targets[i]))
+        speed=std.num.max(speed,vloodx.contact3d.norm(b.body.velocity))
+        mass_error=std.num.max(mass_error,std.f64.abs(1.0/b.body.inv_mass-solid_density(b.material)*0.125*0.125*0.125))
+    }
+    // A falling/toppling non-coaxial group need not have reached rest.
+    // Check the native mechanical-energy budget and valid state instead.
+    if !std.f64.is_finite(mechanical_cube_energy(w)) || mechanical_cube_energy(w)>initial_energy*1.01 {return .None}
+    .Some((count,r.penetration_m,r.closing_mps,center_error,speed,mass_error,times[89].to_f64()/1000000.0,times[169].to_f64()/1000000.0))
+}
+pub fn medium_benchmark()->u8 needs {std.sys.Stdio} {
+    let .Some((count,overlap,closing,center,speed,mass,median,p95))=medium_fixture(true) else {return 2}
+    std.sys.Stdio.eprintln("count=${count} overlap_m=${overlap} closing_mps=${closing} center_error_m=${center} speed_mps=${speed} mass_error_kg=${mass} median_ms=${median} p95_ms=${p95}")
+    if !(mass<0.000001 && overlap<=0.000001 && closing<=0.00001 && center<=0.000001 && speed<=0.00001) {return 1}
+    let .Some((n,p,v,c,u,m,med,p95general))=medium_fixture(false) else {return 2}
+    std.sys.Stdio.eprintln("noncoaxial count=${n} overlap_m=${p} closing_mps=${v} center_error_m=${c} speed_mps=${u} mass_error_kg=${m} median_ms=${med} p95_ms=${p95general}")
+    if m<0.000001 && p<=0.00125 && v<=0.001 {0} else {1}
+}
+test "medium ordinary off-lattice coaxial dry cube stacks exact contacts and identity" {
+    let .Some((_,overlap,closing,center,speed,mass,_,_))=medium_fixture(true) else {assert false;return}
+    assert mass<0.000001
+    assert overlap<=0.000001 && closing<=0.00001
+    assert center<=0.000001 && speed<=0.00001
+}
+
+test "sparse cube residual includes new neighbors after skin travel" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,250,9810)
+    assert put(mut w,2,2,2,4) && put(mut w,3,2,2,1)
+    assert resize_blocks(mut w,1250)
+    let n=sparse_cube_neighbors(w,0.15625)
+    assert n.pairs.len()==0
+    w.cube_bodies[1].body.position.x=w.cube_bodies[0].body.position.x+0.12
+    w.cube_bodies[1].body.velocity.x= -0.4
+    assert !sparse_cube_neighbors_valid(w,n,0.015625)
+    n=sparse_cube_neighbors(w,0.15625)
+    let exact=small_cube_residual(w)
+    let buffered=sparse_cube_residual(w,n)
+    assert exact.penetration_m==buffered.penetration_m && exact.closing_mps==buffered.closing_mps
+    let report=solve_sparse_cube_contacts(mut w,0.125,2.0,2.0)
+    let after=small_cube_residual(w)
+    assert report.passes>0 && report.passes<=128
+    assert report.residual.penetration_m==after.penetration_m && report.residual.closing_mps==after.closing_mps
+    assert after.penetration_m<=0.000001 && after.closing_mps<=0.00001
+}
+
+
+test "medium noncoaxial stacks retain general measured contact path" {
+    let .Some((_,overlap,closing,center,speed,mass,_,_))=medium_fixture(false) else {assert false;return}
+    assert mass<0.000001
+    assert overlap<=0.00125 && closing<=0.001
+    // Non-coaxial columns need not be settled at tick 180. The fixture
+    // verifies actual residual, no escaped matter, stable IDs and total
+    // mechanical energy before/after; do not claim rest or convergence.
+    assert std.f64.is_finite(center) && std.f64.is_finite(speed)
+}

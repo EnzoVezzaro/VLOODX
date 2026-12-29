@@ -1,0 +1,208 @@
+namespace vloodx.voxel
+
+// One outstanding occupied page reservation. Receipt contains IDs and
+// conservation metadata only, never positions or native solver records.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OccupiedPageReceipt {
+    pub region_id:u64
+    pub packet_sha256:str
+    pub packet_bytes:u64
+    pub evicted_tick:u64
+    pub scanned_before:u64
+    pub info:vloodx.mixed_world.SleepPageInfo
+}
+@derive(std.Json)
+pub struct OccupiedPagePlan {pub receipt:OccupiedPageReceipt,pub token:str,pub packet:str}
+priv fn page_has_id(ids:Vec<u64>,id:u64)->bool {for n in ids {if n==id {return true}};false}
+priv fn page_box_contained(l:StreamLayout,b:vloodx.mixed_world.StreamBox,halo:f64,region_id:u64)->bool {
+    let r=stream_size(l);let i=region_id-1
+    let x=i%l.nx;let y=(i/l.nx)%l.ny;let z=i/(l.nx*l.ny)
+    // Outer physical walls clip the influence region, not artificial page
+    // walls. Every non-outer face must have strict halo clearance.
+    (x==0||b.lo.x-halo>x.to_f64()*r) && (x+1==l.nx||b.hi.x+halo<(x+1).to_f64()*r) &&
+    (y==0||b.lo.y-halo>y.to_f64()*r) && (y+1==l.ny||b.hi.y+halo<(y+1).to_f64()*r) &&
+    (z==0||b.lo.z-halo>z.to_f64()*r) && (z+1==l.nz||b.hi.z+halo<(z+1).to_f64()*r)
+}
+// Select every identity owned by the page. No neighboring geometry or halo
+// may straddle this page. Every selected physical extent/halo is contained.
+priv fn page_selection(w:World,l:StreamLayout,region_id:u64)->Option<Vec<u64>> {
+    let ids:Vec<u64>=[]
+    let halo=vloodx.mixed_world.nominal_edge(w.mixed)*2.0+0.001
+    for b in vloodx.mixed_world.stream_boxes(w.mixed) {
+        if b.kind!=5 && stream_center_id(l,b.center)==region_id {
+            if b.kind!=1 || !page_box_contained(l,b,halo,region_id) {return .None}
+            ids.push(b.id)
+        } else if stream_box_hits(l,b,halo,region_id) {return .None}
+    }
+    if ids.len()==0 {return .None}
+    .Some(move ids)
+}
+priv fn occupied_receipt_valid(s:StreamedMixedWorld,p:OccupiedPageReceipt)->bool {
+    if p.region_id<1||p.region_id>stream_count(s.layout)||s.available[p.region_id-1]||p.packet_bytes<1||p.packet_bytes>65536||
+        std.bytes.of_str(p.packet_sha256).len()!=64||!std.enc.is_lower_hex(p.packet_sha256)||p.evicted_tick>s.world.tick||
+        p.scanned_before>s.world.live+p.info.ids.len() || s.world.live+p.info.ids.len()>s.world.width*s.world.depth*s.world.height {return false}
+    for id in p.info.ids {if id>=s.world.next_id {return false}}
+    vloodx.mixed_world.sleep_page_receipt_matches(s.world.mixed,p.info)
+}
+pub fn prepare_mixed_occupied_page(s:StreamedMixedWorld,region_id:u64)->Option<OccupiedPagePlan> {
+    if !stream_all_available(s)||region_id<1||region_id>stream_count(s.layout) {return .None}
+    let .Some(ids)=page_selection(s.world,s.layout,region_id) else {return .None}
+    let .Some(p)=vloodx.mixed_world.prepare_sleep_page(s.world.mixed,ids) else {return .None}
+    let .Some(checkpoint)=save_mixed_stream(s) else {return .None}
+    let receipt=OccupiedPageReceipt{region_id,packet_sha256:grid_digest(p.text),packet_bytes:std.bytes.of_str(p.text).len(),evicted_tick:s.world.tick,scanned_before:s.world.scanned,info:move p.info}
+    let digest=grid_digest(checkpoint)
+    let text=std.json.encode(receipt)
+    let token=grid_digest("vloodx-sleep-page-1:$digest:$text")
+    .Some(OccupiedPagePlan{receipt:move receipt,token:move token,packet:move p.text})
+}
+// Host stores packet durably and independently reads exact bytes back before
+// commit. Reject stale state/readback; never publish reduced state before all
+// native and metadata validation succeeds.
+pub fn evict_mixed_occupied_page(mut s:StreamedMixedWorld,region_id:u64,token:str,readback:str)->bool {
+    if std.bytes.of_str(readback).len()>65536 {return false}
+    let .Some(plan)=prepare_mixed_occupied_page(s,region_id) else {return false}
+    if plan.token!=token||plan.packet!=readback {return false}
+    let .Some(checkpoint)=save_world(s.world) else {return false}
+    let .Some(candidate)=load_world(checkpoint) else {return false}
+    let source=move candidate.mixed
+    let .Ok(reduced)=vloodx.mixed_world.consume_sleep_removal(move source,plan.receipt.info.ids,readback) else {return false}
+    candidate.mixed=move reduced
+    candidate.live-=plan.receipt.info.ids.len()
+    candidate.scanned=std.num.min(candidate.scanned,candidate.live)
+    if save_world(candidate).is_none() {return false}
+    let halo=vloodx.mixed_world.nominal_edge(candidate.mixed)*2.0+0.001
+    for b in vloodx.mixed_world.stream_boxes(candidate.mixed) {if stream_box_hits(s.layout,b,halo,region_id) {return false}}
+    s.world=move candidate
+    s.available[region_id-1]=false
+    s.paged=.Some(move plan.receipt)
+    true
+}
+pub fn restore_mixed_occupied_page(mut s:StreamedMixedWorld,readback:str)->bool {
+    let .Some(p)=s.paged else {return false}
+    if !occupied_receipt_valid(s,p)||std.bytes.of_str(readback).len()!=p.packet_bytes||grid_digest(readback)!=p.packet_sha256 {return false}
+    let .Some(checkpoint)=save_world(s.world) else {return false}
+    let .Some(candidate)=load_world(checkpoint) else {return false}
+    let source=move candidate.mixed
+    let .Ok(full)=vloodx.mixed_world.consume_sleep_restore(move source,readback,p.info) else {return false}
+    candidate.mixed=move full
+    candidate.live+=p.info.ids.len()
+    candidate.scanned=if candidate.tick==p.evicted_tick {p.scanned_before}else{candidate.live}
+    let .Some(ids)=page_selection(candidate,s.layout,p.region_id) else {return false}
+    if ids.len()!=p.info.ids.len() {return false}
+    for id in ids {if !page_has_id(p.info.ids,id) {return false}}
+    if save_world(candidate).is_none() {return false}
+    // Ensure the restored page does not interfere with another empty page.
+    let halo=vloodx.mixed_world.nominal_edge(candidate.mixed)*2.0+0.001
+    for i in 0..s.available.len() {
+        if s.available[i]||i+1==p.region_id {continue}
+        for b in vloodx.mixed_world.stream_boxes(candidate.mixed) {if stream_box_hits(s.layout,b,halo,i+1) {return false}}
+    }
+    s.world=move candidate
+    s.available[p.region_id-1]=true
+    s.paged=.None
+    true
+}
+
+test "native occupied sleeping page retires actual stone records and preserves exact restore and clock" {
+    let .Some(w)=new(20,20,40) else {assert false;return}
+    assert configure_edge(mut w,1000,9810)
+    assert put(mut w,4,4,25,3) && migrate_mixed(mut w,1000)
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(0.45,0.45,0.05),0.1)==2
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(1.55,1.55,0.05),0.1)==3
+    let .Some(cp)=save_world(w) else {assert false;return}
+    let .Some(control)=load_world(cp) else {assert false;return}
+    let .Some(clock)=vloodx.scheduler.exact_clock(120,2) else {assert false;return}
+    let .Ok(s)=consume_mixed_stream(move w,clock,10) else {assert false;return}
+    let m=mixed_stream_manifest(s)
+    assert m.matter_count==3 && m.resident_matter==3 && m.paged_matter==0
+    let .Some(stale)=prepare_mixed_occupied_page(s,1) else {assert false;return}
+    assert !evict_mixed_occupied_page(mut s,1,stale.token,"${stale.packet}x")
+    assert mixed_stream_world_checkpoint(s)==.Some(cp.clone())
+    let .Some(t)=advance_mixed_stream(mut s,8333334) else {assert false;return}
+    assert t.steps==1;step(mut control,true)
+    assert !evict_mixed_occupied_page(mut s,1,stale.token,stale.packet)
+    let .Some(plan)=prepare_mixed_occupied_page(s,1) else {assert false;return}
+    assert evict_mixed_occupied_page(mut s,1,plan.token,plan.packet)
+    let .Some(active)=mixed_snapshot(s.world) else {assert false;return}
+    assert active.solids.len()==1 && active.solids[0].id==3 && active.water.len()==1 && active.water[0].id==1
+    assert s.world.live==2 && s.world.next_id==4
+    let m2=mixed_stream_manifest(s)
+    assert m2.matter_count==3 && m2.resident_matter==2 && m2.paged_matter==1 && m2.regions[0].owner_ids==[2] && !m2.regions[0].available
+    assert std.f64.abs(m2.mass_kg-m.mass_kg)<0.000000001 && std.f64.abs(m2.energy_j-m.energy_j)<0.000001
+    assert std.f64.abs(m2.mass_residual_kg)<0.000000001 && std.f64.abs(m2.energy_residual_j)<0.000001
+    assert prepare_mixed_stream_region(s,1,true).is_none() && prepare_mixed_occupied_page(s,4).is_none()
+    let .Err(s)=exit_mixed_stream(move s) else {assert false;return}
+    let .Some(manifest)=save_mixed_stream(s) else {assert false;return}
+    let .Some(reloaded)=load_mixed_stream(manifest) else {assert false;return}
+    assert save_mixed_stream(reloaded)==.Some(manifest.clone())
+    assert !restore_mixed_occupied_page(mut reloaded,"${plan.packet}x") && save_mixed_stream(reloaded)==.Some(manifest.clone())
+    // Actual live body record remains absent during ordinary native time.
+    let blocked=false
+    for _ in 0..120 {
+        let .Some(a)=advance_mixed_stream(mut reloaded,8333334) else {assert false;return}
+        for _ in 0..a.steps {step(mut control,true)}
+        let .Some(state)=mixed_snapshot(reloaded.world) else {assert false;return}
+        assert state.solids.len()==1 && state.solids[0].id==3
+        if a.blocked {blocked=true;break}
+    }
+    assert blocked
+    let before=save_mixed_stream(reloaded)
+    assert !restore_mixed_occupied_page(mut reloaded,"${plan.packet}x") && save_mixed_stream(reloaded)==before
+    assert restore_mixed_occupied_page(mut reloaded,plan.packet)
+    assert mixed_stream_world_checkpoint(reloaded)==save_world(control)
+    let m3=mixed_stream_manifest(reloaded)
+    assert m3.matter_count==3 && m3.resident_matter==3 && m3.paged_matter==0 && m3.regions[0].owner_ids==[2]
+    assert m3.clock.credit_units>=1000000000
+    let .Some(a)=advance_mixed_stream(mut reloaded,0) else {assert false;return}
+    assert a.steps>0 && !a.blocked
+    for _ in 0..a.steps {step(mut control,true)}
+    assert mixed_stream_world_checkpoint(reloaded)==save_world(control)
+    assert !restore_mixed_occupied_page(mut reloaded,plan.packet)
+    let .Ok(exit)=exit_mixed_stream(move reloaded) else {assert false;return}
+    assert save_world(exit.world)==save_world(control)
+}
+
+test "native occupied sleeping page rejects moving solids liquid and boundary halo without mutation" {
+    let .Some(w)=new(20,20,40) else {assert false;return}
+    assert configure_edge(mut w,1000,9810)
+    assert put(mut w,4,4,25,3) && migrate_mixed(mut w,1000)
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(0.9,0.5,0.05),0.1)==2
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(1.55,1.55,1.55),0.1)==3
+    let .Some(clock)=vloodx.scheduler.exact_clock(120,2) else {assert false;return}
+    let .Ok(s)=consume_mixed_stream(move w,clock,10) else {assert false;return}
+    let before=save_mixed_stream(s)
+    assert prepare_mixed_occupied_page(s,1).is_none() // halo crosses page boundary
+    assert prepare_mixed_occupied_page(s,8).is_none() // floating stone
+    assert prepare_mixed_occupied_page(s,9).is_none() // active liquid
+    assert save_mixed_stream(s)==before
+}
+
+test "native occupied sleeping page rehydrates multiple exact nonadjacent array identities and rejects forged receipt" {
+    let .Some(w)=new(40,40,40) else {assert false;return}
+    assert configure_edge(mut w,1000,9810)
+    assert put(mut w,30,30,25,3) && migrate_mixed(mut w,1000)
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(0.55,0.55,0.05),0.1)==2
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(3.55,3.55,0.05),0.1)==3
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(1.45,1.45,0.05),0.1)==4
+    let .Some(cp)=save_world(w) else {assert false;return}
+    let .Some(clock)=vloodx.scheduler.exact_clock(120,2) else {assert false;return}
+    let .Ok(s)=consume_mixed_stream(move w,clock,20) else {assert false;return}
+    let .Some(plan)=prepare_mixed_occupied_page(s,1) else {assert false;return}
+    assert plan.receipt.info.ids==[2,4] && plan.receipt.info.original_order==[2,3,4]
+    assert evict_mixed_occupied_page(mut s,1,plan.token,plan.packet)
+    let .Some(q)=mixed_snapshot(s.world) else {assert false;return}
+    assert q.solids.len()==1 && q.solids[0].id==3
+    let .Some(saved)=save_mixed_stream(s) else {assert false;return}
+    let e=try {std.json.decode<StreamCheckpointEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let forged=try {std.json.decode<StreamCheckpointPayload>(e.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let .Some(page)=move forged.paged else {assert false;return}
+    page.info.ids[0]=3 // active identity cannot be reserved as detached
+    forged.paged=.Some(move page)
+    let payload=std.json.encode(forged)
+    let text=std.json.encode(StreamCheckpointEnvelope{sha256:grid_digest(payload),payload:move payload})
+    assert load_mixed_stream(text).is_none()
+    let .Some(reloaded)=load_mixed_stream(saved) else {assert false;return}
+    assert restore_mixed_occupied_page(mut reloaded,plan.packet)
+    assert mixed_stream_world_checkpoint(reloaded)==.Some(cp.clone())
+}

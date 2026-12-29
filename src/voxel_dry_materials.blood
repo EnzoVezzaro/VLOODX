@@ -1,0 +1,98 @@
+namespace vloodx.voxel
+
+priv fn expanded_cube_authority(w:World)->bool {
+    for c in w.cube_bodies {if vloodx.materials.expanded_dry_solid(c.material).is_some() {return true}}
+    false
+}
+
+// Preserve the established legacy bulk response. A pair containing a new
+// dry solid uses its catalogue contact coefficients; the other member of
+// a legacy pair retains the legacy solver coefficients. The smaller
+// restitution and arithmetic mean friction are explicit game-model rules.
+priv fn dry_material_coefficients(a:u8,b:u8)->(f64,f64) {
+    let e1:f64=0.0
+    let e2:f64=0.0
+    let f1:f64=0.25
+    let f2:f64=0.25
+    if vloodx.materials.expanded_dry_solid(a) is .Some(m) {
+        e1=m.restitution_permille.to_f64()/1000.0
+        f1=m.dynamic_friction_permille.to_f64()/1000.0
+    }
+    if vloodx.materials.expanded_dry_solid(b) is .Some(m) {
+        e2=m.restitution_permille.to_f64()/1000.0
+        f2=m.dynamic_friction_permille.to_f64()/1000.0
+    }
+    (std.num.min(e1,e2),(f1+f2)*0.5)
+}
+
+priv fn dry_material_contact(a:vloodx.contact3d.CubeBody,b:vloodx.contact3d.CubeBody)->Option<vloodx.contact3d.CubePair> {
+    let (e,f)=dry_material_coefficients(a.material,b.material)
+    vloodx.contact3d.cube_contact(a,b,e,f)
+}
+
+test "expanded ordinary dry solid native identities mass inertia and raster survive checkpoint" {
+    let .Some(w)=new(8,8,8) else {assert false; return}
+    assert configure(mut w,1000,9810)
+    assert put(mut w,1,1,1,8) && put(mut w,3,1,1,20) && put(mut w,5,1,1,25)
+    assert !put(mut w,2,2,2,21) && !put(mut w,2,2,2,24)
+    assert !refine_at(mut w,4)
+    let .Some(grid)=save_world(w) else {assert false;return}
+    let .Some(restored)=load_world(grid) else {assert false;return}
+    assert save_world(restored)==.Some(grid)
+    assert resize_blocks(mut w,1000)
+    assert cube_column_layout(w).is_none()
+    let .Some(a)=inspect_cube(w,0) else {assert false;return}
+    let .Some(b)=inspect_cube(w,1) else {assert false;return}
+    let .Some(c)=inspect_cube(w,2) else {assert false;return}
+    assert a.material==8 && b.material==20 && c.material==25
+    assert !pin_cube(mut w,b.id,true)
+    assert !add_cube_distance(mut w,1,a.id,b.id,0.2,0.0)
+    assert a.density_kg_m3==1300.0 && b.density_kg_m3==7850.0 && c.density_kg_m3==2650.0
+    assert std.f64.abs(a.mass_kg-1.3)<0.000000001 && std.f64.abs(b.mass_kg-7.85)<0.000000001 && std.f64.abs(c.mass_kg-2.65)<0.000000001
+    assert std.f64.abs(b.inertia_kg_m2-7.85*0.01/6.0)<0.000000001
+    let .Some(checkpoint)=save_world(w) else {assert false;return}
+    let .Some(next)=load_world(checkpoint) else {assert false;return}
+    let view=View{width:320,height:240,turn:0,zoom:1000,pan_x:0,pan_y:0,shadows:true,grid:false,detail:1}
+    let .Some(fa)=raster_buffer(mut w,view) else {assert false;return}
+    let .Some(fb)=raster_buffer(mut next,view) else {assert false;return}
+    assert fa.pixels==fb.pixels && fa.faces>0
+    assert mixed_roof_seen(fa,1,0x7b9d51)
+    assert mixed_roof_seen(fa,2,0x8897a6)
+    assert mixed_roof_seen(fa,3,0xc7a1d9)
+    for _ in 0..20 {step(mut w,true);step(mut next,true)}
+    assert save_world(w)==save_world(next)
+    assert resize_blocks(mut w,500)
+    let .Some(d)=inspect_cube(w,1) else {assert false;return}
+    assert d.id==b.id && d.material==20 && d.density_kg_m3==7850.0
+    assert std.f64.abs(d.mass_kg-b.mass_kg/8.0)<0.000000001 && std.f64.abs(d.inertia_kg_m2-b.inertia_kg_m2/32.0)<0.000000001
+}
+
+test "expanded ordinary dry solid pair coefficients drive native contact" {
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let p=vloodx.contact3d.v(1.0,1.0,1.0)
+    let q=vloodx.contact3d.v(1.1,1.0,1.0)
+    let vel=vloodx.contact3d.v(1.0,1.0,0.0)
+    assert vloodx.contact3d.cube_body(1,25,p,vel,0.1,2650.0).is_none()
+    assert vloodx.contact3d.dry_cube_body(1,25,p,vel,0.1,1300.0).is_none()
+    let .Some(a)=vloodx.contact3d.dry_cube_body(1,25,p,vel,0.2,2650.0) else {assert false;return}
+    let .Some(b)=vloodx.contact3d.dry_cube_body(2,25,q,zero,0.2,2650.0) else {assert false;return}
+    let .Some(c)=dry_material_contact(a,b) else {assert false;return}
+    let .Some(d)=vloodx.contact3d.cube_contact(a,b,0.0,0.25) else {assert false;return}
+    assert c.a.id==1 && c.b.id==2 && c.a.material==25 && c.b.material==25
+    assert c.normal_impulse>d.normal_impulse
+    assert std.f64.abs(c.b.body.velocity.y)>std.f64.abs(d.b.body.velocity.y)
+    assert dry_material_coefficients(1,8)==(0.0,0.25)
+    assert dry_material_coefficients(20,20)==(0.03,0.45)
+    assert dry_material_coefficients(25,25)==(0.15,0.55)
+}
+
+test "expanded ordinary dry solid migration rejects unqualified medium authority" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,1000,9810)
+    assert put(mut w,0,0,0,20)
+    for i in 1..129 {
+        assert put(mut w,(i%8).to_i64(),(i/8%8).to_i64(),(i/64).to_i64(),1)
+    }
+    assert w.live==129 && !can_resize_blocks(w) && !resize_blocks(mut w,1000)
+    assert !independent_cubes(w) && w.live==129
+}

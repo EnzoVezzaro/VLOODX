@@ -1,0 +1,188 @@
+namespace vloodx.voxel
+
+// Explicit transactional migration of a bounded ordinary lattice into the
+// existing continuous mixed authority. No live voxel/lattice duplicate is
+// retained. Larger authored worlds and unsupported fields fail closed.
+pub fn mixed_authority(w:World)->bool {w.mixed_mode}
+pub fn mixed_moisture_snapshot(w:World)->Option<vloodx.mixed_world.MoistureSnapshot> {
+    if !w.mixed_mode {return .None}
+    .Some(vloodx.mixed_world.moisture_snapshot(w.mixed))
+}
+pub fn mixed_vapor_snapshot(w:World)->Option<vloodx.mixed_world.VaporSnapshot> {
+    if !w.mixed_mode {return .None}
+    .Some(vloodx.mixed_world.vapor_snapshot(w.mixed))
+}
+
+pub fn mixed_snapshot(w:World)->Option<vloodx.mixed_world.Snapshot> {
+    if !w.mixed_mode {return .None}
+    .Some(vloodx.mixed_world.snapshot(w.mixed))
+}
+
+priv fn mixed_eligible(w:World)->bool {
+    if w.oriented_mode || w.mixed_mode || w.cube_mode || w.linked || rigid_scene(w) || w.depth<2 || w.live==0 ||
+       w.assembly_state!=0 || w.effect_running || w.effect_kind!=0 || w.drops.len()!=0 || w.orb_state!=0 ||
+       w.env.report.supply_nl!=0 || w.env.report.weather_ticks!=0 || w.env.report.flow ||
+       w.env.fronts.len()!=0 || w.env.zones.len()!=0 || w.env.breeze!=0 ||
+       w.water.open_sea || w.water.basin || w.water.entries.len()!=0 || w.water.resistance!=0 ||
+       w.gravity_mm!=9810 || w.author!=0 {return false}
+    if w.edge_dmm<200 || w.edge_dmm>4000 || w.width*w.edge_dmm>800000 || w.depth*w.edge_dmm>800000 || w.height*w.edge_dmm>800000 {return false}
+    for field in w.fields {if field!=0 {return false}}
+    for momentum in w.water.height_q {if momentum!=0 {return false}}
+    for momentum in w.water.east_q {if momentum!=0 {return false}}
+    for momentum in w.water.north_q {if momentum!=0 {return false}}
+    let solids:u64=0
+    let liquids:u64=0
+    for c in w.cells {
+        if c.material==0 {continue}
+        if !vloodx.materials.grid_supported(c.material.to_u32()) || c.moisture!=0 || c.owner!=0 || (c.mode!=0 && c.mode!=2) {return false}
+        if c.material==3 {
+            liquids+=1
+            // Import only ordinary, currently liquid water. Ice/vapor
+            // lattice modes require a distinct phase-aware migration gate.
+            if c.heat<334000 || c.heat>752400 {return false}
+        } else {solids+=1}
+        if solids>vloodx.cube_broadphase.solid_capacity() || liquids>vloodx.particle_fluid.liquid_capacity() {return false}
+    }
+    liquids>0
+}
+
+pub fn migrate_mixed(mut w:World,edge_dmm:u64)->bool {
+    if w.mixed_mode {return resize_mixed(mut w,edge_dmm)}
+    if edge_dmm<200 || edge_dmm>4000 || !mixed_eligible(w) {return false}
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let old_hz=model_hz(w)
+    let .Some(m)=vloodx.mixed_world.new(vloodx.contact3d.v(w.width.to_f64()*pitch,w.depth.to_f64()*pitch,w.height.to_f64()*pitch),pitch) else {return false}
+    // Build the complete replacement before touching any authoritative grid
+    // allocation. Imported Q8 fractions/velocities retain SI meaning under
+    // the old model rate, with stable IDs and specific enthalpy.
+    for i in 0..w.cells.len() {
+        let c=w.cells[i]
+        if c.material==0 {continue}
+        let center=vloodx.contact3d.v(((i%w.width).to_f64()+0.5+c.rx.to_f64()/256.0)*pitch,
+            ((i/w.width%w.depth).to_f64()+0.5+c.ry.to_f64()/256.0)*pitch,
+            ((i/(w.width*w.depth)).to_f64()+0.5+c.rz.to_f64()/256.0)*pitch)
+        let velocity=vloodx.contact3d.v(c.vx.to_f64()*pitch*old_hz.to_f64()/256.0,c.vy.to_f64()*pitch*old_hz.to_f64()/256.0,c.vz.to_f64()*pitch*old_hz.to_f64()/256.0)
+        let ok=if c.material==3 {vloodx.mixed_world.add_water(mut m,c.id,center,velocity)}
+            else {vloodx.mixed_world.add_solid(mut m,c.id,c.material,center,velocity,pitch,solid_density(c.material))}
+        if !ok || !vloodx.mixed_world.seed_enthalpy(mut m,c.id,c.heat.to_f64()) {return false}
+    }
+    if vloodx.mixed_world.solid_count(m)+vloodx.mixed_world.liquid_count(m)!=w.live {return false}
+    if !vloodx.mixed_world.resize_all(mut m,edge_dmm.to_f64()/10000.0) {return false}
+
+    // Commit once: release old grid material arrays, active-cell worklists
+    // and cached surfaces. Fine geometry is unlinked and was never imported.
+    // The original grid dimensions/pitch remain domain metadata only.
+    w.mixed=move m
+    w.mixed_mode=true
+    w.mixed_origin_tick=w.tick
+    w.mixed_origin_hz=old_hz
+    w.cells=[]
+    w.dynamic_ix=[]
+    w.dynamic_slots=[]
+    w.supported=[]
+    w.dynamic=0
+    w.unsupported=0
+    w.dirty=false
+    w.resting=false
+    w.mesh=mesh_new(w.width,w.depth,w.height)
+    w.water=water_new(w.width,w.depth)
+    w.env=environment_new()
+    true
+}
+
+pub fn resize_mixed(mut w:World,edge_dmm:u64)->bool {
+    if !w.mixed_mode || edge_dmm<200 || edge_dmm>4000 {return false}
+    vloodx.mixed_world.resize_all(mut w.mixed,edge_dmm.to_f64()/10000.0)
+}
+
+pub fn mixed_heat(mut w:World,id:u64,delta_j:f64)->bool {
+    w.mixed_mode && vloodx.mixed_world.apply_heat(mut w.mixed,id,delta_j)
+}
+
+test "grid migration atomically delegates real solids and water to one 120 Hz native mixed world" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,200,9810)
+    assert put(mut w,2,2,0,4)
+    assert put(mut w,2,2,1,4)
+    assert put(mut w,5,5,0,3)
+    assert put(mut w,5,5,2,3)
+    let s0=w.cells[ix(w,2,2,0)].id
+    let s1=w.cells[ix(w,2,2,1)].id
+    let p0=w.cells[ix(w,5,5,0)].id
+    let p1=w.cells[ix(w,5,5,2)].id
+    assert migrate_mixed(mut w,1000)
+    assert w.cells.len()==0 && w.dynamic_ix.len()==0 && w.dynamic_slots.len()==0 && w.supported.len()==0
+    let packet=snapshot(w)
+    assert packet.mixed_mode && packet.physics_hz==120 && packet.runs.len()==0 && packet.surface_runs.len()==0
+    let .Some(m)=packet.mixed else {assert false;return}
+    assert m.solids.len()==2 && m.water.len()==2 && packet.occupied==4
+    assert m.solids[0].id==s0 && m.solids[1].id==s1 && m.water[0].id==p0 && m.water[1].id==p1
+    assert std.f64.abs(m.solids[0].position.x-0.5)<0.000000001
+    assert std.f64.abs(m.solids[1].position.z-0.3)<0.000000001
+    assert std.f64.abs(m.water[0].position.x-1.1)<0.000000001
+    assert std.f64.abs(m.water[1].position.z-0.5)<0.000000001
+    assert m.solids[0].edge_m==0.1 && m.water[0].nominal_edge_m==0.1
+    assert !host_grid_active(w) && can_checkpoint_mixed(w)
+    assert !put(mut w,1,1,1,4) && !erase(mut w,2,2,0) && at(w,1,1,1).is_none()
+    assert !start_weather(mut w,1) && !water_ripple(mut w,5,5) && !refine_at(mut w,4)
+    for _ in 0..120 {step(mut w,true)}
+    let next=snapshot(w)
+    let .Some(after)=next.mixed else {assert false;return}
+    assert next.tick==120 && after.ticks==120 && next.occupied==4
+    assert after.solids[0].id==s0 && after.water[1].id==p1
+    assert after.solids[0].position.z<=0.05001 && after.water[1].position.z<m.water[1].position.z
+    assert std.f64.abs(after.mass_residual_kg)<0.000000001
+    assert std.f64.abs(after.energy_residual_j)<0.000001
+    assert save_mixed_checkpoint(w).is_some()
+}
+
+test "invalid mixed migration leaves the exact original grid and clock unchanged" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,200,9810)
+    assert put(mut w,0,0,0,4)
+    assert put(mut w,5,5,2,3)
+    let before=std.json.encode(raster_snapshot(w))
+    let surfaces=surface_runs(w)
+    let id=w.cells[0].id
+    let energy=w.cells[0].heat
+    // Enlarged collider at the domain floor cannot preserve its center.
+    assert !migrate_mixed(mut w,3000)
+    assert !mixed_authority(w) && w.cells.len()==512 && w.live==2
+    assert std.json.encode(raster_snapshot(w))==before && surface_runs(w)==surfaces
+    assert w.cells[0].id==id && w.cells[0].heat==energy
+    assert migrate_mixed(mut w,1000)
+    assert mixed_authority(w)
+}
+
+
+test "mixed migration preserves nonzero native tick origin velocity fractions and subsequent live size edits" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,200,9810)
+    assert put(mut w,3,3,3,4) && put(mut w,6,6,0,3)
+    let solid=ix(w,3,3,3)
+    let id=w.cells[solid].id
+    // A native loose body's fractional carry and velocity before
+    // migration; these are actual solver inputs, not image offsets.
+    w.cells[solid].mode=2
+    w.cells[solid].rx=32
+    w.cells[solid].vx=64
+    w.tick=3
+    let hz=model_hz(w)
+    assert migrate_mixed(mut w,1000)
+    let packet=snapshot(w)
+    let .Some(before)=packet.mixed else {assert false;return}
+    assert packet.tick==3 && packet.mixed_origin_tick==3 && packet.mixed_origin_hz==hz
+    assert before.ticks==0 && before.solids[0].id==id
+    assert std.f64.abs(before.solids[0].position.x-0.725)<0.000000001
+    assert std.f64.abs(before.solids[0].velocity.x-0.2*hz.to_f64()/4.0)<0.000000001
+    assert resize_blocks(mut w,500)
+    let .Some(resized)=mixed_snapshot(w) else {assert false;return}
+    assert resized.solids[0].edge_m==0.05 && resized.water[0].nominal_edge_m==0.05
+    assert resized.solids[0].id==id && resized.solids[0].position.x==before.solids[0].position.x
+    assert resized.solids[0].velocity.x==before.solids[0].velocity.x && resized.ticks==0
+    step(mut w,true)
+    let after=snapshot(w)
+    let .Some(live)=after.mixed else {assert false;return}
+    assert after.tick==4 && live.ticks==1 && after.physics_hz==120
+    assert live.solids[0].position.x>before.solids[0].position.x
+}

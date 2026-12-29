@@ -1,0 +1,555 @@
+namespace vloodx.mixed_world
+
+// Bounded reusable continuous native world. The fluid solver owns every
+// water center, velocity and nominal parcel volume; the cube body array owns
+// every solid. No copy of either geometry is stepped or used as authority.
+// One 120 Hz scheduler advances each component once, then couples contacts.
+// Domain, shapes and solver constraints are documented in NATIVE-MIXED-WORLD.
+
+@derive(Copy)
+priv struct IdentitySlot { liquid:bool
+    vapor:bool
+    moisture:bool
+    index:u64
+}
+
+pub struct World {
+    priv bounds:vloodx.contact3d.Vec3
+    priv baffle:Option<vloodx.cuboid.StaticBox>
+    priv baffle_contacts:u64
+    priv identity_slots:Map<u64,IdentitySlot>
+    priv seed_bins:Map<(i64,i64,i64),Vec<IdentitySlot>>
+    priv seed_pitch:f64
+    priv seed_valid:bool
+    priv water:vloodx.particle_fluid.Fluid
+    priv water_ids:Vec<u64>
+    priv water_energy:Vec<f64>
+    priv vapor:Vec<VaporParcel>
+    priv moisture:Vec<MoistureParcel>
+    priv absorbed_count:u64
+    priv moisture_transfers:u64
+    priv drained_count:u64
+    priv drain_credits:Vec<DrainCredit>
+    priv max_soil_edge:f64
+    priv vaporized_count:u64
+    priv condensed_count:u64
+    priv ambient_heat_j:f64
+    priv solids:Vec<vloodx.contact3d.CubeBody>
+    priv solid_energy:Vec<f64>
+    priv materials:vloodx.materials.Catalog
+    priv thermal_active:bool
+    priv placed_energy_j:f64
+    priv external_heat_j:f64
+    priv resize_energy_j:f64
+    priv freeze_count:u64
+    priv thaw_count:u64
+    priv thermal_contacts:u64
+    priv ticks:u64
+    priv edit_mass_kg:f64
+    priv initial_mass_kg:f64
+    priv solid_contacts:u64
+    priv fluid_contacts:u64
+}
+
+@derive(std.Json)
+pub struct SolidView {
+    pub id:u64
+    pub material:u8
+    pub position:vloodx.particle_fluid.Vec3
+    pub velocity:vloodx.particle_fluid.Vec3
+    pub edge_m:f64
+    pub mass_kg:f64
+    pub enthalpy_j:f64
+    pub temperature_c:f64
+    pub ice_fraction:f64
+    pub phase:str
+}
+
+@derive(std.Json)
+pub struct WaterView {
+    pub id:u64
+    pub position:vloodx.particle_fluid.Vec3
+    pub velocity:vloodx.particle_fluid.Vec3
+    pub nominal_edge_m:f64
+    pub mass_kg:f64
+    pub enthalpy_j:f64
+    pub temperature_c:f64
+    pub ice_fraction:f64
+    pub phase:str
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub bounds:vloodx.particle_fluid.Vec3
+    pub ticks:u64
+    pub physics_hz:u64
+    pub solids:Vec<SolidView>
+    pub water:Vec<WaterView>
+    pub water_mass_kg:f64
+    pub solid_mass_kg:f64
+    pub ice_mass_kg:f64
+    pub total_water_mass_kg:f64
+    pub stored_energy_j:f64
+    pub placed_energy_j:f64
+    pub external_heat_j:f64
+    pub resize_energy_delta_j:f64
+    pub energy_residual_j:f64
+    pub freeze_count:u64
+    pub thaw_count:u64
+    pub pending_freeze:u64
+    pub pending_thaw:u64
+    pub thermal_contacts:u64
+    pub placed_mass_kg:f64
+    pub resize_mass_delta_kg:f64
+    pub mass_residual_kg:f64
+    pub solid_contacts:u64
+    pub fluid_contacts:u64
+}
+
+priv fn pvec(p:vloodx.contact3d.Vec3)->vloodx.particle_fluid.Vec3 {
+    vloodx.particle_fluid.Vec3 { x:p.x,y:p.y,z:p.z }
+}
+
+pub fn new(bounds:vloodx.contact3d.Vec3,spacing:f64)->Option<World> {
+    let .Some(water)=vloodx.particle_fluid.new(pvec(bounds),spacing) else {return .None}
+    .Some(World {bounds,baffle:.None,baffle_contacts:0,identity_slots:Map.new(),seed_bins:Map.new(),seed_pitch:0.0,seed_valid:false,water:move water,water_ids:[],water_energy:[],vapor:[],moisture:[],absorbed_count:0,moisture_transfers:0,drained_count:0,drain_credits:[],max_soil_edge:0.0,vaporized_count:0,condensed_count:0,ambient_heat_j:0.0,solids:[],solid_energy:[],materials:vloodx.materials.defaults(),thermal_active:false,placed_energy_j:0.0,external_heat_j:0.0,resize_energy_j:0.0,freeze_count:0,thaw_count:0,thermal_contacts:0,ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
+}
+
+priv fn contains_id(w:World,id:u64)->bool {id==0 || w.identity_slots.contains(id)}
+
+// Derived index only: native solid/particle arrays continue to own poses,
+// IDs and thermal data. Swap-removal updates the one displaced identity.
+priv fn identity_slot(w:World,id:u64)->Option<IdentitySlot> {
+    let .Some(slot)=w.identity_slots.get_view(id) else {return .None}
+    .Some(slot)
+}
+
+priv fn index_identity(mut w:World,id:u64,liquid:bool,index:u64) {
+    w.identity_slots.insert(id,IdentitySlot {liquid,vapor:false,moisture:false,index})
+}
+
+priv fn cube_inside(w:World,c:vloodx.contact3d.CubeBody)->bool {
+    let p=c.body.position
+    let r=c.body.radius
+    p.x>=r && p.y>=r && p.z>=r && p.x<=w.bounds.x-r && p.y<=w.bounds.y-r && p.z<=w.bounds.z-r
+}
+
+priv fn overlaps(a:vloodx.contact3d.CubeBody,b:vloodx.contact3d.CubeBody)->bool {
+    let delta=vloodx.contact3d.sub(a.body.position,b.body.position)
+    let reach=a.body.radius+b.body.radius-0.000000001
+    std.f64.abs(delta.x)<reach && std.f64.abs(delta.y)<reach && std.f64.abs(delta.z)<reach
+}
+
+priv fn occupied_water(c:vloodx.contact3d.CubeBody,p:vloodx.particle_fluid.Vec3,radius:f64)->bool {
+    let d=vloodx.contact3d.sub(vloodx.contact3d.v(p.x,p.y,p.z),c.body.position)
+    let x=std.num.max(0.0,std.f64.abs(d.x)-c.body.radius)
+    let y=std.num.max(0.0,std.f64.abs(d.y)-c.body.radius)
+    let z=std.num.max(0.0,std.f64.abs(d.z)-c.body.radius)
+    x*x+y*y+z*z<radius*radius-0.000000000001
+}
+
+// Expanded ordinary solids share the catalogue-validated native collider
+// constructor; material 3 retains the established internal ice path.
+priv fn mixed_cube_body(id:u64,material:u8,position:vloodx.contact3d.Vec3,velocity:vloodx.contact3d.Vec3,edge:f64,density:f64)->Option<vloodx.contact3d.CubeBody> {
+    if vloodx.materials.expanded_dry_solid(material).is_some() {
+        return vloodx.contact3d.dry_cube_body(id,material,position,velocity,edge,density)
+    }
+    vloodx.contact3d.cube_body(id,material,position,velocity,edge,density)
+}
+
+priv fn mixed_pair_coefficients(a:u8,b:u8)->(f64,f64) {
+    if a<=12 && b<=12 {return (0.0,0.0)}
+    let ea:f64=0.0
+    let eb:f64=0.0
+    let fa:f64=0.0
+    let fb:f64=0.0
+    if vloodx.materials.expanded_dry_solid(a) is .Some(m) {ea=m.restitution_permille.to_f64()/1000.0;fa=m.dynamic_friction_permille.to_f64()/1000.0}
+    if vloodx.materials.expanded_dry_solid(b) is .Some(m) {eb=m.restitution_permille.to_f64()/1000.0;fb=m.dynamic_friction_permille.to_f64()/1000.0}
+    (std.num.min(ea,eb),(fa+fb)*0.5)
+}
+
+pub fn add_solid(mut w:World,id:u64,material:u8,position:vloodx.contact3d.Vec3,velocity:vloodx.contact3d.Vec3,edge:f64,density:f64)->bool {
+    if (w.baffle.is_some() && w.solids.len()>=64) || w.solids.len()>=vloodx.cube_broadphase.solid_capacity() || contains_id(w,id) || material==3 || edge<0.02 || edge>0.4 ||
+       vloodx.contact3d.norm(velocity)>edge*48.0 {return false}
+    let .Some(c)=mixed_cube_body(id,material,position,velocity,edge,density) else {return false}
+    if !cube_inside(w,c) || baffle_blocks_cube(w,c) {return false}
+    let radius=vloodx.particle_fluid.spacing(w.water)*0.35
+    prepare_seed_index(mut w,edge)
+    for slot in seed_candidates(w,c.body.position) {
+        if slot.liquid {
+            let .Some(p)=vloodx.particle_fluid.position_at(w.water,slot.index) else {return false}
+            if occupied_water(c,p,radius) {return false}
+        } else {if overlaps(w.solids[slot.index],c) {return false}}
+    }
+    let mass=1.0/c.body.inv_mass
+    let energy=mass*solid_cp(w,material)*20.0
+    w.initial_mass_kg+=mass
+    w.placed_energy_j+=energy
+    w.solid_energy.push(energy)
+    let index=w.solids.len()
+    w.solids.push(move c)
+    index_identity(mut w,id,false,index)
+    insert_seed(mut w,position,IdentitySlot{liquid:false,vapor:false,moisture:false,index})
+    if material==8 {w.max_soil_edge=std.num.max(w.max_soil_edge,edge)}
+    true
+}
+
+pub fn add_water(mut w:World,id:u64,position:vloodx.contact3d.Vec3,velocity:vloodx.contact3d.Vec3)->bool {
+    if (w.baffle.is_some() && w.water_ids.len()+w.vapor.len()+w.moisture.len()>=256) || contains_id(w,id) || w.water_ids.len()+w.vapor.len()+w.moisture.len()>=vloodx.particle_fluid.liquid_capacity() {return false}
+    let p=pvec(position)
+    let radius=vloodx.particle_fluid.spacing(w.water)*0.35
+    if !std.f64.is_finite(position.x) || !std.f64.is_finite(position.y) || !std.f64.is_finite(position.z) ||
+        position.x<0.0 || position.y<0.0 || position.z<0.0 || position.x>w.bounds.x || position.y>w.bounds.y || position.z>w.bounds.z {return false}
+    if baffle_blocks_sphere(w,position,radius) {return false}
+    prepare_seed_index(mut w,0.0)
+    for slot in seed_candidates(w,position) {
+        if !slot.liquid && occupied_water(w.solids[slot.index],p,radius) {return false}
+    }
+    if !vloodx.particle_fluid.add(mut w.water,p,pvec(velocity)) {return false}
+    let index=w.water_ids.len()
+    w.water_ids.push(id)
+    index_identity(mut w,id,true,index)
+    insert_seed(mut w,position,IdentitySlot{liquid:true,vapor:false,moisture:false,index})
+    let mass=vloodx.particle_fluid.parcel_mass(w.water)
+    let energy=mass*417680.0
+    w.water_energy.push(energy)
+    w.placed_energy_j+=energy
+    w.initial_mass_kg+=mass
+    true
+}
+
+priv fn constrain(mut c:vloodx.contact3d.CubeBody,bounds:vloodx.contact3d.Vec3) {
+    let r=c.body.radius
+    // Native contact boundary constraint, not another integration step.
+    if c.body.position.x<r {c.body.position.x=r;c.body.velocity.x=std.num.max(0.0,c.body.velocity.x)}
+    if c.body.position.x>bounds.x-r {c.body.position.x=bounds.x-r;c.body.velocity.x=std.num.min(0.0,c.body.velocity.x)}
+    if c.body.position.y<r {c.body.position.y=r;c.body.velocity.y=std.num.max(0.0,c.body.velocity.y)}
+    if c.body.position.y>bounds.y-r {c.body.position.y=bounds.y-r;c.body.velocity.y=std.num.min(0.0,c.body.velocity.y)}
+    if c.body.position.z<r {c.body.position.z=r;c.body.velocity.z=std.num.max(0.0,c.body.velocity.z)}
+    if c.body.position.z>bounds.z-r {c.body.position.z=bounds.z-r;c.body.velocity.z=std.num.min(0.0,c.body.velocity.z)}
+}
+
+priv fn resolve_solid_pair(mut w:World,i:u64,j:u64) {
+    let (e,f)=mixed_pair_coefficients(w.solids[i].material,w.solids[j].material)
+    let .Some(hit)=vloodx.contact3d.cube_contact(w.solids[i],w.solids[j],e,f) else {return}
+    w.solids[i]=move hit.a
+    w.solids[j]=move hit.b
+    constrain(mut w.solids[i],w.bounds)
+    constrain(mut w.solids[j],w.bounds)
+    if w.solid_contacts<std.u64.MAX {w.solid_contacts+=1}
+}
+
+priv fn support(mut w:World,passes:u64) {
+    let index=vloodx.cube_broadphase.empty_index()
+    support_cached(mut w,passes,mut index)
+}
+priv fn support_cached(mut w:World,passes:u64,mut index:vloodx.cube_broadphase.Index) {
+    let count=w.solids.len()
+    for _ in 0..passes {
+        if count<vloodx.cube_broadphase.threshold() {
+            for i in 0..count {
+                for j in i+1..count {resolve_solid_pair(mut w,i,j)}
+            }
+        } else {
+            // Refresh every pass against current bucket membership. The
+            // cached ordered rows are reused only if all buckets match.
+            let _=vloodx.cube_broadphase.refresh(mut index,w.solids,0.0,0.000001)
+            for i in 0..count {
+                let near=vloodx.cube_broadphase.candidate_span(mut index,w.solids[i].body.position)
+                for k in near.start..near.end {
+                    let j=vloodx.cube_broadphase.candidate_index(index,k)
+                    if j>i {resolve_solid_pair(mut w,i,j)}
+                }
+            }
+        }
+        project_baffle_solids(mut w)
+    }
+}
+
+priv fn solid_mass(w:World)->f64 {
+    let mass=0.0
+    for c in w.solids {mass+=1.0/c.body.inv_mass}
+    mass
+}
+
+priv fn water_mass(w:World)->f64 {
+    vloodx.particle_fluid.parcel_mass(w.water)*w.water_ids.len().to_f64()
+}
+
+// External size editing with unchanged centers, velocities, and IDs. The
+// shared edge denotes actual cube collider extent and nominal liquid spacing.
+// All replacement bodies are validated before any state is mutated.
+pub fn resize_all(mut w:World,edge:f64)->bool {
+    if !std.f64.is_finite(edge) || edge<0.02 || edge>0.4 || w.moisture.len()!=0 {return false}
+    let replacement:Vec<vloodx.contact3d.CubeBody>=[]
+    for c in w.solids {
+        // Frozen parcels retain water mass at the edited nominal spacing.
+        // The slightly larger ice collider reflects its lower density.
+        let actual=if c.material==3 {ice_edge(edge)} else {edge}
+        let .Some(next)=vloodx.contact3d.resize_cube(c,actual) else {return false}
+        if !cube_inside(w,next) || baffle_blocks_cube(w,next) {return false}
+        replacement.push(move next)
+    }
+    let before=solid_mass(w)+water_mass(w)+vapor_mass(w)
+    let energy_before=energy_total(w)
+    let old_water_mass=vloodx.particle_fluid.parcel_mass(w.water)
+    for parcel in w.vapor {if !vapor_inside(w,parcel.position,edge*0.35) {return false}}
+    if w.baffle.is_some() {
+        for i in 0..w.water_ids.len() {
+            let .Some(p)=vloodx.particle_fluid.position_at(w.water,i) else {return false}
+            if baffle_blocks_sphere(w,cv(p),edge*0.35) {return false}
+        }
+    }
+    if !vloodx.particle_fluid.resize_spacing(mut w.water,edge) {return false}
+    let water_ratio=vloodx.particle_fluid.parcel_mass(w.water)/old_water_mass
+    for i in 0..w.water_energy.len() {w.water_energy[i]*=water_ratio}
+    for i in 0..w.vapor.len() {w.vapor[i].energy*=water_ratio}
+    for i in 0..w.solid_energy.len() {
+        w.solid_energy[i]*=w.solids[i].body.inv_mass/replacement[i].body.inv_mass
+    }
+    w.solids=move replacement
+    if w.max_soil_edge>0.0 {w.max_soil_edge=edge}
+    w.seed_valid=false
+    w.edit_mass_kg+=solid_mass(w)+water_mass(w)+vapor_mass(w)-before
+    w.resize_energy_j+=energy_total(w)-energy_before
+    true
+}
+
+// Shared fixed-step scheduler: solid gravity exactly once, native contact
+// support, existing liquid gravity/pressure exactly once, then additional
+// coupled support projection (with no advancement of either component).
+pub fn step(mut w:World,steps:u64)->bool {
+    if steps<1 || steps>120 || w.ticks>std.u64.MAX-steps {return false}
+    w.seed_valid=false
+    let index=vloodx.cube_broadphase.empty_index()
+    for _ in 0..steps {
+        for i in 0..w.solids.len() {
+            let .Some(next)=vloodx.contact3d.cube_ground_step(w.solids[i],1.0/120.0,0.0,0.0) else {return false}
+            w.solids[i]=move next
+            constrain(mut w.solids[i],w.bounds)
+        }
+        support_cached(mut w,4,mut index)
+        let .Some(contacts)=step_boundary_water(mut w,mut index) else {return false}
+        let touched=contacts>0
+        w.fluid_contacts+=std.num.min(std.u64.MAX-w.fluid_contacts,contacts)
+        for _ in 0..3 {
+            for i in 0..w.solids.len() {constrain(mut w.solids[i],w.bounds)}
+            support_cached(mut w,2,mut index)
+            let .Some(extra)=couple_boundary_water_cached(mut w,mut index) else {return false}
+            if extra>0 {touched=true}
+            w.fluid_contacts+=std.num.min(std.u64.MAX-w.fluid_contacts,extra)
+        }
+        for i in 0..w.solids.len() {constrain(mut w.solids[i],w.bounds)}
+        support_cached(mut w,2,mut index)
+        if w.vapor.len()>0 {advance_vapor(mut w)}
+        let absorbed=if w.max_soil_edge>0.0 {moisture_step(mut w)} else {false}
+        if w.thermal_active {
+            let near=vloodx.particle_fluid.thermal_neighbors(w.water)
+            let phase_moved=thermal_step(mut w,near)
+            if phase_moved {vloodx.particle_fluid.refresh_contact_density(mut w.water)}
+            else if touched || absorbed {vloodx.particle_fluid.refresh_contact_density_from(mut w.water,near)}
+        } else if touched {vloodx.particle_fluid.refresh_contact_density(mut w.water)}
+        w.ticks+=1
+    }
+    true
+}
+
+// Lightweight native queries for callers scheduling this authority directly.
+pub fn solid_count(w:World)->u64 {w.solids.len()}
+pub fn liquid_count(w:World)->u64 {w.water_ids.len()}
+pub fn vapor_count(w:World)->u64 {w.vapor.len()}
+pub fn moisture_count(w:World)->u64 {w.moisture.len()}
+pub fn entity_count(w:World)->u64 {w.solids.len()+w.water_ids.len()+w.vapor.len()+w.moisture.len()}
+pub fn ticks(w:World)->u64 {w.ticks}
+pub fn contacts(w:World)->u64 {w.solid_contacts+std.num.min(std.u64.MAX-w.solid_contacts,w.fluid_contacts)}
+pub fn nominal_edge(w:World)->f64 {vloodx.particle_fluid.spacing(w.water)}
+pub fn moving_count(w:World)->u64 {
+    let count:u64=0
+    for c in w.solids {if vloodx.contact3d.norm(c.body.velocity)>0.00001 {count+=1}}
+    for i in 0..w.water_ids.len() {
+        let .Some(v)=vloodx.particle_fluid.velocity_at(w.water,i) else {continue}
+        if v.x*v.x+v.y*v.y+v.z*v.z>0.0000000001 {count+=1}
+    }
+    for p in w.vapor {if vloodx.contact3d.norm(cv(p.velocity))>0.00001 {count+=1}}
+    for p in w.moisture {
+        let .Some(slot)=identity_slot(w,p.host_id) else {continue}
+        if vloodx.contact3d.norm(w.solids[slot.index].body.velocity)>0.00001 {count+=1}
+    }
+    count
+}
+
+// Transactional migration seed, before the first continuous step. Reconcile
+// the placed energy ledger to the imported specific enthalpy instead of
+// pretending the old material was heated or cooled during migration.
+pub fn seed_enthalpy(mut w:World,id:u64,h_j_kg:f64)->bool {
+    if w.ticks!=0 || !std.f64.is_finite(h_j_kg) {return false}
+    let .Some(slot)=identity_slot(w,id) else {return false}
+    if slot.moisture {return false}
+    let i=slot.index
+    let a=if slot.moisture {moisture_sample(w,i)} else if slot.vapor {vapor_sample(w,i)} else if slot.liquid {water_sample(w,i)} else {solid_sample(w,i)}
+    let (lo,hi)=energy_limits(a)
+    let energy=h_j_kg*a.mass
+    if energy<lo || energy>hi {return false}
+    w.placed_energy_j+=energy-a.energy
+    if slot.vapor {w.vapor[i].energy=energy} else if slot.liquid {w.water_energy[i]=energy} else {w.solid_energy[i]=energy}
+    if std.f64.abs(energy-a.energy)>0.0000001 {w.thermal_active=true}
+    true
+}
+
+pub fn snapshot(w:World)->Snapshot {
+    let solids:Vec<SolidView>=[]
+    let ice_mass=0.0
+    let pending_thaw:u64=0
+    for i in 0..w.solids.len() {
+        let c=w.solids[i]
+        let heat=solid_sample(w,i)
+        if c.material==3 {ice_mass+=heat.mass; if heat.energy>=334000.0*heat.mass {pending_thaw+=1}}
+        solids.push(SolidView{id:c.id,material:c.material,position:pvec(c.body.position),velocity:pvec(c.body.velocity),
+            edge_m:vloodx.contact3d.cube_edge(c),mass_kg:1.0/c.body.inv_mass,enthalpy_j:heat.energy,temperature_c:temperature(heat),
+            ice_fraction:if heat.water {ice_fraction(heat)} else {0.0},phase:if heat.water {"ice"} else {"solid"}})
+    }
+    let water:Vec<WaterView>=[]
+    let pending_freeze:u64=0
+    let particles=vloodx.particle_fluid.snapshot(w.water)
+    // The only water insertion path appends exactly one ID after one
+    // successful particle insertion. No step or resize reorders particles.
+    for i in 0..w.water_ids.len() {
+        let heat=water_sample(w,i)
+        if heat.energy<=0.0 {pending_freeze+=1}
+        water.push(WaterView{id:w.water_ids[i],position:particles.positions[i],velocity:particles.velocities[i],
+            nominal_edge_m:particles.spacing_m,mass_kg:heat.mass,enthalpy_j:heat.energy,temperature_c:temperature(heat),
+            ice_fraction:ice_fraction(heat),phase:"liquid"})
+    }
+    let sm=solid_mass(w)
+    let wm=water_mass(w)
+    Snapshot {bounds:pvec(w.bounds),ticks:w.ticks,physics_hz:120,solids:move solids,water:move water,
+        water_mass_kg:wm,solid_mass_kg:sm,ice_mass_kg:ice_mass,total_water_mass_kg:wm+ice_mass+vapor_mass(w)+moisture_mass(w),stored_energy_j:energy_total(w),
+        placed_energy_j:w.placed_energy_j,external_heat_j:w.external_heat_j,resize_energy_delta_j:w.resize_energy_j,
+        energy_residual_j:energy_total(w)-w.placed_energy_j-w.external_heat_j-w.resize_energy_j,
+        freeze_count:w.freeze_count,thaw_count:w.thaw_count,pending_freeze,pending_thaw,thermal_contacts:w.thermal_contacts,
+        placed_mass_kg:w.initial_mass_kg,resize_mass_delta_kg:w.edit_mass_kg,
+        mass_residual_kg:sm+wm+vapor_mass(w)-w.initial_mass_kg-w.edit_mass_kg,solid_contacts:w.solid_contacts,fluid_contacts:w.fluid_contacts}
+}
+
+test "mixed world ordinary water and cube stack share one clock and conserve identities and mass" {
+    let .Some(w)=new(vloodx.contact3d.v(1.5,1.5,1.5),0.1) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_solid(mut w,101,12,vloodx.contact3d.v(0.75,0.75,0.15),zero,0.3,650.0)
+    assert add_solid(mut w,102,12,vloodx.contact3d.v(0.75,0.75,0.45),zero,0.3,650.0)
+    assert add_water(mut w,201,vloodx.contact3d.v(0.75,0.75,0.85),zero)
+    assert add_water(mut w,202,vloodx.contact3d.v(0.75,0.88,0.75),zero)
+    assert !add_water(mut w,102,vloodx.contact3d.v(1.2,1.2,1.2),zero)
+    assert !add_solid(mut w,333,4,vloodx.contact3d.v(0.75,0.75,0.15),zero,0.1,1200.0)
+    let before=snapshot(w)
+    assert step(mut w,60)
+    assert step(mut w,60)
+    let after=snapshot(w)
+    assert after.ticks==120 && vloodx.particle_fluid.stats(w.water).ticks==120
+    assert after.water[0].id==201 && after.water[1].id==202 && after.solids[0].id==101 && after.solids[1].id==102
+    assert after.water_mass_kg==before.water_mass_kg && after.solid_mass_kg==before.solid_mass_kg
+    assert std.f64.abs(after.mass_residual_kg)<0.000000001
+    assert after.fluid_contacts>0 && after.solid_contacts>0
+    assert after.solids[0].position.z>=0.15-0.000001
+    assert after.solids[1].position.z-after.solids[0].position.z>=0.30-0.002
+    assert after.water[0].position.z>0.5
+}
+
+test "mixed live resize is physical and preserves centers IDs and external mass accounting" {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.2) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_solid(mut w,11,4,vloodx.contact3d.v(0.5,0.5,1.0),zero,0.2,1600.0)
+    assert add_water(mut w,21,vloodx.contact3d.v(1.2,1.2,1.2),zero)
+    let before=snapshot(w)
+    assert resize_all(mut w,0.1)
+    let resized=snapshot(w)
+    assert !resize_all(mut w,0.001)
+    assert resized.ticks==0 && resized.solids[0].id==11 && resized.water[0].id==21
+    assert resized.solids[0].position.z==before.solids[0].position.z && resized.water[0].position.z==before.water[0].position.z
+    assert resized.solids[0].edge_m==0.1 && resized.water[0].nominal_edge_m==0.1
+    assert std.f64.abs(resized.solid_mass_kg-before.solid_mass_kg/8.0)<0.000000001
+    assert std.f64.abs(resized.water_mass_kg-before.water_mass_kg/8.0)<0.000000001
+    assert std.f64.abs(resized.mass_residual_kg)<0.000000001
+    assert step(mut w,120)
+    let after=snapshot(w)
+    assert std.f64.abs(after.solids[0].position.z-0.05)<0.000001
+    assert std.f64.abs(after.water[0].position.z-0.035)<0.000001
+    assert after.solids[0].id==11 && after.water[0].id==21
+    assert after.water_mass_kg==resized.water_mass_kg && after.solid_mass_kg==resized.solid_mass_kg
+}
+
+
+priv fn mixed_replay_fixture()->Option<World> {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.1) else {return .None}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    if !add_solid(mut w,1,12,vloodx.contact3d.v(0.8,0.8,0.6),zero,0.2,650.0) {return .None}
+    for x in 0..3 {
+        for y in 0..3 {
+            if !add_water(mut w,2+x*3+y,vloodx.contact3d.v(0.7+x.to_f64()*0.1,0.7+y.to_f64()*0.1,1.1),zero) {return .None}
+        }
+    }
+    .Some(move w)
+}
+
+test "mixed scheduler replay is batch invariant with exact parcel and solid states" {
+    let .Some(a)=mixed_replay_fixture() else {assert false;return}
+    let .Some(b)=mixed_replay_fixture() else {assert false;return}
+    assert step(mut a,120)
+    for _ in 0..4 {assert step(mut b,30)}
+    let x=snapshot(a)
+    let y=snapshot(b)
+    assert x.ticks==y.ticks && x.fluid_contacts==y.fluid_contacts && x.solid_contacts==y.solid_contacts
+    assert x.fluid_contacts>0
+    for i in 0..x.water.len() {
+        assert x.water[i].id==y.water[i].id
+        assert x.water[i].position.x==y.water[i].position.x && x.water[i].position.y==y.water[i].position.y && x.water[i].position.z==y.water[i].position.z
+        assert x.water[i].velocity.x==y.water[i].velocity.x && x.water[i].velocity.y==y.water[i].velocity.y && x.water[i].velocity.z==y.water[i].velocity.z
+    }
+    assert x.solids[0].position.z==y.solids[0].position.z && x.solids[0].velocity.z==y.solids[0].velocity.z
+    assert std.f64.abs(x.mass_residual_kg)<0.000000001 && std.f64.abs(y.mass_residual_kg)<0.000000001
+}
+
+test "mixed resize that cannot preserve a liquid center leaves solids and ledger unchanged" {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_solid(mut w,1,4,vloodx.contact3d.v(0.5,0.5,0.8),zero,0.1,1600.0)
+    assert add_water(mut w,2,vloodx.contact3d.v(1.3,1.3,0.04),zero)
+    let before=snapshot(w)
+    assert !resize_all(mut w,0.2)
+    let after=snapshot(w)
+    assert after.solids[0].edge_m==before.solids[0].edge_m && after.solids[0].position.z==before.solids[0].position.z
+    assert after.water[0].nominal_edge_m==before.water[0].nominal_edge_m && after.water[0].position.z==before.water[0].position.z
+    assert after.resize_mass_delta_kg==0.0 && after.mass_residual_kg==before.mass_residual_kg && after.ticks==0
+}
+
+priv fn broadphase_fixture()->Option<World> {
+    let .Some(w)=new(vloodx.contact3d.v(2.5,2.5,2.5),0.1) else {return .None}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    for y in 0..8 {
+        for x in 0..8 {
+            let id=1+y*8+x
+            let center=vloodx.contact3d.v(0.5+x.to_f64()*0.12,0.5+y.to_f64()*0.12,0.05)
+            if !add_solid(mut w,id,12,center,zero,0.1,650.0) {return .None}
+            let water_center=vloodx.contact3d.v(center.x,center.y,0.26)
+            if !add_water(mut w,100+id,water_center,zero) {return .None}
+        }
+    }
+    if !apply_heat(mut w,101,-100.0) {return .None}
+    .Some(move w)
+}
+
+test "large mixed contact buckets conserve stable native bodies and replay in a shared thermal clock" {
+    let .Some(a)=broadphase_fixture() else {assert false;return}
+    let .Some(b)=broadphase_fixture() else {assert false;return}
+    assert step(mut a,40)
+    assert step(mut b,15) && step(mut b,25)
+    let x=snapshot(a)
+    let y=snapshot(b)
+    assert x.solids.len()==64 && x.water.len()==64 && x.ticks==40
+    assert x.fluid_contacts>0 && x.thermal_contacts>0
+    assert std.f64.abs(x.mass_residual_kg)<0.000000001 && std.f64.abs(x.energy_residual_j)<0.00001
+    assert std.json.encode(x)==std.json.encode(y)
+    for i in 0..64 {
+        assert x.solids[i].id==i+1 && x.water[i].id==i+101
+        assert x.solids[i].position.z>=0.049999
+    }
+}

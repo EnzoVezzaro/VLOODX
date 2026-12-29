@@ -15,6 +15,7 @@ pub struct View {
     pub shadows:bool
     pub grid:bool
     pub detail:u64
+    pub surface_materials:bool=false
 }
 
 @derive(std.Json)
@@ -40,12 +41,36 @@ pub struct Frame {
     pub fine_faces:u64
     pub visible_pixels:u64
     pub raster_ns:u64
+    pub raster_workers:u64
+    pub mixed_mode:bool
+    // Decimal strings preserve arbitrary native u64 identities in JSON.
+    pub mixed_owner_ids:Vec<str>
     pub reused:bool
     pub pack_ns:u64
     pub pixels:str
 }
 
+@derive(Copy)
+priv struct RasterFragment { k:u64
+    depth:f64
+    pixel:u64
+    tile:u64=0
+}
+priv struct CellFragments { key:u64
+    faces:u64
+    fine_faces:u64
+    samples:Vec<RasterFragment>
+    tx0:u64
+    tx1:u64
+    ty0:u64
+    ty1:u64
+}
 priv struct Film {
+    raster_workers:u64
+    mixed_mode:bool
+    mixed_owner_ids:Vec<u64>
+    recording:bool
+    fragments:Vec<RasterFragment>
     water:Vec<u64>
     reused:bool
     requested:u64
@@ -61,9 +86,10 @@ priv struct Film {
     fine_revision:u64
     linked_detail:bool
     fine_faces:u64
+    surface_edge_dmm:u64
 }
 
-priv fn camera(w:World,v:View)->Film {
+priv fn camera_geometry(w:World,v:View)->Film {
     let u=(if v.turn%2==0 { w.width } else { w.depth }).to_f64()
     let d=(if v.turn%2==0 { w.depth } else { w.width }).to_f64()
     let width=v.width.to_f64()
@@ -88,8 +114,18 @@ priv fn camera(w:World,v:View)->Film {
     if view.detail>4 { view.detail=std.num.min(view.detail,if s>=8.0 { 16 } else if s>=4.0 { 8 } else { 4 }) }
     let stats=vloodx.microcells.stats(w.fine)
     let linked_detail=w.linked && !flat && stats.cells_per_axis<=16 && stats.edited_chunks>0
-    Film { fine_revision:vloodx.microcells.revision(w.fine),water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:Vec.filled(v.width*v.height,-10000.0),
-        pixels:Vec.filled(v.width*v.height,0x101b28),cells:0,faces:0,fine_faces:0 }
+    Film { raster_workers:1,mixed_mode:false,mixed_owner_ids:[],recording:false,fragments:[],fine_revision:vloodx.microcells.revision(w.fine),water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:[],
+        pixels:[],cells:0,faces:0,fine_faces:0,surface_edge_dmm:w.edge_dmm }
+}
+
+priv fn allocate_film(mut f:Film) {
+    f.depth=Vec.filled(f.view.width*f.view.height,-10000.0)
+    f.pixels=Vec.filled(f.view.width*f.view.height,0x101b28)
+}
+priv fn camera(w:World,v:View)->Film {
+    let f=camera_geometry(w,v)
+    allocate_film(mut f)
+    move f
 }
 
 priv fn tint(rgb:u64,light:u64)->u64 {
@@ -104,6 +140,11 @@ priv fn pigment(c:Voxel)->u64 {
     if c.mode==4 { return 0xe8eef5 }
     if c.moisture>0 { return 0x775338 }
     let palette:[u64;13]=[0,0x958879,0xe8be81,0x168fa5,0xd9895b,0xe7c69a,0x46829a,0x646c70,0x7b9d51,0xc85632,0xf6e0bb,0x358452,0xa77850]
+    if c.material==20 {return 0x8897a6}
+    if c.material==25 {return 0xc7a1d9}
+    if c.material==26 {return 0xb9c4cc}
+    if c.material==27 {return 0xb87452}
+    if c.material==28 {return 0xe6d6b8}
     palette[c.material.to_u64()]
 }
 
@@ -125,6 +166,7 @@ priv fn screen_v(w:World,x:u64,y:u64,t:u64)->f64 {
 }
 
 priv fn write_pixel(mut f:Film,k:u64,d:f64,p:u64) {
+    if f.recording {f.fragments.push(RasterFragment {k,depth:d,pixel:p})}
     if d>f.depth[k] || (d==f.depth[k] && p>f.pixels[k]) {
         f.depth[k]=d
         f.pixels[k]=p
@@ -177,7 +219,26 @@ priv fn cube(mut f:Film,u:f64,v:f64,top:f64,size:f64,high:f64,mask:u64,owner:u64
     }
 }
 
+// Native center-only optical sample for ordinary wet views. The same
+// physical water-ray function and lighting are used by the scalar path.
+priv fn sample_water_center(w:World,tag:u64,v:View,scale:f64,ox:f64,oy:f64)->u64 {
+    if (tag%8&1)==0 {return 0}
+    let i=tag/8
+    let x=i%w.width
+    let y=i/w.width%w.depth
+    let z=i/(w.width*w.depth)
+    let u=screen_u(w,x,y,v.turn)
+    let vv=screen_v(w,x,y,v.turn)
+    let center=ox+(u-vv)*scale
+    let edge=oy+((u+vv)*0.49-(z+1).to_f64()*0.94)*scale
+    if center+scale<0.0 || center-scale>=v.width.to_f64() || edge+2.0*scale<0.0 || edge-scale>=v.height.to_f64() {return 0}
+    let shade:u64=if v.shadows && occluded(w,x,y,z) {168} else {256}
+    water_light(w,x,y,z,head_at(w,y*w.width+x,z),v.turn,shade,0.5,0.5)
+}
 priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
+    draw_cell_prepared(w,mut f,i,mask,.None)
+}
+priv fn draw_cell_prepared(w:World,mut f:Film,i:u64,mask:u64,prepared:Option<u64>) {
     let x=i%w.width
     let y=i/w.width%w.depth
     let z=i/(w.width*w.depth)
@@ -208,7 +269,7 @@ priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
     let edge=f.oy+((u+v)*0.49-top*0.94)*f.scale
     if center+f.scale<0.0 || center-f.scale>=f.view.width.to_f64() || edge+2.0*f.scale<0.0 || edge-f.scale>=f.view.height.to_f64() { return }
     let light=262+(x*17+y*31+z*47)%29
-    if f.view.shadows && occluded(w,x,y,z) { light=light*68/100 }
+    if prepared.is_none() && f.view.shadows && occluded(w,x,y,z) { light=light*68/100 }
     if f.linked_detail && f.edited_blocks<256 && vloodx.microcells.edited_block(w.fine,i) {
         edited_tiles(w,mut f,x,y,z,u,v,owner,light)
         return
@@ -217,7 +278,7 @@ priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
         let shade:u64=if light<240 { 168 } else { 256 }
         let col=y*w.width+x
         let h=head_at(w,col,z)
-        let water=water_light(w,x,y,z,h,t,shade,0.5,0.5)
+        let water=if prepared is .Some(c) {c} else {water_light(w,x,y,z,h,t,shade,0.5,0.5)}
         // Supersample optical paths when the projected cell spans many
         // pixels. All rays originate on the same conserved column top.
         if f.scale>=6.0 && f.view.detail>1 && !f.view.grid {
@@ -250,8 +311,10 @@ priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
         return
     }
     if f.view.detail>1 && !liquid_cell(c) {
-        exposed_tiles(mut f,c,x,y,z,u,v,mask,owner,light)
-    } else { cube(mut f,u,v,top,1.0,1.0,mask,owner,color,light) }
+        if !f.view.grid && f.view.detail>=4 && f.scale/f.view.detail.to_f64()<=2.0 && c.material!=6 && c.material!=8 && c.material!=9 && c.material!=11 {
+            planar_detail(mut f,c,x,y,z,u,v,mask,owner,light)
+        } else { exposed_tiles(mut f,c,x,y,z,u,v,mask,owner,light) }
+    } else { cube(mut f,u,v,top,1.0,1.0,mask,owner,surface_rgb(f,c,color,1,x,y,z,1),light) }
 }
 
 priv fn draw_world(w:World,mut f:Film,defer_water:bool) {
@@ -278,6 +341,148 @@ priv fn draw_world(w:World,mut f:Film,defer_water:bool) {
     }
 }
 
+// Raster tiles are dirty only when an exact geometry/material fingerprint
+// changes. Each cached fragment retains its original floating depth and owner.
+priv fn mark_fragment_tiles(mut dirty:Vec<u8>,cols:u64,entry:CellFragments) {
+    if entry.samples.len()==0 {return}
+    for y in entry.ty0..entry.ty1+1 {
+        for x in entry.tx0..entry.tx1+1 {dirty[y*cols+x]=1}
+    }
+}
+priv fn fragment_record(key:u64,faces:u64,fine:u64,move samples:Vec<RasterFragment>,width:u64)->CellFragments {
+    let tx0:u64=width
+    let tx1:u64=0
+    let ty0:u64=std.u64.MAX
+    let ty1:u64=0
+    let cols=(width+15)/16
+    for i in 0..samples.len() {
+        let q=samples[i]
+        let tx=q.k%width/16
+        let ty=q.k/width/16
+        samples[i].tile=ty*cols+tx
+        tx0=std.num.min(tx0,tx)
+        tx1=std.num.max(tx1,tx)
+        ty0=std.num.min(ty0,ty)
+        ty1=std.num.max(ty1,ty)
+    }
+    CellFragments {key,faces,fine_faces:fine,samples:move samples,tx0,tx1,ty0,ty1}
+}
+priv fn fragment_dirty(entry:CellFragments,dirty:Vec<u8>,cols:u64)->bool {
+    if entry.samples.len()==0 {return false}
+    for y in entry.ty0..entry.ty1+1 {
+        for x in entry.tx0..entry.tx1+1 {if dirty[y*cols+x]!=0 {return true}}
+    }
+    false
+}
+priv fn draw_cached_world(mut w:World,mut f:Film)->bool {
+    let width=f.view.width
+    let height=f.view.height
+    let cols=(width+15)/16
+    let rows=(height+15)/16
+    let reset=!equal_view(w.mesh.fragment_view,f.view) || w.mesh.fragment_depth.len()!=width*height
+    if reset {
+        allocate_film(mut f)
+        w.mesh.fragment_entries=Map.new()
+        w.mesh.fragment_total=0
+        w.mesh.fragment_view=f.view
+        w.mesh.fragment_depth=[]
+        w.mesh.fragment_pixels=[]
+    } else {
+        f.depth=move w.mesh.fragment_depth
+        f.pixels=move w.mesh.fragment_pixels
+        w.mesh.fragment_depth=[]
+        w.mesh.fragment_pixels=[]
+    }
+    let dirty:Vec<u8>=Vec.filled(cols*rows,if reset {1} else {0})
+    let t=f.view.turn
+    let ub=[2u64,8u64,4u64,16u64]
+    let vb=[8u64,4u64,16u64,2u64]
+    // Remove stale visible solids (including liquid phase transitions).
+    let gone:Vec<u64>=[]
+    for i in w.mesh.fragment_entries.keys() {
+        let raw=w.mesh.masks[i].to_u64()
+        if (raw&(1+ub[t]+vb[t]))==0 || liquid_cell(w.cells[i]) {gone.push(i)}
+    }
+    for i in gone {
+        if w.mesh.fragment_entries.remove(i) is .Some(old) {
+            mark_fragment_tiles(mut dirty,cols,old)
+            w.mesh.fragment_total-=old.samples.len()
+        }
+    }
+    for group in 0..w.mesh.mask_groups.len() {
+        if w.mesh.mask_groups[group]==0 {continue}
+        let row=group/w.mesh.nx
+        let x0=group%w.mesh.nx*8
+        for x in x0..std.num.min(x0+8,w.width) {
+            let i=row*w.width+x
+            let raw=w.mesh.masks[i].to_u64()
+            if raw==0 {continue}
+            let mask=(raw&1)+(if (raw&ub[t])!=0 {2} else {0})+(if (raw&vb[t])!=0 {4} else {0})
+            if mask==0 {continue}
+            f.cells+=1
+            let c=w.cells[i]
+            if liquid_cell(c) {f.water.push(i*8+mask);continue}
+            let shadow=f.view.shadows && occluded(w,i%w.width,i/w.width%w.depth,i/(w.width*w.depth))
+            let key=pigment(c)+(c.material.to_u64()<<24)+(mask<<32)+(if shadow {1u64<<40} else {0})+(if f.view.surface_materials {w.edge_dmm<<41} else {0})
+            if w.mesh.fragment_entries.get_view(i) is .Some(entry) {
+                if entry.key==key {
+                    f.faces+=entry.faces
+                    f.fine_faces+=entry.fine_faces
+                    continue
+                }
+            }
+            if w.mesh.fragment_entries.remove(i) is .Some(old) {
+                mark_fragment_tiles(mut dirty,cols,old)
+                w.mesh.fragment_total-=old.samples.len()
+            }
+            let before=f.faces
+            let fine=f.fine_faces
+            f.recording=true
+            draw_cell(w,mut f,i,mask)
+            f.recording=false
+            let samples=move f.fragments
+            f.fragments=[]
+            w.mesh.fragment_total+=samples.len()
+            // Bound all retained fragments. The caller falls back to original
+            // rasterization if this scene exceeds the cache budget.
+            if w.mesh.fragment_total>4194304 {
+                w.mesh.fragment_entries=Map.new()
+                w.mesh.fragment_total=0
+                w.mesh.fragment_depth=[]
+                w.mesh.fragment_pixels=[]
+                return false
+            }
+            let entry=fragment_record(key,f.faces-before,f.fine_faces-fine,move samples,width)
+            mark_fragment_tiles(mut dirty,cols,entry)
+            w.mesh.fragment_entries.insert(i,move entry)
+        }
+    }
+    for ty in 0..rows {
+        for tx in 0..cols {
+            if dirty[ty*cols+tx]==0 {continue}
+            for y in ty*16..std.num.min(height,(ty+1)*16) {
+                for x in tx*16..std.num.min(width,(tx+1)*16) {
+                    let k=y*width+x
+                    f.depth[k]=-10000.0
+                    f.pixels[k]=0x101b28
+                }
+            }
+        }
+    }
+    for i in w.mesh.fragment_entries.keys() {
+        let .Some(entry)=w.mesh.fragment_entries.get_view(i) else {continue}
+        if !fragment_dirty(entry,dirty,cols) {continue}
+        let contained=entry.tx0==entry.tx1 && entry.ty0==entry.ty1
+        for q in entry.samples {
+            if contained || dirty[q.tile]!=0 {
+                write_pixel(mut f,q.k,q.depth,q.pixel)
+            }
+        }
+    }
+    w.mesh.fragment_depth=f.depth.clone()
+    w.mesh.fragment_pixels=f.pixels.clone()
+    true
+}
 priv fn streak(w:World,mut f:Film,col:u64,z:u64,rain:bool) {
     let x=col%w.width
     let y=col/w.width
@@ -352,8 +557,10 @@ priv fn pack_film(f:Film,start:u64,history:FrameHistory,base:u64)->Frame {
         i=j
     }
     let pixels=std.bytes.Bytes.into_str(move out) ?? ""
+    let ids:Vec<str>=[]
+    for id in f.mixed_owner_ids {ids.push("$id")}
     Frame { fine_axis:0,fine_overrides:0,fine_chunks:0,fine_grains:0,delta,base:if delta { base } else { 0 },serial:history.serial%2147483647+1,reused:f.reused,width:f.view.width,height:f.view.height,turn:f.view.turn,tick:0,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,
-        detail:f.view.detail,edited_blocks:f.edited_blocks,fine_faces:f.fine_faces,visible_pixels:visible,raster_ns:now-start,pack_ns:std.perf.now_ns()-now,pixels:move pixels }
+        detail:f.view.detail,edited_blocks:f.edited_blocks,fine_faces:f.fine_faces,visible_pixels:visible,raster_ns:now-start,raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:move ids,pack_ns:std.perf.now_ns()-now,pixels:move pixels }
 }
 
 pub struct FrameHistory {
@@ -424,22 +631,382 @@ priv fn rigid_film(w:World,v:View)->Film {
     move f
 }
 
-pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> {
-    if v.detail!=0 && v.detail!=1 && v.detail!=2 && v.detail!=4 && v.detail!=8 && v.detail!=16 { return .None }
-    if v.width<96 || v.height<96 || v.width>1920 || v.height>1280 || v.width*v.height>2073600 || v.turn>3 ||
-        (v.fit_width!=0 && (v.fit_width<96 || v.fit_width>1920)) || (v.fit_height!=0 && (v.fit_height<96 || v.fit_height>1280)) ||
-        v.zoom<1 || v.zoom>16000 || v.pan_x< -100000 || v.pan_x>100000 || v.pan_y< -100000 || v.pan_y>100000 { return .None }
-    let start=std.perf.now_ns()
-    if rigid_scene(w) {
-        let f=rigid_film(w,v)
-        let result=pack_film(f,start,history,base)
-        history.serial=result.serial
-        history.width=v.width
-        history.height=v.height
-        history.previous=move f.pixels
-        result.tick=w.tick
-        return .Some(move result)
+// Direct native renderer output. RGB24 and face-owner24 use the same
+// layout as the existing frame transport, but without JSON/RLE serialization.
+pub struct NativeRaster {
+    pub width:u64
+    pub height:u64
+    pub tick:u64
+    pub detail:u64
+    pub faces:u64
+    pub raster_ns:u64
+    pub raster_workers:u64
+    pub mixed_mode:bool
+    // Packed owner24 is (one-based table index * 4 + face), not an ID.
+    pub mixed_owner_ids:Vec<u64>
+    pub pixels:Vec<u64>
+}
+// Original independent-body raster retained only as a parity-test oracle.
+priv fn independent_body_reference(w:World,v:View)->Film {
+    let f=camera(w,v)
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    for k in 0..w.cube_bodies.len() {
+        let b=w.cube_bodies[k]
+        let size=vloodx.contact3d.cube_edge(b)/pitch
+        let x=b.body.position.x/pitch-size*0.5
+        let y=b.body.position.y/pitch-size*0.5
+        let top=b.body.position.z/pitch+size*0.5
+        let u=if v.turn==0 {x} else if v.turn==1 {y} else if v.turn==2 {w.width.to_f64()-x-size} else {w.depth.to_f64()-y-size}
+        let vv=if v.turn==0 {y} else if v.turn==1 {w.width.to_f64()-x-size} else if v.turn==2 {w.depth.to_f64()-y-size} else {x}
+        let c=empty()
+        c.material=b.material
+        cube(mut f,u,vv,top,size,size,7,(k+1)*4,pigment(c),270)
+        f.cells+=1
     }
+    move f
+}
+
+// Exact specialized raster for independent cubes: material colors and
+// all-face flags are invariant. Depth ties retain the original owner rule.
+priv fn independent_cube(mut f:Film,u:f64,v:f64,top:f64,size:f64,owner:u64,roof_rgb:u64,a_rgb:u64,b_rgb:u64) {
+    let scale=f.scale
+    let s=scale*size
+    let cx=f.ox+(u-v)*scale
+    let cy=f.oy+((u+v)*0.49-top*0.94)*scale
+    let width=f.view.width
+    let height=f.view.height
+    if cx+s<0.0 || cx-s>=width.to_f64() || cy>=height.to_f64() || cy+s+size*scale<0.0 {return}
+    let left=std.num.max(0,(cx-s).to_i64()).to_u64()
+    let right=std.num.min(width,(cx+s+1.0).to_u64())
+    let base=u+v+top*0.98/0.94
+    let paint=owner<<24
+    let roof=paint+roof_rgb
+    let a=paint+(1u64<<24)+a_rgb
+    let b=paint+(2u64<<24)+b_rgb
+    f.faces+=3
+    for x in left..right {
+        let q=(x.to_f64()+0.5-cx)/s
+        let r=if q<0.0 {-q} else {q}
+        if r>=1.0 {continue}
+        let start=cy+r*0.49*s
+        let seam=cy+(2.0-r)*0.49*s
+        let end=seam+size*0.94*scale
+        if end<=0.0 || start>=height.to_f64() {continue}
+        let y0=std.num.max(0,(start-0.5).ceil().to_i64()).to_u64()
+        let y1=std.num.min(height,(end-0.5).ceil().to_u64())
+        let far=base+(2.0-r)*size
+        // For all three actual faces the depth at this column is at most
+        // far; a conservative epsilon retains identical floating ties.
+        let bound=far+0.00000001
+        let side=if q>=0.0 {a} else {b}
+        for y in y0..y1 {
+            let k=y*width+x
+            if f.depth[k]>bound {continue}
+            let py=y.to_f64()+0.5
+            if py<start || py>=end {continue}
+            let d=if py<seam {base+(py-cy)/(0.49*scale)} else {far-(py-seam)*0.98/(0.94*0.94*scale)}
+            let pixel=if py<seam {roof} else {side}
+            if f.view.grid && s>4.0 && (py-start<0.85 || (py>=seam && py-seam<0.85)) {pixel=(pixel>>24<<24)+0x243446}
+            if d>f.depth[k] || (d==f.depth[k] && pixel>f.pixels[k]) {f.depth[k]=d;f.pixels[k]=pixel}
+        }
+    }
+}
+// Native CPU strips have disjoint pixel buffers; each receives every
+// actual body whose projected extent overlaps it. No stale body positions,
+// approximated visibility, reduced sampling, or cross-thread depth races.
+@derive(Copy)
+priv struct StripCube {
+    cx:f64
+    cy:f64
+    base:f64
+    size:f64
+    // Five low bits carry the validated grid material index. The other
+    // bits retain the original one-based body index exactly.
+    owner_material:u64
+}
+priv struct BodyStrip {
+    width:u64
+    height:u64
+    y0:u64
+    y1:u64
+    scale:f64
+    grid:bool
+    dense:bool
+    retain_depth:bool
+    roof:[u64;29]
+    a:[u64;29]
+    b:[u64;29]
+    cubes:Vec<StripCube>
+}
+priv struct RenderedStrip {
+    pixels:Vec<u64>
+    depth:Vec<f64>
+}
+priv fn body_strip_draw_into(s:BodyStrip,mut pixels:[u64])->Vec<f64> {
+    let width=s.width
+    let scale=s.scale
+    let n=width*(s.y1-s.y0)
+    let depth:Vec<f64>=Vec.filled(n,-10000.0)
+    let tile:u64=4
+    let tiles=(width+tile-1)/tile
+    let tile_rows=(s.y1-s.y0+tile-1)/tile
+    let mins:Vec<f64>=[]
+    for i in 0..s.cubes.len() {
+        let c=s.cubes[i]
+        if s.dense && (i==s.cubes.len()/4 || i==s.cubes.len()/2) {
+            // Conservative depth hierarchy from completed samples. A
+            // stale tile minimum cannot falsely occlude a later body:
+            // per-pixel depth only increases throughout this strip.
+            mins=Vec.filled(tiles*tile_rows,1000000.0)
+            // Scan each tile contiguously, preserving its actual minimum.
+            // The initial background depth is the global lower bound, so
+            // a tile containing an untouched sample can stop immediately.
+            for ty in 0..tile_rows {
+                let y1=std.num.min(s.y1-s.y0,(ty+1)*tile)
+                for tx in 0..tiles {
+                    let x1=std.num.min(width,(tx+1)*tile)
+                    let minimum=1000000.0
+                    for y in ty*tile..y1 {
+                        for x in tx*tile..x1 {minimum=std.num.min(minimum,depth[y*width+x])}
+                        if minimum<=-10000.0 {break}
+                    }
+                    mins[ty*tiles+tx]=minimum
+                }
+            }
+        }
+        let size=c.size
+        let span=scale*size
+        let left=std.num.max(0,(c.cx-span).to_i64()).to_u64()
+        let right=std.num.min(width,(c.cx+span+1.0).to_u64())
+        let grid=s.grid && span>4.0
+        if mins.len()>0 && left<right {
+            let top=std.num.max(s.y0.to_i64(),c.cy.to_i64()).to_u64()
+            let bottom=std.num.min(s.y1,(c.cy+span+size*scale+1.0).to_u64())
+            if top<bottom {
+                let max_depth=c.base+2.0*size+0.00000001
+                let hidden=true
+                for ty in (top-s.y0)/tile..(bottom-s.y0-1)/tile+1 {
+                    for tx in left/tile..(right-1)/tile+1 {
+                        if mins[ty*tiles+tx]<=max_depth {hidden=false;break}
+                    }
+                    if !hidden {break}
+                }
+                if hidden {continue}
+            }
+        }
+        let material=c.owner_material%32
+        let paint=((c.owner_material/32)*4)<<24
+        let roof=paint+s.roof[material]
+        let a=paint+(1u64<<24)+s.a[material]
+        let b=paint+(2u64<<24)+s.b[material]
+        for x in left..right {
+            let q=(x.to_f64()+0.5-c.cx)/span
+            let r=if q<0.0 {-q} else {q}
+            if r>=1.0 {continue}
+            let start=c.cy+r*0.49*span
+            let seam=c.cy+(2.0-r)*0.49*span
+            let end=seam+size*0.94*scale
+            if end<=s.y0.to_f64() || start>=s.y1.to_f64() {continue}
+            let y0=std.num.max(s.y0.to_i64(),(start-0.5).ceil().to_i64()).to_u64()
+            let y1=std.num.min(s.y1,(end-0.5).ceil().to_u64())
+            let far=c.base+(2.0-r)*size
+            let bound=far+0.00000001
+            let side=if q>=0.0 {a} else {b}
+            for y in y0..y1 {
+                let k=(y-s.y0)*width+x
+                if depth[k]>bound {continue}
+                let py=y.to_f64()+0.5
+                if py<start || py>=end {continue}
+                let d=if py<seam {c.base+(py-c.cy)/(0.49*scale)} else {far-(py-seam)*0.98/(0.94*0.94*scale)}
+                let pixel=if py<seam {roof} else {side}
+                if grid && (py-start<0.85 || (py>=seam && py-seam<0.85)) {pixel=(pixel>>24<<24)+0x243446}
+                if d>depth[k] || (d==depth[k] && pixel>pixels[k]) {depth[k]=d;pixels[k]=pixel}
+            }
+        }
+    }
+    move depth
+}
+// Full depth reference path keeps both buffers, used for exact parity.
+priv fn body_strip_draw(s:BodyStrip)->RenderedStrip {
+    let pixels:Vec<u64>=Vec.filled(s.width*(s.y1-s.y0),0x101b28)
+    let depth=body_strip_draw_into(s,mut pixels)
+    RenderedStrip{pixels:move pixels,depth:move depth}
+}
+priv fn independent_body_strips(w:World,v:View,retain_depth:bool)->Film needs {std.tasks.Tasks} {
+    let f=camera_geometry(w,v)
+    let count=w.cube_bodies.len()
+    let strips:Vec<BodyStrip>=[]
+    let rows=(v.height+15)/16
+    let n=(v.height+rows-1)/rows
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let roof:[u64;29]=[0;29]
+    let a:[u64;29]=[0;29]
+    let b:[u64;29]=[0;29]
+    for m in 0..29 {
+        if m!=0 && !vloodx.materials.grid_supported(m.to_u32()) {continue}
+        let c=empty()
+        c.material=m.to_u8()
+        let color=pigment(c)
+        roof[m]=tint(color,270)
+        a[m]=tint(color,270*64/100)
+        b[m]=tint(color,270*83/100)
+    }
+    for i in 0..n {
+        strips.push(BodyStrip {width:v.width,height:v.height,y0:i*rows,y1:std.num.min(v.height,(i+1)*rows),
+            scale:f.scale,grid:v.grid,dense:w.cube_edge_dmm==w.edge_dmm,retain_depth,roof,a,b,cubes:Vec.with_capacity(count/n*2)})
+    }
+    for rank in 0..count {
+        let k=count-1-rank
+        let c=w.cube_bodies[k]
+        let size=vloodx.contact3d.cube_edge(c)/pitch
+        let x=c.body.position.x/pitch-size*0.5
+        let y=c.body.position.y/pitch-size*0.5
+        let top=c.body.position.z/pitch+size*0.5
+        let u=if v.turn==0 {x} else if v.turn==1 {y} else if v.turn==2 {w.width.to_f64()-x-size} else {w.depth.to_f64()-y-size}
+        let vv=if v.turn==0 {y} else if v.turn==1 {w.width.to_f64()-x-size} else if v.turn==2 {w.depth.to_f64()-y-size} else {x}
+        let m=c.material.to_u64()
+        let span=f.scale*size
+        let cx=f.ox+(u-vv)*f.scale
+        let cy=f.oy+((u+vv)*0.49-top*0.94)*f.scale
+        if cx+span<0.0 || cx-span>=v.width.to_f64() || cy>=v.height.to_f64() || cy+span+size*f.scale<0.0 {continue}
+        f.faces+=3
+        let first=std.num.max(0,cy.to_i64()).to_u64()/rows
+        let end=std.num.min(v.height,(cy+span+size*f.scale+1.0).to_u64())
+        if end==0 {continue}
+        let last=(end-1)/rows
+        let base=u+vv+top*0.98/0.94
+        let cube=StripCube {cx,cy,base,size,owner_material:(k+1)*32+m}
+        for j in first..last+1 {strips[j].cubes.push(cube)}
+    }
+    f.raster_workers=std.num.min(n,std.tasks.Tasks.width())
+    if retain_depth {
+        let results=std.tasks.par_map_dynamic(strips,1,|s|body_strip_draw(s))
+        f.depth=Vec.with_capacity(v.width*v.height)
+        f.pixels=Vec.with_capacity(v.width*v.height)
+        for result in results {
+            f.depth.append_copy(result.depth)
+            f.pixels.append_copy(result.pixels)
+        }
+    } else {
+        // The native scheduler grants each task a disjoint mutable slice.
+        // Write the final RGB/owner buffer directly; each strip still
+        // owns its full exact local depth buffer and identical comparator.
+        // No caller pointers, shared pixels or second global copy.
+        f.pixels=Vec.filled(v.width*v.height,0x101b28)
+        std.tasks.par_for_chunks_mut(mut f.pixels,v.width*rows,|i,mut pixels| {
+            let _=body_strip_draw_into(strips[i],mut pixels)
+        })
+    }
+    f.cells=count
+    move f
+}
+priv fn independent_body_film(w:World,v:View)->Film {
+    let f=camera(w,v)
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let roof:Vec<u64>=Vec.filled(29,0)
+    let a:Vec<u64>=Vec.filled(29,0)
+    let b:Vec<u64>=Vec.filled(29,0)
+    for m in 0..29 {
+        if m!=0 && !vloodx.materials.grid_supported(m.to_u32()) {continue}
+        let c=empty()
+        c.material=m.to_u8()
+        let color=pigment(c)
+        roof[m]=tint(color,270)
+        a[m]=tint(color,270*64/100)
+        b[m]=tint(color,270*83/100)
+    }
+    // Later/top bodies commonly cover the deeper layers. The strict depth
+    // and owner comparison makes this traversal order exact, not a sort hack.
+    for rank in 0..w.cube_bodies.len() {
+        let k=w.cube_bodies.len()-1-rank
+        let c=w.cube_bodies[k]
+        let size=vloodx.contact3d.cube_edge(c)/pitch
+        let x=c.body.position.x/pitch-size*0.5
+        let y=c.body.position.y/pitch-size*0.5
+        let top=c.body.position.z/pitch+size*0.5
+        let u=if v.turn==0 {x} else if v.turn==1 {y} else if v.turn==2 {w.width.to_f64()-x-size} else {w.depth.to_f64()-y-size}
+        let vv=if v.turn==0 {y} else if v.turn==1 {w.width.to_f64()-x-size} else if v.turn==2 {w.depth.to_f64()-y-size} else {x}
+        let m=c.material.to_u64()
+        independent_cube(mut f,u,vv,top,size,(k+1)*4,roof[m],a[m],b[m])
+        f.cells+=1
+    }
+    move f
+}
+
+// Mixed authority uses the actual native SI positions, not the old
+// lattice (which was released at migration). Collider cubes and nominal
+// liquid parcel volumes are rendered at their actual/nominal edge lengths.
+// Liquid parcel cubes are a bounded matter visualization, not an SPH surface
+// reconstruction or an assertion that the contact sphere is cubic.
+priv fn mixed_shape(mut f:Film,w:World,pitch:f64,position:vloodx.particle_fluid.Vec3,edge:f64,index:u64,color:u64) {
+    let size=edge/pitch
+    let x=position.x/pitch-size*0.5
+    let y=position.y/pitch-size*0.5
+    let top=position.z/pitch+size*0.5
+    let t=f.view.turn
+    let u=if t==0 {x} else if t==1 {y} else if t==2 {w.width.to_f64()-x-size} else {w.depth.to_f64()-y-size}
+    let v=if t==0 {y} else if t==1 {w.width.to_f64()-x-size} else if t==2 {w.depth.to_f64()-y-size} else {x}
+    cube(mut f,u,v,top,size,size,7,index*4,color,270)
+    f.cells+=1
+}
+priv fn mixed_body_film(w:World,v:View)->Option<Film> {
+    let .Some(s)=mixed_snapshot(w) else {return .None}
+    let .Some(vapor)=mixed_vapor_snapshot(w) else {return .None}
+    let f=camera(w,v)
+    f.mixed_mode=true
+    // Mixed parcels and collider cubes expose one actual shape per body,
+    // never pretend to have grid microtiles or optical surface subdivisions.
+    f.view.detail=1
+    let ids:Vec<u64>=[]
+    for c in s.solids {ids.push(c.id)}
+    for p in s.water {ids.push(p.id)}
+    for p in vapor.parcels {ids.push(p.id)}
+    ids.sort()
+    // Reserve 0 for background. The 24-bit word has two face bits.
+    if ids.len()>4194303 {return .None}
+    let index:Map<u64,u64>=Map.new()
+    for i in 0..ids.len() {
+        if ids[i]==0 || (i>0 && ids[i-1]==ids[i]) {return .None}
+        index.insert(ids[i],i+1)
+    }
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    if mixed_baffle_snapshot(w) is .Some(boundary) {if boundary.boundary is .Some(b) {draw_mixed_baffle(mut f,w,pitch,b)}}
+    for c in s.solids {
+        let .Some(owner)=index.get_view(c.id) else {return .None}
+        let cell=empty()
+        cell.material=c.material
+        // The mixed solver stores frozen water as real solid ice.
+        if c.material==3 {cell.mode=3}
+        mixed_shape(mut f,w,pitch,c.position,c.edge_m,owner,pigment(cell))
+    }
+    for p in s.water {
+        let .Some(owner)=index.get_view(p.id) else {return .None}
+        let cell=empty()
+        cell.material=3
+        mixed_shape(mut f,w,pitch,p.position,p.nominal_edge_m,owner,pigment(cell))
+    }
+    // Vapor marker is a visualization of measured parcel position, not a collider or gas volume.
+    for p in vapor.parcels {
+        let .Some(owner)=index.get_view(p.id) else {return .None}
+        mixed_shape(mut f,w,pitch,p.position,pitch*0.35,owner,0xe8eef5)
+    }
+    f.mixed_owner_ids=move ids
+    .Some(move f)
+}
+// Shared native validation: atomic step/frame requests must reject invalid
+// projection parameters before advancing the physical clock.
+pub fn view_valid(v:View)->bool {
+    if v.detail!=0 && v.detail!=1 && v.detail!=2 && v.detail!=4 && v.detail!=8 && v.detail!=16 {return false}
+    !(v.width<96 || v.height<96 || v.width>1920 || v.height>1280 || v.width*v.height>2073600 || v.turn>3 ||
+        (v.fit_width!=0 && (v.fit_width<96 || v.fit_width>1920)) || (v.fit_height!=0 && (v.fit_height<96 || v.fit_height>1280)) ||
+        v.zoom<1 || v.zoom>16000 || v.pan_x< -100000 || v.pan_x>100000 || v.pan_y< -100000 || v.pan_y>100000)
+}
+priv fn draw_native_film(mut w:World,v:View)->Option<Film> {
+    if w.oriented_mode {return .None}
+    if w.mixed_mode {return mixed_body_film(w,v)}
+    if !view_valid(v) {return .None}
+    if w.cube_mode { return .Some(independent_body_film(w,v)) }
+    if rigid_scene(w) { return .Some(rigid_film(w,v)) }
     let _=rebuild(mut w)
     let _=water_refresh(mut w)
     let f=base_layer(mut w,v)
@@ -447,13 +1014,77 @@ pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<
         let tag=f.water[k]
         draw_cell(w,mut f,tag/8,tag%8)
     }
+    draw_world_overlay(w,mut f)
+    .Some(move f)
+}
+priv fn draw_world_overlay(w:World,mut f:Film) {
     for k in 0..w.env.rain_hits.len()/3 { streak(w,mut f,w.env.rain_hits[k*3],w.env.rain_hits[k*3+1],true) }
     for k in 0..w.env.wind.len()/2 { streak(w,mut f,w.env.wind[k*2],w.env.wind[k*2+1],false) }
+    // Native warm-colored markers are sampled only from cells receiving heat.
+    // They do not stand in for thermal state changes or represent impact forces.
+    for k in 0..w.env.heat_hits.len()/2 {
+        let col=w.env.heat_hits[k*2]
+        let z=w.env.heat_hits[k*2+1]
+        let u=screen_u(w,col%w.width,col/w.width,f.view.turn)
+        let v_=screen_v(w,col%w.width,col/w.width,f.view.turn)
+        let px=(f.ox+(u-v_)*f.scale).to_i64()
+        let py=(f.oy+((u+v_+1.0)*0.49-z.to_f64()*0.94)*f.scale).to_i64()
+        transient_glyph(mut f,px,py,2)
+    }
     transient_objects(w,mut f)
+}
+priv fn grid_parallel_supported(w:World,v:View)->bool needs {std.tasks.Tasks} {
+    !w.cube_mode && !w.mixed_mode && !rigid_scene(w) && w.depth>1 && !w.linked &&
+        v.width*v.height>=262144 && std.tasks.Tasks.width()>1
+}
+priv fn grid_parallel_film(mut w:World,v:View)->Film needs {std.tasks.Tasks} {
+    let _=rebuild(mut w)
+    let _=water_refresh(mut w)
+    let f=base_layer(mut w,v)
+    // The parallel path is only for exactly one center optical sample
+    // per water surface. Supersampled views retain the original path.
+    if f.water.len()>=512 && (f.scale<6.0 || f.view.detail<=1 || f.view.grid) {
+        let view=f.view
+        let scale=f.scale
+        let ox=f.ox
+        let oy=f.oy
+        let colors=std.tasks.par_map_dynamic(f.water.clone(),256,|tag|sample_water_center(w,tag,view,scale,ox,oy))
+        f.raster_workers=std.num.min(std.tasks.Tasks.width(),(f.water.len()+255)/256)
+        for k in 0..f.water.len() {
+            let tag=f.water[k]
+            draw_cell_prepared(w,mut f,tag/8,tag%8,if (tag%8&1)!=0 {.Some(colors[k])} else {.None})
+        }
+    } else {
+        for tag in f.water {draw_cell(w,mut f,tag/8,tag%8)}
+    }
+    draw_world_overlay(w,mut f)
+    move f
+}
+
+// Optional native task-host raster. Scalar renderer remains the exact
+// fallback for hosts without a scheduler and for small/unrelated worlds.
+priv fn body_parallel_supported(w:World,v:View)->bool needs {std.tasks.Tasks} {
+    w.cube_mode && w.cube_bodies.len()>4096 && w.cube_edge_dmm<=w.edge_dmm &&
+        v.width*v.height>=262144 && v.zoom<=2000 && std.tasks.Tasks.width()>1
+}
+pub fn raster_buffer_parallel(mut w:World,v:View)->Option<NativeRaster> needs {std.tasks.Tasks} {
+    if w.oriented_mode {return .None}
+    if !view_valid(v) {return .None}
+    if !body_parallel_supported(w,v) && !grid_parallel_supported(w,v) {return raster_buffer(mut w,v)}
+    let start=std.perf.now_ns()
+    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v,false)} else {grid_parallel_film(mut w,v)}
+    .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:move f.mixed_owner_ids,pixels:move f.pixels})
+}
+pub fn raster_buffer(mut w:World,v:View)->Option<NativeRaster> {
+    let start=std.perf.now_ns()
+    let .Some(f)=draw_native_film(mut w,v) else {return .None}
+    .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:move f.mixed_owner_ids,pixels:move f.pixels})
+}
+priv fn finish_native_frame(w:World,move f:Film,mut history:FrameHistory,base:u64,start:u64)->Frame {
     let result=pack_film(f,start,history,base)
     history.serial=result.serial
-    history.width=v.width
-    history.height=v.height
+    history.width=f.view.width
+    history.height=f.view.height
     history.previous=move f.pixels
     if w.linked {
         let stats=vloodx.microcells.stats(w.fine)
@@ -463,9 +1094,29 @@ pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<
         result.fine_grains=stats.active_particles
     }
     result.tick=w.tick
-    .Some(move result)
+    move result
 }
-
+pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> {
+    let start=std.perf.now_ns()
+    let .Some(f)=draw_native_film(mut w,v) else {return .None}
+    .Some(finish_native_frame(w,move f,mut history,base,start))
+}
+pub fn next_frame_parallel(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> needs {std.tasks.Tasks} {
+    if w.oriented_mode {return .None}
+    if !view_valid(v) {return .None}
+    if !body_parallel_supported(w,v) && !grid_parallel_supported(w,v) {return next_frame(mut w,v,mut history,base)}
+    let start=std.perf.now_ns()
+    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v,false)} else {grid_parallel_film(mut w,v)}
+    .Some(finish_native_frame(w,move f,mut history,base,start))
+}
+test "direct native framebuffer equals the transported native framebuffer" {
+    let .Some(w)=scenario(13) else {assert false;return}
+    let v=View {width:512,height:320,turn:1,zoom:1250,pan_x:0,pan_y:0,grid:false,shadows:true,detail:4}
+    let .Some(raw)=raster_buffer(mut w,v) else {assert false;return}
+    let history=empty_history()
+    let .Some(frame)=next_frame(mut w,v,mut history,0) else {assert false;return}
+    assert raw.tick==frame.tick && raw.pixels==history.previous
+}
 test "native depth, clipping and camera turns retain closest owner" {
     let .Some(w)=new(9,9,8) else { assert false }
     assert put(mut w,4,4,3,4) && put(mut w,4,4,4,12)
@@ -496,27 +1147,39 @@ test "native depth, clipping and camera turns retain closest owner" {
 // Keep at most one native color/depth layer per world. Its invalidation
 // follows structural, material, moisture and phase changes. Liquid is
 // depth-tested against the retained solid image on every frame.
+priv fn equal_view(a:View,v:View)->bool {
+    a.width==v.width && a.height==v.height && a.fit_width==v.fit_width && a.fit_height==v.fit_height && a.turn==v.turn && a.zoom==v.zoom &&
+        a.pan_x==v.pan_x && a.pan_y==v.pan_y && a.grid==v.grid && a.shadows==v.shadows && a.surface_materials==v.surface_materials && a.detail==v.detail
+}
 priv fn same_camera(f:Film,v:View)->bool {
     let a=f.view
     a.width==v.width && a.height==v.height && a.fit_width==v.fit_width && a.fit_height==v.fit_height && a.turn==v.turn && a.zoom==v.zoom &&
-        a.pan_x==v.pan_x && a.pan_y==v.pan_y && a.grid==v.grid && a.shadows==v.shadows && f.requested==v.detail
+        a.pan_x==v.pan_x && a.pan_y==v.pan_y && a.grid==v.grid && a.shadows==v.shadows && a.surface_materials==v.surface_materials && f.requested==v.detail
 }
 
 priv fn clone_layer(f:Film,reused:bool)->Film {
-    Film { fine_revision:f.fine_revision,view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
+    Film { raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:f.mixed_owner_ids.clone(),recording:false,fragments:[],fine_revision:f.fine_revision,view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
         edited_blocks:f.edited_blocks,linked_detail:f.linked_detail,requested:f.requested,reused,
-        water:f.water.clone(),depth:f.depth.clone(),pixels:f.pixels.clone() }
+        water:f.water.clone(),depth:f.depth.clone(),pixels:f.pixels.clone(),surface_edge_dmm:f.surface_edge_dmm }
 }
 
 priv fn base_layer(mut w:World,v:View)->Film {
     let retain=w.depth>1 && (w.resting || w.dynamic==0) && (!w.linked || vloodx.microcells.stats(w.fine).active_particles==0)
     if retain {
         if w.mesh.layer is .Some(saved) {
-            if same_camera(saved,v) && saved.fine_revision==vloodx.microcells.revision(w.fine) { return clone_layer(saved,true) }
+            if same_camera(saved,v) && saved.surface_edge_dmm==w.edge_dmm && saved.fine_revision==vloodx.microcells.revision(w.fine) { return clone_layer(saved,true) }
         }
     }
     w.mesh.layer=.None
-    let f=camera(w,v)
+    let f=camera_geometry(w,v)
+    if w.depth>1 && !f.linked_detail && f.scale<=16.0 {
+        if draw_cached_world(mut w,mut f) {
+            if retain {w.mesh.layer=.Some(clone_layer(f,false))}
+            return move f
+        }
+        f=camera_geometry(w,v)
+    }
+    allocate_film(mut f)
     draw_world(w,mut f,retain)
     if retain { w.mesh.layer=.Some(clone_layer(f,false)) }
     move f
@@ -585,4 +1248,226 @@ test "native camera fit is invariant across identical viewport and different ras
     assert std.f64.abs(a.scale-2.0*b.scale)<0.0000001
     assert std.f64.abs(a.ox-2.0*b.ox)<0.0000001
     assert std.f64.abs(a.oy-2.0*b.oy)<0.0000001
+}
+
+test "native dirty raster tiles preserve exact full depth and owner after natural rain and ordinary edits" {
+    let .Some(w)=new(24,22,16) else {assert false;return}
+    floor(mut w,8)
+    box_fill(mut w,2,2,1,10,10,2,3)
+    box_fill(mut w,13,7,1,4,5,7,9)
+    box_fill(mut w,17,12,1,3,3,6,4)
+    assert start_weather(mut w,3)
+    for t in 0..4 {
+        let v=View {width:256,height:192,turn:t,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:8}
+        for frame in 0..6 {
+            step(mut w,true)
+            if frame==2 {
+                let _=erase(mut w,14,8,7)
+                let _=put(mut w,21,5,1,11)
+            }
+            let .Some(actual)=draw_native_film(mut w,v) else {assert false;return}
+            let reference=camera(w,v)
+            draw_world(w,mut reference,false)
+            for k in 0..w.env.rain_hits.len()/3 {streak(w,mut reference,w.env.rain_hits[k*3],w.env.rain_hits[k*3+1],true)}
+            for k in 0..w.env.wind.len()/2 {streak(w,mut reference,w.env.wind[k*2],w.env.wind[k*2+1],false)}
+            assert actual.pixels==reference.pixels && actual.depth==reference.depth
+            assert actual.faces==reference.faces && actual.fine_faces==reference.fine_faces
+        }
+    }
+}
+
+test "independent cube fast raster exactly preserves natural terrain pixels depth and body owners" {
+    for scene in [14u64,18u64] {
+        let .Some(w)=scenario(scene) else {assert false;return}
+        for edge in [1000u64,1250u64,1750u64] {
+            assert resize_blocks(mut w,edge)
+            for _ in 0..2 {step(mut w,true)}
+            for turn in 0..4 {
+                let v=View {width:if scene==18 {1920} else {640},height:if scene==18 {1080} else {360},
+                    turn,zoom:if turn%2==0 {1000} else {1370},pan_x:if turn%2==0 {0} else {-17},pan_y:5,
+                    grid:turn%2==1,shadows:true,detail:8}
+                let actual=independent_body_film(w,v)
+                let reference=independent_body_reference(w,v)
+                assert actual.faces==reference.faces && actual.cells==reference.cells
+                assert actual.pixels==reference.pixels && actual.depth==reference.depth
+            }
+        }
+    }
+}
+
+test "native parallel independent body strips match exact full frame and depth across turns and sizes" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=scenario(18) else {assert false;return}
+        for edge in [2500u64,1000u64,1250u64,1750u64,2500u64] {
+            assert resize_blocks(mut w,edge)
+            for _ in 0..2 {step(mut w,true)}
+            for turn in 0..4 {
+                let v=View {width:1920,height:1080,turn,zoom:if turn%2==0 {1000} else {1370},
+                    pan_x:if turn%2==0 {0} else {-17},pan_y:5,grid:turn%2==1,shadows:true,detail:8}
+                let actual=independent_body_strips(w,v,true)
+                let ref=independent_body_reference(w,v)
+                assert actual.faces==ref.faces && actual.cells==ref.cells
+                assert actual.pixels==ref.pixels && actual.depth==ref.depth
+                let direct=independent_body_strips(w,v,false)
+                assert direct.depth.len()==0 && direct.pixels==ref.pixels
+                assert direct.faces==ref.faces && direct.cells==ref.cells
+            }
+        }
+        // A real host uses the same path for packet/RGB/owner rendering.
+        let v=View {width:1920,height:1080,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:8}
+        let .Some(raw)=raster_buffer_parallel(mut w,v) else {assert false;return}
+        let h=empty_history()
+        let .Some(frame)=next_frame_parallel(mut w,v,mut h,0) else {assert false;return}
+        assert raw.tick==frame.tick && raw.pixels==h.previous
+        assert raw.raster_workers==frame.raster_workers
+        let with_depth=independent_body_strips(w,v,true)
+        let without_depth=independent_body_strips(w,v,false)
+        assert without_depth.depth.len()==0 && with_depth.depth.len()==v.width*v.height
+        assert without_depth.pixels==with_depth.pixels && without_depth.faces==with_depth.faces
+        assert raw.pixels==with_depth.pixels
+    }
+}
+
+priv fn count_mixed_owner(r:NativeRaster,index:u64)->u64 {
+    let n:u64=0
+    for p in r.pixels {if p>>26==index {n+=1}}
+    n
+}
+
+priv fn mixed_roof_seen(r:NativeRaster,index:u64,color:u64)->bool {
+    let tag=index*4
+    let rgb=tint(color,270)
+    for p in r.pixels {if p>>24==tag && p&0xffffff==rgb {return true}}
+    false
+}
+
+test "mixed native raster uses real parcel positions and preserves exact large u64 pick identity across freeze thaw and size" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,200,9810)
+    assert put(mut w,2,2,2,4)
+    let solid=w.cells[ix(w,2,2,2)].id
+    // Identity exceeds JS safe integers; decimal transport never rounds.
+    w.next_id=9007199254740993
+    assert put(mut w,5,5,4,3)
+    let parcel=w.cells[ix(w,5,5,4)].id
+    assert migrate_mixed(mut w,1000)
+    assert w.cells.len()==0 && mixed_authority(w)
+    let v=View {width:640,height:480,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:8}
+    let .Some(raw)=raster_buffer(mut w,v) else {assert false;return}
+    assert raw.mixed_mode && raw.detail==1 && raw.mixed_owner_ids==[solid,parcel]
+    assert count_mixed_owner(raw,1)>0 && count_mixed_owner(raw,2)>0
+    assert mixed_roof_seen(raw,2,0x168fa5)
+    let history=empty_history()
+    let .Some(first)=next_frame(mut w,v,mut history,0) else {assert false;return}
+    assert first.mixed_mode && first.mixed_owner_ids==["$solid","9007199254740993"]
+    assert raw.pixels==history.previous
+    let .Some(initial)=mixed_snapshot(w) else {assert false;return}
+    assert resize_mixed(mut w,500)
+    let .Some(smaller)=raster_buffer(mut w,v) else {assert false;return}
+    let .Some(resized)=mixed_snapshot(w) else {assert false;return}
+    assert resized.water[0].position.z==initial.water[0].position.z
+    assert resized.water[0].nominal_edge_m==0.05 && smaller.mixed_owner_ids==raw.mixed_owner_ids
+    assert count_mixed_owner(smaller,2)<count_mixed_owner(raw,2)
+    assert smaller.pixels!=raw.pixels
+    // Same stable owner after actual liquid -> collider ice transfer.
+    assert mixed_heat(mut w,parcel,-resized.water[0].enthalpy_j)
+    step(mut w,true)
+    let .Some(ice)=mixed_snapshot(w) else {assert false;return}
+    assert ice.water.len()==0 && ice.solids.len()==2 && ice.solids[1].id==parcel
+    let .Some(frozen)=raster_buffer(mut w,v) else {assert false;return}
+    assert frozen.mixed_owner_ids==raw.mixed_owner_ids && mixed_roof_seen(frozen,2,0xb8ecfa)
+    assert !mixed_roof_seen(frozen,2,0x168fa5)
+    let .Some(delta)=next_frame(mut w,v,mut history,first.serial) else {assert false;return}
+    assert delta.delta && delta.mixed_owner_ids==first.mixed_owner_ids && frozen.pixels==history.previous
+    assert mixed_heat(mut w,parcel,334000.0001*ice.ice_mass_kg-ice.solids[1].enthalpy_j)
+    step(mut w,true)
+    let .Some(liquid)=mixed_snapshot(w) else {assert false;return}
+    assert liquid.water[0].id==parcel && liquid.solids.len()==1
+    let .Some(thawed)=raster_buffer(mut w,v) else {assert false;return}
+    assert thawed.mixed_owner_ids==raw.mixed_owner_ids && mixed_roof_seen(thawed,2,0x168fa5)
+    assert w.cells.len()==0 && std.f64.abs(liquid.mass_residual_kg)<0.000000001
+    for turn in 0..4 {
+        v.turn=turn
+        let .Some(a)=raster_buffer(mut w,v) else {assert false;return}
+        let .Some(b)=next_frame(mut w,v,mut history,0) else {assert false;return}
+        assert b.mixed_owner_ids==first.mixed_owner_ids && a.pixels==history.previous
+        for tag in a.pixels {assert tag>>26<=a.mixed_owner_ids.len()}
+    }
+}
+
+test "visible mask groups preserve exact full archipelago raster through natural rain and camera turns" {
+    let .Some(w)=scenario(15) else {assert false;return}
+    assert start_weather(mut w,3)
+    for t in 0..4 {
+        let v=View{width:1920,height:1080,turn:t,zoom:if t%2==0 {1000} else {1250},pan_x:0,pan_y:0,shadows:true,grid:false,detail:8}
+        for _ in 0..2 {
+            step(mut w,true)
+            let .Some(candidate)=draw_native_film(mut w,v) else {assert false;return}
+            let reference=camera(w,v)
+            draw_world(w,mut reference,false)
+            for k in 0..w.env.rain_hits.len()/3 {streak(w,mut reference,w.env.rain_hits[k*3],w.env.rain_hits[k*3+1],true)}
+            for k in 0..w.env.wind.len()/2 {streak(w,mut reference,w.env.wind[k*2],w.env.wind[k*2+1],false)}
+            assert candidate.faces==reference.faces && candidate.cells==reference.cells && candidate.fine_faces==reference.fine_faces && candidate.view.detail==reference.view.detail
+            assert candidate.pixels==reference.pixels && candidate.depth==reference.depth
+        }
+    }
+}
+
+test "parallel center water optics preserve exact native rendered samples and supersampled fallback" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=scenario(15) else {assert false;return}
+        assert start_weather(mut w,3)
+        for t in 0..4 {
+            let v=View{width:1920,height:1080,turn:t,zoom:if t==3 {1250} else {1000},pan_x:if t==2 {-300} else {0},pan_y:if t==2 {120} else {0},shadows:t!=1,grid:t==2,detail:8}
+            for _ in 0..2 {
+                step(mut w,true)
+                let .Some(reference)=draw_native_film(mut w,v) else {assert false;return}
+                let actual=grid_parallel_film(mut w,v)
+                assert actual.pixels==reference.pixels && actual.depth==reference.depth
+                assert actual.faces==reference.faces && actual.cells==reference.cells && actual.view.detail==reference.view.detail
+                if actual.scale<6.0 || v.grid {assert actual.raster_workers>1}
+                else {assert actual.raster_workers==1}
+            }
+        }
+    }
+}
+
+test "native independent aluminium copper and limestone bodies render exact scalar and parallel ownership" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=new(18,6,8) else {assert false;return}
+        assert configure(mut w,250,9810)
+        box_fill(mut w,0,0,0,6,6,1,26)
+        box_fill(mut w,6,0,0,6,6,1,27)
+        box_fill(mut w,12,0,0,6,6,1,28)
+        assert resize_blocks(mut w,1250)
+        assert w.cube_bodies.len()==108
+        for turn in 0..4 {
+            let v=View{width:640,height:480,turn,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:8}
+            let reference=independent_body_reference(w,v)
+            let .Some(scalar)=raster_buffer(mut w,v) else {assert false;return}
+            let .Some(parallel)=raster_buffer_parallel(mut w,v) else {assert false;return}
+            // Expanded materials are currently admitted only in <=128
+            // body authority. Exercise the native strip implementation
+            // directly, without bypassing real world material admission.
+            let full=independent_body_strips(w,v,true)
+            let direct=independent_body_strips(w,v,false)
+            assert direct.raster_workers>1 && direct.pixels==reference.pixels
+            assert scalar.pixels==reference.pixels && parallel.pixels==reference.pixels
+            assert full.pixels==reference.pixels && full.depth==reference.depth
+            assert scalar.faces==parallel.faces && parallel.faces==reference.faces
+            let seen:[bool;3]=[false;3]
+            let expected_colors:[u64;3]=[0xb9c4cc,0xb87452,0xe6d6b8]
+            for p in parallel.pixels {
+                let owner=p>>26
+                if owner==0 {continue}
+                let material=w.cube_bodies[owner-1].material.to_u64()
+                assert material>=26 && material<=28
+                if (p>>24&3)==0 {
+                    assert (p&0xffffff)==tint(expected_colors[material-26],270)
+                    seen[material-26]=true
+                }
+            }
+            assert seen[0] && seen[1] && seen[2]
+        }
+    }
 }

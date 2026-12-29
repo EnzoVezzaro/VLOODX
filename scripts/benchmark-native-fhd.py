@@ -9,13 +9,13 @@ for detail in (1,2,4,8):
     lab=NativeLab()
     try:
         lab.command({"op":"reset","scenario":13,"divisions":100})
-        lab.command({"op":"effect","kind":5}) # natural rain in a native landscape
+        lab.command({"op":"weather_start","kind":3}) # natural rain in a native landscape
         base=0
         times=[]; raster=[]
         for _ in range(15):
             started=time.perf_counter_ns()
             lab.command({"op":"step","steps":1,"compact":True})
-            frame=lab.command({"op":"frame","fw":1920,"fh":1080,"zoom":1250,"detail":detail,"base":base})["state"]
+            frame=lab.command({"op":"frame","fw":1920,"fh":1080,"zoom":1000,"detail":detail,"base":base})["state"]
             base=frame["serial"]
             assert frame["width"]==1920 and frame["height"]==1080
             times.append((time.perf_counter_ns()-started)/1e6)

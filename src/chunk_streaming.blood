@@ -1,0 +1,305 @@
+namespace vloodx.chunks
+
+// The only unloaded state retained by the World is a key reservation, hash
+// and matter count. The caller owns the packet bytes and durable storage.
+// No cell has two mutable authoritative copies in this module.
+pub const PAGE_SCHEMA:u64=2
+pub const MAX_PAGES:u64=65536
+pub const MAX_PAGE_BYTES:u64=1048576
+
+priv struct PageMeta {
+    sha256:str
+    occupied:u64
+    heat_mj:i64
+    moisture_mg:u64
+}
+
+@derive(Copy,std.Json)
+pub struct PageStats {
+    pub resident_chunks:u64
+    pub paged_chunks:u64
+    pub resident_cells:u64
+    pub paged_cells:u64
+    pub logical_cells:u64
+    pub resident_quota:u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PagePayload {
+    version:u64
+    width:u64
+    depth:u64
+    height:u64
+    key:u64
+    evicted_version:u64
+    evicted_tick:u64
+    chunk:ChunkRecord
+    active:Vec<u64>
+}
+
+pub fn is_paged(w:World,x:u64,y:u64,z:u64)->bool {
+    in_bounds(w,x,y,z) && w.paged.contains(chunk_key(w,x,y,z))
+}
+
+pub fn paged_chunks(w:World)->Vec<ChunkCoord> {
+    let keys=w.paged.keys()
+    sorted_coords(w,mut keys)
+}
+
+pub fn stream_stats(w:World)->PageStats {
+    PageStats{resident_chunks:w.chunks.len(),paged_chunks:w.paged.len(),resident_cells:w.occupied,paged_cells:w.paged_occupied,
+        logical_cells:w.occupied+w.paged_occupied,resident_quota:w.max_chunks}
+}
+
+priv fn coord_key(w:World,c:ChunkCoord)->Option<u64> {
+    if c.x>=w.chunks_x || c.y>=w.chunks_y || c.z>=w.chunks_z {return .None}
+    .Some((c.z*w.chunks_y+c.y)*w.chunks_x+c.x)
+}
+
+priv fn local_coordinates(w:World,key:u64,index:u64)->(u64,u64,u64) {
+    let cx=key%w.chunks_x
+    let yz=key/w.chunks_x
+    (cx*16+index%16,(yz%w.chunks_y)*16+index/16%16,(yz/w.chunks_y)*16+index/256)
+}
+
+priv struct PreparedEviction {
+    key:u64
+    state:u8
+    packet:str
+    meta:PageMeta
+    active:Vec<u64>
+}
+
+priv fn prepare_eviction(w:World,key:u64,version:u64)->Option<PreparedEviction> {
+    let .Some(chunk)=w.chunks.get_view(key) else {return .None}
+    let occupied:Vec<CellRecord>=[]
+    let active:Vec<u64>=[]
+    let heat_mj:i64=0
+    let moisture_mg:u64=0
+    for i in 0..CHUNK_CELLS {
+        let c=chunk.cells[i]
+        if c.material==0 {continue}
+        occupied.push(CellRecord{index:i,cell:c})
+        heat_mj+=c.heat_mj
+        moisture_mg+=c.moisture_mg.to_u64()
+        let (x,y,z)=local_coordinates(w,key,i)
+        if w.active_cell_slots.contains(linear_key(w,x,y,z)) {active.push(i)}
+    }
+    let record=ChunkRecord{key,dirty:chunk.dirty_version,state:chunk.state,last_active:chunk.last_active_tick,occupied:move occupied}
+    let occupied_count=chunk.occupied
+    let state=chunk.state
+    let payload=std.json.encode(PagePayload{version:PAGE_SCHEMA,width:w.width,depth:w.depth,height:w.height,key,
+        evicted_version:version,evicted_tick:w.tick,chunk:move record,active:active.clone()})
+    let digest=checkpoint_digest(payload)
+    let encoded=std.json.encode(CheckpointEnvelope{sha256:digest.clone(),payload:move payload})
+    if std.bytes.of_str(encoded).len()>MAX_PAGE_BYTES {return .None}
+    .Some(PreparedEviction{key,state,packet:move encoded,meta:PageMeta{sha256:move digest,occupied:occupied_count,heat_mj,moisture_mg},active:move active})
+}
+
+priv fn commit_eviction(mut w:World,move p:PreparedEviction)->str {
+    let key=p.key
+    let _=w.chunks.remove(key)
+    for i in p.active {
+        let (x,y,z)=local_coordinates(w,key,i)
+        deactivate_cell(mut w,linear_key(w,x,y,z))
+    }
+    if p.state==1 {w.active_chunks-=1;remove_active(mut w,key)}
+    w.occupied-=p.meta.occupied
+    w.paged_occupied+=p.meta.occupied
+    w.heat_resident_mj-=p.meta.heat_mj
+    w.heat_paged_mj+=p.meta.heat_mj
+    w.moisture_resident_mg-=p.meta.moisture_mg
+    w.moisture_paged_mg+=p.meta.moisture_mg
+    w.paged.insert(key,move p.meta)
+    w.dirty_version+=1
+    move p.packet
+}
+
+// Commit eviction only after constructing the complete bounded packet.
+pub fn evict_chunk(mut w:World,coord:ChunkCoord)->Option<str> {
+    let .Some(key)=coord_key(w,coord) else {return .None}
+    if w.paged.len()>=MAX_PAGES || w.dirty_version>=9223372036854775807 {return .None}
+    let .Some(p)=prepare_eviction(w,key,w.dirty_version+1) else {return .None}
+    .Some(commit_eviction(mut w,move p))
+}
+
+// Reopen seam neighborhoods on both sides of the page boundary. Rebuild
+// active cell membership only for actual resident grains, including grains
+// that settled against the temporarily closed unloaded boundary.
+priv fn activate_page_seam(mut w:World,key:u64) {
+    let (x,y,z)=local_coordinates(w,key,0)
+    let touched:Map<u64,bool>=Map.new()
+    for dz in 0..18 {for dy in 0..18 {for dx in 0..18 {
+        // Skip interior cells: stored worklist membership controls them.
+        if dx>1 && dx<16 && dy>1 && dy<16 && dz>1 && dz<16 {continue}
+        let nx=x.to_i64()+dx.to_i64()-1
+        let ny=y.to_i64()+dy.to_i64()-1
+        let nz=z.to_i64()+dz.to_i64()-1
+        if nx<0 || ny<0 || nz<0 {continue}
+        let ux=nx.to_u64();let uy=ny.to_u64();let uz=nz.to_u64()
+        let .Some(c)=get(w,ux,uy,uz) else {continue}
+        if c.material!=2 {continue}
+        activate_cell(mut w,ux,uy,uz)
+        let neighbor=chunk_key(w,ux,uy,uz)
+        if !touched.contains(neighbor) {touched.insert(neighbor,true);let _=wake(mut w,ux,uy,uz)}
+    }}}
+}
+
+priv struct PreparedRestore {
+    key:u64
+    chunk:Chunk
+    active:Vec<u64>
+    heat_mj:i64
+    moisture_mg:u64
+}
+
+priv fn prepare_restore(w:World,text:str)->Option<PreparedRestore> {
+    if std.bytes.of_str(text).len()>MAX_PAGE_BYTES {return .None}
+    let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..} => return .None}
+    if checkpoint_digest(env.payload)!=env.sha256 {return .None}
+    let p=try {std.json.decode<PagePayload>(env.payload)?} catch {std.json.Bad{..} => return .None}
+    if (p.version!=1 && p.version!=PAGE_SCHEMA) || p.width!=w.width || p.depth!=w.depth || p.height!=w.height || p.key>=w.chunks_x*w.chunks_y*w.chunks_z || p.evicted_version==0 || p.evicted_version>w.dirty_version || p.evicted_tick>w.tick || w.chunks.contains(p.key) {return .None}
+    let .Some(meta)=w.paged.get_view(p.key) else {return .None}
+    if env.sha256!=meta.sha256 || p.chunk.key!=p.key || p.chunk.occupied.len()!=meta.occupied || p.chunk.occupied.len()==0 || p.chunk.occupied.len()>CHUNK_CELLS || p.chunk.state>1 || p.chunk.dirty==0 || p.chunk.dirty>=p.evicted_version || p.chunk.last_active>p.evicted_tick || p.active.len()>p.chunk.occupied.len() {return .None}
+    let chunk=empty_chunk()
+    let table=parcel_table()
+    let ids:Map<u64,bool>=Map.new()
+    let heat_mj:i64=0
+    let moisture_mg:u64=0
+    let previous:u64=0
+    let first=true
+    for r in p.chunk.occupied {
+        let c=r.cell
+        if (!first && r.index<=previous) || r.index>=CHUNK_CELLS || c.material<1 || c.material>12 || c.id==0 || c.id>=w.next_id || c.moved_tick>p.evicted_tick || ids.contains(c.id) || !valid_thermal_cell(c,table) || (p.version==1 && (c.heat_mj!=0 || c.moisture_mg!=0)) {return .None}
+        first=false;previous=r.index
+        let (x,y,z)=local_coordinates(w,p.key,r.index)
+        if !in_bounds(w,x,y,z) {return .None}
+        ids.insert(c.id,true)
+        chunk.cells[r.index]=c
+        chunk.occupied+=1
+        heat_mj+=c.heat_mj
+        moisture_mg+=c.moisture_mg.to_u64()
+    }
+    if heat_mj!=meta.heat_mj || moisture_mg!=meta.moisture_mg {return .None}
+    // Defense in depth for an externally reconstructed manifest: the packet
+    // must not create a second resident stable ID.
+    for key in w.chunks.keys() {
+        let .Some(other)=w.chunks.get_view(key) else {return .None}
+        for c in other.cells {if c.id!=0 && ids.contains(c.id) {return .None}}
+    }
+    let recent:u64=0
+    let first_active=true
+    for i in p.active {
+        if i>=CHUNK_CELLS || (!first_active && i<=recent) || chunk.cells[i].material!=2 {return .None}
+        first_active=false;recent=i
+    }
+    chunk.state=p.chunk.state
+    chunk.last_active_tick=p.chunk.last_active
+    .Some(PreparedRestore{key:p.key,chunk:move chunk,active:move p.active,heat_mj,moisture_mg})
+}
+
+priv fn commit_restore(mut w:World,move p:PreparedRestore) {
+    let chunk=move p.chunk
+    let heat_mj=p.heat_mj
+    let moisture_mg=p.moisture_mg
+    w.dirty_version+=1
+    chunk.dirty_version=w.dirty_version
+    w.occupied+=chunk.occupied
+    w.paged_occupied-=chunk.occupied
+    w.heat_paged_mj-=heat_mj
+    w.heat_resident_mj+=heat_mj
+    w.moisture_paged_mg-=moisture_mg
+    w.moisture_resident_mg+=moisture_mg
+    if chunk.state==1 {w.active_chunks+=1;add_active(mut w,p.key)}
+    let _=w.paged.remove(p.key)
+    w.chunks.insert(p.key,move chunk)
+    for i in p.active {
+        let (x,y,z)=local_coordinates(w,p.key,i)
+        activate_cell(mut w,x,y,z)
+    }
+    activate_page_seam(mut w,p.key)
+}
+
+pub fn restore_chunk(mut w:World,text:str)->bool {
+    if w.chunks.len()>=w.max_chunks || w.dirty_version>=9223372036854775807 {return false}
+    let .Some(p)=prepare_restore(w,text) else {return false}
+    if !inside_current_region(w,p.key) {return false}
+    commit_restore(mut w,move p)
+    true
+}
+
+test "native sparse page preserves matter while unavailable and wakes boundary transfer" {
+    let .Some(a)=new(32,16,32,3) else {assert false;return}
+    // The lower chunk has a distant solid; the actual seam under the grain
+    // is empty, so reloading it should reopen gravity without replacing IDs.
+    assert put(mut a,0,0,0,4)
+    assert put(mut a,15,4,16,2)
+    let .Some(grain)=get(a,15,4,16) else {assert false;return}
+    let .Some(packet)=evict_chunk(mut a,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    assert is_paged(a,15,4,15) && get(a,15,4,15).is_none()
+    assert !put(mut a,15,4,15,1)
+    assert !move_cell(mut a,15,4,16,15,4,15)
+    assert stream_stats(a).logical_cells==2 && stream_stats(a).resident_cells==1
+    assert step_granular(mut a)
+    // The blocked downward movement does not make the page empty. The
+    // grain instead takes its deterministic open +X diagonal across a
+    // different chunk boundary, preserving the original identity.
+    let .Some(crossed)=get(a,16,4,15) else {assert false;return}
+    assert crossed.id==grain.id && crossed.moved_tick==stats(a).tick
+    assert stream_stats(a).logical_cells==2
+    assert !restore_chunk(mut a,"bad packet")
+    assert restore_chunk(mut a,packet)
+    assert !restore_chunk(mut a,packet)
+    assert get(a,16,4,15)==.Some(crossed)
+    assert stream_stats(a).paged_cells==0 && stream_stats(a).logical_cells==2
+}
+
+test "paged support is closed until restored and seam worklist restarts fall" {
+    let .Some(w)=new(16,16,32,3) else {assert false;return}
+    assert put(mut w,0,0,0,1) && put(mut w,4,4,16,2)
+    let .Some(before)=get(w,4,4,16) else {assert false;return}
+    let .Some(page)=evict_chunk(mut w,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    assert step_granular(mut w)
+    assert get(w,4,4,16)==.Some(before) && stats(w).active_cells==0
+    assert restore_chunk(mut w,page)
+    assert stats(w).active_cells==1
+    assert step_granular(mut w)
+    let .Some(after)=get(w,4,4,15) else {assert false;return}
+    assert after.id==before.id && after.moved_tick==stats(w).tick
+    assert stream_stats(w).logical_cells==2
+}
+
+test "native sparse page manifest survives fresh-world checkpoint and prevents stale packet reuse" {
+    let .Some(a)=new(1000000,16,32,2) else {assert false;return}
+    assert put(mut a,0,0,0,4)
+    assert put(mut a,1,2,16,2)
+    let .Some(first)=evict_chunk(mut a,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    assert put(mut a,999999,0,0,4)
+    assert stream_stats(a).resident_chunks==2 && stream_stats(a).paged_chunks==1
+    assert !restore_chunk(mut a,first) // resident quota rejects without losing reservation
+    let .Some(manifest)=save_checkpoint(a) else {assert false;return}
+    let .Some(b)=load_checkpoint(manifest) else {assert false;return}
+    assert save_checkpoint(b)==.Some(manifest)
+    assert is_paged(b,0,0,0) && get(b,0,0,0).is_none()
+    assert stream_stats(b).logical_cells==3
+    let .Some(other_a)=evict_chunk(mut a,ChunkCoord{x:62499,y:0,z:0}) else {assert false;return}
+    let .Some(other_b)=evict_chunk(mut b,ChunkCoord{x:62499,y:0,z:0}) else {assert false;return}
+    assert other_a==other_b
+    assert !restore_chunk(mut b,"corrupt")
+    assert restore_chunk(mut a,first) && restore_chunk(mut b,first)
+    let .Some(second)=evict_chunk(mut b,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    assert second!=first && !restore_chunk(mut b,first)
+    let .Some(second_a)=evict_chunk(mut a,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    assert second_a==second
+    assert restore_chunk(mut a,second_a) && restore_chunk(mut b,second)
+    for _ in 0..20 {
+        assert step_granular(mut a) && step_granular(mut b)
+        let .Some(state)=save_checkpoint(a) else {assert false;return}
+        assert save_checkpoint(b)==.Some(state)
+    }
+    assert put(mut a,3,2,2,4) && put(mut b,3,2,2,4)
+    let .Some(cell)=get(b,3,2,2) else {assert false;return}
+    assert cell.id==4
+    assert stream_stats(b).logical_cells==4
+}

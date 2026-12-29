@@ -186,3 +186,164 @@ test "contact validates malformed input and non-overlap" {
     assert spheres(a,b,0.5,0.5).is_none()
     assert ground_step(a,1.0,0.5,0.5).is_none()
 }
+
+// Axis-aligned cube shape primitives. Centers are SI world coordinates,
+// independent of the collider edge or camera projection. This contract is
+// deliberately not a replacement for the authoritative voxel storage.
+pub struct CubeBody {
+    pub id:u64
+    pub material:u8
+    pub density:f64
+    pub body:Body
+}
+pub struct CubePair {
+    pub a:CubeBody
+    pub b:CubeBody
+    pub normal_impulse:f64
+}
+pub fn cube_body(id:u64,material:u8,position:Vec3,velocity:Vec3,edge:f64,density:f64)->Option<CubeBody> {
+    if material<1 || material>12 {return .None}
+    make_cube_body(id,material,position,velocity,edge,density)
+}
+// Catalogue-validated non-water cube constructor used by dry authority and
+// the explicitly admitted expanded solid path of mixed authority.
+pub fn dry_cube_body(id:u64,material:u8,position:Vec3,velocity:Vec3,edge:f64,density:f64)->Option<CubeBody> {
+    if !vloodx.materials.grid_supported(material.to_u32()) || material==3 {return .None}
+    if vloodx.materials.expanded_dry_solid(material) is .Some(m) {
+        if density!=m.density_g_m3.to_f64()/1000.0 {return .None}
+    }
+    make_cube_body(id,material,position,velocity,edge,density)
+}
+priv fn make_cube_body(id:u64,material:u8,position:Vec3,velocity:Vec3,edge:f64,density:f64)->Option<CubeBody> {
+    if id==0 || !vec_valid(position) || !vec_valid(velocity) ||
+        !(edge>=0.0001 && edge<=100.0 && density>=1.0 && density<=22000.0) { return .None }
+    let mass=density*edge*edge*edge
+    .Some(CubeBody { id,material,density,body:Body {position,velocity,omega:v(0.0,0.0,0.0),
+        inv_mass:1.0/mass,inv_inertia:6.0/(mass*edge*edge),radius:edge*0.5} })
+}
+pub fn cube_edge(c:CubeBody)->f64 { c.body.radius*2.0 }
+pub fn copy_cube(c:CubeBody)->CubeBody { CubeBody{id:c.id,material:c.material,density:c.density,body:copy_body(c.body)} }
+pub fn resize_cube(c:CubeBody,edge:f64)->Option<CubeBody> {
+    let .Some(out)=make_cube_body(c.id,c.material,c.body.position,c.body.velocity,edge,c.density) else { return .None }
+    // Resizing constitutes external work; density is preserved and mass
+    // and inertia follow volume. Position and velocity are unchanged here.
+    out.body.omega=c.body.omega
+    .Some(move out)
+}
+priv fn cube_with(c:CubeBody,b:Body)->CubeBody { CubeBody{id:c.id,material:c.material,density:c.density,body:copy_body(b)} }
+pub fn cube_ground_step(c:CubeBody,dt:f64,restitution:f64,friction:f64)->Option<CubeBody> {
+    let .Some(b)=ground_step(c.body,dt,restitution,friction) else {return .None}
+    .Some(cube_with(c,b))
+}
+pub fn cube_contact(a:CubeBody,b:CubeBody,restitution:f64,friction:f64)->Option<CubePair> {
+    let d=sub(b.body.position,a.body.position)
+    let reach=a.body.radius+b.body.radius
+    let x=reach-std.f64.abs(d.x)
+    let y=reach-std.f64.abs(d.y)
+    let z=reach-std.f64.abs(d.z)
+    if x<0.0 || y<0.0 || z<0.0 {return .None}
+    let depth=std.num.min(x,std.num.min(y,z))
+    let n=if z==depth {v(0.0,0.0,if d.z>=0.0 {1.0} else {-1.0})}
+        else if y==depth {v(0.0,if d.y>=0.0 {1.0} else {-1.0},0.0)}
+        else {v(if d.x>=0.0 {1.0} else {-1.0},0.0,0.0)}
+    // Centroid of the overlapping face, passed to the existing native
+    // mass-weighted contact resolver. Collider orientation is axis aligned.
+    let ar=a.body.radius
+    let br=b.body.radius
+    let p=v((std.num.max(a.body.position.x-ar,b.body.position.x-br)+std.num.min(a.body.position.x+ar,b.body.position.x+br))*0.5,
+        (std.num.max(a.body.position.y-ar,b.body.position.y-br)+std.num.min(a.body.position.y+ar,b.body.position.y+br))*0.5,
+        (std.num.max(a.body.position.z-ar,b.body.position.z-br)+std.num.min(a.body.position.z+ar,b.body.position.z+br))*0.5)
+    let .Some(pair)=resolve(a.body,b.body,p,n,depth,restitution,friction) else {return .None}
+    .Some(CubePair {a:cube_with(a,pair.a),b:cube_with(b,pair.b),normal_impulse:pair.normal_impulse})
+}
+
+// An ordinary liquid parcel uses a spherical contact envelope against an
+// existing axis-aligned solid cube. The same mass-weighted impulse resolver
+// receives the true contact normal (including edges/corners). This is a
+// bounded contact primitive, not a fluid pressure or rigid rotation model.
+pub struct SphereCubePair {
+    pub sphere:Body
+    pub cube:CubeBody
+    pub normal_impulse:f64
+}
+
+pub fn sphere_cube(particle:Body,cube:CubeBody,restitution:f64,friction:f64)->Option<SphereCubePair> {
+    let center=cube.body.position
+    let r=cube.body.radius
+    let s=particle.position
+    if r<=0.0 || particle.radius<=0.0 || !vec_valid(s) {return .None}
+    let d=sub(s,center)
+    let q=v(center.x+std.num.max(-r,std.num.min(r,d.x)),center.y+std.num.max(-r,std.num.min(r,d.y)),center.z+std.num.max(-r,std.num.min(r,d.z)))
+    let delta=sub(q,s)
+    let distance=norm(delta)
+    if distance>particle.radius {return .None}
+    let depth=particle.radius-distance
+    let n=v(0.0,0.0,0.0)
+    let point=q
+    if distance>0.000000001 {
+        n=mul(delta,1.0/distance)
+    } else {
+        // Interior or exactly on a face. Eject toward the nearest face;
+        // reverse its outward normal because resolver expects A -> B.
+        let dx=r-std.f64.abs(d.x)
+        let dy=r-std.f64.abs(d.y)
+        let dz=r-std.f64.abs(d.z)
+        let face=std.num.min(dx,std.num.min(dy,dz))
+        let outward=if dz==face {v(0.0,0.0,if d.z>=0.0 {1.0} else {-1.0})}
+            else if dy==face {v(0.0,if d.y>=0.0 {1.0} else {-1.0},0.0)}
+            else {v(if d.x>=0.0 {1.0} else {-1.0},0.0,0.0)}
+        n=mul(outward,-1.0)
+        point=add(s,mul(outward,face))
+        depth=particle.radius+face
+    }
+    let .Some(pair)=resolve(particle,cube.body,point,n,depth,restitution,friction) else {return .None}
+    .Some(SphereCubePair {sphere:move pair.a,cube:cube_with(cube,pair.b),normal_impulse:pair.normal_impulse})
+}
+
+test "ordinary water contact with solid cube exchanges equal opposite momentum" {
+    // Small ordinary water parcel approaching a loose wooden cube.
+    let .Some(p)=sphere(v(0.6,0.5,0.5),v(0.0,0.0,0.0),0.05,1.0) else {assert false;return}
+    let .Some(c)=cube_body(15,12,v(0.5,0.5,0.5),v(0.2,0.0,0.0),0.2,650.0) else {assert false;return}
+    let momentum=add(mul(p.velocity,1.0/p.inv_mass),mul(c.body.velocity,1.0/c.body.inv_mass))
+    let .Some(hit)=sphere_cube(p,c,0.0,0.0) else {assert false;return}
+    let after=add(mul(hit.sphere.velocity,1.0/hit.sphere.inv_mass),mul(hit.cube.body.velocity,1.0/hit.cube.body.inv_mass))
+    assert norm(sub(momentum,after))<0.000000001
+    assert hit.normal_impulse>0.0 && hit.sphere.velocity.x>0.0 && hit.cube.body.velocity.x<0.2
+    assert hit.cube.id==15
+    assert hit.sphere.position.x-hit.cube.body.position.x>=0.15-0.000000001
+}
+
+test "sphere cube contact respects rounded corner and ejects an interior parcel" {
+    let .Some(c)=cube_body(23,4,v(0.5,0.5,0.5),v(0.0,0.0,0.0),0.2,1800.0) else {assert false;return}
+    let .Some(outside)=sphere(v(0.64,0.64,0.64),v(0.0,0.0,0.0),0.05,0.1) else {assert false;return}
+    assert sphere_cube(outside,c,0.0,0.0).is_none()
+    let .Some(p)=sphere(v(0.5,0.5,0.54),v(0.0,0.0,0.0),0.05,0.1) else {assert false;return}
+    let .Some(hit)=sphere_cube(p,c,0.0,0.0) else {assert false;return}
+    assert hit.sphere.position.z-hit.cube.body.position.z>=0.15-0.000000001
+}
+
+test "resizing an ordinary physical cube preserves center identity and velocity; gravity then settles it" {
+    let .Some(a)=cube_body(41,4,v(1.0,2.0,0.75),v(0.0,0.0,0.0),0.25,1600.0) else { assert false; return }
+    let .Some(b)=resize_cube(a,0.1) else { assert false; return }
+    assert b.id==41 && b.material==4 && near(cube_edge(b),0.1,0.000001)
+    assert near(b.body.position.x,a.body.position.x,0.000001) && near(b.body.position.y,a.body.position.y,0.000001)
+    assert near(b.body.position.z,a.body.position.z,0.000001) && near(b.body.velocity.z,a.body.velocity.z,0.000001)
+    assert near(1.0/b.body.inv_mass,1.6,0.000001)
+    for _ in 0..240 {
+        let .Some(next)=cube_ground_step(b,1.0/240.0,0.0,0.2) else { assert false; return }
+        b=move next
+    }
+    assert near(b.body.position.z,0.05,0.000001) && near(b.body.velocity.z,0.0,0.000001)
+}
+
+test "independent resize separates size from center; subsequent native AABB contact resolves overlap" {
+    let .Some(a)=cube_body(1,1,v(0.0,0.0,0.5),v(0.0,0.0,0.0),0.25,1600.0) else {assert false;return}
+    let .Some(b)=cube_body(2,2,v(0.25,0.0,0.5),v(0.0,0.0,0.0),0.25,1600.0) else {assert false;return}
+    let .Some(small)=resize_cube(a,0.1) else {assert false;return}
+    assert cube_contact(small,b,0.0,0.0).is_none()
+    let .Some(large)=resize_cube(a,0.5) else {assert false;return}
+    assert near(large.body.position.x,0.0,0.000001) && large.id==a.id
+    let .Some(hit)=cube_contact(large,b,0.0,0.0) else {assert false;return}
+    assert hit.a.id==1 && hit.b.id==2
+    assert near(hit.b.body.position.x-hit.a.body.position.x,0.375,0.000001)
+}

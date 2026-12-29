@@ -1,0 +1,17 @@
+# Dense coupled native pressure profiling
+
+A 60-tick instrumented run of the existing 5,120-element contiguous terrace fixture retained the known final-state SHA. Approximate component totals were 206.9 ms gravity + solid support, 1,013.2 ms fluid pressure + first mixed contact, 193.3 ms additional mixed contact, 212.3 ms thermal, and 143.1 ms final density diagnostics. The pressure phase is the largest scalar bottleneck.
+
+The revised scalar path retains four Jacobi projection iterations and all physical participants. It evaluates the same normalized Poly6 kernel and analytic gradient from one pair radius, computes the initial compression diagnostic during the original first projection, hoists invariant coefficients, and avoids mathematically zero correction terms. The actual final thermal support-neighbor graph is reused by the final density diagnostic when phase migration has not changed fluid membership. If phase migration occurs, the graph is rebuilt. Thermal/contact order, time step and all actual continuous state remain unchanged.
+
+A candidate that cached every gradient in nested arrays was rejected: it added allocation overhead and did not reliably improve matched timing despite exact state parity.
+
+The simpler fused/diagnostic-reuse candidate passed exact final-state comparison across three alternating matched M2 runs (same original 5,120 physical elements, fixed 120 Hz model, 60 ticks, same compiler and contact counts). Median p50 went 31.968 → 29.000 ms (9.3% improvement); median p95 34.556 → 32.413 ms (6.2%). Final state SHA remained `203b29010962cf1c7f67850b5734cc12a85a6fc8a525481b584b614717479890` on all six. Mass residual was zero and energy residual 0.00005233 J. A further symmetric half-pair graph variant preserved the exact state but yielded no material repeatable improvement in two matched pairs; it was not retained.
+
+The dense world remains below real-time physical throughput. This optimization does not lower iterations, remove elements, change the model clock, or claim a display frame rate. A future parallel projection path would need deterministic disjoint lambda/correction jobs, stable ordered reductions, and task-provider integration through the native scheduler and SDK; it was not implemented or measured here.
+
+## Exact optional task-path experiment — not integrated
+
+A separate candidate used official native Blood task-provider rows for each pressure projection iteration, with immutable positions and deterministic original neighbor traversal. Cloud native worker test and M2 eight-worker repeat both preserved the same final snapshot SHA and byte-identical complete checkpoint. On the M2 three interleaved runs, median p95 was scalar 32.377ms versus pooled 31.667ms (≈2.2%); median p50 30.253ms versus 29.432ms. The contended cloud run was slower in parallel. Because the gain is within the observed variation and neither path approaches 8.33ms, the experimental task path was **not** shipped to the public engine. [Raw M2 results](../benchmarks/results/m2-native-parallel-pbf-experiment-2026-12-29.json).
+
+Next implementation hypothesis: profile neighborhood construction separately from density/gradient work; replace the repeated nested-vector neighborhood allocation with reusable compact ordered adjacency and sorted bucket ranges. Preserve exact per-particle neighbor order, all four iterations, all material exchanges, and the same complete checkpoint hash in repeated same-machine comparison. Work on memory locality and shared-index construction before adding further task overhead.

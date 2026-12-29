@@ -1,0 +1,94 @@
+namespace vloodx.voxel
+
+// Lightweight host queries do not encode a snapshot or rebuild mesh data.
+pub fn world_tick(w:World)->u64 { w.tick }
+pub fn weather_remaining(w:World)->u64 { w.env.report.weather_ticks }
+pub fn precipitation_supplied(w:World)->u64 { w.env.report.supply_nl }
+
+// Public adapters expose ordinary weather only. A host must explicitly opt
+// into a metric profile before the first fixed step; no live scale shortcut.
+pub fn configure_host_grid(mut w:World,edge_dmm:u64,gravity_mm:u64)->bool {
+    if w.live!=0 || w.tick!=0 || independent_cubes(w) { return false }
+    configure_edge(mut w,edge_dmm,gravity_mm)
+}
+pub fn start_host_weather(mut w:World,mode:u64)->bool {
+    if mode<1 || mode>3 || independent_cubes(w) { return false }
+    start_weather(mut w,mode)
+}
+
+// Grid addresses belong to the grid representation, never the retained
+// backing array once the physical cube or rigid-body mode becomes authority.
+pub fn host_grid_active(w:World)->bool {!oriented_authority(w) && !independent_cubes(w) && !rigid_scene(w) && !mixed_authority(w)}
+pub fn host_cube_count(w:World)->u64 {w.cube_bodies.len()}
+
+// Public starter fixtures are ordinary matter, landscape and gravity only.
+// No special destructive fixtures, hidden effects or external file loading.
+pub fn host_scenario(id:u64)->Option<World> {
+    if id==6 || id==7 || id>19 {return .None}
+    scenario(id)
+}
+pub fn host_large_world(w:World)->bool {w.width>64 || w.depth>64 || w.height>64}
+pub fn host_fine_linked(w:World)->bool {w.linked}
+
+// Lightweight direct ordinary grid queries, no snapshot or mesh allocation.
+pub fn host_material_count(w:World)->u64 {
+    if host_grid_active(w) {w.cells.len()} else {0}
+}
+pub fn host_material_at(w:World,index:u64)->u8 {
+    if host_grid_active(w) && index<w.cells.len() {w.cells[index].material} else {0}
+}
+
+// Explicit capability discovery for this live authoritative World. Flags
+// describe whether an operation is supported by the current representation;
+// individual requested targets still undergo native validation.
+@derive(Copy,std.Json)
+pub struct HostWorldContract {
+    pub kind:u64
+    pub operations:u64
+    pub native_hz:u64
+    pub tick:u64
+    pub matter_count:u64
+    pub grid_cells:u64
+    pub solid_body_limit:u64
+    pub liquid_parcel_limit:u64
+}
+pub fn host_world_contract(w:World)->HostWorldContract {
+    let kind:u64=if w.oriented_mode {5} else if w.mixed_mode {3} else if w.cube_mode {2} else if rigid_scene(w) {4} else {1}
+    // bit0 grid, bit1 resize, bit2 dry inspect/move, bit3 physical query,
+    // bit4 checkpoint, bit5 mixed heat, bit6 native dry constraints,
+    // bit7 ordinary weather, bit8 native frame, bit9 vertical-only dry move.
+    // bit10 mixed closed domain planning, bit11 mixed native matter edit, bit12 mixed moisture query.
+    // bit13 owning oriented migration eligible, bit14 oriented snapshot/frame, bit15 native oriented center links and pins.
+    // bit16 owning native mixed stationary boundary geometry and snapshot; bit17 owning oriented local anchors.
+    let operations:u64=if kind==5 {16384|32768|131072} else {256}
+    if (kind==1 || kind==2) && can_migrate_oriented(w) {operations|=8192}
+    if kind==1 {operations|=1;if w.depth>1 {operations|=128}}
+    if can_resize_blocks(w) {operations|=2}
+    if kind==2 {operations|=4;if w.cube_bodies.len()<=128 && !expanded_cube_authority(w) {operations|=64};if w.cube_bodies.len()>4096 {operations|=512}}
+    if kind!=4 && kind!=5 {operations|=8}
+    if can_checkpoint_world(w) {operations|=16}
+    if kind==3 {operations|=32|1024|2048|4096|65536}
+    HostWorldContract{kind,operations,native_hz:model_hz(w),tick:w.tick,
+        matter_count:if kind==4 {w.rigid.bodies.len()} else {w.live},grid_cells:if kind==1 {w.cells.len()} else {0},
+        solid_body_limit:if kind==5 {32} else if kind==3 {if mixed_baffle_active(w) {64} else {vloodx.cube_broadphase.solid_capacity()}} else {0},
+        liquid_parcel_limit:if kind==3 {if mixed_baffle_active(w) {256} else {vloodx.particle_fluid.liquid_capacity()}} else {0}}
+}
+
+test "world capability discovery is read only and follows actual dry and mixed authority" {
+    let .Some(a)=new(8,8,8) else {assert false;return}
+    assert configure(mut a,250,9810)
+    assert put(mut a,2,2,1,4)
+    let before=host_world_contract(a)
+    assert before.kind==1 && before.grid_cells==512 && before.native_hz==30 && (before.operations&1)!=0
+    assert resize_blocks(mut a,1250)
+    let after=host_world_contract(a)
+    assert after.kind==2 && after.grid_cells==0 && after.native_hz==60 && after.tick==0 && after.matter_count==1
+    assert (after.operations&1)==0 && (after.operations&4)!=0 && (after.operations&64)!=0 && (after.operations&16)!=0
+    let .Some(b)=new(8,8,8) else {assert false;return}
+    assert configure(mut b,200,9810)
+    assert put(mut b,2,2,1,4) && put(mut b,5,5,2,3)
+    assert migrate_mixed(mut b,1000)
+    let m=host_world_contract(b)
+    assert m.kind==3 && m.native_hz==120 && m.grid_cells==0 && m.matter_count==2 && m.tick==0
+    assert (m.operations&1)==0 && (m.operations&32)!=0 && (m.operations&16)!=0 && (m.operations&64)==0
+}

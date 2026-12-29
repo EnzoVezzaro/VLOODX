@@ -22,7 +22,12 @@ priv fn blend_rgb(a:u64,b:u64,q:u64)->u64 {
 // Half-cell ray sampling, one reflected and one transmitted direction per
 // face. Finite range, flat pigment hits and a static analytic sky substitute
 // for full radiance integration. No tick, position hash or noise phase.
-priv fn water_ray(w:World,x:f64,y:f64,h:f64,dx:f64,dy:f64,dz:f64,reflection:bool)->u64 {
+@derive(Copy)
+priv struct WaterRaySample {
+    rgb:u64
+    sky:bool
+}
+priv fn water_ray(w:World,x:f64,y:f64,h:f64,dx:f64,dy:f64,dz:f64,reflection:bool)->WaterRaySample {
     for k in 1..25 {
         let t=k.to_f64()*0.5
         let a=x+dx*t
@@ -31,15 +36,29 @@ priv fn water_ray(w:World,x:f64,y:f64,h:f64,dx:f64,dy:f64,dz:f64,reflection:bool
         if a<0.0 || b<0.0 || c<0.0 || a>=w.width.to_f64() || b>=w.depth.to_f64() || c>=w.height.to_f64() { break }
         let cell=w.cells[(c.to_u64()*w.depth+b.to_u64())*w.width+a.to_u64()]
         if cell.material==0 || liquid_cell(cell) { continue }
-        if reflection { return pigment(cell) }
+        if reflection { return WaterRaySample{rgb:pigment(cell),sky:false} }
         // Bounded approximation to depth-dependent absorption and in-scatter.
         let weight=256*40/(40+k*k)
-        return blend_rgb(0x124557,blend_rgb(0x178f97,pigment(cell),140),weight)
+        return WaterRaySample{rgb:blend_rgb(0x124557,blend_rgb(0x178f97,pigment(cell),140),weight),sky:false}
     }
-    if !reflection { return 0x124557 }
-    blend_rgb(0xd3e1e4,0x6496bc,(std.num.max(0.0,std.num.min(1.0,dz))*256.0).to_u64())
+    if !reflection { return WaterRaySample{rgb:0x124557,sky:false} }
+    WaterRaySample{rgb:blend_rgb(0xd3e1e4,0x6496bc,(std.num.max(0.0,std.num.min(1.0,dz))*256.0).to_u64()),sky:true}
 }
 
+// Directional sun glint from the actual reflected viewing ray. The
+// sun direction matches the existing native geometry shadow ray (-X,+Z).
+// A bounded rough-water Phong lobe is an optical approximation, not an
+// energy or fluid-state source. The existing finite 12-cell optical ray
+// rejects local opaque reflections and native shadows, without claiming
+// global ray tracing or any time/noise-driven highlight.
+priv fn water_sun_glint(sky:bool,shade:u64,rx:f64,rz:f64)->u64 {
+    if !sky || shade<240 || rz<=0.0 {return 0}
+    let alignment=std.num.max(0.0,std.num.min(1.0,(-rx+rz)*0.7071067811865476))
+    let a2=alignment*alignment
+    let a4=a2*a2
+    let a8=a4*a4
+    (a8*a4*96.0).to_u64()
+}
 priv fn water_light(w:World,x:u64,y:u64,z:u64,h:f64,turn:u64,shade:u64,du:f64,dv:f64)->u64 {
     let i=y*w.width+x
     let gx=(head_delta(w,i,z,0)-head_delta(w,i,z,2))*0.5
@@ -55,7 +74,10 @@ priv fn water_light(w:World,x:u64,y:u64,z:u64,h:f64,turn:u64,shade:u64,du:f64,dv
     let mu=std.num.max(0.0,std.num.min(1.0,vx*nx+vy*ny+view_z*nz))
     let rx=x.to_f64()+(if turn==0 { du } else if turn==1 { 1.0-dv } else if turn==2 { 1.0-du } else { dv })
     let ry=y.to_f64()+(if turn==0 { dv } else if turn==1 { du } else if turn==2 { 1.0-dv } else { 1.0-du })
-    let reflected=water_ray(w,rx,ry,h,2.0*mu*nx-vx,2.0*mu*ny-vy,2.0*mu*nz-view_z,true)
+    let rrx=2.0*mu*nx-vx
+    let rry=2.0*mu*ny-vy
+    let rrz=2.0*mu*nz-view_z
+    let reflected=water_ray(w,rx,ry,h,rrx,rry,rrz,true)
     let eta=1.0/1.333
     let k=eta*mu-(1.0-eta*eta*(1.0-mu*mu)).sqrt()
     let transmitted=water_ray(w,rx,ry,h,k*nx-eta*vx,k*ny-eta*vy,k*nz-eta*view_z,false)
@@ -63,7 +85,10 @@ priv fn water_light(w:World,x:u64,y:u64,z:u64,h:f64,turn:u64,shade:u64,du:f64,dv
     let fresnel=(5.2+250.8*grazing*grazing*grazing*grazing*grazing).to_u64()
     let diffuse=std.num.max(0.0,(nz-nx)*0.707107)
     let light=(shade.to_f64()*(0.72+0.39*diffuse)).to_u64()
-    blend_rgb(tint(transmitted,light),reflected,fresnel)
+    let surface=blend_rgb(tint(transmitted.rgb,light),reflected.rgb,fresnel)
+    let glint=water_sun_glint(reflected.sky,shade,rrx,rrz)
+    if glint==0 {return surface}
+    blend_rgb(surface,0xffeac9,glint)
 }
 
 test "basin geometry uses total head and static pixels survive clock advances" {
@@ -99,4 +124,23 @@ test "basin optics sample reflected scene and refracted bed independently" {
     for y in 4..7 { for x in 4..7 { assert erase(mut w,x.to_i64(),y.to_i64(),0) } }
     box_fill(mut w,4,4,0,3,3,1,10)
     assert water_light(w,6,6,2,3.0,0,256,0.5,0.5)!=wall
+}
+
+test "native water sun glint depends on reflected direction and actual optical visibility" {
+    let d=0.7071067811865476
+    assert water_sun_glint(true,256,-d,d)==96
+    assert water_sun_glint(true,256,d,d)==0
+    assert water_sun_glint(false,256,-d,d)==0
+    assert water_sun_glint(true,168,-d,d)==0
+    assert water_sun_glint(true,256,-d,-d)==0
+    assert water_sun_glint(true,256,-0.5,0.5)<96
+    let .Some(w)=new(12,12,10) else {assert false;return}
+    floor(mut w,1)
+    box_fill(mut w,0,0,1,12,12,2,3)
+    let open=water_ray(w,6.5,6.5,3.0,-d,0.0,d,true)
+    assert open.sky && water_sun_glint(open.sky,256,-d,d)==96
+    assert put(mut w,5,6,4,4)
+    let blocked=water_ray(w,6.5,6.5,3.0,-d,0.0,d,true)
+    assert !blocked.sky && water_sun_glint(blocked.sky,256,-d,d)==0
+    assert occluded(w,6,6,3)
 }

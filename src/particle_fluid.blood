@@ -26,11 +26,21 @@ pub struct Fluid {
     priv volume:f64
     priv positions:Vec<Vec3>
     priv velocities:Vec<Vec3>
+    priv seed_index:Map<u64,Vec<u64>>
+    priv seed_valid:bool
     priv tick:u64
     priv contacts:u64
     priv velocity_clamps:u64
     priv pressure_before:f64
     priv pressure_after:f64
+    // Bounded native Jacobi scratch: no physical authority or serialized
+    // state. Retain capacity, recompute every entry every projection.
+    priv jacobi_lambda:Vec<f64>
+    priv jacobi_delta:Vec<Vec3>
+    priv previous_scratch:Vec<Vec3>
+    priv velocity_scratch:Vec<Vec3>
+    priv neighbor_scratch:NeighborGraph
+    priv pressure_scratch:PressureNeighbors
 }
 
 @derive(std.Json)
@@ -94,10 +104,10 @@ pub fn new(bounds:Vec3,spacing:f64)->Option<Fluid> {
         return .None
     }
     if bounds.x<spacing*3.0 || bounds.y<spacing*3.0 || bounds.z<spacing*3.0 ||
-       bounds.x>5.0 || bounds.y>5.0 || bounds.z>5.0 { return .None }
+       bounds.x>80.0 || bounds.y>80.0 || bounds.z>80.0 { return .None }
     .Some(Fluid {
         bounds,spacing,h:spacing*2.0,radius:spacing*0.35,volume:spacing*spacing*spacing,
-        positions:[],velocities:[],tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0
+        positions:[],velocities:[],seed_index:Map.new(),seed_valid:false,tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0,jacobi_lambda:[],jacobi_delta:[],previous_scratch:[],velocity_scratch:[],neighbor_scratch:empty_graph(0),pressure_scratch:empty_pressure()
     })
 }
 
@@ -107,16 +117,62 @@ priv fn inside(f:Fluid,p:Vec3)->bool {
     p.z>=f.radius && p.z<=f.bounds.z-f.radius
 }
 
+pub fn liquid_capacity()->u64 {4096}
+
 pub fn add(mut f:Fluid,position:Vec3,velocity:Vec3)->bool {
-    if f.positions.len()>=512 || !finite(position) || !finite(velocity) ||
+    if f.positions.len()>=liquid_capacity() || !finite(position) || !finite(velocity) ||
        !inside(f,position) || length2(velocity)>2304.0*f.spacing*f.spacing { return false }
     // Reject degenerate coincident seeds (vanishing radial kernel gradient).
-    for p in f.positions {
-        if length2(minus(p,position))<f.spacing*f.spacing*0.0256 { return false }
-    }
+    // In migration or bulk insertion the positions have not stepped since the
+    // last insertion. Index that actual geometry once and insert incrementally
+    // instead of scanning every already-imported parcel for each new identity.
+    if !seed_clear(mut f,position) {return false}
+    let i=f.positions.len()
     f.positions.push(position)
     f.velocities.push(velocity)
+    if f.seed_valid {seed_insert(mut f,i)}
     true
+}
+
+// The seed threshold is 0.16 × nominal spacing. Width equals that threshold;
+// any potentially invalid close neighbor lies in one of the 27 bins.
+priv fn seed_insert(mut f:Fluid,i:u64) {
+    let (x,y,z)=bucket_at(f.positions[i],f.spacing*0.160000001)
+    let k=bucket_key(x,y,z)
+    let ids=f.seed_index.remove(k) ?? []
+    ids.push(i)
+    f.seed_index.insert(k,move ids)
+}
+
+priv fn seed_clear(mut f:Fluid,position:Vec3)->bool {
+    let limit=f.spacing*f.spacing*0.0256
+    if f.positions.len()<32 {
+        for p in f.positions {if length2(minus(p,position))<limit {return false}}
+        return true
+    }
+    if !f.seed_valid {
+        f.seed_index=Map.new()
+        for i in 0..f.positions.len() {seed_insert(mut f,i)}
+        f.seed_valid=true
+    }
+    let (x,y,z)=bucket_at(position,f.spacing*0.160000001)
+    for dz in 0..3 {
+        for dy in 0..3 {
+            for dx in 0..3 {
+                let k=bucket_key(x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)
+                let .Some(ids)=f.seed_index.get_view(k) else {continue}
+                for j in ids {if length2(minus(f.positions[j],position))<limit {return false}}
+            }
+        }
+    }
+    true
+}
+
+priv fn invalidate_seed_index(mut f:Fluid) {
+    if f.seed_valid {
+        f.seed_index=Map.new()
+        f.seed_valid=false
+    }
 }
 
 // Fixed support h=2*spacing. Poly6 kernel multiplied by particle nominal
@@ -128,39 +184,240 @@ priv fn kernel(f:Fluid,r2:f64)->f64 {
     coeff*q*q*q
 }
 
-// Derivative of the same normalized Poly6 kernel, not a copied Spiky kernel.
-// The gradient is in inverse meters. It points toward the neighbor.
-priv fn gradient(f:Fluid,r:Vec3)->Vec3 {
-    let h2=f.h*f.h
-    let q=1.0-length2(r)/h2
-    if q<=0.0 { return vec(0.0,0.0,0.0) }
-    let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
-    scaled(r,-6.0*coeff*q*q/h2)
+// Support radius is the neighborhood bucket edge. The insertion threshold
+// uses smaller 0.16×spacing buckets. At 80m and minimum 20mm spacing the
+// largest bucket coordinate is 25,000, so 16 bits per axis (including
+// neighbor padding) is collision-free. One surrounding bucket on each side includes every possible
+// compact-kernel neighbor exactly once, including bucket boundaries.
+// Sorted particle indices preserve the original scalar summation order.
+priv fn bucket_at(p:Vec3,h:f64)->(i64,i64,i64) {
+    ((p.x/h).floor().to_i64(),(p.y/h).floor().to_i64(),(p.z/h).floor().to_i64())
 }
 
-priv fn density(f:Fluid)->Density {
+priv fn bucket_key(x:i64,y:i64,z:i64)->u64 {
+    (x+1).to_u64()+((y+1).to_u64()<<16)+((z+1).to_u64()<<32)
+}
+
+// Compact ordered adjacency: offsets delimit each particle's exact sorted
+// support row; indices are u16 because the native parcel quota is 4096.
+// This graph is a disposable geometric derivative, not position authority.
+pub struct NeighborGraph {
+    priv offsets:Vec<u64>
+    priv indices:Vec<u16>
+    priv high_water:u64
+}
+pub fn neighbor_start(g:NeighborGraph,i:u64)->u64 {g.offsets[i]}
+pub fn neighbor_end(g:NeighborGraph,i:u64)->u64 {g.offsets[i+1]}
+pub fn neighbor_index(g:NeighborGraph,k:u64)->u64 {g.indices[k].to_u64()}
+priv fn empty_graph(count:u64)->NeighborGraph {
+    NeighborGraph{offsets:if count==0 {[]} else {Vec.with_capacity(count+1)},indices:Vec.with_capacity(count*16),high_water:0}
+}
+priv fn neighbors(f:Fluid)->NeighborGraph {
+    let g=empty_graph(f.positions.len())
+    rebuild_neighbors(f,mut g)
+    move g
+}
+
+// Compact direct index only for locally occupied dense geometry. Distant
+// sparse domains fall back to the original exact map path.
+priv fn dense_neighbors(f:Fluid,mut g:NeighborGraph,h2:f64)->bool {
+    dense_neighbors_at(f,mut g,f.h,h2)
+}
+priv fn dense_neighbors_at(f:Fluid,mut g:NeighborGraph,pitch:f64,h2:f64)->bool {
+    let count=f.positions.len()
+    let xyz:Vec<(i64,i64,i64)>=Vec.with_capacity(count)
+    let (x0,y0,z0)=bucket_at(f.positions[0],pitch)
+    let lx=x0;let ly=y0;let lz=z0
+    let hx=x0;let hy=y0;let hz=z0
+    for p in f.positions {
+        let (x,y,z)=bucket_at(p,pitch)
+        xyz.push((x,y,z))
+        lx=std.num.min(lx,x);ly=std.num.min(ly,y);lz=std.num.min(lz,z)
+        hx=std.num.max(hx,x);hy=std.num.max(hy,y);hz=std.num.max(hz,z)
+    }
+    // Pad one empty cell at every boundary, permitting direct 27-bin lookup.
+    let nx=(hx-lx+3).to_u64()
+    let ny=(hy-ly+3).to_u64()
+    let nz=(hz-lz+3).to_u64()
+    let area=nx*ny*nz
+    if area>count*8 || area>32768 {return false}
+    let head:Vec<u64>=Vec.with_capacity(area)
+    let tail:Vec<u64>=Vec.with_capacity(area)
+    let cached:Vec<u64>=Vec.with_capacity(area)
+    for _ in 0..area {head.push(count);tail.push(count);cached.push(count)}
+    let next:Vec<u64>=Vec.with_capacity(count)
+    let cells:Vec<u64>=Vec.with_capacity(count)
+    let unique:Vec<u64>=[]
+    for i in 0..count {
+        let (x,y,z)=xyz[i]
+        let a=(x-lx+1).to_u64()+nx*((y-ly+1).to_u64()+ny*(z-lz+1).to_u64())
+        cells.push(a);next.push(count)
+        if head[a]==count {head[a]=i;unique.push(a)} else {next[tail[a]]=i}
+        tail[a]=i
+    }
+    // Each parcel belongs to at most 27 occupied query cells, so the
+    // compact candidate storage has a known maximum. Bit extraction
+    // emits indices in the original ascending order without per-cell sort.
+    let starts:Vec<u64>=Vec.with_capacity(unique.len()+1)
+    let candidates:Vec<u16>=Vec.with_capacity(count*27)
+    let bits:Vec<u64>=Vec.filled((count+63)/64,0)
+    starts.push(0)
+    for cell in unique {
+        let start=cell-nx*ny-nx-1
+        for dz in 0..3 {for dy in 0..3 {for dx in 0..3 {
+            let a=start+dz*nx*ny+dy*nx+dx
+            let j=head[a]
+            while j!=count {bits[j/64]=bits[j/64]|(1u64<<(j%64));j=next[j]}
+        }}}
+        cached[cell]=starts.len()-1
+        for word in 0..bits.len() {
+            let mask=bits[word]
+            while mask!=0 {
+                candidates.push((word*64+mask.trailing_zeros()).to_u16())
+                mask=mask&(mask-1)
+            }
+            bits[word]=0
+        }
+        starts.push(candidates.len())
+    }
+    for i in 0..count {
+        let p=f.positions[i]
+        let row=cached[cells[i]]
+        for k in starts[row]..starts[row+1] {
+            let j=candidates[k].to_u64()
+            if j!=i && length2(minus(p,f.positions[j]))<h2 {g.indices.push(j.to_u16())}
+        }
+        g.offsets.push(g.indices.len())
+    }
+    true
+}
+
+priv fn rebuild_neighbors(f:Fluid,mut g:NeighborGraph) {
+    rebuild_neighbors_radius(f,mut g,f.h)
+}
+priv fn rebuild_neighbors_radius(f:Fluid,mut g:NeighborGraph,pitch:f64) {
+    g.offsets.clear()
+    g.indices.clear()
+    g.offsets.push(0)
+    let count=f.positions.len()
+    let h2=pitch*pitch
+    if count<64 {
+        for i in 0..count {
+            for j in 0..count {
+                if i!=j && length2(minus(f.positions[i],f.positions[j]))<h2 {g.indices.push(j.to_u16())}
+            }
+            g.offsets.push(g.indices.len())
+        }
+        g.high_water=std.num.max(g.high_water,g.indices.len())
+        return
+    }
+    if dense_neighbors_at(f,mut g,pitch,h2) {
+        g.high_water=std.num.max(g.high_water,g.indices.len())
+        return
+    }
+    let buckets:Map<u64,Vec<u64>>=Map.new()
+    for i in 0..count {
+        let (x,y,z)=bucket_at(f.positions[i],pitch)
+        let key=bucket_key(x,y,z)
+        let ids=buckets.remove(key) ?? []
+        ids.push(i)
+        buckets.insert(key,move ids)
+    }
+    let cached:Map<u64,Vec<u64>>=Map.new()
+    for i in 0..count {
+        let p=f.positions[i]
+        let (x,y,z)=bucket_at(p,pitch)
+        let key0=bucket_key(x,y,z)
+        if !cached.contains(key0) {
+            let candidates:Vec<u64>=[]
+            for dz in 0..3 {
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        let key=bucket_key(x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)
+                        let .Some(ids)=buckets.get_view(key) else {continue}
+                        for j in ids {candidates.push(j)}
+                    }
+                }
+            }
+            candidates.sort()
+            cached.insert(key0,move candidates)
+        }
+        if cached.get_view(key0) is .Some(ids) {
+            for j in ids {
+                if j!=i && length2(minus(p,f.positions[j]))<h2 {g.indices.push(j.to_u16())}
+            }
+        }
+        g.offsets.push(g.indices.len())
+    }
+    g.high_water=std.num.max(g.high_water,g.indices.len())
+}
+
+// Reference-position superset used only inside a pressure tick. Every
+// projection re-filters the same exact original support radius. The buffer
+// is rebuilt before filtering whenever any parcel displacement exceeds
+// a conservative half-skin radius (margin for floating point boundaries).
+priv struct PressureNeighbors {
+    priv reference:Vec<Vec3>
+    priv expanded:NeighborGraph
+    priv pitch:f64
+    priv limit2:f64
+}
+priv fn empty_pressure()->PressureNeighbors {
+    PressureNeighbors{reference:[],expanded:empty_graph(0),pitch:0.0,limit2:0.0}
+}
+priv fn pressure_neighbors(f:Fluid)->PressureNeighbors {
+    let skin=f.h*0.25
+    let margin=skin*0.499
+    PressureNeighbors{reference:[],expanded:empty_graph(if f.positions.len()>=512 {f.positions.len()} else {0}),pitch:f.h+skin,limit2:margin*margin}
+}
+priv fn pressure_reuse(f:Fluid,n:PressureNeighbors)->bool {
+    if n.reference.len()!=f.positions.len() {return false}
+    for i in 0..f.positions.len() {
+        if length2(minus(f.positions[i],n.reference[i]))>n.limit2 {return false}
+    }
+    true
+}
+priv fn pressure_rebuild(f:Fluid,mut n:PressureNeighbors,mut g:NeighborGraph) {
+    if !pressure_reuse(f,n) {
+        n.reference.clear()
+        for p in f.positions {n.reference.push(p)}
+        rebuild_neighbors_radius(f,mut n.expanded,n.pitch)
+    }
+    g.offsets.clear();g.indices.clear();g.offsets.push(0)
+    let h2=f.h*f.h
+    for i in 0..f.positions.len() {
+        let p=f.positions[i]
+        for k in n.expanded.offsets[i]..n.expanded.offsets[i+1] {
+            let j=n.expanded.indices[k].to_u64()
+            if length2(minus(p,f.positions[j]))<h2 {g.indices.push(j.to_u16())}
+        }
+        g.offsets.push(g.indices.len())
+    }
+    g.high_water=std.num.max(g.high_water,g.indices.len())
+}
+priv fn density(f:Fluid)->Density { density_from(f,neighbors(f)) }
+
+priv fn density_from(f:Fluid,near:NeighborGraph)->Density {
     let n=f.positions.len()
     if n==0 { return Density { mean:0.0,max_compression:0.0,mean_compression:0.0,mean_neighbors:0.0 } }
     let total=0.0
     let compression=0.0
     let max_compression=0.0
-    let neighbors:u64=0
+    let count:u64=0
     for i in 0..n {
         let rho=kernel(f,0.0)
-        for j in 0..n {
-            if i==j { continue }
+        for k in near.offsets[i]..near.offsets[i+1] {
+            let j=near.indices[k].to_u64()
             let r2=length2(minus(f.positions[i],f.positions[j]))
-            if r2<f.h*f.h {
-                rho+=kernel(f,r2)
-                neighbors+=1
-            }
+            rho+=kernel(f,r2)
+            count+=1
         }
         let excess=std.num.max(0.0,rho-1.0)
         total+=rho
         compression+=excess
         max_compression=std.num.max(max_compression,excess)
     }
-    Density { mean:total/n.to_f64(),max_compression,mean_compression:compression/n.to_f64(),mean_neighbors:neighbors.to_f64()/n.to_f64() }
+    Density { mean:total/n.to_f64(),max_compression,mean_compression:compression/n.to_f64(),mean_neighbors:count.to_f64()/n.to_f64() }
 }
 
 priv fn bounded(mut f:Fluid,p:Vec3)->Vec3 {
@@ -175,41 +432,59 @@ priv fn bounded(mut f:Fluid,p:Vec3)->Vec3 {
 // unilateral compression constraint avoids pulling sparse free surfaces
 // toward neighbors. The positive regularization has dimensions m^-2.
 priv fn project(mut f:Fluid) {
+    let near=neighbors(f)
+    let _=project_from(mut f,near)
+}
+
+// Evaluate the same Poly6 and its analytic derivative from one normalized
+// radius per pair. The first projection also returns its input compression
+// diagnostic, avoiding a second density pass; correction order is unchanged.
+priv fn project_from(mut f:Fluid,near:NeighborGraph)->f64 {
     let n=f.positions.len()
-    let lambdas:Vec<f64>=[]
+    f.jacobi_lambda.clear();f.jacobi_lambda.reserve(n)
+    let h2=f.h*f.h
+    let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
+    let regular=0.01/h2
+    let compression=0.0
     for i in 0..n {
         let rho=kernel(f,0.0)
         let grad_i=vec(0.0,0.0,0.0)
         let sum_grad=0.0
-        for j in 0..n {
-            if i==j { continue }
+        for k in near.offsets[i]..near.offsets[i+1] {
+            let j=near.indices[k].to_u64()
             let r=minus(f.positions[i],f.positions[j])
-            if length2(r)>=f.h*f.h { continue }
-            rho+=kernel(f,length2(r))
-            let g=gradient(f,r)
+            let q=1.0-length2(r)/h2
+            let contribution=if q<=0.0 {0.0} else {coeff*q*q*q}
+            rho+=contribution
+            let g=if q<=0.0 {vec(0.0,0.0,0.0)} else {scaled(r,-6.0*coeff*q*q/h2)}
             grad_i=plus(grad_i,g)
             sum_grad+=length2(g)
         }
         let c=std.num.max(0.0,rho-1.0)
-        let denominator=sum_grad+length2(grad_i)+0.01/(f.h*f.h)
-        lambdas.push(-c/denominator)
+        compression+=c
+        let denominator=sum_grad+length2(grad_i)+regular
+        f.jacobi_lambda.push(-c/denominator)
     }
-    let delta:Vec<Vec3>=[]
+    f.jacobi_delta.clear();f.jacobi_delta.reserve(n)
     for i in 0..n {
         let corr=vec(0.0,0.0,0.0)
-        for j in 0..n {
-            if i==j { continue }
+        for k in near.offsets[i]..near.offsets[i+1] {
+            let j=near.indices[k].to_u64()
+            let sum=f.jacobi_lambda[i]+f.jacobi_lambda[j]
+            if sum==0.0 {continue}
             let r=minus(f.positions[i],f.positions[j])
-            if length2(r)>=f.h*f.h { continue }
-            corr=plus(corr,scaled(gradient(f,r),lambdas[i]+lambdas[j]))
+            let q=1.0-length2(r)/h2
+            let g=if q<=0.0 {vec(0.0,0.0,0.0)} else {scaled(r,-6.0*coeff*q*q/h2)}
+            corr=plus(corr,scaled(g,sum))
         }
         // Bound the magnitude of one correction for a stable reference step.
-        delta.push(limit(corr,f.spacing*0.2))
+        f.jacobi_delta.push(limit(corr,f.spacing*0.2))
     }
     for i in 0..n {
-        let p=plus(f.positions[i],delta[i])
+        let p=plus(f.positions[i],f.jacobi_delta[i])
         f.positions[i]=bounded(mut f,p)
     }
+    if n==0 {0.0} else {compression/n.to_f64()}
 }
 
 priv fn damp_walls(f:Fluid,p:Vec3,v:Vec3)->Vec3 {
@@ -224,34 +499,52 @@ priv fn damp_walls(f:Fluid,p:Vec3,v:Vec3)->Vec3 {
 }
 
 priv fn tick(mut f:Fluid) {
+    invalidate_seed_index(mut f)
     let n=f.positions.len()
-    let previous:Vec<Vec3>=[]
+    f.previous_scratch.clear();f.previous_scratch.reserve(n)
     let dt=1.0/120.0
     let speed_cap=f.spacing*48.0
     for i in 0..n {
         let p=f.positions[i]
-        previous.push(p)
+        f.previous_scratch.push(p)
         let velocity=plus(f.velocities[i],vec(0.0,0.0,-9.81*dt))
         if length2(velocity)>speed_cap*speed_cap { f.velocity_clamps+=1 }
         let predicted=plus(p,scaled(limit(velocity,speed_cap),dt))
         f.positions[i]=bounded(mut f,predicted)
     }
-    f.pressure_before=density(f).mean_compression
-    for _ in 0..4 { project(mut f) }
-    f.pressure_after=density(f).mean_compression
+    // Move out only disposable scratch storage. Reset every geometric
+    // derivative before use; preserve capacity, never prior neighbors.
+    let near=move f.neighbor_scratch
+    f.neighbor_scratch=empty_graph(0)
+    let buffered=move f.pressure_scratch
+    f.pressure_scratch=empty_pressure()
+    buffered.reference.clear()
+    let skin=f.h*0.25
+    let margin=skin*0.499
+    buffered.pitch=f.h+skin
+    buffered.limit2=margin*margin
+    let use_buffer=n>=512
+    if use_buffer {pressure_rebuild(f,mut buffered,mut near)} else {rebuild_neighbors(f,mut near)}
+    f.pressure_before=project_from(mut f,near)
+    for _ in 0..3 {
+        if use_buffer {pressure_rebuild(f,mut buffered,mut near)} else {rebuild_neighbors(f,mut near)}
+        let _=project_from(mut f,near)
+    }
+    if use_buffer {pressure_rebuild(f,mut buffered,mut near)} else {rebuild_neighbors(f,mut near)}
+    f.pressure_after=density_from(f,near).mean_compression
     for i in 0..n {
-        let v=scaled(minus(f.positions[i],previous[i]),1.0/dt)
+        let v=scaled(minus(f.positions[i],f.previous_scratch[i]),1.0/dt)
         f.velocities[i]=damp_walls(f,f.positions[i],v)
     }
     // XSPH-style velocity differences from a fixed state, with a bounded
     // smoothing gain. This is a numerical viscosity approximation, not
     // a calibrated molecular viscosity coefficient.
-    let next:Vec<Vec3>=[]
+    f.velocity_scratch.clear();f.velocity_scratch.reserve(n)
     for i in 0..n {
         let sum=vec(0.0,0.0,0.0)
         let weights=0.0
-        for j in 0..n {
-            if i==j { continue }
+        for k in near.offsets[i]..near.offsets[i+1] {
+            let j=near.indices[k].to_u64()
             let weight=kernel(f,length2(minus(f.positions[i],f.positions[j])))
             if weight>0.0 {
                 sum=plus(sum,scaled(minus(f.velocities[j],f.velocities[i]),weight))
@@ -261,18 +554,177 @@ priv fn tick(mut f:Fluid) {
         let smoothed=plus(f.velocities[i],scaled(sum,0.04/std.num.max(weights,1.0)))
         let v=damp_walls(f,f.positions[i],smoothed)
         if length2(v)>speed_cap*speed_cap { f.velocity_clamps+=1 }
-        next.push(limit(v,speed_cap))
+        f.velocity_scratch.push(limit(v,speed_cap))
     }
-    f.velocities=move next
+    let old_velocity=move f.velocities
+    f.velocities=move f.velocity_scratch
+    f.velocity_scratch=move old_velocity
+    // Do not retain pathological dense-contact graphs across ticks. Peak
+    // row count is tracked across all rebuilds; below this bounded limit,
+    // scratch reuse avoids repeated heap growth with no physical reuse.
+    let cap=std.num.max(4096,n*128)
+    if near.high_water<=cap {f.neighbor_scratch=move near}
+    if use_buffer && buffered.expanded.high_water<=cap {f.pressure_scratch=move buffered}
     f.tick+=1
 }
 
-// 1..120 native 120 Hz steps per call. Work is bounded by 512 particles,
+// 1..120 native 120 Hz steps per call. Work is bounded by 2,048 particles,
 // 4 position iterations and a fixed domain; no rendering or GPU dependency.
 pub fn step(mut f:Fluid,steps:u64)->bool {
     if steps<1 || steps>120 || f.tick>std.u64.MAX-steps { return false }
     for _ in 0..steps { tick(mut f) }
     true
+}
+
+// One shared 120 Hz substep for a bounded ordinary mixed tank. The caller
+// owns and integrates the solid bodies; this adapter performs no duplicate
+// rigid integration. Fluid density and gravity still use the existing solver.
+// Contact modifies the actual caller's cube positions and velocities, not
+// a disposable obstruction map. This O(particles * solids) reference is not
+// yet suitable for a landscape or a replacement for native grid hydrology.
+pub fn step_with_cubes(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>)->Option<u64> {
+    if cubes.len()>vloodx.cube_broadphase.solid_capacity() || f.tick==std.u64.MAX {return .None}
+    let .Some(contacts)=step_with_cubes_deferred(mut f,mut cubes) else {return .None}
+    if contacts>0 {refresh_contact_density(mut f)}
+    .Some(contacts)
+}
+
+// The shared mixed scheduler may project solid/liquid constraints multiple
+// times; evaluate pressure diagnostics once on its final physical state.
+pub fn step_with_cubes_deferred(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>)->Option<u64> {
+    let index=vloodx.cube_broadphase.empty_index()
+    step_with_cubes_deferred_cached(mut f,mut cubes,mut index)
+}
+pub fn step_with_cubes_deferred_cached(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>,mut index:vloodx.cube_broadphase.Index)->Option<u64> {
+    if cubes.len()>vloodx.cube_broadphase.solid_capacity() || f.tick==std.u64.MAX {return .None}
+    tick(mut f)
+    couple_cubes_deferred_cached(mut f,mut cubes,mut index)
+}
+
+pub fn refresh_contact_density(mut f:Fluid) {f.pressure_after=density(f).mean_compression}
+pub fn refresh_contact_density_from(mut f:Fluid,near:NeighborGraph) {f.pressure_after=density_from(f,near).mean_compression}
+
+// Additional shared contact projection without a second gravity/density tick.
+// A mixed scheduler may interleave this with solid support constraints.
+priv fn couple_pair(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>,i:u64,j:u64,mass:f64)->bool {
+    let p=f.positions[i]
+    let center=cubes[j].body.position
+    let reach=f.radius+cubes[j].body.radius
+    if std.f64.abs(p.x-center.x)>reach || std.f64.abs(p.y-center.y)>reach || std.f64.abs(p.z-center.z)>reach {return false}
+    let v=f.velocities[i]
+    let .Some(body)=vloodx.contact3d.sphere(vloodx.contact3d.v(p.x,p.y,p.z),vloodx.contact3d.v(v.x,v.y,v.z),f.radius,mass) else {return false}
+    let .Some(hit)=vloodx.contact3d.sphere_cube(body,cubes[j],0.0,0.0) else {return false}
+    let next=hit.sphere.position
+    let speed=hit.sphere.velocity
+    invalidate_seed_index(mut f)
+    f.positions[i]=bounded(mut f,vec(next.x,next.y,next.z))
+    f.velocities[i]=damp_walls(f,f.positions[i],vec(speed.x,speed.y,speed.z))
+    cubes[j]=move hit.cube
+    true
+}
+
+pub fn couple_cubes(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>)->Option<u64> {
+    let .Some(contacts)=couple_cubes_deferred(mut f,mut cubes) else {return .None}
+    if contacts>0 {refresh_contact_density(mut f)}
+    .Some(contacts)
+}
+
+pub fn couple_cubes_deferred(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>)->Option<u64> {
+    let index=vloodx.cube_broadphase.empty_index()
+    couple_cubes_deferred_cached(mut f,mut cubes,mut index)
+}
+pub fn couple_cubes_deferred_cached(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>,mut index:vloodx.cube_broadphase.Index)->Option<u64> {
+    if cubes.len()>vloodx.cube_broadphase.solid_capacity() {return .None}
+    if cubes.len()==0 || f.positions.len()==0 {return .Some(0)}
+    let contacts:u64=0
+    let mass=f.volume*1000.0
+    for _ in 0..2 {
+        if cubes.len()<vloodx.cube_broadphase.threshold() {
+            for i in 0..f.positions.len() {
+                for j in 0..cubes.len() {if couple_pair(mut f,mut cubes,i,j,mass) {contacts+=1}}
+            }
+        } else {
+            let _=vloodx.cube_broadphase.refresh(mut index,cubes,f.radius,0.000001)
+            for i in 0..f.positions.len() {
+                let p=f.positions[i]
+                let near=vloodx.cube_broadphase.candidate_span(mut index,vloodx.contact3d.v(p.x,p.y,p.z))
+                for k in near.start..near.end {
+                    let j=vloodx.cube_broadphase.candidate_index(index,k)
+                    if couple_pair(mut f,mut cubes,i,j,mass) {contacts+=1}
+                }
+            }
+        }
+    }
+    .Some(contacts)
+}
+
+test "native mixed tank exchanges motion with the actual loose solid and preserves liquid mass" {
+    let .Some(f)=new(vec(1.0,1.0,1.0),0.1) else {assert false;return}
+    assert add(mut f,vec(0.5,0.5,0.75),vec(0.0,0.0,-0.1))
+    let .Some(c)=vloodx.contact3d.cube_body(81,12,vloodx.contact3d.v(0.5,0.5,0.6),vloodx.contact3d.v(0.0,0.0,0.1),0.25,650.0) else {assert false;return}
+    let cubes:Vec<vloodx.contact3d.CubeBody>=[]
+    cubes.push(move c)
+    let before=stats(f)
+    let .Some(contacts)=step_with_cubes(mut f,mut cubes) else {assert false;return}
+    let after=stats(f)
+    assert contacts>0 && cubes[0].id==81
+    assert cubes[0].body.velocity.z<0.1
+    assert f.velocities[0].z> -0.18175
+    assert f.positions[0].z-cubes[0].body.position.z>=f.radius+0.125-0.000000001
+    assert before.particles==after.particles && before.mass_kg==after.mass_kg && before.nominal_volume_m3==after.nominal_volume_m3
+}
+
+// Transactional physical particle-spacing mutation. Positions, velocities,
+// count and order stay unchanged; the external edit sets the nominal parcel
+// volume and kernel support. Reject bounds violations without any mutation.
+pub fn resize_spacing(mut f:Fluid,spacing:f64)->bool {
+    if !std.f64.is_finite(spacing) || spacing<0.02 || spacing>0.4 ||
+       f.bounds.x<spacing*3.0 || f.bounds.y<spacing*3.0 || f.bounds.z<spacing*3.0 {return false}
+    let radius=spacing*0.35
+    for p in f.positions {
+        if p.x<radius || p.x>f.bounds.x-radius || p.y<radius || p.y>f.bounds.y-radius || p.z<radius || p.z>f.bounds.z-radius {return false}
+    }
+    invalidate_seed_index(mut f)
+    f.spacing=spacing
+    f.radius=radius
+    f.h=spacing*2.0
+    f.volume=spacing*spacing*spacing
+    true
+}
+
+// Move one particle out of the owning fluid field for a material phase
+// transition. The caller moves parallel identity/enthalpy metadata using
+// the same swap-with-last rule; no second position authority is retained.
+pub struct ParcelPose {
+    pub position:Vec3
+    pub velocity:Vec3
+}
+
+pub fn take_at(mut f:Fluid,i:u64)->Option<ParcelPose> {
+    let n=f.positions.len()
+    if i>=n {return .None}
+    let result=ParcelPose {position:f.positions[i],velocity:f.velocities[i]}
+    invalidate_seed_index(mut f)
+    f.positions[i]=f.positions[n-1]
+    f.velocities[i]=f.velocities[n-1]
+    let _=f.positions.pop() ?? result.position
+    let _=f.velocities.pop() ?? result.velocity
+    .Some(move result)
+}
+
+// Read-only exact support-radius neighbor graph for shared thermal exchange.
+pub fn thermal_neighbors(f:Fluid)->NeighborGraph {neighbors(f)}
+
+pub fn count(f:Fluid)->u64 {f.positions.len()}
+pub fn parcel_mass(f:Fluid)->f64 {f.volume*1000.0}
+pub fn spacing(f:Fluid)->f64 {f.spacing}
+pub fn position_at(f:Fluid,i:u64)->Option<Vec3> {
+    if i>=f.positions.len() {return .None}
+    .Some(f.positions[i])
+}
+pub fn velocity_at(f:Fluid,i:u64)->Option<Vec3> {
+    if i>=f.velocities.len() {return .None}
+    .Some(f.velocities[i])
 }
 
 pub fn stats(f:Fluid)->FluidStats {
@@ -432,4 +884,251 @@ pub fn main()->u8 needs { std.sys.Stdio } {
     let output=std.json.encode(results)
     std.sys.Stdio.write_out("$output\n") ?? ()
     0
+}
+
+
+priv fn graph_row(g:NeighborGraph,i:u64)->Vec<u64> {
+    let out:Vec<u64>=[]
+    for k in g.offsets[i]..g.offsets[i+1] {out.push(g.indices[k].to_u64())}
+    move out
+}
+
+test "sparse particle neighborhood exactly matches reference across support-radius bucket edges" {
+    let .Some(f)=tank(8,8,8) else {assert false;return}
+    for pass in 0..4 {
+        let near=neighbors(f)
+        for i in 0..f.positions.len() {
+            let expected:Vec<u64>=[]
+            for j in 0..f.positions.len() {
+                if i!=j && length2(minus(f.positions[i],f.positions[j]))<f.h*f.h {expected.push(j)}
+            }
+            assert graph_row(near,i)==expected
+        }
+        assert step(mut f,10+pass)
+    }
+}
+
+test "expanded liquid world enforces 4096 parcel capacity with conserved mass" {
+    let .Some(f)=new(vec(2.5,2.5,2.0),0.1) else {assert false;return}
+    for z in 0..16 {
+        for y in 0..16 {
+            for x in 0..16 {
+                assert add(mut f,vec(0.18+x.to_f64()*0.1,0.18+y.to_f64()*0.1,0.38+z.to_f64()*0.1),vec(0.0,0.0,0.0))
+            }
+        }
+    }
+    let before=stats(f)
+    assert before.particles==liquid_capacity()
+    assert !add(mut f,vec(2.3,2.3,1.8),vec(0.0,0.0,0.0))
+    assert step(mut f,4)
+    let after=stats(f)
+    assert after.particles==before.particles && after.mass_kg==before.mass_kg && after.nominal_volume_m3==before.nominal_volume_m3
+    assert after.min_z_m<before.min_z_m
+}
+
+test "large sparse liquid domain keeps distant bucket keys unique and rebuilds insertion index after motion and removal" {
+    assert bucket_key(513,0,0)!=bucket_key(1,1,0)
+    assert bucket_key(25000,25000,25000)!=bucket_key(25000,25000,24999)
+    let .Some(f)=new(vec(80.0,80.0,10.0),0.02) else {assert false;return}
+    for offset in [0.0f64,30.0] {
+        for x in 0..8 {
+            for y in 0..4 {
+                let p=vec(1.0+offset+x.to_f64()*0.02,1.0+y.to_f64()*0.02,0.2)
+                assert add(mut f,p,vec(0.0,0.0,0.0))
+            }
+        }
+    }
+    assert f.positions.len()==64 && f.seed_valid
+    assert !add(mut f,vec(31.001,1.0,0.2),vec(0.0,0.0,0.0))
+    let indexed=neighbors(f)
+    for i in 0..64 {
+        let reference:Vec<u64>=[]
+        for j in 0..64 {
+            if i!=j && length2(minus(f.positions[i],f.positions[j]))<f.h*f.h {reference.push(j)}
+        }
+        assert graph_row(indexed,i)==reference && neighbor_end(indexed,i)>neighbor_start(indexed,i)
+    }
+    assert step(mut f,1) && !f.seed_valid
+    let .Some(p)=position_at(f,33) else {assert false;return}
+    assert !add(mut f,p,vec(0.0,0.0,0.0)) && f.seed_valid
+    let .Some(removed)=take_at(mut f,33) else {assert false;return}
+    assert !f.seed_valid && add(mut f,removed.position,removed.velocity)
+    assert resize_spacing(mut f,0.03) && !f.seed_valid
+    let .Some(q)=position_at(f,0) else {assert false;return}
+    assert !add(mut f,vec(q.x+0.004,q.y,q.z),vec(0.0,0.0,0.0))
+    assert f.positions.len()==64
+}
+
+test "fused native projection reports identical input compression without a separate density pass" {
+    let .Some(f)=new(vec(1.0,1.0,1.0),0.1) else {assert false;return}
+    for y in 0..10 {
+        for x in 0..10 {
+            assert add(mut f,vec(0.25+x.to_f64()*0.035,0.25+y.to_f64()*0.035,0.5),vec(0.0,0.0,0.0))
+        }
+    }
+    let near=neighbors(f)
+    let before=density_from(f,near).mean_compression
+    assert before>0.0
+    let fused=project_from(mut f,near)
+    assert fused==before
+    assert density(f).mean_compression<before
+}
+
+
+test "compact adjacency rebuild preserves exact rows after movement and swap removal" {
+    let .Some(f)=tank(6,6,6) else {assert false;return}
+    let g=neighbors(f)
+    assert g.offsets.len()==217 && g.offsets[0]==0
+    assert step(mut f,4)
+    let .Some(_removed)=take_at(mut f,12) else {assert false;return}
+    rebuild_neighbors(f,mut g)
+    assert g.offsets.len()==216 && g.offsets[215]==g.indices.len()
+    for i in 0..f.positions.len() {
+        let expected:Vec<u64>=[]
+        for j in 0..f.positions.len() {
+            if i!=j && length2(minus(f.positions[i],f.positions[j]))<f.h*f.h {expected.push(j)}
+        }
+        assert graph_row(g,i)==expected
+    }
+}
+
+test "compact direct fluid index preserves ordered exact rows and rejects dispersed domains" {
+    let .Some(f)=tank(8,8,8) else {assert false;return}
+    for pass in 0..3 {
+        let direct=NeighborGraph{offsets:[0],indices:[],high_water:0}
+        assert dense_neighbors(f,mut direct,f.h*f.h)
+        let actual=neighbors(f)
+        for i in 0..f.positions.len() {
+            let expected:Vec<u64>=[]
+            for j in 0..f.positions.len() {
+                if i!=j && length2(minus(f.positions[i],f.positions[j]))<f.h*f.h {expected.push(j)}
+            }
+            assert graph_row(direct,i)==expected && graph_row(actual,i)==expected
+        }
+        assert step(mut f,5+pass)
+    }
+    let .Some(sparse)=new(vec(80.0,80.0,80.0),0.02) else {assert false;return}
+    for offset in [0.0f64,30.0] {
+        for y in 0..8 {for x in 0..8 {
+            let p=vec(0.12+offset+x.to_f64()*0.02,0.12+offset+y.to_f64()*0.02,0.12+offset)
+            assert add(mut sparse,p,vec(0.0,0.0,0.0))
+        }}
+    }
+    let n=NeighborGraph{offsets:[0],indices:[],high_water:0}
+    assert !dense_neighbors(sparse,mut n,sparse.h*sparse.h)
+    assert n.offsets.len()==1 && n.indices.len()==0
+    let actual=neighbors(sparse)
+    for i in 0..sparse.positions.len() {
+        let expected:Vec<u64>=[]
+        for j in 0..sparse.positions.len() {
+            if i!=j && length2(minus(sparse.positions[i],sparse.positions[j]))<sparse.h*sparse.h {expected.push(j)}
+        }
+        assert graph_row(actual,i)==expected
+    }
+}
+
+test "compact bitset fluid candidate rows stay canonical across 64 bit words and scrambled insertions" {
+    let .Some(f)=new(vec(2.0,2.0,2.0),0.08) else {assert false;return}
+    // 131 deliberately permuted original IDs cross multiple bit words;
+    // candidates share cells across several rows at support boundaries.
+    for i in 0..131 {
+        let k=(i*37)%131
+        let p=vec(0.3+(k%7).to_f64()*0.065,0.3+(k/7%7).to_f64()*0.065,0.3+(k/49).to_f64()*0.065)
+        assert add(mut f,p,vec(0.0,0.0,0.0))
+    }
+    for _ in 0..3 {
+        let direct=NeighborGraph{offsets:[0],indices:[],high_water:0}
+        assert dense_neighbors(f,mut direct,f.h*f.h)
+        for i in 0..f.positions.len() {
+            let expected:Vec<u64>=[]
+            for j in 0..f.positions.len() {
+                if i!=j && length2(minus(f.positions[i],f.positions[j]))<f.h*f.h {expected.push(j)}
+            }
+            assert graph_row(direct,i)==expected
+        }
+        assert step(mut f,7)
+    }
+}
+
+test "native pressure neighbor buffer refilters new exact neighbors and rebuilds before skin crossing" {
+    let .Some(f)=new(vec(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vec(0.0,0.0,0.0)
+    assert add(mut f,vec(0.4,0.4,0.4),zero)
+    assert add(mut f,vec(0.61,0.4,0.4),zero)
+    assert add(mut f,vec(0.67,0.4,0.4),zero)
+    let buffered=pressure_neighbors(f)
+    let g=empty_graph(f.positions.len())
+    pressure_rebuild(f,mut buffered,mut g)
+    assert graph_row(g,0).len()==0
+    let reference=buffered.reference.clone()
+    f.positions[1].x-=0.02
+    assert pressure_reuse(f,buffered)
+    pressure_rebuild(f,mut buffered,mut g)
+    assert graph_row(g,0)==[1u64]
+    for i in 0..reference.len() {assert length2(minus(buffered.reference[i],reference[i]))==0.0}
+    let actual=neighbors(f)
+    assert actual.offsets==g.offsets && actual.indices==g.indices
+    // Third parcel was outside the expanded list; enough movement can
+    // introduce a new real neighbor and must invalidate the reference.
+    f.positions[2].x-=0.09
+    assert !pressure_reuse(f,buffered)
+    pressure_rebuild(f,mut buffered,mut g)
+    assert graph_row(g,0)==[1u64,2u64]
+    actual=neighbors(f)
+    assert actual.offsets==g.offsets && actual.indices==g.indices
+}
+
+test "native pressure buffer preserves exact dense ordered support rows through consecutive projections" {
+    let .Some(f)=tank(8,8,8) else {assert false;return}
+    let buffered=pressure_neighbors(f)
+    let g=empty_graph(f.positions.len())
+    for i in 0..5 {
+        pressure_rebuild(f,mut buffered,mut g)
+        let fresh=neighbors(f)
+        assert fresh.offsets==g.offsets && fresh.indices==g.indices
+        if i<4 {let _=project_from(mut f,g)}
+    }
+}
+
+test "native Jacobi scratch performs no further heap allocation after warming stable parcel count" {
+    let .Some(f)=tank(8,8,8) else {assert false;return}
+    let initial=neighbors(f)
+    let _=project_from(mut f,initial)
+    for _ in 0..4 {
+        let near=neighbors(f)
+        let before=std.perf.heap_allocs()
+        let bytes=std.perf.heap_bytes()
+        let copies=std.perf.buffer_copies()
+        let diagnostic=project_from(mut f,near)
+        assert diagnostic>=0.0
+        assert std.perf.heap_allocs()==before && std.perf.heap_bytes()==bytes && std.perf.buffer_copies()==copies
+    }
+}
+
+test "retained pressure scratch rebuilds exact rows after native pose edits and parcel resize" {
+    let .Some(f)=tank(8,8,8) else {assert false;return}
+    assert step(mut f,2)
+    assert f.neighbor_scratch.high_water>0 && f.neighbor_scratch.indices==neighbors(f).indices
+    assert f.pressure_scratch.expanded.high_water>0
+    let .Some(removed)=take_at(mut f,11) else {assert false;return}
+    assert add(mut f,removed.position,removed.velocity)
+    assert resize_spacing(mut f,0.075)
+    assert step(mut f,1)
+    let actual=neighbors(f)
+    assert f.neighbor_scratch.offsets==actual.offsets && f.neighbor_scratch.indices==actual.indices
+    assert f.pressure_scratch.pitch==f.h*1.25
+}
+test "pathologically dense ordinary fluid graph scratch is discarded above bounded retention ceiling" {
+    let .Some(f)=new(vec(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vec(0.0,0.0,0.0)
+    for z in 0..4 {for y in 0..8 {for x in 0..8 {
+        assert add(mut f,vec(0.5+x.to_f64()*0.018,0.5+y.to_f64()*0.018,0.5+z.to_f64()*0.018),zero)
+    }}}
+    let n=f.positions.len()
+    let fresh=neighbors(f)
+    assert fresh.indices.len()>n*128
+    assert step(mut f,1)
+    // The large transient graph was physically evaluated, then not retained.
+    assert f.neighbor_scratch.indices.len()==0 && f.neighbor_scratch.high_water==0
+    assert f.positions.len()==n
 }

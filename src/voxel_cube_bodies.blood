@@ -1,0 +1,770 @@
+namespace vloodx.voxel
+
+// Native independent body mode. Large dry scenes use exact separated
+// vertical columns when all XY centers remain on the original lattice.
+// The original lattice is retired when independent body authority commits.
+// All ordinary grid edits fail closed after migration.
+pub fn independent_cubes(w:World)->bool {w.cube_mode}
+
+pub fn can_resize_blocks(w:World)->bool {
+    if w.oriented_mode {return false}
+    if w.mixed_mode {return true}
+    if w.cube_mode {return true}
+    if w.depth<2 || w.live==0 || w.linked || rigid_scene(w) || w.assembly_state!=0 || w.effect_running || w.env.report.weather_ticks>0 || w.env.report.supply_nl!=0 || w.env.report.flow || w.env.fronts.len()!=0 || w.env.zones.len()!=0 || w.env.breeze!=0 || w.water.open_sea || w.water.basin || w.water.entries.len()!=0 {return false}
+    for c in w.cells {
+        if c.material==0 {continue}
+        if w.live>128 && vloodx.materials.expanded_dry_solid(c.material).is_some() {return false}
+        if c.material==3 || c.mode==1 || c.mode==3 || c.mode==4 || c.moisture!=0 || c.heat!=ambient_heat(c.material) {return false}
+        if w.live>4096 && (c.vx!=0 || c.vy!=0 || c.rx!=0 || c.ry!=0) {return false}
+    }
+    true
+}
+
+priv fn solid_density(m:u8)->f64 {
+    vloodx.materials.admitted_bulk_density(m)
+}
+
+// Retire the inactive grid arrays, including its dynamic worklist. Keep only
+// domain metadata and current native cube bodies; raster derives from poses.
+priv fn retire_dry_grid(mut w:World) {
+    w.cells=[];w.supported=[];w.dynamic_ix=[];w.dynamic_slots=[]
+    w.dynamic=0;w.unsupported=0;w.dirty=false
+    w.mesh=mesh_new(w.width,w.depth,w.height)
+    w.water=water_new(w.width,w.depth)
+    w.env=environment_new()
+}
+pub fn resize_blocks(mut w:World,edge_dmm:u64)->bool {
+    if w.mixed_mode {return resize_mixed(mut w,edge_dmm)}
+    if edge_dmm<10 || edge_dmm>10000 || !can_resize_blocks(w) {return false}
+    let edge=edge_dmm.to_f64()/10000.0
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    if w.live>4096 && edge_dmm>w.edge_dmm {return false}
+    if edge>w.width.to_f64()*pitch || edge>w.depth.to_f64()*pitch || edge>w.height.to_f64()*pitch {return false}
+    if !cube_constraints_allow_resize(w,edge) {return false}
+    let replacement:Vec<vloodx.contact3d.CubeBody>=[]
+    if w.cube_mode {
+        for c in w.cube_bodies {
+            let .Some(next)=vloodx.contact3d.resize_cube(c,edge) else {return false}
+            replacement.push(move next)
+        }
+    } else {
+        let hz=if w.physical {vloodx.microcells.rate(w.edge_dmm).to_f64()} else {60.0}
+        for i in 0..w.cells.len() {
+            let c=w.cells[i]
+            if c.material==0 {continue}
+            let px=(i%w.width).to_f64()
+            let py=(i/w.width%w.depth).to_f64()
+            let pz=(i/(w.width*w.depth)).to_f64()
+            let center=vloodx.contact3d.v((px+0.5+c.rx.to_f64()/256.0)*pitch,(py+0.5+c.ry.to_f64()/256.0)*pitch,(pz+0.5+c.rz.to_f64()/256.0)*pitch)
+            let vel=vloodx.contact3d.v(c.vx.to_f64()*pitch*hz/256.0,c.vy.to_f64()*pitch*hz/256.0,c.vz.to_f64()*pitch*hz/256.0)
+            let .Some(body)=vloodx.contact3d.dry_cube_body(c.id,c.material,center,vel,edge,solid_density(c.material)) else {return false}
+            replacement.push(move body)
+        }
+    }
+    if replacement.len()!=w.live {return false}
+    if !w.cube_mode {retire_dry_grid(mut w)}
+    w.cube_bodies=move replacement
+    w.cube_layout=.None
+    w.cube_mode=true
+    w.cube_edge_dmm=edge_dmm
+    reset_cube_link_multipliers(mut w)
+    w.resting=false
+    invalidate_packet(mut w)
+    true
+}
+
+// Real fixed-step motion of independent axis-aligned cubes. The existing
+// native contact resolver handles AABB contacts. A bounded sparse broadphase
+// avoids an all-pairs scan and is rebuilt from current world-space centers.
+priv fn constrain_cube(mut c:vloodx.contact3d.CubeBody,xmax:f64,ymax:f64) {
+    let r=vloodx.contact3d.cube_edge(c)*0.5
+    if c.body.position.x<r {c.body.position.x=r;c.body.velocity.x=0.0}
+    if c.body.position.x>xmax-r {c.body.position.x=xmax-r;c.body.velocity.x=0.0}
+    if c.body.position.y<r {c.body.position.y=r;c.body.velocity.y=0.0}
+    if c.body.position.y>ymax-r {c.body.position.y=ymax-r;c.body.velocity.y=0.0}
+    if c.body.position.z<r {c.body.position.z=r;c.body.velocity.z=std.num.max(0.0,c.body.velocity.z)}
+}
+
+priv fn cube_bucket(c:vloodx.contact3d.CubeBody,edge:f64)->(i64,i64,i64) {
+    ((c.body.position.x/edge).floor().to_i64(),(c.body.position.y/edge).floor().to_i64(),(c.body.position.z/edge).floor().to_i64())
+}
+
+// Axis-aligned bodies no wider than the original lattice pitch cannot
+// contact adjacent XY columns when their horizontal velocities are zero.
+// For that exact subspace, a mass-weighted monotonic contact projection
+// (pool-adjacent-violators) solves each column in linear time. It is the
+// perfectly inelastic vertical contact case, not a frozen lattice.
+priv struct CubeColumnLayout {
+    priv starts:Vec<u64>
+    priv order:Vec<u64>
+    priv tallest:u64
+}
+
+@derive(Copy)
+priv struct ColumnContact {
+    priv first:u64
+    priv end:u64
+    priv mass:f64
+    priv weighted_q:f64
+    priv weighted_v:f64
+}
+
+priv fn cube_column_layout(w:World)->Option<CubeColumnLayout> {column_layout(w,false)}
+
+// A second, conservative geometric admission path for off-lattice coaxial
+// columns. Only exact horizontal coincidences, zero lateral/angular velocity
+// and mutually non-overlapping actual horizontal footprints are eligible.
+// This is the same 1D inelastic projection, not an iterative tolerance shortcut.
+priv fn column_layout(w:World,off_lattice:bool)->Option<CubeColumnLayout> {
+    if w.cube_edge_dmm>w.edge_dmm {return .None}
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let plane=w.width*w.depth
+    let count=w.cube_bodies.len()
+    let columns:Vec<u64>=Vec.filled(count,0)
+    let cursors:Vec<u64>=Vec.filled(plane,0)
+    let previous_z:Vec<f64>=Vec.filled(plane,-1000000.0)
+    let unsorted:Vec<u8>=Vec.filled(plane,0)
+    let tallest:u64=0
+    let centers:Vec<vloodx.contact3d.Vec3>=if off_lattice {Vec.filled(plane,vloodx.contact3d.v(0.0,0.0,0.0))} else {[]}
+    let edge=w.cube_edge_dmm.to_f64()/10000.0
+    for i in 0..count {
+        if vloodx.materials.expanded_dry_solid(w.cube_bodies[i].material).is_some() {return .None}
+        let c=w.cube_bodies[i].body
+        if std.f64.abs(c.velocity.x)>0.000000001 || std.f64.abs(c.velocity.y)>0.000000001 {return .None}
+        let x=(c.position.x/pitch).floor().to_i64()
+        let y=(c.position.y/pitch).floor().to_i64()
+        if x<0 || x>=w.width.to_i64() || y<0 || y>=w.depth.to_i64() {return .None}
+        if !off_lattice && (std.f64.abs(c.position.x-(x.to_f64()+0.5)*pitch)>0.000000001 ||
+            std.f64.abs(c.position.y-(y.to_f64()+0.5)*pitch)>0.000000001) {return .None}
+        let column=y.to_u64()*w.width+x.to_u64()
+        if off_lattice {
+            if c.velocity.x!=0.0 || c.velocity.y!=0.0 || c.omega.x!=0.0 || c.omega.y!=0.0 || c.omega.z!=0.0 ||
+                c.position.x<edge*0.5 || c.position.y<edge*0.5 || c.position.x>w.width.to_f64()*pitch-edge*0.5 || c.position.y>w.depth.to_f64()*pitch-edge*0.5 {return .None}
+            if cursors[column]==0 {centers[column]=c.position}
+            else if c.position.x!=centers[column].x || c.position.y!=centers[column].y {return .None}
+        }
+        if c.position.z<previous_z[column] {unsorted[column]=1}
+        previous_z[column]=c.position.z
+        columns[i]=column
+        cursors[column]+=1
+        tallest=std.num.max(tallest,cursors[column])
+    }
+    if off_lattice {
+        // Because edge <= pitch, footprints from bins more than one apart
+        // cannot overlap along that axis. Check each occupied adjacent bin
+        // against the actual centers, not grid coordinates.
+        for i in 0..plane {
+            if cursors[i]==0 {continue}
+            let x=(i%w.width).to_i64()
+            let y=(i/w.width).to_i64()
+            for dy in 0..3 {for dx in 0..3 {
+                let xx=x+dx.to_i64()-1;let yy=y+dy.to_i64()-1
+                if xx<0 || yy<0 || xx>=w.width.to_i64() || yy>=w.depth.to_i64() {continue}
+                let j=yy.to_u64()*w.width+xx.to_u64()
+                if j<=i || cursors[j]==0 {continue}
+                if std.f64.abs(centers[i].x-centers[j].x)<edge && std.f64.abs(centers[i].y-centers[j].y)<edge {return .None}
+            }}
+        }
+    }
+    let starts:Vec<u64>=Vec.filled(plane+1,0)
+    let total:u64=0
+    for column in 0..plane {
+        starts[column]=total
+        total+=cursors[column]
+        cursors[column]=starts[column]
+    }
+    starts[plane]=total
+    let order:Vec<u64>=Vec.filled(count,0)
+    for i in 0..count {
+        let column=columns[i]
+        order[cursors[column]]=i
+        cursors[column]+=1
+    }
+    // Ordinary hand placement can move an identity to a different height.
+    // Keep the authoritative body array and owner indices unchanged. Only
+    // reorder affected columns' contact traversal, never the body records.
+    for column in 0..plane {
+        if unsorted[column]==0 {continue}
+        let first=starts[column]
+        let end=starts[column+1]
+        for k in first+1..end {
+            let i=order[k]
+            let z=w.cube_bodies[i].body.position.z
+            let j=k
+            while j>first && w.cube_bodies[order[j-1]].body.position.z>z {
+                order[j]=order[j-1]
+                j-=1
+            }
+            order[j]=i
+        }
+    }
+    .Some(CubeColumnLayout {starts:move starts,order:move order,tallest})
+}
+
+priv fn step_cube_columns(mut w:World,layout:CubeColumnLayout) {
+    let dt=1.0/120.0
+    let edge=w.cube_edge_dmm.to_f64()/10000.0
+    let r=edge*0.5
+    let dv=w.gravity_mm.to_f64()/1000.0*dt
+    let count=w.cube_bodies.len()
+    let start:Vec<f64>=Vec.filled(layout.tallest,0.0)
+    let moved:u64=0
+    let scratch:Vec<ColumnContact>=Vec.filled(layout.tallest,ColumnContact{
+        first:0,end:0,mass:0.0,weighted_q:0.0,weighted_v:0.0})
+    // Columns have no mutual contacts in this validated subspace; doing
+    // both fixed substeps locally preserves each exact arithmetic order,
+    // with one small initial-position scratch instead of a global scan.
+    for column in 0..layout.starts.len()-1 {
+        let first=layout.starts[column]
+        let end=layout.starts[column+1]
+        for k in first..end {start[k-first]=w.cube_bodies[layout.order[k]].body.position.z}
+        for _ in 0..2 {
+            let groups:u64=0
+            for k in first..end {
+                let i=layout.order[k]
+                let b=w.cube_bodies[i].body
+                let velocity=b.velocity.z-dv
+                let q=b.position.z+velocity*dt-(k-first).to_f64()*edge
+                let mass=1.0/b.inv_mass
+                scratch[groups]=ColumnContact{first:k,end:k+1,mass,weighted_q:q*mass,weighted_v:velocity*mass}
+                groups+=1
+                while groups>1 {
+                    let a=scratch[groups-2]
+                    let b=scratch[groups-1]
+                    if a.weighted_q/a.mass<=b.weighted_q/b.mass {break}
+                    scratch[groups-2]=ColumnContact{first:a.first,end:b.end,mass:a.mass+b.mass,
+                        weighted_q:a.weighted_q+b.weighted_q,weighted_v:a.weighted_v+b.weighted_v}
+                    groups-=1
+                }
+            }
+            for g in 0..groups {
+                let a=scratch[g]
+                let raw=a.weighted_q/a.mass
+                let q=std.num.max(r,raw)
+                let vz=a.weighted_v/a.mass
+                if raw<=r {vz=std.num.max(0.0,vz)}
+                for k in a.first..a.end {
+                    let i=layout.order[k]
+                    w.cube_bodies[i].body.position.z=q+(k-first).to_f64()*edge
+                    w.cube_bodies[i].body.velocity.z=vz
+                }
+            }
+        }
+        for k in first..end {
+            if std.f64.abs(w.cube_bodies[layout.order[k]].body.position.z-start[k-first])>0.00001 {moved+=1}
+        }
+    }
+    w.scanned=count
+    w.last_moves=moved
+}
+
+@derive(Copy)
+priv struct CubeContactResidual {
+    priv penetration_m:f64
+    priv closing_mps:f64
+}
+@derive(Copy)
+priv struct SmallContactResult {
+    priv passes:u64
+    priv residual:CubeContactResidual
+}
+
+// Measure the same AABB separating axis and overlap centroid as the
+// contact solver. Normal velocity includes angular contact-point motion,
+// not merely center velocity, so a moving contact is not called settled.
+priv fn cube_pair_residual(a:vloodx.contact3d.CubeBody,b:vloodx.contact3d.CubeBody)->CubeContactResidual {
+    let d=vloodx.contact3d.sub(b.body.position,a.body.position)
+    let reach=a.body.radius+b.body.radius
+    let x=reach-std.f64.abs(d.x)
+    let y=reach-std.f64.abs(d.y)
+    let z=reach-std.f64.abs(d.z)
+    if x<0.0 || y<0.0 || z<0.0 {return CubeContactResidual{penetration_m:0.0,closing_mps:0.0}}
+    let depth=std.num.min(x,std.num.min(y,z))
+    let n=if z==depth {vloodx.contact3d.v(0.0,0.0,if d.z>=0.0 {1.0} else {-1.0})}
+        else if y==depth {vloodx.contact3d.v(0.0,if d.y>=0.0 {1.0} else {-1.0},0.0)}
+        else {vloodx.contact3d.v(if d.x>=0.0 {1.0} else {-1.0},0.0,0.0)}
+    let ar=a.body.radius
+    let br=b.body.radius
+    let p=vloodx.contact3d.v(
+        (std.num.max(a.body.position.x-ar,b.body.position.x-br)+std.num.min(a.body.position.x+ar,b.body.position.x+br))*0.5,
+        (std.num.max(a.body.position.y-ar,b.body.position.y-br)+std.num.min(a.body.position.y+ar,b.body.position.y+br))*0.5,
+        (std.num.max(a.body.position.z-ar,b.body.position.z-br)+std.num.min(a.body.position.z+ar,b.body.position.z+br))*0.5)
+    let va=vloodx.contact3d.add(a.body.velocity,vloodx.contact3d.cross(a.body.omega,vloodx.contact3d.sub(p,a.body.position)))
+    let vb=vloodx.contact3d.add(b.body.velocity,vloodx.contact3d.cross(b.body.omega,vloodx.contact3d.sub(p,b.body.position)))
+    let closing=std.num.max(0.0,-vloodx.contact3d.dot(vloodx.contact3d.sub(vb,va),n))
+    CubeContactResidual{penetration_m:depth,closing_mps:closing}
+}
+
+priv fn small_cube_residual(w:World)->CubeContactResidual {
+    let r=CubeContactResidual{penetration_m:0.0,closing_mps:0.0}
+    let count=w.cube_bodies.len()
+    for i in 0..count {
+        for j in i+1..count {
+            let p=cube_pair_residual(w.cube_bodies[i],w.cube_bodies[j])
+            r.penetration_m=std.num.max(r.penetration_m,p.penetration_m)
+            r.closing_mps=std.num.max(r.closing_mps,p.closing_mps)
+        }
+    }
+    r
+}
+
+priv fn constrain_small_cube(mut c:vloodx.contact3d.CubeBody,xmax:f64,ymax:f64) {
+    constrain_cube(mut c,xmax,ymax)
+    let r=c.body.radius
+    if c.body.position.z<=r {c.body.velocity.z=std.num.max(0.0,c.body.velocity.z)}
+    if c.body.position.x<=r {c.body.velocity.x=std.num.max(0.0,c.body.velocity.x)}
+    if c.body.position.x>=xmax-r {c.body.velocity.x=std.num.min(0.0,c.body.velocity.x)}
+    if c.body.position.y<=r {c.body.velocity.y=std.num.max(0.0,c.body.velocity.y)}
+    if c.body.position.y>=ymax-r {c.body.velocity.y=std.num.min(0.0,c.body.velocity.y)}
+}
+
+// At most 128 bodies are eligible; deterministic all-pairs traversal
+// avoids rebuilding a hash for every sweep. Every convergence decision uses
+// a fresh read-only residual over the post-sweep state. The cap is a hard
+// iteration limit, not a guarantee of convergence in arbitrary geometry.
+priv fn solve_small_cube_contacts(mut w:World,xmax:f64,ymax:f64)->SmallContactResult {
+    let count=w.cube_bodies.len()
+    for i in 0..count {constrain_small_cube(mut w.cube_bodies[i],xmax,ymax)}
+    let r=small_cube_residual(w)
+    let passes:u64=0
+    while passes<128 && (r.penetration_m>0.000001 || r.closing_mps>0.00001) {
+        for i in 0..count {
+            for j in i+1..count {
+                let .Some(hit)=dry_material_contact(w.cube_bodies[i],w.cube_bodies[j]) else {continue}
+                w.cube_bodies[i]=move hit.a
+                w.cube_bodies[j]=move hit.b
+                constrain_small_cube(mut w.cube_bodies[i],xmax,ymax)
+                constrain_small_cube(mut w.cube_bodies[j],xmax,ymax)
+            }
+        }
+        passes+=1
+        r=small_cube_residual(w)
+    }
+    SmallContactResult{passes,residual:r}
+}
+
+priv fn step_small_cube_bodies(mut w:World) {
+    let dt=1.0/120.0
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let xmax=w.width.to_f64()*pitch
+    let ymax=w.depth.to_f64()*pitch
+    let count=w.cube_bodies.len()
+    let start:Vec<vloodx.contact3d.Vec3>=[]
+    for c in w.cube_bodies {start.push(c.body.position)}
+    for _ in 0..2 {
+        for i in 0..count {
+            let c=vloodx.contact3d.copy_cube(w.cube_bodies[i])
+            c.body.velocity.z-=w.gravity_mm.to_f64()/1000.0*dt
+            c.body.position=vloodx.contact3d.add(c.body.position,vloodx.contact3d.mul(c.body.velocity,dt))
+            constrain_small_cube(mut c,xmax,ymax)
+            w.cube_bodies[i]=move c
+        }
+        let _=solve_small_cube_contacts(mut w,xmax,ymax)
+    }
+    let moved:u64=0
+    for i in 0..count {if vloodx.contact3d.norm(vloodx.contact3d.sub(w.cube_bodies[i].body.position,start[i]))>0.00001 {moved+=1}}
+    w.scanned=count
+    w.last_moves=moved
+}
+
+priv fn step_cube_bodies(mut w:World) {
+    if constrained_cube_authority(w) {
+        if !step_constrained_cube_bodies(mut w) {w.tick-=1}
+        return
+    }
+    // Favor the exact separated-column contact subspace at any body count.
+    // Lateral motion, off-grid XY or an overlapping horizontal extent still
+    // takes the general AABB contact path.
+    // Only the large, unconstrained column authority is cached. Its
+    // solver changes Z only and produces monotonic, separated centers in
+    // the same column order. Resize, configure, successful hand edits and
+    // checkpoint restores invalidate/rebuild this derived index; general
+    // three-dimensional motion never retains it.
+    if w.cube_bodies.len()>4096 {
+        let cached=move w.cube_layout
+        w.cube_layout=.None
+        let layout=if cached.is_some() {move cached} else {cube_column_layout(w)}
+        if layout is .Some(l) {
+            step_cube_columns(mut w,l)
+            w.cube_layout=.Some(move l)
+            return
+        }
+    } else {
+        if cube_column_layout(w) is .Some(layout) {step_cube_columns(mut w,layout);return}
+    }
+    if w.cube_bodies.len()<=128 {step_small_cube_bodies(mut w);return}
+    if w.cube_bodies.len()<=4096 {
+        if column_layout(w,true) is .Some(layout) {step_cube_columns(mut w,layout);return}
+    }
+    step_larger_cube_bodies(mut w)
+}
+
+// A buffered neighbor list is valid while each center remains within half
+// its skin of the list-build pose. This is a deterministic broadphase, not
+// a contact approximation: every actual overlap appears in its candidates.
+priv struct SparseCubeNeighbors {
+    priv reference:Vec<vloodx.contact3d.Vec3>
+    priv pairs:Vec<(u64,u64)>
+}
+priv fn sparse_cube_neighbors(w:World,reach:f64)->SparseCubeNeighbors {
+    let reference:Vec<vloodx.contact3d.Vec3>=[]
+    let pairs:Vec<(u64,u64)>=[]
+    let buckets:Map<(i64,i64,i64),Vec<u64>>=Map.new()
+    for i in 0..w.cube_bodies.len() {
+        reference.push(w.cube_bodies[i].body.position)
+        let key=cube_bucket(w.cube_bodies[i],reach)
+        let bucket:Vec<u64>=buckets.remove(key) ?? []
+        bucket.push(i);buckets.insert(key,move bucket)
+    }
+    for i in 0..w.cube_bodies.len() {
+        let (x,y,z)=cube_bucket(w.cube_bodies[i],reach)
+        for dx in 0..3 {for dy in 0..3 {for dz in 0..3 {
+            let .Some(bucket)=buckets.get_view((x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)) else {continue}
+            for j in bucket {
+                if j<=i {continue}
+                let d=vloodx.contact3d.sub(reference[j],reference[i])
+                if std.f64.abs(d.x)<=reach && std.f64.abs(d.y)<=reach && std.f64.abs(d.z)<=reach {pairs.push((i,j))}
+            }
+        }}}
+    }
+    SparseCubeNeighbors{reference,pairs}
+}
+priv fn sparse_cube_neighbors_valid(w:World,n:SparseCubeNeighbors,half_skin:f64)->bool {
+    for i in 0..w.cube_bodies.len() {
+        let d=vloodx.contact3d.sub(w.cube_bodies[i].body.position,n.reference[i])
+        if std.f64.abs(d.x)>half_skin || std.f64.abs(d.y)>half_skin || std.f64.abs(d.z)>half_skin {return false}
+    }
+    true
+}
+priv fn sparse_cube_residual(w:World,n:SparseCubeNeighbors)->CubeContactResidual {
+    let r=CubeContactResidual{penetration_m:0.0,closing_mps:0.0}
+    for (i,j) in n.pairs {
+        let p=cube_pair_residual(w.cube_bodies[i],w.cube_bodies[j])
+        r.penetration_m=std.num.max(r.penetration_m,p.penetration_m)
+        r.closing_mps=std.num.max(r.closing_mps,p.closing_mps)
+    }
+    r
+}
+priv fn solve_sparse_cube_contacts(mut w:World,edge:f64,xmax:f64,ymax:f64)->SmallContactResult {
+    for i in 0..w.cube_bodies.len() {constrain_small_cube(mut w.cube_bodies[i],xmax,ymax)}
+    let skin=edge*0.25
+    let n=sparse_cube_neighbors(w,edge+skin)
+    let r=sparse_cube_residual(w,n)
+    let passes:u64=0
+    while passes<128 && (r.penetration_m>0.000001 || r.closing_mps>0.00001) {
+        for (i,j) in n.pairs {
+            let .Some(hit)=dry_material_contact(w.cube_bodies[i],w.cube_bodies[j]) else {continue}
+            w.cube_bodies[i]=move hit.a
+            w.cube_bodies[j]=move hit.b
+            constrain_small_cube(mut w.cube_bodies[i],xmax,ymax)
+            constrain_small_cube(mut w.cube_bodies[j],xmax,ymax)
+        }
+        passes+=1
+        // The post-sweep check must use complete candidates even when the
+        // sweep itself moved bodies farther than its buffered neighborhood.
+        if !sparse_cube_neighbors_valid(w,n,skin*0.5) {n=sparse_cube_neighbors(w,edge+skin)}
+        r=sparse_cube_residual(w,n)
+    }
+    SmallContactResult{passes,residual:r}
+}
+
+// Read-only actual post-step diagnostic for the bounded general dry path.
+@derive(std.Json)
+pub struct MediumCubeContactReport {
+    pub tick:u64
+    pub bodies:u64
+    pub strict_converged:bool
+    pub penetration_m:f64
+    pub closing_mps:f64
+    pub penetration_target_m:f64
+    pub closing_target_mps:f64
+    pub max_passes_per_substep:u64
+}
+pub fn medium_cube_contact_report(w:World)->Option<MediumCubeContactReport> {
+    let count=w.cube_bodies.len()
+    if !w.cube_mode || w.mixed_mode || constrained_cube_authority(w) || count<=128 || count>4096 || cube_column_layout(w).is_some() {return .None}
+    let edge=w.cube_edge_dmm.to_f64()/10000.0
+    let n=sparse_cube_neighbors(w,edge*1.25)
+    let r=sparse_cube_residual(w,n)
+    .Some(MediumCubeContactReport{tick:w.tick,bodies:count,strict_converged:r.penetration_m<=0.000001 && r.closing_mps<=0.00001,
+        penetration_m:r.penetration_m,closing_mps:r.closing_mps,penetration_target_m:0.000001,closing_target_mps:0.00001,max_passes_per_substep:if column_layout(w,true).is_some() {0} else {128}})
+}
+
+priv fn step_larger_cube_bodies(mut w:World) {
+    let dt=1.0/120.0
+    let edge=w.cube_edge_dmm.to_f64()/10000.0
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let xmax=w.width.to_f64()*pitch
+    let ymax=w.depth.to_f64()*pitch
+    let count=w.cube_bodies.len()
+    let start:Vec<vloodx.contact3d.Vec3>=[]
+    for c in w.cube_bodies { start.push(c.body.position) }
+    for _ in 0..2 {
+        for i in 0..count {
+            let c=vloodx.contact3d.copy_cube(w.cube_bodies[i])
+            c.body.velocity.z-=w.gravity_mm.to_f64()/1000.0*dt
+            c.body.position=vloodx.contact3d.add(c.body.position,vloodx.contact3d.mul(c.body.velocity,dt))
+            constrain_cube(mut c,xmax,ymax)
+            w.cube_bodies[i]=move c
+        }
+        let _=solve_sparse_cube_contacts(mut w,edge,xmax,ymax)
+    }
+    let moved:u64=0
+    for i in 0..count { if vloodx.contact3d.norm(vloodx.contact3d.sub(w.cube_bodies[i].body.position,start[i]))>0.00001 { moved+=1 } }
+    w.scanned=count
+    w.last_moves=moved
+}
+
+test "native voxel body resize retains every stable ID and exact center before gravity" {
+    let .Some(w)=new(8,8,8) else {assert false; return}
+    assert configure(mut w,250,9810)
+    assert put(mut w,2,2,2,4) && put(mut w,2,2,3,1)
+    let old_id=w.cells[ix(w,2,2,2)].id
+    assert resize_blocks(mut w,1000)
+    assert w.cube_bodies.len()==2 && w.cube_bodies[0].id==old_id
+    assert std.f64.abs(w.cube_bodies[0].body.position.z-0.625)<0.000001
+    assert std.f64.abs(vloodx.contact3d.cube_edge(w.cube_bodies[0])-0.1)<0.000001
+    for _ in 0..120 {step(mut w,true)}
+    assert w.cube_bodies[0].body.position.z<0.1
+    let p=w.cube_bodies[0].body.position
+    assert resize_blocks(mut w,1500)
+    assert std.f64.abs(w.cube_bodies[0].body.position.z-p.z)<0.000001
+    assert w.cube_bodies[0].id==old_id
+}
+
+// More than the former cap, with independent floor/body contacts and
+// fixed horizontal centers. This is an ordinary dry material terrain.
+test "large native independent terrain settles without gaps or overlap and keeps center on resize" {
+    let .Some(w)=new(64,64,10) else {assert false;return}
+    for y in 0..64 {
+        for x in 0..64 {
+            let top=2+(x+y)%3
+            for z in 0..top {
+                assert put(mut w,x.to_i64(),y.to_i64(),z.to_i64(),if z==0 {1} else {4})
+            }
+        }
+    }
+    let count=w.live
+    assert count>4096
+    let original=w.cells.clone()
+    assert resize_blocks(mut w,1250)
+    assert w.cells.len()==0
+    let layout=cube_column_layout(w)
+    assert layout.is_some()
+    assert w.cube_bodies.len()==count
+    let k:u64=0
+    for i in 0..original.len() {
+        let c=original[i]
+        if c.material==0 {continue}
+        let body=w.cube_bodies[k]
+        assert body.id==c.id && body.material==c.material
+        assert vloodx.contact3d.cube_edge(body)==0.125
+        assert std.f64.abs(body.body.position.x-((i%w.width).to_f64()+0.5)*0.25)<0.00000001
+        assert std.f64.abs(body.body.position.y-((i/w.width%w.depth).to_f64()+0.5)*0.25)<0.00000001
+        assert std.f64.abs(body.body.position.z-((i/(w.width*w.depth)).to_f64()+0.5)*0.25)<0.00000001
+        k+=1
+    }
+    assert k==count
+    for _ in 0..90 {step(mut w,true)}
+    let .Some(layout)=cube_column_layout(w) else {assert false;return}
+    for c in 0..layout.starts.len()-1 {
+        let first=layout.starts[c]
+        for k in first..layout.starts[c+1] {
+            let b=w.cube_bodies[layout.order[k]]
+            assert std.f64.abs(b.body.position.z-(0.0625+(k-first).to_f64()*0.125))<0.000001
+            assert std.f64.abs(b.body.velocity.z)<0.000001
+        }
+    }
+    let b=w.cube_bodies[count-1]
+    let id=b.id
+    let z=b.body.position.z
+    assert resize_blocks(mut w,1750)
+    assert std.f64.abs(w.cube_bodies[count-1].body.position.z-z)<0.000001
+    assert w.cube_bodies[count-1].id==id
+    step(mut w,true)
+    assert w.cube_bodies.len()==count
+    let .Some(later)=cube_column_layout(w) else {assert false;return}
+    for c in 0..later.starts.len()-1 {
+        let first=later.starts[c]
+        for k in first..later.starts[c+1] {
+            let z=w.cube_bodies[later.order[k]].body.position.z
+            assert z>=0.0875-0.00000001
+            if k>first {
+                assert z-w.cube_bodies[later.order[k-1]].body.position.z>=0.175-0.00000001
+            }
+        }
+    }
+    // Hand placement of an older identity above its neighbors must not
+    // reorder IDs or force the general contact path in aligned columns.
+    let first_id=w.cube_bodies[0].id
+    w.cube_bodies[0].body.position.z=2.0
+    let .Some(edited)=cube_column_layout(w) else {assert false;return}
+    assert edited.order[edited.starts[1]-1]==0
+    step(mut w,true)
+    assert w.cube_bodies[0].id==first_id
+    assert !resize_blocks(mut w,5000)
+}
+
+// Run this benchmark only in the explicitly dry ordinary terrain fixture;
+// the mixed-fluid Highlands scene retains its separate coupling contract.
+pub fn benchmark_dry_highlands()->u8 needs {std.sys.Stdio} {
+    let .Some(w)=scenario(18) else {return 1}
+    for c in w.cells {if c.material==3 {return 1}}
+    let count=w.live
+    let start=std.perf.now_ns()
+    if !resize_blocks(mut w,1250) || w.cube_bodies.len()!=count {return 1}
+    let resize_ms=(std.perf.now_ns()-start).to_f64()/1000000.0
+    let .Some(layout)=cube_column_layout(w) else {return 1}
+    let ms:Vec<u64>=[]
+    for i in 0..61 {
+        step(mut w,true)
+        if i>0 {ms.push(w.step_ns)}
+    }
+    ms.sort()
+    let median=ms[30].to_f64()/1000000.0
+    let p95=ms[56].to_f64()/1000000.0
+    let center=w.cube_bodies[count-1].body.position
+    let identity=w.cube_bodies[count-1].id
+    if !resize_blocks(mut w,1750) || w.cube_bodies[count-1].id!=identity ||
+        vloodx.contact3d.norm(vloodx.contact3d.sub(w.cube_bodies[count-1].body.position,center))>0.000001 {return 1}
+    std.sys.Stdio.write_out("dry Highlands scene=18 bodies=$count liquid_cells=0 resize_ms=$resize_ms median_step_ms=$median p95_step_ms=$p95\n") ?? ()
+    0
+}
+
+test "public dry Highlands scene independently resizes all solid terrain without erasing matter" {
+    let .Some(w)=scenario(18) else {assert false;return}
+    assert w.live>200000 && w.removed==0
+    let count=w.live
+    for c in w.cells {assert c.material!=3}
+    assert resize_blocks(mut w,1250)
+    assert w.cube_bodies.len()==count && w.removed==0
+    let b=w.cube_bodies[count-1]
+    let id=b.id
+    let p=b.body.position
+    step(mut w,true)
+    assert w.cube_bodies[count-1].body.position.z<p.z
+    assert w.cube_bodies[count-1].id==id && w.live==count
+}
+
+priv fn reference_cube_columns(mut w:World,layout:CubeColumnLayout) {
+    let dt=1.0/120.0
+    let edge=w.cube_edge_dmm.to_f64()/10000.0
+    let r=edge*0.5
+    let dv=w.gravity_mm.to_f64()/1000.0*dt
+    let count=w.cube_bodies.len()
+    let start:Vec<f64>=Vec.filled(count,0.0)
+    for i in 0..count {start[i]=w.cube_bodies[i].body.position.z}
+    let scratch:Vec<ColumnContact>=Vec.filled(layout.tallest,ColumnContact{
+        first:0,end:0,mass:0.0,weighted_q:0.0,weighted_v:0.0})
+    for _ in 0..2 {
+        for column in 0..layout.starts.len()-1 {
+            let first=layout.starts[column]
+            let end=layout.starts[column+1]
+            let groups:u64=0
+            for k in first..end {
+                let i=layout.order[k]
+                let b=w.cube_bodies[i].body
+                let velocity=b.velocity.z-dv
+                let q=b.position.z+velocity*dt-(k-first).to_f64()*edge
+                let mass=1.0/b.inv_mass
+                scratch[groups]=ColumnContact{first:k,end:k+1,mass,weighted_q:q*mass,weighted_v:velocity*mass}
+                groups+=1
+                while groups>1 {
+                    let a=scratch[groups-2]
+                    let b=scratch[groups-1]
+                    if a.weighted_q/a.mass<=b.weighted_q/b.mass {break}
+                    scratch[groups-2]=ColumnContact{first:a.first,end:b.end,mass:a.mass+b.mass,
+                        weighted_q:a.weighted_q+b.weighted_q,weighted_v:a.weighted_v+b.weighted_v}
+                    groups-=1
+                }
+            }
+            for g in 0..groups {
+                let a=scratch[g]
+                let raw=a.weighted_q/a.mass
+                let q=std.num.max(r,raw)
+                let vz=a.weighted_v/a.mass
+                if raw<=r {vz=std.num.max(0.0,vz)}
+                for k in a.first..a.end {
+                    let i=layout.order[k]
+                    w.cube_bodies[i].body.position.z=q+(k-first).to_f64()*edge
+                    w.cube_bodies[i].body.velocity.z=vz
+                }
+            }
+        }
+    }
+    let moved:u64=0
+    for i in 0..count {if std.f64.abs(w.cube_bodies[i].body.position.z-start[i])>0.00001 {moved+=1}}
+    w.scanned=count
+    w.last_moves=moved
+}
+
+test "cached aligned columns exactly match original contact ordering across edits and resize" {
+    let .Some(a)=scenario(18) else {assert false;return}
+    let .Some(b)=scenario(18) else {assert false;return}
+    for edge in [2500u64,1250u64,500u64] {
+        assert resize_blocks(mut a,edge) && resize_blocks(mut b,edge)
+        assert a.cube_layout.is_none()
+        for _ in 0..3 {
+            step(mut a,true)
+            let .Some(layout)=cube_column_layout(b) else {assert false;return}
+            b.tick+=1
+            reference_cube_columns(mut b,layout)
+            assert a.cube_layout.is_some()
+            assert a.scanned==b.scanned && a.last_moves==b.last_moves
+            for i in 0..a.cube_bodies.len() {
+                let x=a.cube_bodies[i]
+                let y=b.cube_bodies[i]
+                assert x.id==y.id
+                assert x.body.position.x==y.body.position.x && x.body.position.y==y.body.position.y && x.body.position.z==y.body.position.z && x.body.velocity.x==y.body.velocity.x && x.body.velocity.y==y.body.velocity.y && x.body.velocity.z==y.body.velocity.z
+            }
+        }
+        let k=a.cube_bodies.len()-1
+        let c=a.cube_bodies[k]
+        let z=(a.height.to_f64()*a.edge_dmm.to_f64()/10000.0-0.5)*1000.0
+        let moved_a=move_cube_center(mut a,k,c.id,c.body.position.x*1000.0,c.body.position.y*1000.0,z)
+        let moved_b=move_cube_center(mut b,k,c.id,c.body.position.x*1000.0,c.body.position.y*1000.0,z)
+        assert moved_a.is_some() && moved_b.is_some()
+        assert a.cube_layout.is_none()
+        step(mut a,true)
+        let .Some(edited)=cube_column_layout(b) else {assert false;return}
+        b.tick+=1
+        reference_cube_columns(mut b,edited)
+        assert a.cube_layout.is_some() && a.last_moves==b.last_moves
+        for i in 0..a.cube_bodies.len() {
+            assert a.cube_bodies[i].body.position.z==b.cube_bodies[i].body.position.z
+            assert a.cube_bodies[i].body.velocity.z==b.cube_bodies[i].body.velocity.z
+        }
+    }
+}
+
+
+test "dry conversion retires stale ordinary lattice and rejects grid edits without losing native pose" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,250,9810)
+    assert put(mut w,3,3,3,4)
+    let i=ix(w,3,3,3)
+    let id=w.cells[i].id
+    w.cells[i].mode=2
+    w.cells[i].rx=32;w.cells[i].rz=64
+    assert resize_blocks(mut w,1250)
+    assert w.cells.len()==0 && w.dynamic_ix.len()==0 && w.dynamic_slots.len()==0 && w.supported.len()==0
+    assert w.cube_bodies[0].id==id && std.f64.abs(w.cube_bodies[0].body.position.x-0.90625)<0.00000001 && std.f64.abs(w.cube_bodies[0].body.position.z-0.9375)<0.00000001
+    assert !put(mut w,1,1,1,4) && !erase(mut w,3,3,3) && at(w,3,3,3).is_none()
+    assert !refine(mut w) && !resize_fine(mut w,2) && !configure_edge(mut w,2000,9810) && !water_ripple(mut w,3,3) && !breeze(mut w)
+    assert cached_snapshot(mut w).occupied==1 && surface_runs(w).len()==0 && w.tick==0
+    assert resize_blocks(mut w,500)
+    step(mut w,true)
+    assert w.cube_bodies[0].id==id && w.tick==1 && w.live==1
+}
+
+test "dry body conversion refuses ordinary material fields it cannot retain" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,250,9810)
+    assert put(mut w,2,2,2,8)
+    let i=ix(w,2,2,2)
+    let id=w.cells[i].id
+    w.cells[i].heat+=1000
+    let before=std.json.encode(w.cells)
+    assert !resize_blocks(mut w,1250) && !w.cube_mode
+    assert w.cells[i].id==id && std.json.encode(w.cells)==before
+}

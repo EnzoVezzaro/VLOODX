@@ -1,0 +1,229 @@
+namespace vloodx.sdk
+
+// UTF-8 bytes are copied into caller-owned memory. No NUL is appended.
+// Invalid/unsupported=0; short output returns required length untouched.
+priv fn write_text(text:str,mut output:[u8])->u64 {
+    let bytes=std.bytes.of_str(text)
+    let required=bytes.len()
+    if output.len()<required {return required}
+    for k in 0..required {output[k]=bytes[k]}
+    required
+}
+priv fn read_text(input:[u8])->Option<str> {
+    if input.len()==0 || input.len()>16777216 {return .None}
+    let bytes=std.bytes.Bytes.with_capacity(input.len())
+    for b in input {bytes.push_byte(b)}
+    try { .Some(std.bytes.Bytes.into_str(move bytes)?) } catch { std.Malformed{..}=>.None }
+}
+
+// Actual active voxel.World checkpoint. A restored handle is independent
+// and caller-owned; a rejected load never mutates a running world.
+@export("vloodx_world_save_checkpoint")
+pub fn save_checkpoint(handle:u64,mut output:[u8])->u64 {
+    let text=std.hot.try_with_box<vloodx.voxel.World,str>(handle,|w| {vloodx.voxel.save_world(w) ?? ""}) ?? ""
+    write_text(text,mut output)
+}
+
+@export("vloodx_world_load_checkpoint")
+pub fn load_checkpoint(input:[u8])->u64 {
+    allocate_load_checkpoint(input)
+}
+priv fn allocate_load_checkpoint(input:[u8])->u64 {
+    let .Some(text)=read_text(input) else {return 0}
+    let .Some(w)=vloodx.voxel.load_world(text) else {return 0}
+    match std.hot.try_box_new<vloodx.voxel.World>(move w) {
+        .Ok(handle)=>handle,
+        .Err(_)=>0
+    }
+}
+
+@export("vloodx_world_move_cell")
+pub fn move_cell(handle:u64,x:i32,y:i32,z:i32,tx:i32,ty:i32,tz:i32,id:u64)->u32 {
+    std.hot.try_with_box_mut<vloodx.voxel.World,u32>(handle,|mut w| {
+        if vloodx.voxel.host_grid_active(w) && vloodx.voxel.carry(mut w,x.to_i64(),y.to_i64(),z.to_i64(),tx.to_i64(),ty.to_i64(),tz.to_i64(),id) {1u32} else {0u32}
+    }) ?? 0
+}
+
+// A separate native sparse world handle, never duplicated from or substituted
+// for authoritative dense World. Wrong-type handle use is refused.
+@export("vloodx_sparse_create")
+pub fn sparse_create(width:u64,depth:u64,height:u64,max_chunks:u64)->u64 {
+    allocate_sparse_create(width,depth,height,max_chunks)
+}
+priv fn allocate_sparse_create(width:u64,depth:u64,height:u64,max_chunks:u64)->u64 {
+    if max_chunks>256 {return 0}
+    let .Some(w)=vloodx.chunks.new(width,depth,height,max_chunks) else {return 0}
+    match std.hot.try_box_new<vloodx.chunks.World>(move w) {
+        .Ok(handle)=>handle,
+        .Err(_)=>0
+    }
+}
+@export("vloodx_sparse_destroy")
+pub fn sparse_destroy(handle:u64)->u32 {
+    if std.hot.try_box_drop<vloodx.chunks.World>(handle) {1u32} else {0u32}
+}
+@export("vloodx_sparse_put")
+pub fn sparse_put(handle:u64,x:u64,y:u64,z:u64,material:u32)->u32 {
+    if material<1 || material>12 {return 0}
+    std.hot.try_with_box_mut<vloodx.chunks.World,u32>(handle,|mut w| {
+        if vloodx.chunks.put(mut w,x,y,z,material.to_u8()) {1u32} else {0u32}
+    }) ?? 0
+}
+@export("vloodx_sparse_inspect")
+pub fn sparse_inspect(handle:u64,x:u64,y:u64,z:u64,mut output:[u64])->u32 {
+    if output.len()<3 {return 0}
+    std.hot.try_with_box<vloodx.chunks.World,u32>(handle,|w| {
+        let .Some(c)=vloodx.chunks.get(w,x,y,z) else {return 0u32}
+        output[0]=c.id
+        output[1]=c.material.to_u64()
+        output[2]=c.moved_tick
+        1u32
+    }) ?? 0
+}
+@export("vloodx_sparse_move")
+pub fn sparse_move(handle:u64,x:u64,y:u64,z:u64,tx:u64,ty:u64,tz:u64,id:u64)->u32 {
+    std.hot.try_with_box_mut<vloodx.chunks.World,u32>(handle,|mut w| {
+        let .Some(c)=vloodx.chunks.get(w,x,y,z) else {return 0u32}
+        if id==0 || c.id!=id {return 0u32}
+        if vloodx.chunks.move_cell(mut w,x,y,z,tx,ty,tz) {1u32} else {0u32}
+    }) ?? 0
+}
+@export("vloodx_sparse_erase")
+pub fn sparse_erase(handle:u64,x:u64,y:u64,z:u64,id:u64)->u32 {
+    std.hot.try_with_box_mut<vloodx.chunks.World,u32>(handle,|mut w| {
+        let .Some(c)=vloodx.chunks.get(w,x,y,z) else {return 0u32}
+        if id==0 || c.id!=id {return 0u32}
+        if vloodx.chunks.erase(mut w,x,y,z) {1u32} else {0u32}
+    }) ?? 0
+}
+@export("vloodx_sparse_step")
+pub fn sparse_step(handle:u64,steps:u32)->u32 {
+    if steps<1 || steps>5 {return 0}
+    std.hot.try_with_box_mut<vloodx.chunks.World,u32>(handle,|mut w| {
+        for _ in 0..steps {if !vloodx.chunks.step_granular(mut w) {return 0u32}}
+        1u32
+    }) ?? 0
+}
+// For native host diagnostic/streaming decisions, preserve exact uint64 counts.
+@export("vloodx_sparse_stats")
+pub fn sparse_stats(handle:u64,mut output:[u64])->u64 {
+    std.hot.try_with_box<vloodx.chunks.World,u64>(handle,|w| {
+        let s=vloodx.chunks.stats(w)
+        if output.len()<12 {return 12u64}
+        let fields:[u64;12]=[s.width,s.depth,s.height,s.allocated_chunks,s.active_chunks,s.occupied,s.capacity,s.dirty_version,s.tick,s.max_chunks,s.active_cells,s.last_moves]
+        for i in 0..12 {output[i]=fields[i]}
+        12u64
+    }) ?? 0
+}
+// Sample the native halo using the exact shared border coordinate contract.
+// output = flags(inside bit 0, available bit 1), id, material, moved_tick.
+@export("vloodx_sparse_halo_sample")
+pub fn sparse_halo_sample(handle:u64,cx:u64,cy:u64,cz:u64,lx:i32,ly:i32,lz:i32,mut output:[u64])->u32 {
+    if output.len()<4 {return 0}
+    std.hot.try_with_box<vloodx.chunks.World,u32>(handle,|w| {
+        let .Some(halo)=vloodx.chunk_halo.snapshot(w,vloodx.chunks.ChunkCoord{x:cx,y:cy,z:cz}) else {return 0u32}
+        let .Some(c)=vloodx.chunk_halo.at(halo,lx.to_i64(),ly.to_i64(),lz.to_i64()) else {return 0u32}
+        output[0]=(if c.inside_world {1u64} else {0u64})|(if c.available {2u64} else {0u64})
+        output[1]=c.cell.id
+        output[2]=c.cell.material.to_u64()
+        output[3]=c.cell.moved_tick
+        1u32
+    }) ?? 0
+}
+@export("vloodx_sparse_save_checkpoint")
+pub fn sparse_save_checkpoint(handle:u64,mut output:[u8])->u64 {
+    let text=std.hot.try_with_box<vloodx.chunks.World,str>(handle,|w| {vloodx.chunks.save_checkpoint(w) ?? ""}) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_sparse_load_checkpoint")
+pub fn sparse_load_checkpoint(input:[u8])->u64 {
+    allocate_sparse_load_checkpoint(input)
+}
+priv fn allocate_sparse_load_checkpoint(input:[u8])->u64 {
+    let .Some(text)=read_text(input) else {return 0}
+    let .Some(w)=vloodx.chunks.load_checkpoint(text) else {return 0}
+    if vloodx.chunks.stats(w).max_chunks>256 {return 0}
+    match std.hot.try_box_new<vloodx.chunks.World>(move w) {
+        .Ok(handle)=>handle,
+        .Err(_)=>0
+    }
+}
+
+
+// Fixed upper-bound buffer for an eviction transaction. A short query
+// returns the one-MiB maximum without changing residency. On a full buffer,
+// return the actual packet length; zero means no eviction was committed.
+@export("vloodx_sparse_evict_chunk")
+pub fn sparse_evict_chunk(handle:u64,cx:u64,cy:u64,cz:u64,mut output:[u8])->u64 {
+    let coord=vloodx.chunks.ChunkCoord{x:cx,y:cy,z:cz}
+    if output.len()<vloodx.chunks.MAX_PAGE_BYTES {
+        return std.hot.try_with_box<vloodx.chunks.World,u64>(handle,|w| {
+            for resident in vloodx.chunks.resident_chunks(w) {if resident.x==cx && resident.y==cy && resident.z==cz {return vloodx.chunks.MAX_PAGE_BYTES}}
+            0
+        }) ?? 0
+    }
+    let text=std.hot.try_with_box_mut<vloodx.chunks.World,str>(handle,|mut w| {vloodx.chunks.evict_chunk(mut w,coord) ?? ""}) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_sparse_restore_chunk")
+pub fn sparse_restore_chunk(handle:u64,input:[u8])->u32 {
+    if input.len()>vloodx.chunks.MAX_PAGE_BYTES {return 0}
+    let .Some(text)=read_text(input) else {return 0}
+    std.hot.try_with_box_mut<vloodx.chunks.World,u32>(handle,|mut w| {
+        if vloodx.chunks.restore_chunk(mut w,text) {1u32} else {0u32}
+    }) ?? 0
+}
+@export("vloodx_sparse_is_paged")
+pub fn sparse_is_paged(handle:u64,x:u64,y:u64,z:u64)->u32 {
+    std.hot.try_with_box<vloodx.chunks.World,u32>(handle,|w| {if vloodx.chunks.is_paged(w,x,y,z) {1u32} else {0u32}}) ?? 0
+}
+@export("vloodx_sparse_stream_stats")
+pub fn sparse_stream_stats(handle:u64,mut output:[u64])->u64 {
+    std.hot.try_with_box<vloodx.chunks.World,u64>(handle,|w| {
+        let s=vloodx.chunks.stream_stats(w)
+        if output.len()<6 {return 6u64}
+        let fields:[u64;6]=[s.resident_chunks,s.paged_chunks,s.resident_cells,s.paged_cells,s.logical_cells,s.resident_quota]
+        for i in 0..6 {output[i]=fields[i]}
+        6u64
+    }) ?? 0
+}
+
+// Ordinary sparse sensible-heat and moisture are fields of authoritative
+// native cells; they travel across page packets and native granular motion.
+@export("vloodx_sparse_heat")
+pub fn sparse_heat(handle:u64,x:u64,y:u64,z:u64,delta_mj:i64)->u32 {
+    std.hot.try_with_box_mut<vloodx.chunks.World,u32>(handle,|mut w| {
+        if vloodx.chunks.add_heat(mut w,x,y,z,delta_mj) {1u32} else {0u32}
+    }) ?? 0
+}
+@export("vloodx_sparse_moisture")
+pub fn sparse_moisture(handle:u64,x:u64,y:u64,z:u64,amount_mg:u32)->u32 {
+    std.hot.try_with_box_mut<vloodx.chunks.World,u32>(handle,|mut w| {
+        if vloodx.chunks.add_moisture(mut w,x,y,z,amount_mg) {1u32} else {0u32}
+    }) ?? 0
+}
+@export("vloodx_sparse_thermal_cell")
+pub fn sparse_thermal_cell(handle:u64,x:u64,y:u64,z:u64,mut output:[i64])->u32 {
+    if output.len()<3 {return 0}
+    std.hot.try_with_box<vloodx.chunks.World,u32>(handle,|w| {
+        let .Some(t)=vloodx.chunks.temperature_mc(w,x,y,z) else {return 0u32}
+        let .Some(c)=vloodx.chunks.get(w,x,y,z) else {return 0u32}
+        output[0]=t
+        output[1]=c.heat_mj
+        output[2]=c.moisture_mg.to_i64()
+        1u32
+    }) ?? 0
+}
+@export("vloodx_sparse_thermal_step")
+pub fn sparse_thermal_step(handle:u64,dt_ms:u64,coupled:u32)->u32 {
+    if coupled>1 {return 0}
+    std.hot.try_with_box_mut<vloodx.chunks.World,u32>(handle,|mut w| {
+        let ok=if coupled==1 {vloodx.chunks.step_coupled(mut w,dt_ms)} else {vloodx.chunks.step_heat(mut w,dt_ms)}
+        if ok {1u32} else {0u32}
+    }) ?? 0
+}
+@export("vloodx_sparse_thermal_stats")
+pub fn sparse_thermal_stats(handle:u64,mut output:[u8])->u64 {
+    let text=std.hot.try_with_box<vloodx.chunks.World,str>(handle,|w| {std.json.encode(vloodx.chunks.thermal_stats(w))}) ?? ""
+    write_text(text,mut output)
+}

@@ -1,0 +1,146 @@
+namespace vloodx.mixed_world
+
+// First occupied page format: isolated cold resting stone bodies only.
+// The active native solver must not own their records while paged out.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SleepPageInfo {
+    pub ids:Vec<u64>
+    pub original_order:Vec<u64>
+    pub mass_kg:f64
+    pub energy_j:f64
+    pub initial_mass_kg:f64
+    pub placed_energy_j:f64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SleepPageData {schema_version:u64,info:SleepPageInfo,records:Vec<SolidSave>}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SleepPageEnvelope {payload:str,sha256:str}
+pub struct SleepPagePacket {pub info:SleepPageInfo,pub text:str}
+priv fn sleeping_scope(w:World)->bool {
+    !w.thermal_active && w.baffle.is_none() && w.vapor.len()==0 && w.moisture.len()==0 && w.vaporized_count==0 &&
+    w.absorbed_count==0 && w.drained_count==0 && w.freeze_count==0 && w.thaw_count==0 && w.solids.len()<=64 && w.water_ids.len()<=512
+}
+priv fn exact_sleep(c:vloodx.contact3d.CubeBody)->bool {
+    if c.material!=1 || c.body.position.z!=c.body.radius ||
+       c.body.velocity.x!=0.0||c.body.velocity.y!=0.0||c.body.velocity.z!=0.0||
+       c.body.omega.x!=0.0||c.body.omega.y!=0.0||c.body.omega.z!=0.0 {return false}
+    let .Some(n)=vloodx.contact3d.cube_ground_step(c,1.0/120.0,0.0,0.0) else {return false}
+    n.body.position.x==c.body.position.x && n.body.position.y==c.body.position.y && n.body.position.z==c.body.position.z &&
+    n.body.velocity.x==0.0 && n.body.velocity.y==0.0 && n.body.velocity.z==0.0 && n.body.omega.x==0.0 && n.body.omega.y==0.0 && n.body.omega.z==0.0
+}
+priv fn valid_unique(ids:Vec<u64>)->bool {
+    if ids.len()==0||ids.len()>64 {return false}
+    for i in 0..ids.len() {if ids[i]==0 {return false};for j in 0..i {if ids[i]==ids[j] {return false}}}
+    true
+}
+priv fn has_sleep_id(ids:Vec<u64>,id:u64)->bool {for n in ids {if n==id {return true}};false}
+priv fn sleep_info_valid(i:SleepPageInfo)->bool {
+    if !valid_unique(i.ids)||!valid_unique(i.original_order)||i.ids.len()>i.original_order.len() {return false}
+    for id in i.ids {if !has_sleep_id(i.original_order,id) {return false}}
+    std.f64.is_finite(i.mass_kg)&&i.mass_kg>0.0&&std.f64.is_finite(i.energy_j)&&i.energy_j>0.0&&
+    std.f64.is_finite(i.initial_mass_kg)&&i.initial_mass_kg>=i.mass_kg&&std.f64.is_finite(i.placed_energy_j)
+}
+// Public readback validator usable on a resident candidate. The page's
+// metadata describes owned identities and ledger, not a hidden live body.
+pub fn sleep_page_receipt_matches(w:World,i:SleepPageInfo)->bool {
+    if !sleeping_scope(w)||!sleep_info_valid(i)||w.solids.len()+i.ids.len()!=i.original_order.len()||
+        w.initial_mass_kg!=i.initial_mass_kg-i.mass_kg||w.placed_energy_j!=i.placed_energy_j-i.energy_j {return false}
+    let k=0u64
+    for id in i.original_order {
+        if has_sleep_id(i.ids,id) {if contains_id(w,id) {return false};continue}
+        if k>=w.solids.len()||w.solids[k].id!=id {return false}
+        k+=1
+    }
+    k==w.solids.len()
+}
+pub fn prepare_sleep_page(w:World,ids:Vec<u64>)->Option<SleepPagePacket> {
+    if !sleeping_scope(w)||!valid_unique(ids)||ids.len()>=entity_count(w) {return .None}
+    // Existing swept proof rules out possible pair/baffle/soil contacts.
+    if stream_swept_boxes(w).is_none() {return .None}
+    let p=capture(w)
+    let records:Vec<SolidSave>=[];let ordered:Vec<u64>=[];let selected:Vec<u64>=[]
+    let mass=0.0;let energy=0.0
+    for i in 0..w.solids.len() {
+        let c=w.solids[i]
+        ordered.push(c.id)
+        if !has_sleep_id(ids,c.id) {continue}
+        if !exact_sleep(c) {return .None}
+        records.push(p.solids[i].clone());selected.push(c.id)
+        mass+=1.0/c.body.inv_mass;energy+=w.solid_energy[i]
+    }
+    if selected.len()!=ids.len() {return .None}
+    let info=SleepPageInfo{ids:move selected,original_order:move ordered,mass_kg:mass,energy_j:energy,initial_mass_kg:w.initial_mass_kg,placed_energy_j:w.placed_energy_j}
+    if !sleep_info_valid(info) {return .None}
+    let payload=std.json.encode(SleepPageData{schema_version:1,info:info.clone(),records:move records})
+    let text=std.json.encode(SleepPageEnvelope{sha256:digest(payload),payload:move payload})
+    if std.bytes.of_str(text).len()>65536 {return .None}
+    .Some(SleepPagePacket{info:move info,text:move text})
+}
+priv fn decode_sleep_page(text:str)->Option<SleepPageData> {
+    if std.bytes.of_str(text).len()>65536 {return .None}
+    let e=try {std.json.decode<SleepPageEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if digest(e.payload)!=e.sha256 {return .None}
+    let p=try {std.json.decode<SleepPageData>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    if p.schema_version!=1||!sleep_info_valid(p.info)||p.records.len()!=p.info.ids.len() {return .None}
+    let mass=0.0;let energy=0.0
+    for i in 0..p.records.len() {
+        let r=p.records[i]
+        if r.id!=p.info.ids[i]||!std.f64.is_finite(r.energy)||r.energy<=0.0 {return .None}
+        let .Some(c)=mixed_cube_body(r.id,r.material,cv(r.position),cv(r.velocity),r.edge,r.density) else {return .None}
+        c.body.omega=cv(r.omega)
+        if !exact_sleep(c)||c.body.inv_mass!=r.inv_mass||c.body.inv_inertia!=r.inv_inertia {return .None}
+        mass+=1.0/r.inv_mass;energy+=r.energy
+    }
+    if mass!=p.info.mass_kg||energy!=p.info.energy_j {return .None}
+    .Some(move p)
+}
+// Build the reduced actual native solver, preserving active body order.
+// Caller holds one source authority until this isolated transaction candidate
+// is committed. No parked body remains in the returned solver or its index.
+priv fn build_sleep_removal(w:World,ids:Vec<u64>,readback:str)->Option<World> {
+    let .Some(plan)=prepare_sleep_page(w,ids) else {return .None}
+    if plan.text!=readback {return .None}
+    let p=capture(w)
+    let rest:Vec<SolidSave>=[]
+    for a in p.solids {if !has_sleep_id(plan.info.ids,a.id) {rest.push(a.clone())}}
+    p.solids=move rest
+    p.initial_mass_kg=plan.info.initial_mass_kg-plan.info.mass_kg
+    p.placed_energy_j=plan.info.placed_energy_j-plan.info.energy_j
+    let .Some(out)=restore(p) else {return .None}
+    if !sleep_page_receipt_matches(out,plan.info) {return .None}
+    .Some(move out)
+}
+priv fn build_sleep_restore(w:World,readback:str,info:SleepPageInfo)->Option<World> {
+    let .Some(page)=decode_sleep_page(readback) else {return .None}
+    if std.json.encode(page.info)!=std.json.encode(info)||!sleep_page_receipt_matches(w,info) {return .None}
+    let p=capture(w)
+    let all:Vec<SolidSave>=[]
+    let live=0u64;let detached=0u64
+    for id in info.original_order {
+        if has_sleep_id(info.ids,id) {
+            if page.records[detached].id!=id {return .None}
+            all.push(page.records[detached].clone());detached+=1
+        } else {all.push(p.solids[live].clone());live+=1}
+    }
+    p.solids=move all
+    // Restore original floating ledger values exactly, not subtract/add
+    // roundtrips. No edits or thermal accounting are permitted while paged.
+    p.initial_mass_kg=info.initial_mass_kg
+    p.placed_energy_j=info.placed_energy_j
+    restore(p)
+}
+
+// Low-level consuming native transaction building blocks. Safe owning-world
+// use requires the spatial availability wrapper; these do not themselves
+// install a boundary/frontier guard. Source is returned unchanged on error.
+pub fn consume_sleep_removal(move w:World,ids:Vec<u64>,readback:str)->Result<World,World> {
+    let .Some(out)=build_sleep_removal(w,ids,readback) else {return .Err(move w)}
+    .Ok(move out)
+}
+pub fn consume_sleep_restore(move w:World,readback:str,info:SleepPageInfo)->Result<World,World> {
+    let .Some(out)=build_sleep_restore(w,readback,info) else {return .Err(move w)}
+    .Ok(move out)
+}

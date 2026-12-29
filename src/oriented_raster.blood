@@ -1,0 +1,256 @@
+namespace vloodx.cuboid
+
+// Standalone native orthographic renderer for actual oriented colliders.
+// The camera is independent of simulation, with explicit SI target and
+// pixels per metre. All visible samples are real OBB slab intersections.
+@derive(Copy)
+pub struct OrientedCamera {
+    pub width:u64
+    pub height:u64
+    pub turn:u64
+    pub pixels_per_m:f64
+    pub target:vloodx.contact3d.Vec3
+}
+@derive(std.Json)
+pub struct OrientedFrame {
+    pub width:u64
+    pub height:u64
+    pub tick:u64
+    pub turn:u64
+    pub pixels_per_m:f64
+    pub target:OrientedVector
+    pub visible_pixels:u64
+    // One-based owner index = owner / 8; low three bits are local face
+    // 0:-X, 1:+X, 2:-Y, 3:+Y, 4:-Z, 5:+Z. Zero is no body.
+    // Exact stable u64 identities are decimal strings for every consumer.
+    pub owner_ids:Vec<str>
+    pub pixels:str
+}
+priv struct OrientedFilm {
+    pixels:Vec<u64>
+    depth:Vec<f64>
+    ids:Vec<u64>
+}
+@derive(Copy)
+priv struct OrientedHit {
+    depth:f64
+    face:u64
+}
+@derive(Copy)
+priv struct OrientedBasis {
+    right:vloodx.contact3d.Vec3
+    up:vloodx.contact3d.Vec3
+    near:vloodx.contact3d.Vec3
+}
+
+pub fn oriented_camera_valid(c:OrientedCamera)->bool {
+    c.width>=96 && c.width<=640 && c.height>=96 && c.height<=480 &&
+        c.turn<4 && c.pixels_per_m>=4.0 && c.pixels_per_m<=1024.0 && valid_vec(c.target)
+}
+priv fn oriented_basis(turn:u64)->OrientedBasis {
+    let r:f64=0.7071067811865476
+    let a:f64=0.4082482904638631
+    let n:f64=0.5773502691896258
+    let sx=if turn==1 || turn==2 {-1.0} else {1.0}
+    let sy=if turn>=2 {-1.0} else {1.0}
+    OrientedBasis{right:v(sy*r,-sx*r,0.0),up:v(-sx*a,-sy*a,2.0*a),near:v(sx*n,sy*n,n)}
+}
+priv fn oriented_hit(origin:vloodx.contact3d.Vec3,ray:vloodx.contact3d.Vec3,half:vloodx.contact3d.Vec3)->Option<OrientedHit> {
+    let lo= -1000000000000.0
+    let hi=1000000000000.0
+    let face:u64=0
+    for axis in 0..3 {
+        let p=coord(origin,axis)
+        let d=coord(ray,axis)
+        let h=coord(half,axis)
+        if std.f64.abs(d)<0.000000000001 {
+            if p< -h || p>h {return .None}
+            continue
+        }
+        let a=(-h-p)/d
+        let b=(h-p)/d
+        let far=std.num.max(a,b)
+        lo=std.num.max(lo,std.num.min(a,b))
+        let f=axis*2+if d>0.0 {1} else {0}
+        if far<hi || (far==hi && f<face) {hi=far;face=f}
+        if lo>hi {return .None}
+    }
+    .Some(OrientedHit{depth:hi,face})
+}
+priv fn oriented_color(body:RigidCuboid,face:u64)->u64 {
+    // Presentation palette by actual density range, not a material-ID
+    // claim. The oriented authority currently carries density/inertia but
+    // no shared material catalog ID. Wood, stone and quartz tones only.
+    let density=body.mass/(8.0*body.half.x*body.half.y*body.half.z)
+    let rgb:u64=if density<1000.0 {0xad8053} else if density<2500.0 {0x89939a} else {0xc9d5dd}
+    oriented_shade(body,face,rgb)
+}
+priv fn oriented_shade(body:RigidCuboid,face:u64,rgb:u64)->u64 {
+    let s=if face%2==0 {-1.0} else {1.0}
+    let n=rotate(body.orientation,if face/2==0 {v(s,0.0,0.0)} else if face/2==1 {v(0.0,s,0.0)} else {v(0.0,0.0,s)})
+    let light=0.42+0.58*std.num.max(0.0,dot(n,v(-0.408248290463863,0.408248290463863,0.816496580927726)))
+    let red=((rgb>>16).to_f64()*light).to_u64()
+    let green=((rgb>>8&255).to_f64()*light).to_u64()
+    let blue=((rgb&255).to_f64()*light).to_u64()
+    (red<<16)+(green<<8)+blue
+}
+priv fn oriented_film(w:OrientedWorld,c:OrientedCamera)->Option<OrientedFilm> {oriented_film_palette(w,c,[])}
+priv fn oriented_film_palette(w:OrientedWorld,c:OrientedCamera,palette:Vec<u64>)->Option<OrientedFilm> {
+    if palette.len()!=0 && palette.len()!=w.bodies.len() {return .None}
+    for rgb in palette {if rgb>0xffffff {return .None}}
+    if !oriented_camera_valid(c) {return .None}
+    let basis=oriented_basis(c.turn)
+    let width=c.width
+    let height=c.height
+    let pixels:Vec<u64>=Vec.filled(width*height,0x101b28)
+    let depth:Vec<f64>=Vec.filled(width*height,-1000000000000.0)
+    let ids:Vec<u64>=[]
+    for a in w.bodies {ids.push(a.id)}
+    ids.sort()
+    // The physical support plane is drawn with owner zero. It is not a
+    // fictitious body nor a runtime collision source.
+    if w.floor {
+        for py in 0..height {
+            let sy=(height.to_f64()*0.5-py.to_f64()-0.5)/c.pixels_per_m
+            let ground=-(c.target.z+basis.up.z*sy)/basis.near.z
+            for px in 0..width {
+                let k=py*width+px
+                depth[k]=ground
+                pixels[k]=0x263342
+            }
+        }
+    }
+    for index in 0..ids.len() {
+        let .Some(a)=oriented_body(w,ids[index]) else {return .None}
+        let body=a.body
+        let left=1000000000000.0
+        let right= -1000000000000.0
+        let top=1000000000000.0
+        let bottom= -1000000000000.0
+        // Project all eight actual rotated corners. The rectangle is
+        // only a broadphase; never use it as the actual visible shape.
+        for k in 0..8 {
+            let p=sub(add(body.position,corner_offset(body,k)),c.target)
+            let x=width.to_f64()*0.5+dot(p,basis.right)*c.pixels_per_m
+            let y=height.to_f64()*0.5-dot(p,basis.up)*c.pixels_per_m
+            left=std.num.min(left,x);right=std.num.max(right,x)
+            top=std.num.min(top,y);bottom=std.num.max(bottom,y)
+        }
+        if right<0.0 || bottom<0.0 || left>=width.to_f64() || top>=height.to_f64() {continue}
+        let x0=std.num.max(0,(left-0.5).floor().to_i64()).to_u64()
+        let x1=std.num.min(width,std.num.max(0,(right+0.5).ceil().to_i64()).to_u64())
+        let y0=std.num.max(0,(top-0.5).floor().to_i64()).to_u64()
+        let y1=std.num.min(height,std.num.max(0,(bottom+0.5).ceil().to_i64()).to_u64())
+        let local_origin=unrotate(body.orientation,sub(c.target,body.position))
+        let local_right=unrotate(body.orientation,basis.right)
+        let local_up=unrotate(body.orientation,basis.up)
+        let ray=unrotate(body.orientation,basis.near)
+        let colors:[u64;6]=if palette.len()==0 {[oriented_color(body,0),oriented_color(body,1),oriented_color(body,2),oriented_color(body,3),oriented_color(body,4),oriented_color(body,5)]} else {let rgb=palette[index];[oriented_shade(body,0,rgb),oriented_shade(body,1,rgb),oriented_shade(body,2,rgb),oriented_shade(body,3,rgb),oriented_shade(body,4,rgb),oriented_shade(body,5,rgb)]}
+        for py in y0..y1 {
+            let sy=(height.to_f64()*0.5-py.to_f64()-0.5)/c.pixels_per_m
+            let row=add(local_origin,mul(local_up,sy))
+            for px in x0..x1 {
+                let sx=(px.to_f64()+0.5-width.to_f64()*0.5)/c.pixels_per_m
+                let origin=add(row,mul(local_right,sx))
+                let .Some(hit)=oriented_hit(origin,ray,body.half) else {continue}
+                let k=py*width+px
+                let pixel=(((index+1)*8+hit.face)<<24)+colors[hit.face]
+                if hit.depth>depth[k] || (hit.depth==depth[k] && pixel>pixels[k]) {
+                    depth[k]=hit.depth
+                    pixels[k]=pixel
+                }
+            }
+        }
+    }
+    .Some(OrientedFilm{pixels:move pixels,depth:move depth,ids:move ids})
+}
+pub fn oriented_frame(w:OrientedWorld,c:OrientedCamera)->Option<OrientedFrame> {
+    let .Some(f)=oriented_film(w,c) else {return .None}
+    encode_oriented_frame(w,c,move f)
+}
+// Colors are in ascending stable owner identity order, independent of body
+// array order. The same exact OBB depth and owner tags remain authoritative.
+pub fn oriented_material_frame(w:OrientedWorld,c:OrientedCamera,palette:Vec<u64>)->Option<OrientedFrame> {
+    let .Some(f)=oriented_film_palette(w,c,palette) else {return .None}
+    encode_oriented_frame(w,c,move f)
+}
+priv fn encode_oriented_frame(w:OrientedWorld,c:OrientedCamera,move f:OrientedFilm)->Option<OrientedFrame> {
+    let out=std.bytes.Bytes.with_capacity(f.pixels.len())
+    let i:u64=0
+    let visible:u64=0
+    while i<f.pixels.len() {
+        let p=f.pixels[i]
+        let j=i+1
+        while j<f.pixels.len() && j-i<64 && f.pixels[j]==p {j+=1}
+        if p>>24!=0 {visible+=j-i}
+        out.push_byte((47+j-i).to_u8())
+        for shift in 0..8 {out.push_byte((48+((p>>(shift*6))&63)).to_u8())}
+        i=j
+    }
+    let pixels=std.bytes.Bytes.into_str(move out) ?? ""
+    if pixels=="" {return .None}
+    let owner_ids:Vec<str>=[]
+    for id in f.ids {owner_ids.push("$id")}
+    .Some(OrientedFrame{width:c.width,height:c.height,tick:w.tick,turn:c.turn,pixels_per_m:c.pixels_per_m,target:ov(c.target),visible_pixels:visible,owner_ids:move owner_ids,pixels:move pixels})
+}
+
+test "oriented native raster uses actual rotation, closest depth, and exact stable owner identity" {
+    let .Some(a)=oriented_new(v(0.0,0.0,0.0),false) else {assert false;return}
+    let .Some(b)=oriented_new(v(0.0,0.0,0.0),false) else {assert false;return}
+    let id:u64=9007199254740993
+    let h=v(0.6,0.3,0.25)
+    let .Some(unrotated)=create(v(0.0,0.0,1.0),v(0.0,0.0,0.0),h,650.0,identity(),v(0.0,0.0,0.0)) else {assert false;return}
+    let .Some(q)=axis_angle(v(0.0,1.0,0.0),0.7) else {assert false;return}
+    let .Some(rotated)=create(v(0.0,0.0,1.0),v(0.0,0.0,0.0),h,650.0,q,v(0.0,0.0,0.0)) else {assert false;return}
+    assert oriented_add(mut a,id,unrotated,true,0.8,0.0)
+    assert oriented_add(mut b,id,rotated,true,0.8,0.0)
+    for turn in 0..4 {
+        let c=OrientedCamera{width:320,height:240,turn,pixels_per_m:100.0,target:v(0.0,0.0,1.0)}
+        let .Some(f)=oriented_film(a,c) else {assert false;return}
+        let .Some(g)=oriented_film(b,c) else {assert false;return}
+        assert f.pixels!=g.pixels && f.depth!=g.depth && g.ids==[id]
+        let .Some(packed)=oriented_frame(b,c) else {assert false;return}
+        assert packed.owner_ids==["9007199254740993"] && packed.visible_pixels>0
+        // Independent analytic projected area of a rectangular box:
+        // sum one area per opposite face pair times its cosine to camera.
+        let ray=oriented_basis(turn).near
+        let area=4.0*(h.y*h.z*std.f64.abs(dot(ray,rotate(q,v(1.0,0.0,0.0))))+
+            h.x*h.z*std.f64.abs(dot(ray,rotate(q,v(0.0,1.0,0.0))))+
+            h.x*h.y*std.f64.abs(dot(ray,rotate(q,v(0.0,0.0,1.0)))))
+        let expected=area*c.pixels_per_m*c.pixels_per_m
+        assert std.f64.abs(packed.visible_pixels.to_f64()-expected)<expected*0.02
+        for pixel in g.pixels {
+            let owner=pixel>>24
+            if owner>0 {assert owner/8==1 && owner%8<6}
+        }
+    }
+    let c=OrientedCamera{width:320,height:240,turn:0,pixels_per_m:100.0,target:v(0.0,0.0,1.0)}
+    let .Some(front)=create(add(c.target,mul(oriented_basis(0).near,2.0)),v(0.0,0.0,0.0),h,2650.0,identity(),v(0.0,0.0,0.0)) else {assert false;return}
+    assert oriented_add(mut b,17,front,true,0.8,0.0)
+    let .Some(f)=oriented_film(b,c) else {assert false;return}
+    assert f.ids==[17,id]
+    assert f.pixels[120*320+160]>>27==1
+    c.width=641
+    assert oriented_frame(a,c).is_none()
+}
+
+test "ordinary rotating cuboid and fixed stone support render committed native poses" {
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    let .Some(stone)=create(v(0.0,0.0,0.2),v(0.0,0.0,0.0),v(0.8,0.8,0.2),2200.0,identity(),v(0.0,0.0,0.0)) else {assert false;return}
+    let .Some(wood)=create(v(0.0,0.0,1.4),v(0.0,0.0,0.0),v(0.25,0.35,0.25),650.0,identity(),v(0.2,1.0,0.0)) else {assert false;return}
+    assert oriented_add(mut w,9,stone,true,0.8,0.0)
+    assert oriented_add(mut w,10,wood,false,0.8,0.0)
+    let c=OrientedCamera{width:320,height:240,turn:0,pixels_per_m:100.0,target:v(0.0,0.0,0.8)}
+    let .Some(first)=oriented_frame(w,c) else {assert false;return}
+    for _ in 0..20 {assert oriented_step(mut w)}
+    let .Some(after)=oriented_frame(w,c) else {assert false;return}
+    assert after.tick==20 && first.pixels!=after.pixels && after.owner_ids==first.owner_ids
+    let .Some(raw)=oriented_film(w,c) else {assert false;return}
+    let stone_pixels:u64=0
+    let wood_pixels:u64=0
+    for p in raw.pixels {
+        if p>>27==1 {stone_pixels+=1}
+        if p>>27==2 {wood_pixels+=1}
+    }
+    assert stone_pixels>0 && wood_pixels>0
+}

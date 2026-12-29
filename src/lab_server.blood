@@ -16,6 +16,7 @@ pub struct Args {
     pub y: i64 = 0
     pub z: i64 = 0
     pub base:u64 = 0
+    pub material_base:u64 = 0
     pub fw:u64 = 960
     pub fh:u64 = 540
     pub fit_width:u64 = 0
@@ -26,6 +27,7 @@ pub struct Args {
     pub shadows:bool = true
     pub grid:bool = false
     pub detail:u64 = 1
+    pub surface_materials:bool = false
     pub dx:i64 = 0
     pub dy:i64 = 0
     pub reach:i64 = 0
@@ -34,14 +36,27 @@ pub struct Args {
     pub ty:i64 = 0
     pub tz:i64 = 0
     pub id:u64 = 0
+    pub delta_j:f64 = 0.0
+    pub body_index:u64 = 0
     pub material: u8 = 4
     pub viscosity:u64 = 128
     pub radius: u64 = 0
     pub kind: u64 = 1
 }
 
+@derive(std.Json)
+pub struct StepFrame {
+    pub snapshot:vloodx.voxel.Snapshot
+    pub frame:vloodx.voxel.Frame
+    pub material_patch:Vec<u64>
+    pub material_delta:bool
+    pub material_serial:u64
+    pub material_base:u64
+}
 pub struct State {
     pub history:vloodx.voxel.FrameHistory
+    pub material_prior:Vec<u8>
+    pub material_serial:u64
     pub world: vloodx.voxel.World
     pub micro_demo:vloodx.microcells.MicroWorld
     pub divisions:u64
@@ -68,13 +83,16 @@ priv fn demo_slice(state:State)->mcp.Tool.Result {
     mcp.Tool.Result.structured(slice) ?? mcp.Tool.Result.error("microgravity encoding failed")
 }
 
-priv fn run(mut state: State, args: Args) -> mcp.Tool.Result {
-    if vloodx.voxel.rigid_scene(state.world) && args.op!="frame" && args.op!="step" && args.op!="reset" && args.op!="snapshot" && args.op!="micro_demo" && args.op!="micro_demo_step" {
+priv fn run(mut state: State, args: Args) -> mcp.Tool.Result needs {std.tasks.Tasks} {
+    if vloodx.voxel.mixed_authority(state.world) && args.op!="frame" && args.op!="step" && args.op!="step_frame" && args.op!="reset" && args.op!="snapshot" && args.op!="resize_blocks" && args.op!="mixed_inspect" && args.op!="mixed_heat" {return mcp.Tool.Result.error("Mixed authority supports inspect, heat, resize, step, frame and reset only")}
+    if vloodx.voxel.independent_cubes(state.world) && args.op!="frame" && args.op!="step" && args.op!="step_frame" && args.op!="reset" && args.op!="snapshot" && args.op!="resize_blocks" && args.op!="cube_inspect" && args.op!="cube_release" {return mcp.Tool.Result.error("independent body mode supports physical resize, hand, step, frame and reset; full environment coupling pending")}
+    if vloodx.voxel.rigid_scene(state.world) && args.op!="frame" && args.op!="step" && args.op!="step_frame" && args.op!="reset" && args.op!="snapshot" && args.op!="micro_demo" && args.op!="micro_demo_step" {
         return mcp.Tool.Result.error("rigid workshop supports frame, step and reset only")
     }
     match args.op {
         "reset" => {
-            let .Some(w)=vloodx.voxel.scenario(args.scenario) else { return mcp.Tool.Result.error("scenario must be 0..17") }
+            let .Some(w)=vloodx.voxel.scenario(args.scenario) else { return mcp.Tool.Result.error("scenario must be 0..19") }
+            if vloodx.voxel.mixed_authority(w) && (args.edge_dmm!=0 || args.cell_mm!=0 || args.gravity_mm!=9810) {return mcp.Tool.Result.error("Mixed tank has a fixed domain and gravity; resize bodies after reset")}
             if args.edge_dmm!=0 {
                 if args.cell_mm!=0 || !vloodx.voxel.configure_edge(mut w,args.edge_dmm,args.gravity_mm) {
                     return mcp.Tool.Result.error("choose only one base edge between 0.0001 and 1 metre")
@@ -88,6 +106,34 @@ priv fn run(mut state: State, args: Args) -> mcp.Tool.Result {
             state.divisions=args.divisions
             state.world = move w
             state.micro_opened=false
+            state.material_prior=[]
+            state.material_serial=state.material_serial%2147483647+1
+        },
+        "resize_blocks" => {
+            if vloodx.voxel.mixed_authority(state.world) && (args.edge_dmm<200 || args.edge_dmm>4000) {return mcp.Tool.Result.error("Mixed physical edge must be 20..400 mm")}
+            if !vloodx.voxel.resize_blocks(mut state.world,args.edge_dmm) {return mcp.Tool.Result.error("Physical resize requires a solid-only scene without linked fine edits; large aligned worlds can shrink to the original pitch. The world is unchanged.")}
+        },
+        "mixed_inspect" => {
+            let .Some(snapshot)=vloodx.voxel.mixed_snapshot(state.world) else {return mcp.Tool.Result.error("Mixed authority required")}
+            // Lab UI fixture IDs are safe JSON integers; framebuffer table
+            // still transports exact decimal u64 strings.
+            if args.id==0 || args.id>9007199254740991 {return mcp.Tool.Result.error("Invalid mixed selection")}
+            for c in snapshot.solids {if c.id==args.id {return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("mixed body encoding failed")}}
+            for p in snapshot.water {if p.id==args.id {return mcp.Tool.Result.structured(p) ?? mcp.Tool.Result.error("mixed parcel encoding failed")}}
+            let .Some(vapor)=vloodx.voxel.mixed_vapor_snapshot(state.world) else {return mcp.Tool.Result.error("Mixed authority required")}
+            for p in vapor.parcels {if p.id==args.id {return mcp.Tool.Result.structured(p) ?? mcp.Tool.Result.error("mixed vapor encoding failed")}}
+            return mcp.Tool.Result.error("No mixed body at selection")
+        },
+        "mixed_heat" => {
+            if args.id==0 || args.id>9007199254740991 || !std.f64.is_finite(args.delta_j) || std.f64.abs(args.delta_j)>100000000.0 || !vloodx.voxel.mixed_heat(mut state.world,args.id,args.delta_j) {return mcp.Tool.Result.error("Heat outside supported thermal limits; matter unchanged")}
+        },
+        "cube_inspect" => {
+            let .Some(p)=vloodx.voxel.inspect_cube(state.world,args.body_index) else {return mcp.Tool.Result.error("No independent cube at selection")}
+            return mcp.Tool.Result.structured(p) ?? mcp.Tool.Result.error("cube selection encoding failed")
+        },
+        "cube_release" => {
+            let .Some(p)=vloodx.voxel.release_cube(mut state.world,args.body_index,args.id,args.dx,args.dy,args.reach,args.turn) else {return mcp.Tool.Result.error("Release blocked, stale, outside world or unsupported lateral movement; cube unchanged")}
+            return mcp.Tool.Result.structured(p) ?? mcp.Tool.Result.error("cube selection encoding failed")
         },
         "resolution" => {
             if !vloodx.voxel.resize_fine(mut state.world,args.divisions) {
@@ -174,9 +220,25 @@ priv fn run(mut state: State, args: Args) -> mcp.Tool.Result {
                 }
             }
         },
-        "frame" => {
-            let v=vloodx.voxel.View { width:args.fw,height:args.fh,fit_width:args.fit_width,fit_height:args.fit_height,zoom:args.zoom,turn:args.turn,pan_x:args.pan_x,pan_y:args.pan_y,shadows:args.shadows,grid:args.grid,detail:args.detail }
-            let .Some(frame)=vloodx.voxel.next_frame(mut state.world,v,mut state.history,args.base) else { return mcp.Tool.Result.error("unsupported native view") }
+        "frame" | "step_frame" => {
+            if args.surface_materials && !vloodx.voxel.surface_materials_supported(state.world) {return mcp.Tool.Result.error("surface_materials requires a 3D native grid authority")}
+            let v=vloodx.voxel.View { width:args.fw,height:args.fh,fit_width:args.fit_width,fit_height:args.fit_height,zoom:args.zoom,turn:args.turn,pan_x:args.pan_x,pan_y:args.pan_y,shadows:args.shadows,grid:args.grid,detail:args.detail,surface_materials:args.surface_materials }
+            if args.op=="step_frame" {
+                if args.steps<1 || args.steps>5 {return mcp.Tool.Result.error("steps must be 1..5")}
+                if !vloodx.voxel.view_valid(v) {return mcp.Tool.Result.error("unsupported native view")}
+                for _ in 0..args.steps {vloodx.voxel.step(mut state.world,args.cached)}
+                if args.compact {
+                    let d=args.material_base>0 && args.material_base==state.material_serial
+                    let packet=vloodx.voxel.playback_snapshot(state.world,mut state.material_prior,d)
+                    state.material_serial=state.material_serial%2147483647+1
+                    let .Some(frame)=vloodx.voxel.next_frame_parallel(mut state.world,v,mut state.history,args.base) else {return mcp.Tool.Result.error("unsupported native view")}
+                    return mcp.Tool.Result.structured(StepFrame {snapshot:move packet.state,frame:move frame,material_patch:move packet.material_patch,material_delta:packet.material_delta,material_serial:state.material_serial,material_base:if packet.material_delta {args.material_base} else {0}}) ?? mcp.Tool.Result.error("step_frame_encoding_failed")
+                }
+                let snapshot=if vloodx.voxel.rigid_scene(state.world) {vloodx.voxel.cached_snapshot(mut state.world)} else {vloodx.voxel.raster_snapshot(state.world)}
+                let .Some(frame)=vloodx.voxel.next_frame_parallel(mut state.world,v,mut state.history,args.base) else {return mcp.Tool.Result.error("unsupported native view")}
+                return mcp.Tool.Result.structured(StepFrame {snapshot:move snapshot,frame:move frame,material_patch:[],material_delta:false,material_serial:0,material_base:0}) ?? mcp.Tool.Result.error("step_frame_encoding_failed")
+            }
+            let .Some(frame)=vloodx.voxel.next_frame_parallel(mut state.world,v,mut state.history,args.base) else { return mcp.Tool.Result.error("unsupported native view") }
             return mcp.Tool.Result.structured(frame) ?? mcp.Tool.Result.error("frame_encoding_failed")
         },
         "release" => {
@@ -228,7 +290,7 @@ priv fn run(mut state: State, args: Args) -> mcp.Tool.Result {
             if !vloodx.voxel.drop_orb(mut state.world,args.x,args.y,args.z) { return mcp.Tool.Result.error("sky prism needs an editable 3D scene") }
         },
         "paint" => {
-            if args.material<1 || args.material>12 { return mcp.Tool.Result.error("material must be 1..12") }
+            if !vloodx.materials.grid_supported(args.material.to_u32()) { return mcp.Tool.Result.error("unsupported native solid material") }
             if !vloodx.voxel.put(mut state.world,args.x,args.y,args.z,args.material) {
                 return mcp.Tool.Result.error("invalid or occupied voxel")
             }
@@ -256,11 +318,14 @@ priv fn run(mut state: State, args: Args) -> mcp.Tool.Result {
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide {std.tasks.PoolTasks} { main_loop() }
+}
+priv fn main_loop() -> u8 needs {std.sys.Stdio,std.tasks.Tasks} {
     try {
         let .Some(world)=vloodx.voxel.scenario(0) else { return 1 }
         let .Some(demo)=vloodx.microcells.new(1,1,1,1,1) else { return 1 }
-        let state=State { history:vloodx.voxel.empty_history(),world: move world,micro_demo:move demo,divisions:100,micro_opened:false,micro_x:0,micro_y:0,micro_z:0 }
-        let schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["reset","resolution","step","erase","frame","release","move","paint","inspect","snapshot","effect","stop_effect","weather_start","weather_stop","throw","drop","ripple","hydro","cfd","breeze","shower","freeze","melt","evaporate","condense","resistance","cut_column","micro_open","micro_slice","micro_set","micro_activate","micro_demo","micro_demo_step"]},"divisions":{"type":"integer","minimum":1,"maximum":10000},"edge_dmm":{"type":"integer","minimum":1,"maximum":10000},"cell_mm":{"type":"integer","minimum":0,"maximum":1000},"gravity_mm":{"type":"integer","minimum":1000,"maximum":25000},"scenario":{"type":"integer","minimum":0,"maximum":17},"steps":{"type":"integer","minimum":1,"maximum":240},"cached":{"type":"boolean"},"compact":{"type":"boolean"},"x":{"type":"integer","minimum":0,"maximum":9999},"y":{"type":"integer","minimum":0,"maximum":9999},"z":{"type":"integer","minimum":0,"maximum":9999},"base":{"type":"integer","minimum":0,"maximum":2147483647},"fw":{"type":"integer","minimum":96,"maximum":1920},"fh":{"type":"integer","minimum":96,"maximum":1280},"fit_width":{"type":"integer","minimum":0,"maximum":1920},"fit_height":{"type":"integer","minimum":0,"maximum":1280},"zoom":{"type":"integer","minimum":1,"maximum":16000},"pan_x":{"type":"integer","minimum":-100000,"maximum":100000},"pan_y":{"type":"integer","minimum":-100000,"maximum":100000},"grid":{"type":"boolean"},"shadows":{"type":"boolean"},"detail":{"type":"integer","enum":[0,1,2,4,8,16]},"dx":{"type":"integer","minimum":-1000000,"maximum":1000000},"dy":{"type":"integer","minimum":-1000000,"maximum":1000000},"reach":{"type":"integer","minimum":-192,"maximum":192},"turn":{"type":"integer","minimum":0,"maximum":3},"tx":{"type":"integer","minimum":0,"maximum":191},"ty":{"type":"integer","minimum":0,"maximum":127},"tz":{"type":"integer","minimum":0,"maximum":95},"id":{"type":"integer","minimum":1},"material":{"type":"integer","minimum":0,"maximum":12},"viscosity":{"type":"integer","minimum":64,"maximum":1024},"radius":{"type":"integer","minimum":0,"maximum":3},"kind":{"type":"integer","minimum":1,"maximum":10}},"required":["op"]}"#)?
+        let state=State { history:vloodx.voxel.empty_history(),material_prior:[],material_serial:0,world: move world,micro_demo:move demo,divisions:100,micro_opened:false,micro_x:0,micro_y:0,micro_z:0 }
+        let schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["reset","resize_blocks","mixed_inspect","mixed_heat","cube_inspect","cube_release","resolution","step","step_frame","erase","frame","release","move","paint","inspect","snapshot","effect","stop_effect","weather_start","weather_stop","throw","drop","ripple","hydro","cfd","breeze","shower","freeze","melt","evaporate","condense","resistance","cut_column","micro_open","micro_slice","micro_set","micro_activate","micro_demo","micro_demo_step"]},"divisions":{"type":"integer","minimum":1,"maximum":10000},"edge_dmm":{"type":"integer","minimum":1,"maximum":10000},"cell_mm":{"type":"integer","minimum":0,"maximum":1000},"gravity_mm":{"type":"integer","minimum":1000,"maximum":25000},"scenario":{"type":"integer","minimum":0,"maximum":19},"steps":{"type":"integer","minimum":1,"maximum":240},"cached":{"type":"boolean"},"compact":{"type":"boolean"},"x":{"type":"integer","minimum":0,"maximum":9999},"y":{"type":"integer","minimum":0,"maximum":9999},"z":{"type":"integer","minimum":0,"maximum":9999},"base":{"type":"integer","minimum":0,"maximum":2147483647},"material_base":{"type":"integer","minimum":0,"maximum":2147483647},"fw":{"type":"integer","minimum":96,"maximum":1920},"fh":{"type":"integer","minimum":96,"maximum":1280},"fit_width":{"type":"integer","minimum":0,"maximum":1920},"fit_height":{"type":"integer","minimum":0,"maximum":1280},"zoom":{"type":"integer","minimum":1,"maximum":16000},"pan_x":{"type":"integer","minimum":-100000,"maximum":100000},"pan_y":{"type":"integer","minimum":-100000,"maximum":100000},"grid":{"type":"boolean"},"shadows":{"type":"boolean"},"detail":{"type":"integer","enum":[0,1,2,4,8,16]},"dx":{"type":"integer","minimum":-1000000,"maximum":1000000},"dy":{"type":"integer","minimum":-1000000,"maximum":1000000},"reach":{"type":"integer","minimum":-192,"maximum":192},"turn":{"type":"integer","minimum":0,"maximum":3},"tx":{"type":"integer","minimum":0,"maximum":191},"ty":{"type":"integer","minimum":0,"maximum":127},"tz":{"type":"integer","minimum":0,"maximum":95},"id":{"type":"integer","minimum":1},"delta_j":{"type":"number","minimum":-100000000,"maximum":100000000},"body_index":{"type":"integer","minimum":0},"material":{"type":"integer","enum":[0,1,2,3,4,5,6,7,8,9,10,11,12,20,25,26,27,28]},"viscosity":{"type":"integer","minimum":64,"maximum":1024},"radius":{"type":"integer","minimum":0,"maximum":3},"kind":{"type":"integer","minimum":1,"maximum":10}},"required":["op"]}"#)?
         let catalog=mcp.Catalog.new(tools:[mcp.Tool.new("vloodx_lab","Operate an isolated in-memory voxel simulation. Reset, step, edit or inspect. No disk access.",move schema)])?
         let session=mcp.Session.new(mcp.Session.Config.new("vloodx-lab","0.7.4"),move catalog)?
         let runner=mcp.stdio.Runner.new()

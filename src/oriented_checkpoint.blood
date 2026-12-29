@@ -1,0 +1,218 @@
+namespace vloodx.cuboid
+
+// The native solver is deterministic given this exact ordered body state:
+// no warm-start cache or host timing state is retained between ticks.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedSaveVec {x:f64,y:f64,z:f64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedSaveQuat {w:f64,x:f64,y:f64,z:f64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedSaveBody {
+    id:u64
+    fixed:bool
+    friction:f64
+    restitution:f64
+    position:OrientedSaveVec
+    velocity:OrientedSaveVec
+    orientation:OrientedSaveQuat
+    angular_momentum:OrientedSaveVec
+    half:OrientedSaveVec
+    mass:f64
+    inertia:OrientedSaveVec
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedSave {
+    version:u64
+    gravity:OrientedSaveVec
+    floor:bool
+    tick:u64
+    count:u64
+    residual:f64
+    bodies:Vec<OrientedSaveBody>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedClosedSave {version:u64,base:OrientedSave,bounds:OrientedSaveVec}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedLinkSave {id:u64,first_id:u64,second_id:u64,rest_m:f64,compliance_m_per_n:f64,lambda:f64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedLinkedSave {version:u64,base:OrientedSave,bounds:Option<OrientedSaveVec>,links:Vec<OrientedLinkSave>,iterations:u64,work_j:f64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedAnchorSave {id:u64,first_id:u64,second_id:u64,rest_m:f64,compliance_m_per_n:f64,lambda:f64,first_local:OrientedSaveVec,second_local:OrientedSaveVec}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedAnchoredSave {version:u64,base:OrientedSave,bounds:Option<OrientedSaveVec>,links:Vec<OrientedAnchorSave>,iterations:u64,work_j:f64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OrientedEnvelope {payload:str,sha256:str}
+priv fn oriented_digest(s:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))}
+priv fn osv(a:vloodx.contact3d.Vec3)->OrientedSaveVec {OrientedSaveVec{x:a.x,y:a.y,z:a.z}}
+priv fn os_vec(a:OrientedSaveVec)->vloodx.contact3d.Vec3 {v(a.x,a.y,a.z)}
+priv fn oriented_capture(w:OrientedWorld)->OrientedSave {
+    let bodies:Vec<OrientedSaveBody>=[]
+    for a in w.bodies {
+        let b=a.body
+        let q=b.orientation
+        bodies.push(OrientedSaveBody{id:a.id,fixed:a.fixed,friction:a.friction,restitution:a.restitution,
+            position:osv(b.position),velocity:osv(b.velocity),angular_momentum:osv(b.angular_momentum),half:osv(b.half),mass:b.mass,inertia:osv(b.inertia),
+            orientation:OrientedSaveQuat{w:q.w,x:q.x,y:q.y,z:q.z}})
+    }
+    OrientedSave{version:1,gravity:osv(w.gravity),floor:w.floor,tick:w.tick,count:w.count,residual:w.residual,bodies:move bodies}
+}
+priv fn oriented_restore(p:OrientedSave)->Option<OrientedWorld> {oriented_restore_limit(p,4224)}
+priv fn oriented_restore_limit(p:OrientedSave,limit:u64)->Option<OrientedWorld> {
+    if p.version!=1 || p.tick>9223372036854775807 || p.count>limit || p.bodies.len()>32 ||
+        !(p.residual>=0.0&&p.residual<1000000.0) {return .None}
+    let .Some(w)=oriented_new(os_vec(p.gravity),p.floor) else {return .None}
+    for a in p.bodies {
+        if a.id==0 || !(a.friction>=0.0&&a.friction<=2.0&&a.restitution>=0.0&&a.restitution<=1.0) {return .None}
+        for b in w.bodies {if b.id==a.id {return .None}}
+        let q=a.orientation
+        let body=RigidCuboid{position:os_vec(a.position),velocity:os_vec(a.velocity),angular_momentum:os_vec(a.angular_momentum),
+            orientation:Rotation{w:q.w,x:q.x,y:q.y,z:q.z},half:os_vec(a.half),mass:a.mass,inertia:os_vec(a.inertia)}
+        if !valid_vec(body.position)||!valid_vec(body.velocity)||!valid_vec(body.angular_momentum)||
+            !(body.mass>=0.001 && body.mass<=100000.0 && body.half.x>=0.01 && body.half.y>=0.01 && body.half.z>=0.01 &&
+                body.half.x<=2.0 && body.half.y<=2.0 && body.half.z<=2.0) {return .None}
+        if !(std.f64.abs(orientation_norm(body.orientation)-1.0)<0.000001) {return .None}
+        let h=body.half
+        let expected=mul(v(h.y*h.y+h.z*h.z,h.x*h.x+h.z*h.z,h.x*h.x+h.y*h.y),body.mass/3.0)
+        if !(body.inertia.x>0.0&&body.inertia.y>0.0&&body.inertia.z>0.0&&
+            norm(sub(expected,body.inertia))<0.00000001*std.num.max(1.0,norm(expected))) {return .None}
+        if a.fixed && (norm(body.velocity)>0.00000001||norm(body.angular_momentum)>0.00000001) {return .None}
+        // Do not recreate/normalize the physical orientation or recalculate
+        // inertia: both would change exact continuation. Store validated bits.
+        w.bodies.push(OrientedBody{id:a.id,body:move body,fixed:a.fixed,friction:a.friction,restitution:a.restitution})
+    }
+    w.tick=p.tick
+    w.count=p.count
+    w.residual=p.residual
+    .Some(move w)
+}
+priv fn restore_closed(p:OrientedSave,bounds:vloodx.contact3d.Vec3)->Option<OrientedWorld> {
+    // 32 bodies x 48 wall corners + 496 pairs x 8 contact samples.
+    if !p.floor {return .None}
+    let .Some(w)=oriented_restore_limit(p,5504) else {return .None}
+    if !oriented_close_domain(mut w,bounds) {return .None}
+    .Some(move w)
+}
+priv fn restore_linked(p:OrientedLinkedSave)->Option<OrientedWorld> {
+    if p.version!=3 || p.links.len()==0 || p.links.len()>64 ||
+        (p.iterations!=0 && p.iterations!=LINK_ITERATIONS) || !std.f64.is_finite(p.work_j) ||
+        (p.iterations==0 && p.work_j!=0.0) {return .None}
+    let base=p.base
+    let .Some(w)=if p.bounds is .Some(bounds) {restore_closed(base,os_vec(bounds))} else {oriented_restore(base)} else {return .None}
+    for row in p.links {
+        let .Some(link)=link_parameters(w,row.id,row.first_id,row.second_id,row.rest_m,row.compliance_m_per_n) else {return .None}
+        if !std.f64.is_finite(row.lambda) || std.f64.abs(row.lambda)>1000000000.0 ||
+           (p.iterations==0 && row.lambda!=0.0) {return .None}
+        link.lambda=row.lambda
+        w.links.push(link)
+    }
+    w.link_iterations=p.iterations;w.link_work_j=p.work_j
+    if p.iterations!=0 && !oriented_links_valid(w) {return .None}
+    .Some(move w)
+}
+priv fn restore_anchored(p:OrientedAnchoredSave)->Option<OrientedWorld> {
+    if p.version!=4 || p.links.len()==0 || p.links.len()>64 ||
+        (p.iterations!=0 && p.iterations!=LINK_ITERATIONS) || !std.f64.is_finite(p.work_j) ||
+        (p.iterations==0 && p.work_j!=0.0) {return .None}
+    let base=p.base
+    let .Some(w)=if p.bounds is .Some(bounds) {restore_closed(base,os_vec(bounds))} else {oriented_restore(base)} else {return .None}
+    for row in p.links {
+        let .Some(link)=anchor_parameters(w,row.id,row.first_id,row.second_id,row.rest_m,row.compliance_m_per_n,os_vec(row.first_local),os_vec(row.second_local)) else {return .None}
+        if !std.f64.is_finite(row.lambda) || std.f64.abs(row.lambda)>1000000000.0 ||
+            (p.iterations==0 && row.lambda!=0.0) {return .None}
+        link.lambda=row.lambda
+        w.links.push(link)
+    }
+    w.link_iterations=p.iterations;w.link_work_j=p.work_j
+    if !has_anchor_links(w) || (p.iterations!=0 && !oriented_links_valid(w)) {return .None}
+    .Some(move w)
+}
+pub fn oriented_save_checkpoint(w:OrientedWorld)->Option<str> {
+    let p=oriented_capture(w)
+    let payload=if has_anchor_links(w) {
+        let links:Vec<OrientedAnchorSave>=[]
+        for l in w.links {
+            links.push(OrientedAnchorSave{id:l.id,first_id:w.bodies[l.first].id,second_id:w.bodies[l.second].id,
+                rest_m:l.rest_m,compliance_m_per_n:l.compliance_m_per_n,lambda:l.lambda,first_local:osv(l.first_local),second_local:osv(l.second_local)})
+        }
+        let bounds:Option<OrientedSaveVec>=if w.bounds is .Some(b) {.Some(osv(b))} else {.None}
+        let data=OrientedAnchoredSave{version:4,base:move p,bounds,links:move links,iterations:w.link_iterations,work_j:w.link_work_j}
+        if !restore_anchored(data).is_some() {return .None}
+        std.json.encode(data)
+    } else if w.links.len()>0 {
+        let links:Vec<OrientedLinkSave>=[]
+        for l in w.links {
+            links.push(OrientedLinkSave{id:l.id,first_id:w.bodies[l.first].id,second_id:w.bodies[l.second].id,
+                rest_m:l.rest_m,compliance_m_per_n:l.compliance_m_per_n,lambda:l.lambda})
+        }
+        let bounds:Option<OrientedSaveVec>=if w.bounds is .Some(b) {.Some(osv(b))} else {.None}
+        let data=OrientedLinkedSave{version:3,base:move p,bounds,links:move links,iterations:w.link_iterations,work_j:w.link_work_j}
+        if !restore_linked(data).is_some() {return .None}
+        std.json.encode(data)
+    } else if w.bounds is .Some(bounds) {
+        if !restore_closed(p,bounds).is_some() {return .None}
+        std.json.encode(OrientedClosedSave{version:2,base:move p,bounds:osv(bounds)})
+    } else {
+        if !oriented_restore(p).is_some() {return .None}
+        std.json.encode(p)
+    }
+    let text=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload})
+    if std.bytes.of_str(text).len()>262144 {return .None}
+    .Some(move text)
+}
+pub fn oriented_load_checkpoint(text:str)->Option<OrientedWorld> {
+    if std.bytes.of_str(text).len()>262144 {return .None}
+    let e=try {std.json.decode<OrientedEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if e.sha256!=oriented_digest(e.payload) {return .None}
+    let p=try {std.json.decode<OrientedSave>(e.payload)?} catch {std.json.Bad{..}=>{
+        let closed=try {std.json.decode<OrientedClosedSave>(e.payload)?} catch {std.json.Bad{..}=>{
+            let linked=try {std.json.decode<OrientedLinkedSave>(e.payload)?} catch {std.json.Bad{..}=>{
+                let anchored=try {std.json.decode<OrientedAnchoredSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+                return restore_anchored(anchored)
+            }}
+            return restore_linked(linked)
+        }}
+        if closed.version!=2 {return .None}
+        return restore_closed(closed.base,os_vec(closed.bounds))
+    }}
+    oriented_restore(p)
+}
+test "oriented checkpoint exact rotating stack and pin continuation" {
+    let .Some(a)=stack_fixture() else {assert false;return}
+    for _ in 0..20 {assert oriented_step(mut a)}
+    assert oriented_pin(mut a,10,true)
+    let .Some(text)=oriented_save_checkpoint(a) else {assert false;return}
+    let .Some(b)=oriented_load_checkpoint(text) else {assert false;return}
+    assert std.json.encode(oriented_snapshot(a))==std.json.encode(oriented_snapshot(b))
+    assert oriented_save_checkpoint(b)==.Some(text)
+    assert oriented_pin(mut a,10,false) && oriented_pin(mut b,10,false)
+    for _ in 0..120 {
+        assert oriented_step(mut a) && oriented_step(mut b)
+        assert oriented_save_checkpoint(a)==oriented_save_checkpoint(b)
+    }
+}
+test "oriented checkpoint rejects corrupt duplicate identities and invalid inertia" {
+    let .Some(a)=stack_fixture() else {assert false;return}
+    let p=oriented_capture(a)
+    let payload=std.json.encode(p)
+    let bad=std.json.encode(OrientedEnvelope{sha256:"invalid",payload})
+    assert !oriented_load_checkpoint(bad).is_some()
+    p.bodies[1].id=p.bodies[0].id
+    let payload=std.json.encode(p)
+    let duplicate=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload})
+    assert !oriented_load_checkpoint(duplicate).is_some()
+    p.bodies[1].id=11
+    p.bodies[1].inertia.x= -1.0
+    let payload=std.json.encode(p)
+    let invalid=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload})
+    assert !oriented_load_checkpoint(invalid).is_some()
+}

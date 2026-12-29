@@ -1,0 +1,357 @@
+namespace vloodx.free_surface_pressure3d
+
+// Separate 3D incompressible linear free-surface authority. Actual x/y/z
+// MAC momentum, finite-depth surface volume and midpoint pressure solve.
+// Reference domain is a fixed rectangular tank (no dry/front/overturning,
+// nonlinear advection, particle transport, or moving rigid inclusions).
+pub struct Tank3 {
+    priv nx:u64
+    priv ny:u64
+    priv nz:u64
+    priv dx:f64
+    priv time:f64
+    priv pressure_time:f64
+    priv eta:Vec<f64>
+    priv u:Vec<f64>
+    priv v:Vec<f64>
+    priv w:Vec<f64>
+    priv p:Vec<f64>
+    priv residual:f64
+    priv iterations:u64
+    priv valid:bool
+}
+
+@derive(std.Json)
+pub struct Snapshot3 {
+    pub nx:u64
+    pub ny:u64
+    pub nz:u64
+    pub dx_m:f64
+    pub time_s:f64
+    pub pressure_time_s:f64
+    pub pressure_valid:bool
+    pub volume_m3:f64
+    pub mass_kg:f64
+    pub surface_m:Vec<f64>
+    pub pressure_pa:Vec<f64>
+    pub u_face_ms:Vec<f64>
+    pub v_face_ms:Vec<f64>
+    pub w_face_ms:Vec<f64>
+    pub divergence_rms_s1:f64
+    pub wall_normal_max_ms:f64
+    pub wave_energy_j:f64
+    pub pressure_residual_rms_pa_m2:f64
+    pub pressure_iterations:u64
+    pub floor_pressure_load_n:f64
+}
+priv fn rho()->f64 { 1000.0 }
+priv fn g()->f64 { 9.81 }
+priv fn pi()->f64 { 3.141592653589793 }
+priv fn sq(a:f64)->f64 { a*a }
+priv fn abs(a:f64)->f64 { if a<0.0 { -a } else { a } }
+priv fn max(a:f64,b:f64)->f64 { if a>b { a } else { b } }
+priv fn finite(a:f64)->bool { std.f64.is_finite(a) }
+priv fn cosh(a:f64)->f64 { 0.5*(std.f64.exp(a)+std.f64.exp(-a)) }
+priv fn ci(t:Tank3,x:u64,y:u64,z:u64)->u64 { (z*t.ny+y)*t.nx+x }
+priv fn ui(t:Tank3,x:u64,y:u64,z:u64)->u64 { (z*t.ny+y)*(t.nx+1)+x }
+priv fn vi(t:Tank3,x:u64,y:u64,z:u64)->u64 { (z*(t.ny+1)+y)*t.nx+x }
+
+pub fn new(nx:u64,ny:u64,nz:u64,width:f64)->Option<Tank3> {
+    if nx<4 || nx>64 || ny<4 || ny>64 || nz<2 || nz>64 || nx*ny*nz>65536 || !finite(width) || width<0.1 || width>10.0 { return .None }
+    .Some(Tank3 { nx,ny,nz,dx:width/nx.to_f64(),time:0.0,pressure_time:0.0,eta:Vec.filled(nx*ny,0.0),u:Vec.filled((nx+1)*ny*nz,0.0),v:Vec.filled(nx*(ny+1)*nz,0.0),w:Vec.filled(nx*ny*(nz+1),0.0),p:Vec.filled(nx*ny*nz,0.0),residual:0.0,iterations:0,valid:true })
+}
+
+// Small-amplitude closed-tank standing eigenmode in both horizontal axes.
+// Modes may be axial; at least one horizontal wavenumber is nonzero.
+pub fn standing_wave(mut t:Tank3,m:u64,n:u64,a:f64)->bool {
+    if t.time!=0.0 || m>=t.nx/2 || n>=t.ny/2 || m+n==0 || !finite(a) || abs(a)>0.02*t.dx*t.nz.to_f64() { return false }
+    t.valid=a==0.0
+    for y in 0..t.ny {
+        for x in 0..t.nx {
+            t.eta[y*t.nx+x]=a*std.f64.cos(pi()*m.to_f64()*(x.to_f64()+0.5)/t.nx.to_f64())*std.f64.cos(pi()*n.to_f64()*(y.to_f64()+0.5)/t.ny.to_f64())
+        }
+    }
+    true
+}
+priv fn div(t:Tank3,x:u64,y:u64,z:u64)->f64 {
+    (t.u[ui(t,x+1,y,z)]-t.u[ui(t,x,y,z)]+t.v[vi(t,x,y+1,z)]-t.v[vi(t,x,y,z)]+t.w[ci(t,x,y,z+1)]-t.w[ci(t,x,y,z)])/t.dx
+}
+priv fn lap(v:Vec<f64>,i:u64,nx:u64,ny:u64,nz:u64,top:f64)->f64 {
+    let layer=nx*ny
+    let x=i%nx
+    let y=(i/nx)%ny
+    let z=i/layer
+    let out:f64=0.0
+    if x>0 { out+=v[i]-v[i-1] }
+    if x+1<nx { out+=v[i]-v[i+1] }
+    if y>0 { out+=v[i]-v[i-nx] }
+    if y+1<ny { out+=v[i]-v[i+nx] }
+    if z>0 { out+=v[i]-v[i-layer] }
+    if z+1<nz { out+=v[i]-v[i+layer] }
+    else { out+=top*v[i] }
+    out
+}
+
+// Same physical midpoint surface relation as the verified 2D stage.
+// p'_top=rho*g*eta_mid, eta_new=eta_old+dt*(w_old+w_new)/2.
+// Solved simultaneously by its Robin contribution to the SPD pressure
+// operator. No pressure projection or extra vertical impulse elsewhere.
+pub fn step(mut t:Tank3,dt:f64)->Option<Snapshot3> {
+    if !finite(dt) || dt<=0.0 || dt>0.02 { return .None }
+    let nx=t.nx
+    let ny=t.ny
+    let nz=t.nz
+    let layer=nx*ny
+    let count=layer*nz
+    let dx=t.dx
+    let a=dt*dt*g()/(2.0*dx)
+    let top=2.0/(1.0+a)
+    let predicted:Vec<f64>=Vec.filled(layer,0.0)
+    for j in 0..layer { predicted[j]=((1.0-a)*t.w[nz*layer+j]-2.0*dt*g()*t.eta[j]/dx)/(1.0+a) }
+    let rhs:Vec<f64>=Vec.filled(count,0.0)
+    let p:Vec<f64>=Vec.filled(count,0.0)
+    let r:Vec<f64>=Vec.filled(count,0.0)
+    let d:Vec<f64>=Vec.filled(count,0.0)
+    let ap:Vec<f64>=Vec.filled(count,0.0)
+    let rr:f64=0.0
+    for i in 0..count {
+        let divergence=div(t,i%nx,(i/nx)%ny,i/layer)
+        if i/layer+1==nz { divergence+=(predicted[i%layer]-t.w[nz*layer+i%layer])/dx }
+        rhs[i]=-rho()*dx*dx*divergence/dt
+        r[i]=rhs[i]
+        d[i]=r[i]
+        rr+=sq(r[i])
+    }
+    let tolerance=max(rr*1e-22,count.to_f64()*1e-20)
+    let iterations:u64=0
+    while rr>tolerance && iterations<16*(nx+ny+nz) {
+        let denom:f64=0.0
+        for i in 0..count { ap[i]=lap(d,i,nx,ny,nz,top)
+            denom+=d[i]*ap[i] }
+        if denom<=0.0 || !finite(denom) { return .None }
+        let alpha=rr/denom
+        let next:f64=0.0
+        for i in 0..count { p[i]+=alpha*d[i]
+            r[i]-=alpha*ap[i]
+            next+=sq(r[i]) }
+        if !finite(next) { return .None }
+        let beta=next/rr
+        for i in 0..count { d[i]=r[i]+beta*d[i] }
+        rr=next
+        iterations+=1
+    }
+    if rr>tolerance { return .None }
+    let residual:f64=0.0
+    for i in 0..count { residual+=sq((lap(p,i,nx,ny,nz,top)-rhs[i])/(dx*dx)) }
+    let scale=dt/(rho()*dx)
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 1..nx { t.u[ui(t,x,y,z)]-=scale*(p[ci(t,x,y,z)]-p[ci(t,x-1,y,z)]) }
+        }
+        for y in 1..ny {
+            for x in 0..nx { t.v[vi(t,x,y,z)]-=scale*(p[ci(t,x,y,z)]-p[ci(t,x,y-1,z)]) }
+        }
+    }
+    for z in 1..nz {
+        for j in 0..layer { t.w[z*layer+j]-=scale*(p[z*layer+j]-p[(z-1)*layer+j]) }
+    }
+    for j in 0..layer {
+        let old=t.w[nz*layer+j]
+        t.w[nz*layer+j]=predicted[j]+scale*top*p[(nz-1)*layer+j]
+        t.eta[j]+=0.5*dt*(old+t.w[nz*layer+j])
+    }
+    t.pressure_time=t.time+0.5*dt
+    t.time+=dt
+    t.p=move p
+    t.residual=std.f64.sqrt(residual/count.to_f64())
+    t.iterations=iterations
+    t.valid=true
+    .Some(snapshot(t))
+}
+
+pub fn snapshot(t:Tank3)->Snapshot3 {
+    let area=t.dx*t.dx
+    let cellvol=area*t.dx
+    let h=t.nz.to_f64()*t.dx
+    let layer=t.nx*t.ny
+    let volume:f64=0.0
+    let energy:f64=0.0
+    let surface:Vec<f64>=[]
+    let pressure:Vec<f64>=[]
+    let divsum:f64=0.0
+    let wall:f64=0.0
+    let floor:f64=0.0
+    for j in 0..layer {
+        surface.push(h+t.eta[j])
+        volume+=(h+t.eta[j])*area
+        energy+=0.5*rho()*g()*sq(t.eta[j])*area
+        wall=max(wall,abs(t.w[j]))
+        // At the static solid wall the perturbation has zero normal gradient.
+        // Hydrostatic base extrapolates analytically to actual z=0 face.
+        floor+=(rho()*g()*h+t.p[j])*area
+    }
+    for z in 0..t.nz {
+        for y in 0..t.ny {
+            wall=max(wall,abs(t.u[ui(t,0,y,z)]))
+            wall=max(wall,abs(t.u[ui(t,t.nx,y,z)]))
+            for x in 1..t.nx { energy+=0.5*rho()*cellvol*sq(t.u[ui(t,x,y,z)]) }
+            for x in 0..t.nx {
+                pressure.push(rho()*g()*(h-(z.to_f64()+0.5)*t.dx)+t.p[ci(t,x,y,z)])
+                divsum+=sq(div(t,x,y,z))
+            }
+        }
+        for x in 0..t.nx {
+            wall=max(wall,abs(t.v[vi(t,x,0,z)]))
+            wall=max(wall,abs(t.v[vi(t,x,t.ny,z)]))
+            for y in 1..t.ny { energy+=0.5*rho()*cellvol*sq(t.v[vi(t,x,y,z)]) }
+        }
+    }
+    for z in 1..t.nz+1 {
+        for j in 0..layer { energy+=0.5*rho()*cellvol*sq(t.w[z*layer+j])*(if z==t.nz { 0.5 } else { 1.0 }) }
+    }
+    .{ nx:t.nx,ny:t.ny,nz:t.nz,dx_m:t.dx,time_s:t.time,pressure_time_s:t.pressure_time,pressure_valid:t.valid,volume_m3:volume,mass_kg:rho()*volume,surface_m:move surface,pressure_pa:move pressure,
+        u_face_ms:t.u.clone(),v_face_ms:t.v.clone(),w_face_ms:t.w.clone(),divergence_rms_s1:std.f64.sqrt(divsum/(layer*t.nz).to_f64()),wall_normal_max_ms:wall,wave_energy_j:energy,pressure_residual_rms_pa_m2:t.residual,pressure_iterations:t.iterations,floor_pressure_load_n:floor }
+}
+
+@derive(std.Json)
+pub struct Wave3 {
+    pub nx:u64
+    pub ny:u64
+    pub nz:u64
+    pub steps:u64
+    pub time_s:f64
+    pub exact_amplitude_m:f64
+    pub actual_amplitude_m:f64
+    pub amplitude_error_m:f64
+    pub pressure_rms_error_pa:f64
+    pub max_volume_error_m3:f64
+    pub max_divergence_s1:f64
+    pub max_wall_normal_ms:f64
+    pub max_relative_energy_error:f64
+    pub max_pressure_residual_pa_m2:f64
+    pub max_floor_load_error_n:f64
+    pub peak_u_ms:f64
+    pub peak_v_ms:f64
+    pub peak_w_ms:f64
+}
+
+pub fn measurement(nx:u64,steps:u64,dt:f64)->Option<Wave3> {
+    let .Some(t)=new(nx,nx,nx/2,1.0) else { return .None }
+    let amplitude=0.005
+    if !standing_wave(mut t,1,1,amplitude) { return .None }
+    let start=snapshot(t)
+    let max_vol:f64=0.0
+    let max_div:f64=0.0
+    let max_wall:f64=0.0
+    let max_energy:f64=0.0
+    let max_res:f64=0.0
+    let max_floor:f64=0.0
+    let peak_u:f64=0.0
+    let peak_v:f64=0.0
+    let peak_w:f64=0.0
+    for _ in 0..steps {
+        let .Some(s)=step(mut t,dt) else { return .None }
+        max_vol=max(max_vol,abs(s.volume_m3-start.volume_m3))
+        max_div=max(max_div,s.divergence_rms_s1)
+        max_wall=max(max_wall,s.wall_normal_max_ms)
+        max_energy=max(max_energy,abs(s.wave_energy_j/start.wave_energy_j-1.0))
+        max_res=max(max_res,s.pressure_residual_rms_pa_m2)
+        // Zero mean surface mode and no net vertical center-of-mass motion
+        // at linear order; integral floor force equals total static weight.
+        max_floor=max(max_floor,abs(s.floor_pressure_load_n-start.mass_kg*g()))
+        for val in s.u_face_ms { peak_u=max(peak_u,abs(val)) }
+        for val in s.v_face_ms { peak_v=max(peak_v,abs(val)) }
+        for val in s.w_face_ms { peak_w=max(peak_w,abs(val)) }
+    }
+    let k=pi()*std.f64.sqrt(2.0)
+    let ex=std.f64.exp(k)
+    let omega=std.f64.sqrt(g()*k*(ex-1.0)/(ex+1.0))
+    let expected=amplitude*std.f64.cos(omega*t.time)
+    let mid=amplitude*std.f64.cos(omega*t.pressure_time)
+    let actual:f64=0.0
+    let p_error:f64=0.0
+    for y in 0..t.ny {
+        for x in 0..t.nx {
+            let basis=std.f64.cos(pi()*(x.to_f64()+0.5)*t.dx)*std.f64.cos(pi()*(y.to_f64()+0.5)*t.dx)
+            actual+=t.eta[y*t.nx+x]*basis*4.0/(t.nx*t.ny).to_f64()
+            for z in 0..t.nz {
+                let expected_p=rho()*g()*mid*basis*cosh(k*(z.to_f64()+0.5)*t.dx)/cosh(k*0.5)
+                p_error+=sq(t.p[ci(t,x,y,z)]-expected_p)
+            }
+        }
+    }
+    .Some(Wave3 { nx,ny:nx,nz:nx/2,steps,time_s:t.time,exact_amplitude_m:expected,actual_amplitude_m:actual,amplitude_error_m:abs(actual-expected),pressure_rms_error_pa:std.f64.sqrt(p_error/(t.nx*t.ny*t.nz).to_f64()),max_volume_error_m3:max_vol,max_divergence_s1:max_div,max_wall_normal_ms:max_wall,max_relative_energy_error:max_energy,max_pressure_residual_pa_m2:max_res,max_floor_load_error_n:max_floor,peak_u_ms:peak_u,peak_v_ms:peak_v,peak_w_ms:peak_w })
+}
+
+test "3D free surface physical rest pressure and supporting floor load" {
+    let .Some(t)=new(8,12,4,1.0) else { assert false
+        return }
+    for _ in 0..20 {
+        let .Some(s)=step(mut t,0.01) else { assert false
+            return }
+        assert s.volume_m3==0.75 && s.mass_kg==750.0
+        assert s.wall_normal_max_ms==0.0 && s.divergence_rms_s1==0.0 && s.wave_energy_j==0.0
+        assert abs(s.floor_pressure_load_n-s.mass_kg*g())<1e-8
+        assert s.pressure_pa.len()==384
+        assert abs((s.pressure_pa[0]-s.pressure_pa[96])/t.dx-rho()*g())<1e-8
+    }
+    let s=snapshot(t)
+    assert s.pressure_pa.len()==384
+    assert s.pressure_valid
+}
+
+test "3D free surface oblique pressure wave converges and conserves" {
+    let .Some(a)=measurement(8,60,0.005) else { assert false
+        return }
+    let .Some(b)=measurement(16,60,0.005) else { assert false
+        return }
+    let .Some(c)=measurement(24,60,0.005) else { assert false
+        return }
+    assert b.amplitude_error_m<a.amplitude_error_m && c.amplitude_error_m<b.amplitude_error_m
+    assert b.pressure_rms_error_pa<a.pressure_rms_error_pa && c.pressure_rms_error_pa<b.pressure_rms_error_pa
+    assert c.amplitude_error_m<0.00003 && c.pressure_rms_error_pa<0.2
+    for s in [a,b,c] {
+        assert s.max_volume_error_m3<1e-10 && s.max_divergence_s1<1e-8 && s.max_wall_normal_ms==0.0
+        assert s.max_relative_energy_error<1e-8 && s.max_floor_load_error_n<1e-7
+        assert s.peak_u_ms>0.001 && s.peak_v_ms>0.001 && s.peak_w_ms>0.001
+    }
+}
+
+test "3D free surface exact replay and axial 2D consistency" {
+    let .Some(a)=new(8,8,4,1.0) else { assert false
+        return }
+    let .Some(b)=new(8,8,4,1.0) else { assert false
+        return }
+    let .Some(c)=vloodx.free_surface_pressure.new(8,4,1.0) else { assert false
+        return }
+    assert !standing_wave(mut a,0,0,0.005) && !standing_wave(mut a,1,1,0.1)
+    assert standing_wave(mut a,1,0,0.005) && standing_wave(mut b,1,0,0.005)
+    assert vloodx.free_surface_pressure.standing_wave(mut c,0.005)
+    assert !snapshot(a).pressure_valid
+    assert step(mut a,0.03).is_none()
+    for _ in 0..20 {
+        let .Some(ra)=step(mut a,0.005) else { assert false
+            return }
+        let .Some(rb)=step(mut b,0.005) else { assert false
+            return }
+        let .Some(rc)=vloodx.free_surface_pressure.step(mut c,0.005) else { assert false
+            return }
+        assert ra.pressure_valid && ra.pressure_pa==rb.pressure_pa
+        assert ra.surface_m==rb.surface_m && ra.u_face_ms==rb.u_face_ms && ra.v_face_ms==rb.v_face_ms && ra.w_face_ms==rb.w_face_ms
+        assert abs(ra.volume_m3-rc.volume_m3)<1e-12
+        for x in 0..8 { assert abs(ra.surface_m[x]-rc.surface_m[x])<1e-12 }
+        assert abs(ra.wave_energy_j-rc.wave_energy_j)<1e-10
+    }
+    assert !standing_wave(mut a,1,0,0.005)
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    let results:Vec<Wave3>=[]
+    for nx in [8u64,16u64,24u64] {
+        let .Some(r)=measurement(nx,60,0.005) else { return 1 }
+        results.push(move r)
+    }
+    let json=std.json.encode(results)
+    std.sys.Stdio.write_out("$json\n") ?? ()
+    0
+}

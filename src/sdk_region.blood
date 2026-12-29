@@ -1,0 +1,60 @@
+namespace vloodx.sdk
+
+// The new sparse region exports are additive to ABI 1. The JSON request
+// schema is independently versioned and discoverable by native callers.
+@export("vloodx_sparse_region_schema_version")
+pub fn sparse_region_schema_version()->u32 {vloodx.chunks.REGION_API_SCHEMA.to_u32()}
+
+@export("vloodx_sparse_region_max_bytes")
+pub fn sparse_region_max_bytes()->u64 {vloodx.chunks.REGION_API_BYTES}
+
+@export("vloodx_sparse_region_plan")
+pub fn sparse_region_plan(handle:u64,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64,mut output:[u8])->u64 {
+    let b=vloodx.chunks.RegionBounds{x0,y0,z0,x1,y1,z1}
+    let text=std.hot.try_with_box<vloodx.chunks.World,str>(handle,|w| {
+        let .Some(p)=vloodx.chunks.prepare_region_transport(w,b) else {return ""}
+        std.json.encode(p)
+    }) ?? ""
+    write_text(text,mut output)
+}
+
+// Bit 0 = inside logical bounds; bit 1 = available to the current region;
+// bit 2 = paged. Zero means outside or invalid handle.
+@export("vloodx_sparse_availability")
+pub fn sparse_availability(handle:u64,x:u64,y:u64,z:u64)->u32 {
+    std.hot.try_with_box<vloodx.chunks.World,u32>(handle,|w| {
+        let a=vloodx.chunks.region_availability(w,x,y,z)
+        (if a.inside_world {1u32} else {0u32})|(if a.available {2u32} else {0u32})|(if a.paged {4u32} else {0u32})
+    }) ?? 0
+}
+
+@export("vloodx_sparse_region_current")
+pub fn sparse_region_current(handle:u64,mut output:[u8])->u64 {
+    let text=std.hot.try_with_box<vloodx.chunks.World,str>(handle,|w| {std.json.encode(vloodx.chunks.region_status(w))}) ?? ""
+    write_text(text,mut output)
+}
+
+priv struct RegionReply {needed:u64, text:str}
+
+// A short output only returns a conservative bounded size. A full buffer
+// returns the exact committed result byte count (no trailing NUL).
+@export("vloodx_sparse_region_switch")
+pub fn sparse_region_switch(handle:u64,input:[u8],mut output:[u8])->u64 {
+    if input.len()>vloodx.chunks.REGION_API_BYTES {return 0}
+    let .Some(text)=read_text(input) else {return 0}
+    let r=try {std.json.decode<vloodx.chunks.RegionRequest>(text)?} catch {std.json.Bad{..} => return 0}
+    let capacity=output.len()
+    let reply=std.hot.try_with_box_mut<vloodx.chunks.World,RegionReply>(handle,|mut w| {
+        let bound=vloodx.chunks.region_request_bound(w,r)
+        if bound==0 {return RegionReply{needed:0,text:""}}
+        if capacity<bound {return RegionReply{needed:bound,text:""}}
+        let .Some(result)=vloodx.chunks.switch_region(mut w,r.bounds,r.world_version,r.tick,r.token,r.packets) else {return RegionReply{needed:0,text:""}}
+        let encoded=std.json.encode(result)
+        // All possible result metadata is covered by the conservative
+        // preview bound before mutation.
+        assert std.bytes.of_str(encoded).len()<=bound
+        RegionReply{needed:bound,text:move encoded}
+    }) ?? RegionReply{needed:0,text:""}
+    if reply.text=="" {return reply.needed}
+    write_text(reply.text,mut output)
+}

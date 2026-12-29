@@ -1,0 +1,173 @@
+namespace vloodx.cuboid
+
+// Anchors are metric body-local offsets inside actual OBBs. For each
+// iteration C=|p_b+R_b r_b-p_a-R_a r_a|-rest. The gradient uses world
+// inverse inertia and the point Jacobians, not a center spring.
+priv fn offset_link(l:CenterLink)->bool {norm(l.first_local)>0.0 || norm(l.second_local)>0.0}
+priv fn has_anchor_links(w:OrientedWorld)->bool {
+    for l in w.links {if offset_link(l) {return true}}
+    false
+}
+priv fn anchor_point(b:RigidCuboid,r:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {add(b.position,rotate(b.orientation,r))}
+priv fn link_delta(w:OrientedWorld,l:CenterLink)->vloodx.contact3d.Vec3 {
+    if !offset_link(l) {return sub(w.bodies[l.second].body.position,w.bodies[l.first].body.position)}
+    sub(anchor_point(w.bodies[l.second].body,l.second_local),anchor_point(w.bodies[l.first].body,l.first_local))
+}
+pub fn oriented_anchor_add(mut w:OrientedWorld,id:u64,first_id:u64,second_id:u64,first_local:vloodx.contact3d.Vec3,second_local:vloodx.contact3d.Vec3,rest_m:f64,compliance_m_per_n:f64)->bool {
+    let .Some(l)=anchor_parameters(w,id,first_id,second_id,rest_m,compliance_m_per_n,first_local,second_local) else {return false}
+    if !offset_link(l) {return oriented_distance_add(mut w,id,first_id,second_id,rest_m,compliance_m_per_n)}
+    if std.f64.abs(norm(link_delta(w,l))-rest_m)>std.num.max(0.05,rest_m*0.25) {return false}
+    w.links.push(l);reset_oriented_links(mut w);true
+}
+@derive(std.Json)
+pub struct OrientedAnchorState {
+    pub distance:OrientedDistanceState
+    pub first_local:OrientedVector
+    pub second_local:OrientedVector
+    pub first_world:OrientedVector
+    pub second_world:OrientedVector
+}
+pub fn oriented_anchor(w:OrientedWorld,id:u64)->Option<OrientedAnchorState> {
+    for l in w.links {
+        if l.id==id {return .Some(OrientedAnchorState{distance:link_state(w,l),first_local:ov(l.first_local),second_local:ov(l.second_local),
+            first_world:ov(anchor_point(w.bodies[l.first].body,l.first_local)),second_world:ov(anchor_point(w.bodies[l.second].body,l.second_local))})}
+    }
+    .None
+}
+priv fn anchor_inverse_inertia(b:OrientedBody,g:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {
+    if b.fixed {return v(0.0,0.0,0.0)}
+    world_tensor(b.body.orientation,inverse_diagonal(b.body.inertia),g)
+}
+priv fn project_anchor_links(mut w:OrientedWorld)->bool {
+    reset_oriented_links(mut w)
+    let displacement:Vec<vloodx.contact3d.Vec3>=Vec.filled(w.bodies.len(),v(0.0,0.0,0.0))
+    let angular_impulse:Vec<vloodx.contact3d.Vec3>=Vec.filled(w.bodies.len(),v(0.0,0.0,0.0))
+    let before:Vec<f64>=[]
+    for b in w.bodies {before.push(kinetic_energy(b.body))}
+    for _ in 0..LINK_ITERATIONS {
+        for i in 0..w.links.len() {
+            let l=w.links[i]
+            let delta=link_delta(w,l);let length=norm(delta)
+            if !(length>0.000000001) {return false}
+            let n=mul(delta,1.0/length)
+            let ra=rotate(w.bodies[l.first].body.orientation,l.first_local)
+            let rb=rotate(w.bodies[l.second].body.orientation,l.second_local)
+            let ga=cross(ra,mul(n,-1.0));let gb=cross(rb,n)
+            let ja=anchor_inverse_inertia(w.bodies[l.first],ga)
+            let jb=anchor_inverse_inertia(w.bodies[l.second],gb)
+            let ia=inv_mass(w.bodies[l.first]);let ib=inv_mass(w.bodies[l.second])
+            let effective=ia+ib+dot(ga,ja)+dot(gb,jb)
+            if !(effective>0.0) {return false}
+            let alpha=link_alpha(l)
+            let dl=-(length-l.rest_m+alpha*l.lambda)/(effective+alpha)
+            if !std.f64.is_finite(dl) || std.f64.abs(l.lambda+dl)>1000000000.0 {return false}
+            let da=mul(n,-ia*dl);let db=mul(n,ib*dl)
+            let dqa=mul(ja,dl);let dqb=mul(jb,dl)
+            if norm(dqa)>0.25 || norm(dqb)>0.25 {return false}
+            let .Some(qa)=rotate_by(w.bodies[l.first].body.orientation,dqa,1.0) else {return false}
+            let .Some(qb)=rotate_by(w.bodies[l.second].body.orientation,dqb,1.0) else {return false}
+            w.bodies[l.first].body.position=add(w.bodies[l.first].body.position,da)
+            w.bodies[l.second].body.position=add(w.bodies[l.second].body.position,db)
+            w.bodies[l.first].body.orientation=qa;w.bodies[l.second].body.orientation=qb
+            displacement[l.first]=add(displacement[l.first],da);displacement[l.second]=add(displacement[l.second],db)
+            if !w.bodies[l.first].fixed {angular_impulse[l.first]=add(angular_impulse[l.first],mul(ga,dl/LINK_DT))}
+            if !w.bodies[l.second].fixed {angular_impulse[l.second]=add(angular_impulse[l.second],mul(gb,dl/LINK_DT))}
+            w.links[i].lambda+=dl
+        }
+        correct_positions_pass(mut w)
+    }
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].fixed {continue}
+        w.bodies[i].body.velocity=add(w.bodies[i].body.velocity,mul(displacement[i],1.0/LINK_DT))
+        w.bodies[i].body.angular_momentum=add(w.bodies[i].body.angular_momentum,angular_impulse[i])
+        if !(norm(w.bodies[i].body.velocity)<=100.0 && norm(angular_velocity(w.bodies[i].body))<=100.0) {return false}
+        w.link_work_j+=kinetic_energy(w.bodies[i].body)-before[i]
+    }
+    w.link_iterations=LINK_ITERATIONS
+    std.f64.is_finite(w.link_work_j)
+}
+
+test "native oriented local anchor applies analytic offset torque and preserves free-pair linear momentum" {
+    let z=v(0.0,0.0,0.0)
+    let h=v(0.1,0.1,0.1)
+    let .Some(w)=oriented_new(z,false) else {assert false;return}
+    let .Some(a)=create(v(0.5,0.5,0.8),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(b)=create(v(1.0,0.5,0.8),z,h,1000.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut w,10,a,false,0.4,0.0) && oriented_add(mut w,20,b,false,0.4,0.0)
+    let r=v(0.0,0.1,0.0)
+    // Near-linear perturbation: effective inverse mass = 2/m+2 r²/I.
+    let rest=0.49999;let compliance=0.00001
+    let expected_lambda= -(0.5-rest)/(2.0/a.mass+2.0*0.01/a.inertia.z+compliance/(LINK_DT*LINK_DT))
+    assert oriented_anchor_add(mut w,30,10,20,r,r,rest,compliance)
+    assert oriented_step(mut w)
+    let .Some(aa)=oriented_body(w,10) else {assert false;return}
+    let .Some(bb)=oriented_body(w,20) else {assert false;return}
+    let torque_a=0.1*expected_lambda/LINK_DT
+    assert std.f64.abs(aa.body.angular_momentum.z-torque_a)<0.000000001
+    assert std.f64.abs(bb.body.angular_momentum.z+torque_a)<0.000000001
+    assert aa.body.orientation.z<0.0 && bb.body.orientation.z>0.0
+    assert norm(oriented_report(w).linear_momentum)<0.000000001
+    assert norm(oriented_report(w).angular_momentum)<0.000000001
+    let .Some(s)=oriented_anchor(w,30) else {assert false;return}
+    assert std.f64.abs(s.distance.residual_m)<0.000000001 && s.distance.signed_force_n>0.0
+    assert s.first_local.y==0.1 && s.first_world.x>aa.body.position.x
+    let .Some(saved)=oriented_save_checkpoint(w) else {assert false;return}
+    assert !oriented_anchor_add(mut w,31,10,20,v(0.0,0.10001,0.0),r,rest,compliance)
+    assert oriented_save_checkpoint(w)==.Some(saved.clone())
+    let .Some(copy)=oriented_load_checkpoint(saved) else {assert false;return}
+    assert oriented_save_checkpoint(copy)==oriented_save_checkpoint(w)
+    for _ in 0..120 {assert oriented_step(mut w) && oriented_step(mut copy);assert oriented_save_checkpoint(w)==oriented_save_checkpoint(copy)}
+}
+
+test "native oriented local anchor hanging body rotates under gravity with fixed anchor and exact checkpoint" {
+    let z=v(0.0,0.0,0.0);let h=v(0.1,0.1,0.1)
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    assert oriented_close_domain(mut w,v(3.0,3.0,3.0))
+    let .Some(a)=create(v(1.1,1.0,2.0),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(b)=create(v(1.0,1.0,1.5),z,h,1000.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut w,1,a,true,0.4,0.0) && oriented_add(mut w,2,b,false,0.4,0.0)
+    assert oriented_anchor_add(mut w,3,1,2,z,v(0.1,0.0,0.0),0.5,0.0001)
+    assert oriented_step(mut w)
+    let .Some(p)=oriented_body(w,2) else {assert false;return}
+    assert p.body.angular_momentum.y<0.0 && p.body.orientation.y<0.0
+    assert !oriented_pin(mut w,2,true)
+    for _ in 0..119 {assert oriented_step(mut w)}
+    let .Some(s)=oriented_anchor(w,3) else {assert false;return}
+    let .Some(f)=oriented_body(w,1) else {assert false;return}
+    assert f.fixed && f.body.position.z==2.0 && f.body.orientation.w==1.0
+    assert std.f64.abs(s.distance.residual_m)<0.00001
+    assert oriented_report(w).maximum_penetration_m<0.00001
+    let .Some(saved)=oriented_save_checkpoint(w) else {assert false;return}
+    let env=try {std.json.decode<OrientedEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let data=try {std.json.decode<OrientedAnchoredSave>(env.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    assert data.version==4
+    let .Some(copy)=oriented_load_checkpoint(saved) else {assert false;return}
+    assert oriented_save_checkpoint(copy)==oriented_save_checkpoint(w)
+    for _ in 0..120 {assert oriented_step(mut w) && oriented_step(mut copy);assert oriented_save_checkpoint(w)==oriented_save_checkpoint(copy)}
+    data.links[0].second_local.x=0.2
+    let payload=std.json.encode(data)
+    let invalid=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload})
+    assert oriented_load_checkpoint(invalid).is_none()
+    assert oriented_distance_remove(mut w,3)
+    let .Some(base)=oriented_save_checkpoint(w) else {assert false;return}
+    let env2=try {std.json.decode<OrientedEnvelope>(base)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let closed=try {std.json.decode<OrientedClosedSave>(env2.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    assert closed.version==2
+}
+test "native oriented local anchor works beside actual floor and pair contact" {
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    assert oriented_close_domain(mut w,v(2.0,2.0,2.0))
+    let z=v(0.0,0.0,0.0);let h=v(0.05,0.05,0.05)
+    let .Some(a)=create(v(1.0,1.0,0.05),z,h,1900.0,identity(),z) else {assert false;return}
+    let .Some(b)=create(v(1.0,1.0,0.15),z,h,7850.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut w,8,a,false,0.4,0.0) && oriented_add(mut w,9,b,false,0.4,0.0)
+    assert oriented_anchor_add(mut w,1,8,9,v(0.001,0.0,0.0),v(0.001,0.0,0.0),0.1,0.0001)
+    let pairs:u64=0
+    for _ in 0..120 {
+        assert oriented_step(mut w)
+        for c in constraints(w) {if c.b<w.bodies.len() {pairs+=1}}
+    }
+    let .Some(l)=oriented_anchor(w,1) else {assert false;return}
+    assert pairs>0 && oriented_report(w).maximum_penetration_m<0.00001
+    assert std.f64.abs(l.distance.extension_m)<0.005
+}

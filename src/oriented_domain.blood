@@ -1,0 +1,152 @@
+namespace vloodx.cuboid
+
+// Axis-aligned six-plane stationary domain, rooted at zero. Each actual
+// rotated cuboid corner is tested against the six analytic half-spaces.
+@derive(Copy)
+priv struct DomainPlane {inward:vloodx.contact3d.Vec3,offset:f64}
+priv fn domain_planes(bounds:vloodx.contact3d.Vec3)->[DomainPlane;6] {
+    [
+        DomainPlane{inward:v(0.0,0.0,1.0),offset:0.0},
+        DomainPlane{inward:v(0.0,0.0,-1.0),offset: -bounds.z},
+        DomainPlane{inward:v(1.0,0.0,0.0),offset:0.0},
+        DomainPlane{inward:v(-1.0,0.0,0.0),offset: -bounds.x},
+        DomainPlane{inward:v(0.0,1.0,0.0),offset:0.0},
+        DomainPlane{inward:v(0.0,-1.0,0.0),offset: -bounds.y}
+    ]
+}
+priv fn domain_valid(bounds:vloodx.contact3d.Vec3)->bool {
+    bounds.x>=0.02 && bounds.x<=192.0 && bounds.y>=0.02 && bounds.y<=192.0 && bounds.z>=0.02 && bounds.z<=192.0
+}
+priv fn domain_body_fits(body:RigidCuboid,bounds:vloodx.contact3d.Vec3)->bool {
+    for plane in domain_planes(bounds) {
+        if minimum_plane_distance(body,plane.inward,plane.offset)< -0.00000001 {return false}
+    }
+    true
+}
+priv fn domain_fits(w:OrientedWorld,bounds:vloodx.contact3d.Vec3)->bool {
+    if !domain_valid(bounds) {return false}
+    for b in w.bodies {if !domain_body_fits(b.body,bounds) {return false}}
+    true
+}
+
+pub fn oriented_domain(w:OrientedWorld)->Option<vloodx.contact3d.Vec3> {w.bounds}
+pub fn oriented_domain_view(w:OrientedWorld)->Option<OrientedVector> {
+    let .Some(b)=w.bounds else {return .None}
+    .Some(ov(b))
+}
+
+// Atomic domain setup/resize. There is no teleporting or clamping of a
+// live body during this edit. Existing body pose, momentum, tick and
+// counters do not change, and all fixed bodies must also fit.
+pub fn oriented_close_domain(mut w:OrientedWorld,bounds:vloodx.contact3d.Vec3)->bool {
+    if !domain_fits(w,bounds) {return false}
+    for l in w.links {if l.rest_m>norm(bounds) {return false}}
+    w.bounds=.Some(bounds)
+    w.floor=true
+    true
+}
+
+priv fn append_domain_contacts(w:OrientedWorld,mut out:Vec<WorldContact>,i:u64,bounds:vloodx.contact3d.Vec3) {
+    let b=w.bodies[i].body
+    for plane in domain_planes(bounds) {
+        for k in 0..8 {
+            let p=add(b.position,corner_offset(b,k))
+            let distance=dot(p,plane.inward)-plane.offset
+            if distance<=0.00000001 {
+                // Project the real corner onto the plane contact location;
+                // normal points body -> wall, the existing impulse contract.
+                let point=sub(p,mul(plane.inward,distance))
+                out.push(make_contact(w,i,w.bodies.len(),point,mul(plane.inward,-1.0)))
+            }
+        }
+    }
+}
+
+priv fn correct_domain(mut body:RigidCuboid,bounds:vloodx.contact3d.Vec3) {
+    for plane in domain_planes(bounds) {
+        let d=minimum_plane_distance(body,plane.inward,plane.offset)
+        if d< -0.00000001 {body.position=sub(body.position,mul(plane.inward,d))}
+    }
+}
+
+priv fn domain_penetration(body:RigidCuboid,bounds:vloodx.contact3d.Vec3)->f64 {
+    let residual=0.0
+    for plane in domain_planes(bounds) {residual=std.num.max(residual,-minimum_plane_distance(body,plane.inward,plane.offset))}
+    residual
+}
+
+test "native oriented closed domain contacts all six planes at actual rotated corners" {
+    let bounds=v(1.2,1.2,1.2)
+    let q=axis_angle(v(1.0,1.0,1.0),0.45) ?? identity()
+    let half=v(0.12,0.09,0.07)
+    let zero=v(0.0,0.0,0.0)
+    let center=v(0.6,0.6,0.6)
+    for plane in domain_planes(bounds) {
+        let .Some(w)=oriented_new(zero,false) else {assert false;return}
+        assert oriented_close_domain(mut w,bounds)
+        let .Some(probe)=create(center,zero,half,2650.0,q,zero) else {assert false;return}
+        let distance=minimum_plane_distance(probe,plane.inward,plane.offset)
+        let p0=sub(center,mul(plane.inward,distance-0.005))
+        let .Some(body)=create(p0,mul(plane.inward,-0.5),half,2650.0,q,zero) else {assert false;return}
+        assert oriented_add(mut w,9,body,false,0.35,0.2)
+        let initial=oriented_report(w).kinetic_j
+        let contacts:u64=0
+        for _ in 0..40 {
+            assert oriented_step(mut w)
+            let .Some(b)=oriented_body(w,9) else {assert false;return}
+            assert domain_body_fits(b.body,bounds)
+            contacts+=oriented_report(w).contacts
+        }
+        let .Some(b)=oriented_body(w,9) else {assert false;return}
+        assert contacts>0 && dot(b.body.velocity,plane.inward)> -0.15
+        assert oriented_report(w).kinetic_j<=initial+0.000001
+        assert oriented_report(w).maximum_penetration_m<0.000001
+    }
+}
+
+test "native oriented closed domain checkpoint rejects narrow bounds and preserves all actual motion" {
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    let bounds=v(2.0,2.0,2.0)
+    let .Some(q)=axis_angle(v(0.0,1.0,0.0),0.6) else {assert false;return}
+    let .Some(body)=create(v(0.9,0.9,1.0),v(0.1,0.0,-0.1),v(0.3,0.15,0.12),7850.0,q,v(0.0,0.1,0.0)) else {assert false;return}
+    assert oriented_add(mut w,17,body,false,0.4,0.05)
+    let .Some(legacy)=oriented_save_checkpoint(w) else {assert false;return}
+    // Unbounded legacy schema and exact byte encoding remain unchanged.
+    let p=oriented_capture(w)
+    let payload=std.json.encode(p)
+    let expected=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload})
+    assert legacy==expected
+    assert oriented_close_domain(mut w,bounds)
+    let .Some(saved)=oriented_save_checkpoint(w) else {assert false;return}
+    assert !oriented_close_domain(mut w,v(1.0,2.0,2.0)) && oriented_save_checkpoint(w)==.Some(saved.clone())
+    let .Some(outside)=create(v(2.01,1.0,1.0),v(0.0,0.0,0.0),v(0.05,0.05,0.05),2650.0,identity(),v(0.0,0.0,0.0)) else {assert false;return}
+    assert !oriented_add(mut w,18,outside,false,0.4,0.0) && oriented_save_checkpoint(w)==.Some(saved.clone())
+    let .Some(r)=oriented_load_checkpoint(saved) else {assert false;return}
+    assert oriented_save_checkpoint(r)==.Some(saved.clone())
+    for _ in 0..120 {
+        assert oriented_step(mut w) && oriented_step(mut r)
+        assert oriented_save_checkpoint(w)==oriented_save_checkpoint(r)
+    }
+    let .Some(d)=oriented_domain(w) else {assert false;return}
+    assert d.x==2.0 && d.y==2.0 && d.z==2.0
+    let env=try {std.json.decode<OrientedEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let closed=try {std.json.decode<OrientedClosedSave>(env.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    closed.bounds.x=0.1
+    let payload=std.json.encode(closed)
+    let bad=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload})
+    assert oriented_load_checkpoint(bad).is_none()
+}
+
+test "native oriented closed domain rejects impossible subsequent rotation atomically" {
+    let zero=v(0.0,0.0,0.0)
+    let .Some(w)=oriented_new(zero,true) else {assert false;return}
+    assert oriented_close_domain(mut w,v(0.2,0.4,0.3))
+    let .Some(body)=create(v(0.1,0.2,0.15),zero,v(0.09,0.19,0.05),1000.0,identity(),v(0.0,0.0,20.0)) else {assert false;return}
+    assert oriented_add(mut w,1,body,false,0.5,0.0)
+    let .Some(checkpoint)=oriented_save_checkpoint(w) else {assert false;return}
+    // Proposed rotating cuboid cannot fit between the two x planes at any
+    // translation. The whole tick fails, rather than cutting geometry,
+    // changing angular state, or accepting an out-of-bounds body.
+    assert !oriented_step(mut w) && oriented_save_checkpoint(w)==.Some(checkpoint)
+    assert oriented_report(w).tick==0
+}

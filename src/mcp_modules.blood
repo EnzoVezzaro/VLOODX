@@ -1,0 +1,633 @@
+namespace vloodx.mcp_server
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MicroArgs {
+    pub op:str
+    pub target:str="scratch"
+    pub width:u64=2
+    pub depth:u64=2
+    pub height:u64=2
+    pub x:u64=0
+    pub y:u64=0
+    pub z:u64=0
+    pub material:u8=1
+    pub divisions:u64=100
+    pub edge_dmm:u64=2500
+    pub gravity_mm:u64=9810
+    pub steps:u64=1
+    pub sw:u64=16
+    pub sh:u64=16
+}
+
+@derive(std.Json)
+pub struct MicroCell {
+    pub material:u8
+    pub grain_id:u64
+}
+
+priv fn micro_op(mut world:vloodx.microcells.MicroWorld,a:MicroArgs,linked:bool)->mcp.Tool.Result {
+    match a.op {
+        "stats" => (),
+        "set_block" => {
+            if linked || !vloodx.microcells.set_block(mut world,a.x,a.y,a.z,a.material) {return mcp.Tool.Result.error("block edit rejected; linked world uses coarse world edits")}
+        },
+        "set_cell" => {
+            if !vloodx.microcells.set_cell(mut world,a.x,a.y,a.z,a.material) {return mcp.Tool.Result.error("fine cell edit rejected")}
+        },
+        "inspect" => {
+            let .Some(m)=vloodx.microcells.material_at(world,a.x,a.y,a.z) else {return mcp.Tool.Result.error("outside micro world")}
+            return mcp.Tool.Result.structured(MicroCell{material:m,grain_id:vloodx.microcells.grain_id(world,a.x,a.y,a.z)}) ?? mcp.Tool.Result.error("micro_encoding_failed")
+        },
+        "activate" => {
+            if !vloodx.microcells.activate(mut world,a.x,a.y,a.z) {return mcp.Tool.Result.error("grain activation rejected")}
+        },
+        "step" => {
+            if linked || a.steps>120 || !vloodx.microcells.step_gravity(mut world,a.steps) {return mcp.Tool.Result.error("scratch grain step requires 1..120 ticks; use active world step for linked grains")}
+        },
+        "configure" => {
+            if linked || !vloodx.microcells.configure_edge(mut world,a.edge_dmm,a.gravity_mm) {return mcp.Tool.Result.error("scratch metric profile rejected")}
+        },
+        "regrid" => {
+            if linked || a.divisions>1000 || !vloodx.microcells.regrid(mut world,a.divisions) {return mcp.Tool.Result.error("scratch subdivisions rejected")}
+        },
+        "slice" | "vertical_slice" => {
+            let slice=if a.op=="slice" { vloodx.microcells.slice(world,a.x,a.y,a.z,a.sw,a.sh) } else { vloodx.microcells.vertical_slice(world,a.x,a.z,a.y,a.sw,a.sh) }
+            let .Some(out)=move slice else {return mcp.Tool.Result.error("invalid fine slice")}
+            return mcp.Tool.Result.structured(out) ?? mcp.Tool.Result.error("micro_encoding_failed")
+        },
+        _ => return mcp.Tool.Result.error("unknown microcell operation")
+    }
+    mcp.Tool.Result.structured(vloodx.microcells.stats(world)) ?? mcp.Tool.Result.error("micro_encoding_failed")
+}
+
+pub fn execute_micro(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<MicroArgs>() else {return mcp.Tool.Result.error("invalid_micro_arguments")}
+    if a.target=="scratch" {
+        if a.op=="create" {
+            if a.width>16 || a.depth>16 || a.height>16 || a.width*a.depth*a.height>1024 || a.divisions<1 || a.divisions>1000 {return mcp.Tool.Result.error("scratch microcell limits exceeded")}
+            let .Some(w)=vloodx.microcells.new(a.width,a.depth,a.height,1024,65536) else {return mcp.Tool.Result.error("invalid micro dimensions")}
+            if !vloodx.microcells.configure_edge(mut w,a.edge_dmm,a.gravity_mm) || !vloodx.microcells.regrid(mut w,a.divisions) {return mcp.Tool.Result.error("invalid micro configuration")}
+            state.micro=move w
+            return mcp.Tool.Result.structured(vloodx.microcells.stats(state.micro)) ?? mcp.Tool.Result.error("micro_encoding_failed")
+        }
+        micro_op(mut state.micro,a,false)
+    } else if a.target=="world" {
+        if state.suspended.is_some() {return mcp.Tool.Result.error("owning world suspended")}
+        if !vloodx.voxel.host_grid_active(state.world) {return mcp.Tool.Result.error("active world is not a grid")}
+        if a.op=="link" || a.op=="regrid" {
+            if a.divisions>1000 || a.divisions<1 || !vloodx.voxel.resize_fine(mut state.world,a.divisions) {return mcp.Tool.Result.error("active fine refinement rejected")}
+            return mcp.Tool.Result.structured(vloodx.microcells.stats(state.world.fine)) ?? mcp.Tool.Result.error("micro_encoding_failed")
+        }
+        if !vloodx.voxel.host_fine_linked(state.world) {return mcp.Tool.Result.error("link active world fine storage explicitly before accessing")}
+        micro_op(mut state.world.fine,a,true)
+    } else {
+        mcp.Tool.Result.error("unknown micro target")
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RigidArgs {
+    pub op:str
+    pub x:f64=0.0
+    pub y:f64=1.0
+    pub radius:f64=0.1
+    pub mass:f64=1.0
+    pub friction:f64=0.5
+    pub bounce:f64=0.0
+    pub nx:f64=0.0
+    pub ny:f64=1.0
+    pub offset:f64=0.0
+    pub gravity:f64=9.81
+    pub steps:u64=1
+}
+
+@derive(std.Json)
+pub struct RigidState {
+    pub ticks:u64
+    pub bodies:Vec<vloodx.rigid.Body>
+    pub planes:Vec<vloodx.rigid.Plane>
+}
+priv fn rigid_report(s:vloodx.rigid.Scene)->RigidState {
+    let bodies:Vec<vloodx.rigid.Body>=[]
+    for b in s.bodies {bodies.push(vloodx.rigid.copy_body(b))}
+    RigidState{ticks:s.ticks,bodies:move bodies,planes:s.planes.clone()}
+}
+
+pub fn execute_rigid(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<RigidArgs>() else {return mcp.Tool.Result.error("invalid_rigid_arguments")}
+    match a.op {
+        "create" => {state.rigid=vloodx.rigid.new()},
+        "workshop" => {state.rigid=vloodx.rigid.workshop()},
+        "disk" => {
+            if !(a.x>= -100.0 && a.x<=100.0 && a.y>= -100.0 && a.y<=100.0 && a.radius>=0.01 && a.radius<=5.0 && a.mass>=0.001 && a.mass<=100.0)
+                || !vloodx.rigid.disk(mut state.rigid,a.x,a.y,a.radius,a.mass,a.friction,a.bounce) {return mcp.Tool.Result.error("ordinary disk out of bounds")}
+        },
+        "plane" => {
+            if state.rigid.planes.len()>=16 || !(a.offset>= -100.0 && a.offset<=100.0) {return mcp.Tool.Result.error("plane quota or bounds exceeded")}
+            let norm=std.f64.sqrt(a.nx*a.nx+a.ny*a.ny)
+            if !(norm>=0.999999 && norm<=1.000001) {return mcp.Tool.Result.error("plane requires unit normal")}
+            state.rigid.planes.push(vloodx.rigid.Plane{nx:a.nx/norm,ny:a.ny/norm,offset:a.offset})
+        },
+        "step" => {
+            if a.steps<1 || a.steps>60 || !(a.gravity>=0.0 && a.gravity<=25.0) {return mcp.Tool.Result.error("rigid step limit 1..60; gravity 0..25 m/s²")}
+            for _ in 0..a.steps {if !vloodx.rigid.step(mut state.rigid,a.gravity) {return mcp.Tool.Result.error("rigid native step limit reached; inspect current ticks")}}
+        },
+        "snapshot" => (),
+        _ => return mcp.Tool.Result.error("unknown rigid operation")
+    }
+    mcp.Tool.Result.structured(rigid_report(state.rigid)) ?? mcp.Tool.Result.error("rigid_encoding_failed")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MixedArgs {
+    pub op:str
+    pub bx:f64=2.0
+    pub by:f64=2.0
+    pub bz:f64=2.0
+    pub spacing:f64=0.2
+    pub id:u64=0
+    pub material:u8=4
+    pub x:f64=0.5
+    pub y:f64=0.5
+    pub z:f64=0.5
+    pub vx:f64=0.0
+    pub vy:f64=0.0
+    pub vz:f64=0.0
+    pub edge:f64=0.2
+    pub density:f64=1600.0
+    pub delta_j:f64=0.0
+    pub steps:u64=1
+    pub elapsed_ns:u64=0
+    pub max_steps:u64=8
+    pub text:str=""
+    pub schema_version:u64=1
+    pub token:str=""
+}
+
+// One separate coupled native continuous world. No presentation or file
+// dependency; body and water arrays are advanced by the same native scheduler.
+pub fn execute_mixed(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<MixedArgs>() else {return mcp.Tool.Result.error("invalid_mixed_arguments")}
+    let p=vloodx.contact3d.v(a.x,a.y,a.z)
+    let vel=vloodx.contact3d.v(a.vx,a.vy,a.vz)
+    match a.op {
+        "create" => {
+            let .Some(w)=vloodx.mixed_world.new(vloodx.contact3d.v(a.bx,a.by,a.bz),a.spacing) else {return mcp.Tool.Result.error("invalid mixed world bounds or spacing")}
+            let .Some(c)=vloodx.scheduler.exact_clock(120,8) else {return mcp.Tool.Result.error("native_clock_unavailable")}
+            state.mixed=move w
+            state.mixed_clock=c
+        },
+        "add_solid" => {
+            if !vloodx.mixed_world.add_solid(mut state.mixed,a.id,a.material,p,vel,a.edge,a.density) {return mcp.Tool.Result.error("solid rejected: bounds, duplicate ID, overlap, material or quota")}
+        },
+        "add_water" => {
+            if !vloodx.mixed_world.add_water(mut state.mixed,a.id,p,vel) {return mcp.Tool.Result.error("water rejected: bounds, duplicate ID, overlap or quota")}
+        },
+        "heat" => {
+            if !(a.delta_j>= -100000000.0 && a.delta_j<=100000000.0) || !vloodx.mixed_world.apply_heat(mut state.mixed,a.id,a.delta_j) {return mcp.Tool.Result.error("ordinary thermal boundary edit rejected")}
+        },
+        "resize_all" => {
+            if !vloodx.mixed_world.resize_all(mut state.mixed,a.edge) {return mcp.Tool.Result.error("mixed resize rejected")}
+        },
+        "step" => {
+            if a.steps<1 || a.steps>60 || !vloodx.mixed_world.step(mut state.mixed,a.steps) {return mcp.Tool.Result.error("native mixed step rejected; inspect current tick")}
+        },
+        "clock_inspect" | "clock_configure" | "advance_time" => {
+            if a.op=="clock_configure" {
+                if a.max_steps<1 || a.max_steps>16 {return mcp.Tool.Result.error("mixed native model clock max 1..16 ticks per request")}
+                let .Some(c)=vloodx.scheduler.reconfigure_exact(state.mixed_clock,120,a.max_steps) else {return mcp.Tool.Result.error("native_clock_unavailable_or_pending_credit")}
+                state.mixed_clock=c
+            }
+            let plan=vloodx.scheduler.exact_stats(state.mixed_clock)
+            if a.op=="advance_time" {
+                if a.elapsed_ns>1000000000 {return mcp.Tool.Result.error("wall elapsed request must be <=1 second; drain backlog with zero")}
+                let .Some(next)=vloodx.scheduler.advance_mixed(mut state.mixed_clock,mut state.mixed,a.elapsed_ns) else {return mcp.Tool.Result.error("mixed native clock advance rejected")}
+                plan=next
+            }
+            return mcp.Tool.Result.structured(ModelClockReport{world_tick:vloodx.mixed_world.snapshot(state.mixed).ticks,native_rate_hz:120,plan}) ?? mcp.Tool.Result.error("clock_encoding_failed")
+        },
+        "checkpoint" => {
+            let .Some(text)=vloodx.mixed_world.save_checkpoint(state.mixed) else {return mcp.Tool.Result.error("mixed checkpoint rejected")}
+            return mcp.Tool.Result.structured(CheckpointState{tick:vloodx.mixed_world.snapshot(state.mixed).ticks,text:move text}) ?? mcp.Tool.Result.error("checkpoint_encoding_failed")
+        },
+        "restore_checkpoint" => {
+            let .Some(w)=vloodx.mixed_world.load_checkpoint(a.text) else {return mcp.Tool.Result.error("mixed checkpoint validation failed; active world unchanged")}
+            let .Some(c)=vloodx.scheduler.exact_clock(120,8) else {return mcp.Tool.Result.error("native_clock_unavailable")}
+            state.mixed=move w
+            state.mixed_clock=c
+        },
+        "moisture_snapshot" => {return mcp.Tool.Result.structured(vloodx.mixed_world.moisture_snapshot(state.mixed)) ?? mcp.Tool.Result.error("moisture_encoding_failed")},
+        "region_plan" => {
+            let .Some(p)=vloodx.mixed_world.prepare_region(state.mixed,vloodx.contact3d.v(a.bx,a.by,a.bz)) else {return mcp.Tool.Result.error("invalid mixed region")}
+            return mcp.Tool.Result.structured(p) ?? mcp.Tool.Result.error("mixed_region_encoding_failed")
+        },
+        "region_switch" => {
+            if !vloodx.mixed_world.switch_region(mut state.mixed,vloodx.contact3d.v(a.bx,a.by,a.bz),a.schema_version,a.token) {return mcp.Tool.Result.error("mixed region token or bounds rejected; world unchanged")}
+        },
+        "vapor_snapshot" => {return mcp.Tool.Result.structured(vloodx.mixed_world.vapor_snapshot(state.mixed)) ?? mcp.Tool.Result.error("vapor_encoding_failed")},
+        "snapshot" => (),
+        _ => return mcp.Tool.Result.error("unsupported mixed operation")
+    }
+    mcp.Tool.Result.structured(vloodx.mixed_world.snapshot(state.mixed)) ?? mcp.Tool.Result.error("mixed_encoding_failed")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HydroArgs {
+    pub op:str
+    pub width:u64=8
+    pub height:u64=8
+    pub x:u64=0
+    pub y:u64=0
+    pub dx_m:f64=0.25
+    pub dy_m:f64=0.25
+    pub gravity:f64=9.81
+    pub depth_m:f64=0.1
+    pub u_ms:f64=0.0
+    pub v_ms:f64=0.0
+    pub bed_m:f64=0.0
+    pub dt_s:f64=0.02
+    pub steps:u64=1
+}
+
+pub fn execute_hydro(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<HydroArgs>() else {return mcp.Tool.Result.error("invalid_hydro_arguments")}
+    match a.op {
+        "create" => {
+            if a.width>32 || a.height>32 || !(a.dx_m>=0.05 && a.dx_m<=10.0 && a.dy_m>=0.05 && a.dy_m<=10.0 && a.gravity>=1.0 && a.gravity<=25.0) {return mcp.Tool.Result.error("hydro scratch bounds exceeded")}
+            let .Some(w)=vloodx.hydro.new(a.width,a.height,a.dx_m,a.dy_m,a.gravity) else {return mcp.Tool.Result.error("invalid hydro grid")}
+            state.hydro=move w
+        },
+        "set_column" => {
+            if !(a.depth_m>=0.0 && a.depth_m<=2.0 && a.u_ms>= -2.0 && a.u_ms<=2.0 && a.v_ms>= -2.0 && a.v_ms<=2.0 && a.bed_m>= -2.0 && a.bed_m<=2.0)
+                || !vloodx.hydro.set(mut state.hydro,a.x,a.y,a.depth_m,a.u_ms,a.v_ms,a.bed_m) {return mcp.Tool.Result.error("ordinary hydro column rejected")}
+        },
+        "inspect" => {
+            let .Some(c)=vloodx.hydro.at(state.hydro,a.x,a.y) else {return mcp.Tool.Result.error("outside hydro grid")}
+            return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("hydro_encoding_failed")
+        },
+        "step" => {
+            if a.steps<1 || a.steps>5 || !(a.dt_s>=0.0001 && a.dt_s<=0.1) {return mcp.Tool.Result.error("hydro step bounds exceeded")}
+            for _ in 0..a.steps {if vloodx.hydro.step(mut state.hydro,a.dt_s).is_none() {return mcp.Tool.Result.error("hydro native CFL step rejected; inspect time")}}
+        },
+        "snapshot" => (),
+        _ => return mcp.Tool.Result.error("unsupported hydro operation")
+    }
+    mcp.Tool.Result.structured(vloodx.hydro.snapshot(state.hydro)) ?? mcp.Tool.Result.error("hydro_encoding_failed")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ThermalArgs {
+    pub op:str
+    pub width:u64=8
+    pub height:u64=8
+    pub x:u64=0
+    pub y:u64=0
+    pub mass_g:u64=100
+    pub energy_mj:i64=33400000
+    pub delta_mj:i64=0
+    pub steps:u64=1
+}
+pub fn execute_thermal(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<ThermalArgs>() else {return mcp.Tool.Result.error("invalid_thermal_arguments")}
+    match a.op {
+        "create" => {
+            if a.width>32 || a.height>32 {return mcp.Tool.Result.error("thermal scratch grid limit 32x32")}
+            let .Some(w)=vloodx.thermal_elements.new(a.width,a.height) else {return mcp.Tool.Result.error("invalid thermal grid")}
+            state.thermal=move w
+        },
+        "put_water" | "put_dirt" => {
+            if a.mass_g<1 || a.mass_g>1000 || a.energy_mj< -200000000 || a.energy_mj>4000000000 {return mcp.Tool.Result.error("bounded water/dirt sample required")}
+            let ok=if a.op=="put_water" { vloodx.thermal_elements.put_water(mut state.thermal,a.x,a.y,a.mass_g,a.energy_mj) } else {vloodx.thermal_elements.put_dirt(mut state.thermal,a.x,a.y,a.mass_g,a.energy_mj)}
+            if !ok {return mcp.Tool.Result.error("native thermal sample rejected")}
+        },
+        "heat" => {
+            if a.delta_mj< -5000000 || a.delta_mj>5000000 || !vloodx.thermal_elements.apply_heat(mut state.thermal,a.x,a.y,a.delta_mj) {return mcp.Tool.Result.error("native bounded heat exchange rejected")}
+        },
+        "inspect" => {
+            let .Some(c)=vloodx.thermal_elements.at(state.thermal,a.x,a.y) else {return mcp.Tool.Result.error("outside thermal grid")}
+            return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("thermal_encoding_failed")
+        },
+        "step" => {
+            if a.steps<1 || a.steps>30 {return mcp.Tool.Result.error("thermal step requires 1..30")}
+            for _ in 0..a.steps {vloodx.thermal_elements.step(mut state.thermal)}
+        },
+        "snapshot" => (),
+        _ => return mcp.Tool.Result.error("unsupported thermal operation")
+    }
+    mcp.Tool.Result.structured(vloodx.thermal_elements.snapshot(state.thermal)) ?? mcp.Tool.Result.error("thermal_encoding_failed")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MaterialArgs {pub op:str
+    pub id:u16=1}
+pub fn execute_materials(call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<MaterialArgs>() else {return mcp.Tool.Result.error("invalid_material_arguments")}
+    if a.op=="get" {
+        let .Some(m)=vloodx.materials.builtin_view(a.id) else {return mcp.Tool.Result.error("unknown built-in material")}
+        return mcp.Tool.Result.structured(m) ?? mcp.Tool.Result.error("material_encoding_failed")
+    }
+    if a.op!="list" {return mcp.Tool.Result.error("unsupported material operation")}
+    mcp.Tool.Result.structured(vloodx.materials.builtin_views()) ?? mcp.Tool.Result.error("material_encoding_failed")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CapArgs {}
+@derive(std.Json)
+pub struct Capability {
+    pub tool:str
+    pub state_scope:str
+    pub native_module:str
+    pub limit:str
+}
+@derive(std.Json)
+pub struct Capabilities {
+    pub physical_authority:str
+    pub tools:Vec<Capability>
+    pub source_only:Vec<str>
+    pub not_implemented:Vec<str>
+}
+pub fn execute_capabilities(call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(_)=try call.decode<CapArgs>() else {return mcp.Tool.Result.error("invalid_capability_arguments")}
+    let list:Vec<Capability>=[
+        Capability{tool:"vloodx_world",state_scope:"active grid, independent dry cubes, bounded mixed or oriented owning native authority",native_module:"voxel, contact3d, xpbd, environment, mixed_world, oriented cuboid, raster",limit:"ordinary grid edits, linked fine, bounded dry resize and authoritative ≤128-cube pins/elastic distance links, native constraint residuals, native geometry queries, explicit mixed migration, heterogeneous edits, water phases and retained soil moisture/drainage, actual stationary rotated OBB contact/occlusion and closed mixed domain plan, owning dry oriented closed-domain or explicit open-side migration/frame, bounded 64 center/local-anchor XPBD distance links and fixed anchors on 32 OBB bodies, native full ordinary frames with bounded task-host strips where eligible, exact model clock, owning checkpoints and whole mixed residency prepared/read back through bounded chunk transfer; discover current mode with world_contract"},
+        Capability{tool:"vloodx_simulate",state_scope:"stateless native fixture",native_module:"dense scalar world",limit:"bounded 2D reference"},
+        Capability{tool:"vloodx_journal",state_scope:"separate recorded native grid",native_module:"replay",limit:"bounded caller-owned command journal; explicit publish copies to world"},
+        Capability{tool:"vloodx_microcells",state_scope:"separate scratch or explicitly linked active world",native_module:"microcells",limit:"sparse exact occupancy and vertical local grain motion"},
+        Capability{tool:"vloodx_rigid",state_scope:"separate native scratch scene",native_module:"rigid",limit:"planar disks and planes"},
+        Capability{tool:"vloodx_mixed",state_scope:"separate coupled continuous world",native_module:"mixed_world, particle_fluid, contact3d",limit:"80m bounded domain, 1536 solids, combined 4096 free/retained/vapor water IDs, retained moisture max256; conserved ordinary heat, water/ice/vapor transitions, bounded soil drainage and closed-domain transitions; exact 120 Hz clock; no arbitrary streamed terrain or gas pressure solver"},
+        Capability{tool:"vloodx_hydro",state_scope:"separate native scratch grid",native_module:"hydro",limit:"bounded shallow-water depth averaged flow"},
+        Capability{tool:"vloodx_thermal",state_scope:"separate native scratch grid",native_module:"thermal_elements",limit:"ordinary water and dirt heat/phase, not vapor transport"},
+        Capability{tool:"vloodx_materials",state_scope:"read-only",native_module:"materials",limit:"28 built-in reference profiles, per-solver grid/dry/mixed/phase admission, actual default dry bulk density; not universal constitutive laws"},
+        Capability{tool:"vloodx_chunks",state_scope:"separate native sparse world",native_module:"chunks, chunk_halo, scheduler, chunk_region",limit:"bounded resident chunks/pages and atomic region window; sparse granular, sensible heat/retained moisture, unavailable boundaries and checkpoints; explicit consume_mixed can transfer a fully resident eligible zero-origin finite subset to an empty owning World, with stated metric interpretation; not simultaneous paged fluid simulation"},
+        Capability{tool:"vloodx_cuboid",state_scope:"separate bounded oriented-body references",native_module:"cuboid",limit:"native oriented inertia, free rotation, stationary floor contact and OBB query; no multi-body world solver"},
+        Capability{tool:"vloodx_oriented",state_scope:"separate bounded oriented native World",native_module:"cuboid oriented multi-body",limit:"32 oriented bodies, 64 center/local-anchor XPBD distance links; fixed/retired pin, real clipped OBB contact patch and 120 Hz model, exact caller-owned checkpoint/restore and actual 640x480 native oriented frames; no fluid coupling"},
+        Capability{tool:"vloodx_xpbd",state_scope:"separate bounded native elastic assembly",native_module:"xpbd",limit:"pinned nodes, distance/bend elasticity, actual residual/energy; separate reference, not native cube-World links or bends"},
+        Capability{tool:"vloodx_capabilities",state_scope:"read-only",native_module:"product MCP manifest",limit:"tool coverage, not arbitrary native symbol execution"}
+    ]
+    let result=Capabilities{physical_authority:"Native world motion and material state are independent of display dimensions and camera; a raster call never advances physics.",tools:move list,
+        source_only:["standalone particle-granular, atmosphere, incompressible CFD, particle-fluid standalone editing, direct continuous sphere contacts; source library APIs not individually exposed"],
+        not_implemented:["complete sparse-authoritative landscape streaming, GPU renderer guarantee, general mixed oriented and elastic/fracture coupling, calibrated porous/gas/multiphase scientific continuum simulation, arbitrary native symbol execution, arbitrary-state persistence"]}
+    mcp.Tool.Result.structured(result) ?? mcp.Tool.Result.error("capabilities_encoding_failed")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CuboidArgs {
+    pub op:str
+    pub index:u64=0
+    pub other:u64=1
+    pub x:f64=0.0
+    pub y:f64=0.0
+    pub z:f64=1.0
+    pub hx:f64=0.25
+    pub hy:f64=0.15
+    pub hz:f64=0.1
+    pub density:f64=1000.0
+    pub vx:f64=0.0
+    pub vy:f64=0.0
+    pub vz:f64=0.0
+    pub wx:f64=0.0
+    pub wy:f64=0.0
+    pub wz:f64=0.0
+    pub axis_x:f64=1.0
+    pub axis_y:f64=0.0
+    pub axis_z:f64=0.0
+    pub angle:f64=0.0
+    pub dt_s:f64=0.008333333333333333
+    pub gravity:f64=9.81
+    pub steps:u64=1
+    pub restitution:f64=0.0
+    pub friction:f64=0.8
+}
+
+@derive(std.Json)
+pub struct CuboidVec {
+    pub x:f64
+    pub y:f64
+    pub z:f64
+}
+@derive(std.Json)
+pub struct CuboidQuat {
+    pub w:f64
+    pub x:f64
+    pub y:f64
+    pub z:f64
+}
+@derive(std.Json)
+pub struct CuboidView {
+    pub index:u64
+    pub position:CuboidVec
+    pub velocity:CuboidVec
+    pub half_m:CuboidVec
+    pub mass_kg:f64
+    pub inertia:CuboidVec
+    pub orientation:CuboidQuat
+    pub orientation_norm:f64
+    pub angular_velocity:CuboidVec
+    pub angular_momentum:CuboidVec
+    pub kinetic_energy_j:f64
+}
+@derive(std.Json)
+pub struct CuboidSnapshot {pub bodies:Vec<CuboidView>}
+@derive(std.Json)
+pub struct CuboidStep {
+    pub body:CuboidView
+    pub steps:u64
+    pub contact_count:u64
+    pub final_penetration_m:f64
+}
+@derive(std.Json)
+pub struct CuboidOverlap {
+    pub overlap:bool
+    pub penetration_m:f64
+    pub normal:CuboidVec
+}
+
+priv fn cvec(v:vloodx.contact3d.Vec3)->CuboidVec {CuboidVec{x:v.x,y:v.y,z:v.z}}
+priv fn cuboid_view(b:vloodx.cuboid.RigidCuboid,index:u64)->CuboidView {
+    let q=b.orientation
+    CuboidView{index,position:cvec(b.position),velocity:cvec(b.velocity),half_m:cvec(b.half),mass_kg:b.mass,inertia:cvec(b.inertia),
+        orientation:CuboidQuat{w:q.w,x:q.x,y:q.y,z:q.z},orientation_norm:vloodx.cuboid.orientation_norm(q),
+        angular_velocity:cvec(vloodx.cuboid.angular_velocity(b)),angular_momentum:cvec(b.angular_momentum),
+        kinetic_energy_j:vloodx.cuboid.kinetic_energy(b)}
+}
+
+pub fn execute_cuboid(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<CuboidArgs>() else {return mcp.Tool.Result.error("invalid_cuboid_arguments")}
+    match a.op {
+        "create" => {state.cuboids=[]},
+        "add" => {
+            if state.cuboids.len()>=8 {return mcp.Tool.Result.error("oriented cuboid quota is 8")}
+            if !(a.x>= -20.0 && a.x<=20.0 && a.y>= -20.0 && a.y<=20.0 && a.z>=0.0 && a.z<=20.0
+                && a.hx>=0.01 && a.hx<=2.0 && a.hy>=0.01 && a.hy<=2.0 && a.hz>=0.01 && a.hz<=2.0
+                && a.density>=1.0 && a.density<=3000.0 && a.angle>= -6.284 && a.angle<=6.284
+                && a.vx>= -2.0 && a.vx<=2.0 && a.vy>= -2.0 && a.vy<=2.0 && a.vz>= -2.0 && a.vz<=2.0
+                && a.wx>= -4.0 && a.wx<=4.0 && a.wy>= -4.0 && a.wy<=4.0 && a.wz>= -4.0 && a.wz<=4.0) {return mcp.Tool.Result.error("ordinary body bounds exceeded")}
+            let axis=vloodx.contact3d.v(a.axis_x,a.axis_y,a.axis_z)
+            let .Some(q)=vloodx.cuboid.axis_angle(axis,a.angle) else {return mcp.Tool.Result.error("rotation axis must be nonzero")}
+            let .Some(b)=vloodx.cuboid.create(vloodx.contact3d.v(a.x,a.y,a.z),vloodx.contact3d.v(a.vx,a.vy,a.vz),vloodx.contact3d.v(a.hx,a.hy,a.hz),
+                a.density,q,vloodx.contact3d.v(a.wx,a.wy,a.wz)) else {return mcp.Tool.Result.error("native cuboid rejected")}
+            state.cuboids.push(move b)
+        },
+        "inspect" => {
+            if a.index>=state.cuboids.len() {return mcp.Tool.Result.error("cuboid index unavailable")}
+            return mcp.Tool.Result.structured(cuboid_view(state.cuboids[a.index],a.index)) ?? mcp.Tool.Result.error("cuboid_encoding_failed")
+        },
+        "overlap" => {
+            if a.index==a.other || a.index>=state.cuboids.len() || a.other>=state.cuboids.len() {return mcp.Tool.Result.error("two distinct cuboid indexes required")}
+            let hit=vloodx.cuboid.overlap(state.cuboids[a.index],state.cuboids[a.other])
+            let out=if hit is .Some(h) {CuboidOverlap{overlap:true,penetration_m:h.penetration_m,normal:cvec(h.normal)}} else {CuboidOverlap{overlap:false,penetration_m:0.0,normal:cvec(vloodx.contact3d.v(0.0,0.0,0.0))}}
+            return mcp.Tool.Result.structured(out) ?? mcp.Tool.Result.error("cuboid_encoding_failed")
+        },
+        "free_step" | "floor_step" => {
+            if a.index>=state.cuboids.len() || a.steps<1 || a.steps>30 || !(a.dt_s>=0.0001 && a.dt_s<=1.0/60.0 && a.gravity>=0.0 && a.gravity<=25.0) {return mcp.Tool.Result.error("cuboid step bounds exceeded")}
+            let b=vloodx.cuboid.copy_body(state.cuboids[a.index])
+            let contacts:u64=0
+            let penetration:f64=0.0
+            let gravity=vloodx.contact3d.v(0.0,0.0,-a.gravity)
+            for _ in 0..a.steps {
+                if a.op=="free_step" {
+                    let .Some(next)=vloodx.cuboid.free_step(b,a.dt_s,gravity,vloodx.contact3d.v(0.0,0.0,0.0)) else {return mcp.Tool.Result.error("native free step rejected")}
+                    b=move next
+                } else {
+                    let .Some(next)=vloodx.cuboid.plane_step(b,a.dt_s,gravity,vloodx.contact3d.v(0.0,0.0,1.0),0.0,a.restitution,a.friction) else {return mcp.Tool.Result.error("native floor step rejected")}
+                    contacts+=next.contact.count
+                    penetration=next.contact.final_penetration_m
+                    b=move next.body
+                }
+            }
+            let body=cuboid_view(b,a.index)
+            state.cuboids[a.index]=move b
+            return mcp.Tool.Result.structured(CuboidStep{body:move body,steps:a.steps,contact_count:contacts,final_penetration_m:penetration}) ?? mcp.Tool.Result.error("cuboid_encoding_failed")
+        },
+        "snapshot" => (),
+        _ => return mcp.Tool.Result.error("unsupported cuboid operation")
+    }
+    let bodies:Vec<CuboidView>=[]
+    for i in 0..state.cuboids.len() {bodies.push(cuboid_view(state.cuboids[i],i))}
+    mcp.Tool.Result.structured(CuboidSnapshot{bodies:move bodies}) ?? mcp.Tool.Result.error("cuboid_encoding_failed")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AssemblyArgs {
+    pub op:str
+    pub id:u64=0
+    pub a:u64=0
+    pub b:u64=0
+    pub c:u64=0
+    pub x:f64=0.0
+    pub y:f64=0.0
+    pub z:f64=0.0
+    pub vx:f64=0.0
+    pub vy:f64=0.0
+    pub vz:f64=0.0
+    pub mass_kg:f64=1.0
+    pub pinned:bool=false
+    pub rest:f64=1.0
+    pub compliance:f64=0.0
+    pub dt_s:f64=0.008333333333333333
+    pub gravity:f64=9.81
+    pub iterations:u64=16
+    pub steps:u64=1
+}
+@derive(std.Json)
+pub struct AssemblyDigest {
+    pub sha256:str
+    pub nodes:u64
+    pub constraints:u64
+}
+@derive(std.Json)
+pub struct NodeView {
+    pub id:u64
+    pub position:CuboidVec
+    pub velocity:CuboidVec
+    pub mass_kg:f64
+    pub pinned:bool
+}
+@derive(std.Json)
+pub struct ConstraintView {
+    pub id:u64
+    pub kind:u8
+    pub a:u64
+    pub b:u64
+    pub c:u64
+    pub rest:f64
+    pub compliance:f64
+    pub lambda:f64
+}
+@derive(std.Json)
+pub struct AssemblyReport {
+    pub tick:u64
+    pub nodes:u64
+    pub constraints:u64
+    pub iterations:u64
+    pub singular:u64
+    pub max_distance_error_m:f64
+    pub max_bend_error_rad:f64
+    pub max_distance_residual_m:f64
+    pub max_bend_residual_rad:f64
+    pub kinetic_j:f64
+    pub gravity_j:f64
+    pub elastic_j:f64
+}
+priv fn assembly_report(r:vloodx.xpbd.StepReport)->AssemblyReport {
+    AssemblyReport{tick:r.tick,nodes:r.nodes,constraints:r.constraints,iterations:r.iterations,singular:r.singular,
+        max_distance_error_m:r.max_distance_error_m,max_bend_error_rad:r.max_bend_error_rad,max_distance_residual_m:r.max_distance_residual_m,
+        max_bend_residual_rad:r.max_bend_residual_rad,kinetic_j:r.kinetic_j,gravity_j:r.gravity_j,elastic_j:r.elastic_j}
+}
+
+pub fn execute_assembly(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<AssemblyArgs>() else {return mcp.Tool.Result.error("invalid_assembly_arguments")}
+    match a.op {
+        "create" => {
+            state.assembly=vloodx.xpbd.new()
+            state.assembly_nodes=0
+            state.assembly_constraints=0
+        },
+        "add_node" => {
+            if state.assembly_nodes>=256 || !(a.x>= -20.0 && a.x<=20.0 && a.y>= -20.0 && a.y<=20.0 && a.z>= -20.0 && a.z<=20.0
+                && a.vx>= -2.0 && a.vx<=2.0 && a.vy>= -2.0 && a.vy<=2.0 && a.vz>= -2.0 && a.vz<=2.0 && a.mass_kg>=0.01 && a.mass_kg<=100.0)
+                || !vloodx.xpbd.add_node(mut state.assembly,a.id,vloodx.contact3d.v(a.x,a.y,a.z),vloodx.contact3d.v(a.vx,a.vy,a.vz),a.mass_kg,a.pinned) {return mcp.Tool.Result.error("ordinary assembly node rejected")}
+            state.assembly_nodes+=1
+        },
+        "add_distance" | "add_bend" => {
+            if state.assembly_constraints>=1024 || !(a.compliance>=0.0 && a.compliance<=1.0) {return mcp.Tool.Result.error("assembly constraint quota or compliance exceeded")}
+            let ok=if a.op=="add_distance" {
+                a.rest>=0.001 && a.rest<=40.0 && vloodx.xpbd.add_distance(mut state.assembly,a.id,a.a,a.b,a.rest,a.compliance)
+            } else {
+                a.rest>0.0 && a.rest<3.141592653589793 && vloodx.xpbd.add_bend(mut state.assembly,a.id,a.a,a.b,a.c,a.rest,a.compliance)
+            }
+            if !ok {return mcp.Tool.Result.error("native constraint rejected")}
+            state.assembly_constraints+=1
+        },
+        "node" => {
+            let .Some(n)=vloodx.xpbd.node(state.assembly,a.id) else {return mcp.Tool.Result.error("unknown assembly node ID")}
+            return mcp.Tool.Result.structured(NodeView{id:n.id,position:cvec(n.position),velocity:cvec(n.velocity),mass_kg:n.mass_kg,pinned:n.pinned}) ?? mcp.Tool.Result.error("assembly_encoding_failed")
+        },
+        "constraint" => {
+            let .Some(c)=vloodx.xpbd.constraint(state.assembly,a.id) else {return mcp.Tool.Result.error("unknown assembly constraint ID")}
+            return mcp.Tool.Result.structured(ConstraintView{id:c.id,kind:c.kind,a:c.a,b:c.b,c:c.c,rest:c.rest,compliance:c.compliance,lambda:c.lambda}) ?? mcp.Tool.Result.error("assembly_encoding_failed")
+        },
+        "step" => {
+            if a.steps<1 || a.steps>5 || a.iterations<1 || a.iterations>64 || !(a.dt_s>=0.0001 && a.dt_s<=1.0/60.0 && a.gravity>=0.0 && a.gravity<=25.0) {return mcp.Tool.Result.error("assembly step bounds exceeded")}
+            let .Some(first)=vloodx.xpbd.step(mut state.assembly,a.dt_s,vloodx.contact3d.v(0.0,0.0,-a.gravity),a.iterations) else {return mcp.Tool.Result.error("native assembly step rejected")}
+            let report=first
+            for _ in 1..a.steps {
+                let .Some(next)=vloodx.xpbd.step(mut state.assembly,a.dt_s,vloodx.contact3d.v(0.0,0.0,-a.gravity),a.iterations) else {return mcp.Tool.Result.error("native assembly step failed after partial advancement")}
+                report=next
+            }
+            return mcp.Tool.Result.structured(assembly_report(report)) ?? mcp.Tool.Result.error("assembly_encoding_failed")
+        },
+        "digest" => (),
+        _ => return mcp.Tool.Result.error("unsupported assembly operation")
+    }
+    mcp.Tool.Result.structured(AssemblyDigest{sha256:vloodx.xpbd.state_digest(state.assembly),nodes:state.assembly_nodes,constraints:state.assembly_constraints}) ?? mcp.Tool.Result.error("assembly_encoding_failed")
+}

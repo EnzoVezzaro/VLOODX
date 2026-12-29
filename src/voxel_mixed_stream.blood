@@ -1,0 +1,271 @@
+namespace vloodx.voxel
+
+// A consuming spatial availability wrapper for ONE owning mixed World.
+// Empty unavailable pages own no solver payload; one bounded occupied
+// sleeping page may own a caller-held packet and reservation metadata.
+// Active matter remains in the resident native engine; no detached page is stepped. Guarded
+// ticks fail closed until unsafe regions are made resident again.
+@derive(Copy,std.Json,std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct StreamLayout {pub span_cells:u64,pub nx:u64,pub ny:u64,pub nz:u64,pub pitch_dmm:u64}
+@derive(std.Json)
+pub struct StreamRegion {pub id:u64,pub x:u64,pub y:u64,pub z:u64,pub available:bool,pub owner_ids:Vec<u64>,pub geometry:u64,pub halo:u64}
+@derive(std.Json)
+pub struct StreamManifest {pub tick:u64,pub layout:StreamLayout,pub regions:Vec<StreamRegion>,pub clock:vloodx.scheduler.ExactClockState,pub matter_count:u64,pub resident_matter:u64,pub paged_matter:u64,pub paged:Option<OccupiedPageReceipt>,pub mass_kg:f64,pub energy_j:f64,pub mass_residual_kg:f64,pub energy_residual_j:f64}
+pub struct StreamedMixedWorld {priv world:World,priv layout:StreamLayout,priv available:Vec<bool>,priv clock:vloodx.scheduler.ExactClock,priv paged:Option<OccupiedPageReceipt>}
+pub struct StreamedMixedExit {pub world:World,pub clock:vloodx.scheduler.ExactClock}
+@derive(std.Json)
+pub struct StreamAvailabilityPlan {pub region_id:u64,pub available:bool,pub tick:u64,pub token:str}
+@derive(std.Json)
+pub struct StreamAdvance {pub steps:u64,pub requested_steps:u64,pub blocked:bool,pub clock:vloodx.scheduler.ExactClockState}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StreamCheckpointPayload {schema_version:u64,layout:StreamLayout,available:Vec<bool>,clock:vloodx.scheduler.ExactClockState,checkpoint:str,paged:Option<OccupiedPageReceipt>=.None}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StreamCheckpointEnvelope {payload:str,sha256:str}
+
+priv fn stream_layout(w:World,span:u64)->Option<StreamLayout> {
+    if !can_checkpoint_mixed(w)||span<1||span>192 {return .None}
+    let nx=(w.width+span-1)/span
+    let ny=(w.depth+span-1)/span
+    let nz=(w.height+span-1)/span
+    if nx*ny*nz>4096 {return .None}
+    .Some(StreamLayout{span_cells:span,nx,ny,nz,pitch_dmm:w.edge_dmm})
+}
+priv fn stream_count(l:StreamLayout)->u64 {l.nx*l.ny*l.nz}
+priv fn stream_size(l:StreamLayout)->f64 {l.span_cells.to_f64()*l.pitch_dmm.to_f64()/10000.0}
+priv fn stream_index(v:f64,size:f64,count:u64)->u64 {std.num.min(count-1,std.num.max(0,(v/size).floor().to_i64()).to_u64())}
+priv fn stream_region_id(l:StreamLayout,x:u64,y:u64,z:u64)->u64 {x+l.nx*(y+l.ny*z)+1}
+priv fn stream_center_id(l:StreamLayout,p:vloodx.particle_fluid.Vec3)->u64 {
+    let s=stream_size(l)
+    stream_region_id(l,stream_index(p.x,s,l.nx),stream_index(p.y,s,l.ny),stream_index(p.z,s,l.nz))
+}
+priv fn stream_box_hits(l:StreamLayout,b:vloodx.mixed_world.StreamBox,halo:f64,region_id:u64)->bool {
+    let s=stream_size(l)
+    let i=region_id-1
+    let x=i%l.nx;let y=(i/l.nx)%l.ny;let z=i/(l.nx*l.ny)
+    b.lo.x-halo<=(x+1).to_f64()*s && b.hi.x+halo>=x.to_f64()*s &&
+    b.lo.y-halo<=(y+1).to_f64()*s && b.hi.y+halo>=y.to_f64()*s &&
+    b.lo.z-halo<=(z+1).to_f64()*s && b.hi.z+halo>=z.to_f64()*s
+}
+priv fn stream_covered(s:StreamedMixedWorld,boxes:Vec<vloodx.mixed_world.StreamBox>)->bool {
+    let halo=vloodx.mixed_world.nominal_edge(s.world.mixed)*2.0+0.001
+    for i in 0..s.available.len() {
+        if s.available[i] {continue}
+        for b in boxes {if stream_box_hits(s.layout,b,halo,i+1) {return false}}
+    }
+    true
+}
+priv fn stream_all_available(s:StreamedMixedWorld)->bool {if s.paged.is_some() {return false};for a in s.available {if !a {return false}};true}
+
+pub fn consume_mixed_stream(move w:World,clock:vloodx.scheduler.ExactClock,span_cells:u64)->Result<StreamedMixedWorld,World> {
+    let .Some(layout)=stream_layout(w,span_cells) else {return .Err(move w)}
+    let c=vloodx.scheduler.exact_clock_state(clock)
+    if c.hz!=120 || c.committed_ticks>w.tick || save_world(w).is_none() {return .Err(move w)}
+    let available:Vec<bool>=[]
+    for _ in 0..stream_count(layout) {available.push(true)}
+    .Ok(StreamedMixedWorld{world:move w,layout,available:move available,clock,paged:.None})
+}
+// Only explicit consuming exit returns active authority, and only if every
+// logical region is available. No silent removal of the availability guard.
+pub fn exit_mixed_stream(move s:StreamedMixedWorld)->Result<StreamedMixedExit,StreamedMixedWorld> {
+    if !stream_all_available(s) {return .Err(move s)}
+    .Ok(StreamedMixedExit{world:move s.world,clock:s.clock})
+}
+pub fn mixed_stream_manifest(s:StreamedMixedWorld)->StreamManifest {
+    let l=s.layout
+    let boxes=vloodx.mixed_world.stream_boxes(s.world.mixed)
+    let halo=vloodx.mixed_world.nominal_edge(s.world.mixed)*2.0+0.001
+    let regions:Vec<StreamRegion>=[]
+    for i in 0..stream_count(l) {
+        let ids:Vec<u64>=[];let geo=0u64;let near=0u64
+        for b in boxes {
+            if b.kind!=5 && stream_center_id(l,b.center)==i+1 {ids.push(b.id)}
+            if stream_box_hits(l,b,0.0,i+1) {geo+=1}
+            if stream_box_hits(l,b,halo,i+1) {near+=1}
+        }
+        if s.paged is .Some(page) {if page.region_id==i+1 {for id in page.info.ids {ids.push(id)}}}
+        // Stable IDs sorted ascending, independent of native swap-removal.
+        ids.sort()
+        regions.push(StreamRegion{id:i+1,x:i%l.nx,y:(i/l.nx)%l.ny,z:i/(l.nx*l.ny),available:s.available[i],owner_ids:move ids,geometry:geo,halo:near})
+    }
+    let q=vloodx.mixed_world.snapshot(s.world.mixed)
+    let gas=vloodx.mixed_world.vapor_snapshot(s.world.mixed)
+    let count=0u64;let mass=0.0;let energy=0.0
+    let original_mass=q.placed_mass_kg;let original_energy=q.placed_energy_j
+    if s.paged is .Some(page) {count=page.info.ids.len();mass=page.info.mass_kg;energy=page.info.energy_j;original_mass=page.info.initial_mass_kg;original_energy=page.info.placed_energy_j}
+    let total_mass=q.solid_mass_kg+q.water_mass_kg+gas.mass_kg+mass
+    let total_energy=q.stored_energy_j+energy
+    StreamManifest{tick:s.world.tick,layout:l,regions:move regions,clock:vloodx.scheduler.exact_clock_state(s.clock),matter_count:s.world.live+count,resident_matter:s.world.live,paged_matter:count,paged:s.paged.clone(),
+        mass_kg:total_mass,energy_j:total_energy,mass_residual_kg:total_mass-original_mass-q.resize_mass_delta_kg,energy_residual_j:total_energy-original_energy-q.external_heat_j-q.resize_energy_delta_j}
+}
+// A detached region is guaranteed empty and outside current influence halo;
+// it is not an invisible wall. Future motion may require making it available.
+pub fn prepare_mixed_stream_region(s:StreamedMixedWorld,region_id:u64,available:bool)->Option<StreamAvailabilityPlan> {
+    if region_id<1||region_id>stream_count(s.layout)||s.available[region_id-1]==available {return .None}
+    if s.paged is .Some(page) {if page.region_id==region_id {return .None}}
+    if !available {
+        let halo=vloodx.mixed_world.nominal_edge(s.world.mixed)*2.0+0.001
+        for b in vloodx.mixed_world.stream_boxes(s.world.mixed) {if stream_box_hits(s.layout,b,halo,region_id) {return .None}}
+    }
+    let .Some(text)=save_mixed_stream(s) else {return .None}
+    let hash=grid_digest(text)
+    .Some(StreamAvailabilityPlan{region_id,available,tick:s.world.tick,token:grid_digest("vloodx-stream-availability-1:$hash:$region_id:$available")})
+}
+pub fn switch_mixed_stream_region(mut s:StreamedMixedWorld,region_id:u64,available:bool,token:str)->bool {
+    let .Some(p)=prepare_mixed_stream_region(s,region_id,available) else {return false}
+    if p.token!=token {return false}
+    s.available[region_id-1]=available
+    true
+}
+priv fn advance_stream_tick(mut s:StreamedMixedWorld)->bool {
+    if !stream_all_available(s) {
+        let .Some(boxes)=vloodx.mixed_world.stream_swept_boxes(s.world.mixed) else {return false}
+        if !stream_covered(s,boxes) {return false}
+    }
+    // One native transaction candidate, never returned/published alongside
+    // the live world. This expensive correctness gate is not a performance
+    // path; original state remains available for rollback on any failure.
+    let .Some(checkpoint)=save_world(s.world) else {return false}
+    let .Some(candidate)=load_world(checkpoint) else {return false}
+    step(mut candidate,true)
+    if candidate.tick!=s.world.tick+1 {return false}
+    if !stream_covered(s,vloodx.mixed_world.stream_boxes(candidate.mixed)) {return false}
+    if s.paged is .Some(page) {if !vloodx.mixed_world.sleep_page_receipt_matches(candidate.mixed,page.info) {return false}}
+    s.world=move candidate
+    true
+}
+pub fn advance_mixed_stream(mut s:StreamedMixedWorld,elapsed_ns:u64)->Option<StreamAdvance> {
+    let next=s.clock
+    let .Some(p)=vloodx.scheduler.advance_exact(mut next,elapsed_ns) else {return .None}
+    let done=0u64
+    for _ in 0..p.steps {if !advance_stream_tick(mut s) {break};done+=1}
+    let c=vloodx.scheduler.exact_clock_state(next)
+    let remaining=p.steps-done
+    let raw=vloodx.scheduler.ExactClockState{hz:c.hz,max_steps:c.max_steps,credit_units:c.credit_units+remaining*1000000000,committed_ticks:c.committed_ticks-remaining}
+    let .Some(clock)=vloodx.scheduler.restore_exact_clock_state(raw) else {return .None}
+    s.clock=clock
+    .Some(StreamAdvance{steps:done,requested_steps:p.steps,blocked:remaining>0,clock:raw})
+}
+pub fn mixed_stream_world_checkpoint(s:StreamedMixedWorld)->Option<str> {save_world(s.world)}
+pub fn save_mixed_stream(s:StreamedMixedWorld)->Option<str> {
+    let .Some(cp)=save_world(s.world) else {return .None}
+    let p=StreamCheckpointPayload{schema_version:2,layout:s.layout,available:s.available.clone(),clock:vloodx.scheduler.exact_clock_state(s.clock),checkpoint:move cp,paged:s.paged.clone()}
+    let payload=std.json.encode(p)
+    let sha=grid_digest(payload)
+    let text=std.json.encode(StreamCheckpointEnvelope{payload:move payload,sha256:sha})
+    if std.bytes.of_str(text).len()>67108864 {return .None}
+    .Some(move text)
+}
+pub fn load_mixed_stream(text:str)->Option<StreamedMixedWorld> {
+    if std.bytes.of_str(text).len()>67108864 {return .None}
+    let e=try {std.json.decode<StreamCheckpointEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if grid_digest(e.payload)!=e.sha256 {return .None}
+    let p=try {std.json.decode<StreamCheckpointPayload>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    if (p.schema_version!=1 && p.schema_version!=2) || (p.schema_version==1 && p.paged.is_some()) || p.clock.hz!=120 {return .None}
+    let .Some(w)=load_world(p.checkpoint) else {return .None}
+    let .Some(layout)=stream_layout(w,p.layout.span_cells) else {return .None}
+    if p.layout!=layout||p.available.len()!=stream_count(layout)||p.clock.committed_ticks>w.tick {return .None}
+    let .Some(clock)=vloodx.scheduler.restore_exact_clock_state(p.clock) else {return .None}
+    let s=StreamedMixedWorld{world:move w,layout,available:move p.available,clock,paged:move p.paged}
+    if !stream_covered(s,vloodx.mixed_world.stream_boxes(s.world.mixed)) {return .None}
+    if s.paged is .Some(page) {if !occupied_receipt_valid(s,page) {return .None}}
+    .Some(move s)
+}
+
+test "native streamed mixed empty frontier blocks crossing and preserves exact pending clock and identities" {
+    let .Some(w)=new(20,20,40) else {assert false;return}
+    assert configure_edge(mut w,1000,9810)
+    assert put(mut w,4,4,25,3) && migrate_mixed(mut w,1000)
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(1.55,1.55,0.85),0.1)==2
+    let .Some(initial)=save_world(w) else {assert false;return}
+    let .Some(control)=load_world(initial) else {assert false;return}
+    let .Some(clock)=vloodx.scheduler.exact_clock(120,8) else {assert false;return}
+    let .Ok(s)=consume_mixed_stream(move w,clock,10) else {assert false;return}
+    let m=mixed_stream_manifest(s)
+    assert m.layout.nx==2 && m.layout.ny==2 && m.layout.nz==4 && m.matter_count==2
+    assert m.regions[8].owner_ids==[1] && m.regions[3].owner_ids==[2]
+    assert prepare_mixed_stream_region(s,9,false).is_none() && prepare_mixed_stream_region(s,4,false).is_none()
+    let .Some(plan)=prepare_mixed_stream_region(s,1,false) else {assert false;return}
+    assert !switch_mixed_stream_region(mut s,1,false,"wrong")
+    assert switch_mixed_stream_region(mut s,1,false,plan.token)
+    assert mixed_stream_manifest(s).regions[0].available==false
+    let .Err(s)=exit_mixed_stream(move s) else {assert false;return}
+    let .Some(saved)=save_mixed_stream(s) else {assert false;return}
+    let .Some(restored)=load_mixed_stream(saved) else {assert false;return}
+    assert save_mixed_stream(restored)==.Some(saved.clone())
+    assert load_mixed_stream("${saved}x").is_none()
+    // A correctly rehashed but semantically impossible availability bitmap
+    // cannot hide actual owned matter.
+    let e=try {std.json.decode<StreamCheckpointEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let forged=try {std.json.decode<StreamCheckpointPayload>(e.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    forged.available[8]=false
+    let payload=std.json.encode(forged)
+    let dishonest=std.json.encode(StreamCheckpointEnvelope{sha256:grid_digest(payload),payload:move payload})
+    assert load_mixed_stream(dishonest).is_none()
+    let .Some(stale)=prepare_mixed_stream_region(s,1,true) else {assert false;return}
+    let blocked=false
+    for _ in 0..120 {
+        let .Some(p)=advance_mixed_stream(mut s,8333334) else {assert false;return}
+        let .Some(q)=advance_mixed_stream(mut restored,8333334) else {assert false;return}
+        assert std.json.encode(p)==std.json.encode(q)
+        for _ in 0..p.steps {step(mut control,true)}
+        assert mixed_stream_world_checkpoint(s)==save_world(control)
+        assert mixed_stream_world_checkpoint(s)==mixed_stream_world_checkpoint(restored)
+        if p.blocked {blocked=true;break}
+    }
+    assert blocked
+    let before=mixed_stream_world_checkpoint(s)
+    let old=mixed_stream_manifest(s)
+    assert old.tick>10 && old.clock.credit_units>=1000000000 && old.regions[0].owner_ids.len()==0 && old.regions[0].halo==0
+    assert !switch_mixed_stream_region(mut s,1,true,stale.token)
+    let .Some(p)=advance_mixed_stream(mut s,1) else {assert false;return}
+    assert p.blocked && p.steps==0 && p.clock.credit_units==old.clock.credit_units+120
+    assert mixed_stream_world_checkpoint(s)==before
+    let .Some(plan)=prepare_mixed_stream_region(s,1,true) else {assert false;return}
+    assert switch_mixed_stream_region(mut s,1,true,plan.token)
+    let .Some(p)=advance_mixed_stream(mut s,0) else {assert false;return}
+    assert p.steps>=1 && !p.blocked
+    for _ in 0..p.steps {step(mut control,true)}
+    for _ in 0..60 {
+        let .Some(q)=advance_mixed_stream(mut s,8333334) else {assert false;return}
+        assert !q.blocked
+        for _ in 0..q.steps {step(mut control,true)}
+    }
+    let end=mixed_stream_manifest(s)
+    assert end.regions[0].owner_ids==[1] && end.regions[3].owner_ids==[2]
+    assert std.f64.abs(end.mass_kg-m.mass_kg)<0.000000001 && std.f64.abs(end.energy_j-m.energy_j)<0.000001
+    assert std.f64.abs(end.mass_residual_kg)<0.000000001 && std.f64.abs(end.energy_residual_j)<0.000001
+    let .Ok(exit)=exit_mixed_stream(move s) else {assert false;return}
+    assert save_world(exit.world)==save_world(control)
+}
+
+test "native streamed mixed halo covers fixed geometry and rejects unsupported coupled tick atomically" {
+    let .Some(w)=new(40,40,40) else {assert false;return}
+    assert configure_edge(mut w,1000,9810)
+    assert put(mut w,5,5,20,3) && put(mut w,6,5,20,3) && migrate_mixed(mut w,1000)
+    let q=vloodx.cuboid.axis_angle(vloodx.contact3d.v(0.0,1.0,0.0),0.6) ?? vloodx.cuboid.identity()
+    let .Some(b)=vloodx.cuboid.static_box(99,vloodx.contact3d.v(2.0,2.0,2.0),vloodx.contact3d.v(0.2,0.1,0.1),q) else {assert false;return}
+    assert mixed_set_baffle(mut w,b)
+    assert mixed_heat(mut w,1,100.0)
+    let .Some(clock)=vloodx.scheduler.exact_clock(120,2) else {assert false;return}
+    let .Ok(s)=consume_mixed_stream(move w,clock,10) else {assert false;return}
+    let m=mixed_stream_manifest(s)
+    // Baffle straddles three metric seams and overlaps the halo of eight pages.
+    assert m.regions[21].geometry>0 && m.regions[42].geometry>0
+    assert prepare_mixed_stream_region(s,22,false).is_none() && prepare_mixed_stream_region(s,43,false).is_none()
+    let .Some(plan)=prepare_mixed_stream_region(s,64,false) else {assert false;return}
+    assert switch_mixed_stream_region(mut s,64,false,plan.token)
+    let before=mixed_stream_world_checkpoint(s)
+    let .Some(p)=advance_mixed_stream(mut s,50000001) else {assert false;return}
+    assert p.blocked && p.steps==0 && p.clock.credit_units==6000000120
+    assert mixed_stream_world_checkpoint(s)==before
+    let .Some(saved)=save_mixed_stream(s) else {assert false;return}
+    let .Some(r)=load_mixed_stream(saved) else {assert false;return}
+    assert save_mixed_stream(r)==.Some(saved.clone())
+    let .Some(plan)=prepare_mixed_stream_region(s,64,true) else {assert false;return}
+    assert switch_mixed_stream_region(mut s,64,true,plan.token)
+    let .Some(p)=advance_mixed_stream(mut s,0) else {assert false;return}
+    assert p.steps==2 && p.clock.credit_units==4000000120 && !p.blocked
+}

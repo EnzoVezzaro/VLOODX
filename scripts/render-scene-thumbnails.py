@@ -8,9 +8,12 @@ from serve import NativeLab
 dest=ROOT/"studio"/"thumbnails"
 dest.mkdir(exist_ok=True)
 lab=NativeLab()
-records=[]
+indices=[int(i) for i in sys.argv[1:]] or list(range(20))
+assert all(0<=i<20 for i in indices)
+manifest=dest/"manifest.json"
+records=[r for r in json.loads(manifest.read_text()) if r["scene"] not in indices] if manifest.exists() else []
 try:
- for i in range(18):
+ for i in indices:
   state=lab.command({"op":"reset","scenario":i,"divisions":4})["state"]
   f=lab.command({"op":"frame","fw":256,"fh":144,"zoom":1000,"detail":4,"base":0})["state"]
   assert f["tick"]==0 and not f["delta"] and f["width"]==256 and f["height"]==144
@@ -33,4 +36,4 @@ try:
   records.append({"scene":i,"size":path.stat().st_size,"sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"raw_rgb_sha256":hashlib.sha256(raw).hexdigest(),"tick":0,"renderer":"Blood native CPU","occupied":state["occupied"]})
   print(i,path.stat().st_size)
 finally:lab.close()
-(dest/"manifest.json").write_text(json.dumps(records,indent=2)+"\n")
+(dest/"manifest.json").write_text(json.dumps(sorted(records,key=lambda r:r["scene"]),indent=2)+"\n")

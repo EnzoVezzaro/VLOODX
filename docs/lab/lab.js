@@ -21,60 +21,57 @@ const scenarios=[
  ["12","Gravity & contacts","48 × 40 × 32","Three loose voxels touch an intact column but must fall; authored beam constraints remain independent of contact."],
  ["13","Caribbean coastal plaza","192 × 128 × 40","Fine native geometry: colonial church, tiled roofs, market stalls, palms, fountain, seawall and pier."],
  ["14","River highlands","144 × 96 × 72","Dense native terrain with layered hills, river, forest, supported bridge and masonry buildings."],
- ["15","Calibrated cube workshop","48 × 36 × 32","Quarter-meter loose cubes, 30 Hz native gravity, controlled drop, slide and stacking."],
+ ["15","Calibrated cube workshop","48 × 36 × 32","Quarter-meter loose cubes, native gravity, controlled drop, slide and stacking."],
  ["16","Tidal archipelago","160 × 120 × 40","Three tropical islands with broad native wave fields, beaches, rock shelves, foliage and a lighthouse."],
  ["17","Rolling & impacts","16 × 8 m","Planar disks · 240 Hz. A heavy wheel rolls down the incline into three lighter bodies. Step or play to see momentum transfer."],
  ["18","Lake spillway","72 × 32 × 22","A raised lake drains through a notch into a stepped waterfall. Watch the dry plain flood, adjust resistance or release bank soil."],
+ ["19","Dry Highlands · cube physics","144 × 96 × 72","Large solid-only native terrain from the Highlands generator. Edit every physical cube edge and settle vertically at 60 Hz; liquid coupling uses separate wet landscapes."],
+ ["20","Mixed water & solids","2 × 2 × 2 m","A bounded native tank with sixteen wooden cubes and 200 water parcels. Inspect actual positions, resize, apply measured heat and step the 120 Hz model."],
 ];
 const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Grass","Roof","Trim","Leaves","Wood"];
-let frameSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null,liveTier=1,liveFast=0,liveSlow=0;
+let frameSerial=0,materialSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null;
 function cameraMotion(){
  if(!nativeView()){render();return}
  cameraMoving=true;clearTimeout(cameraTimer);render();
  cameraTimer=setTimeout(()=>{cameraMoving=false;render()},170);
 }
 function nativeView(){return true}
-// The simulation is never changed to meet the interactive rendering budget.
-// Only the native raster resolution and uniform surface LOD are adaptive.
+// Fixed quality: neither playback state nor an active gesture can change
+// the selected native framebuffer sampling or material LOD.
 function frameRequest(){
- const live=playing, moving=cameraMoving;
- const maxW=moving?672:live?(liveTier===1?768:960):1920;
- const maxH=moving?400:live?(liveTier===1?432:540):1280;
- const fullFactor=Math.min(devicePixelRatio||1,1920/width,1280/height,Math.sqrt(2073600/(width*height)));
- const factor=Math.min(fullFactor,maxW/width,maxH/height);
- const requested=Number($("detail").value);
- const limit=moving?2:live?liveTier:16;
- return {op:"frame",fw:Math.max(96,Math.floor(width*factor)),fh:Math.max(96,Math.floor(height*factor)),fit_width:Math.max(96,Math.floor(width*fullFactor)),fit_height:Math.max(96,Math.floor(height*fullFactor)),
-  pan_x:Math.round(panX*factor),pan_y:Math.round(panY*factor),turn:rotation,
-  zoom:Math.max(1,Math.min(16000,Math.round(zoom*1000))),grid:showGrid,shadows:prefs.shadows,detail:(live||moving)?Math.min(limit,requested||limit):requested};
+ const factor=Math.min(devicePixelRatio||1,1920/width,1280/height,Math.sqrt(2073600/(width*height)));
+ const fw=Math.max(96,Math.floor(width*factor)),fh=Math.max(96,Math.floor(height*factor));
+ return {op:"frame",fw,fh,fit_width:fw,fit_height:fh,
+   pan_x:Math.round(panX*factor),pan_y:Math.round(panY*factor),turn:rotation,
+   zoom:1000,grid:showGrid,shadows:prefs.shadows,detail:Number($("detail").value)};
 }
-function trackLiveBudget(ms){
- if(!playing||cameraMoving)return;
- if(ms>22){liveSlow++;liveFast=0;if(liveSlow>=2){liveTier=1;liveSlow=0}}
- else if(ms<12){liveFast++;liveSlow=0;if(liveFast>=18){liveTier=2;liveFast=0}}
- else{liveFast=0;liveSlow=0}
-}
-function requestFrame(){
+function requestFrame(advanceSteps=0){
  frameSerial++;
  canvas.setAttribute("aria-busy","true");
- if(frameTask)return;
+ if(frameTask)return frameTask;
  frameTask=(async()=>{
   while(nativeView()){
    const serial=frameSerial,started=performance.now(),request=frameRequest();
    const key=JSON.stringify(request);
    if(nativeImage?.key===key)request.base=nativeImage.serial;
-   const {state:f}=await call(request);
+   const steps=advanceSteps;advanceSteps=0;
+   let f;
+   if(steps){
+    const result=await call({...request,op:"step_frame",steps,compact:true,material_base:materialSerial,cached:$("solver").value==="cached"});
+    f=result.state.frame;
+    applyPlayback(result);
+   }else{({state:f}=await call(request))}
    if(!nativeView())break;
    if(serial!==frameSerial&&!cameraMoving)continue;
    if(f.tick!==state.tick)throw Error("Frame tick changed · refresh the scene");
    const {rgba,owners}=unpackFrame(f,nativeImage);
    if(canvas.width!==f.width||canvas.height!==f.height){canvas.width=f.width;canvas.height=f.height}
    ctx.putImageData(new ImageData(rgba,f.width,f.height),0,0);
-   nativeImage={width:f.width,height:f.height,owners,rgba,key,turn:f.turn,serial:f.serial};
+   nativeImage={width:f.width,height:f.height,owners,rgba,key,turn:f.turn,serial:f.serial,mixedOwnerIds:f.mixed_owner_ids||[]};
    transform={flat:state.depth===1,scale:f.scale*width/f.width,ox:f.ox*width/f.width,oy:f.oy*height/f.height};
    // Retain a visible top-face selection for existing center-target controls.
    faces=[];
-   for(let r=0;!state.bodies?.length&&r<Math.max(f.width,f.height)&&faces.length===0;r+=2){
+   for(let r=0;!state.bodies?.length&&!state.cube_mode&&!state.mixed_mode&&r<Math.max(f.width,f.height)&&faces.length===0;r+=2){
     for(const sign of [-1,1]){
      const row=Math.floor(f.height/2)+r*sign;if(row<0||row>=f.height)continue;
      for(let col=0;col<f.width;col++){
@@ -84,32 +81,34 @@ function requestFrame(){
      }
     }
    }
-   nativeFaceCells=f.cells;renderMs=performance.now()-started;trackLiveBudget(renderMs);
+   nativeFaceCells=f.cells;renderMs=performance.now()-started;
    $("nativeSurfaceCells").textContent=fmt(f.cells);$("submitted").textContent=fmt(f.faces);
-   $("viewBadge").textContent="BLOOD CPU · "+f.width+" × "+f.height+(playing?" · LIVE AUTO":"");
+   $("viewBadge").textContent="BLOOD CPU · "+f.width+" × "+f.height;
    $("gpuMs").textContent="—";$("drawMs").textContent=(f.raster_ns/1e6).toFixed(2)+" ms";
    $("pixelScale").textContent=(f.scale*(transform.flat?1:2)).toFixed(1)+" buffer px / cell · "+renderMs.toFixed(1)+" ms frame";
-   const pitch=state.cell_mm?metric(state.cell_mm/f.detail)+" mm surface pitch · "+metric(state.width*state.cell_mm/1000)+" m wide":"";
-   $("frameReport").textContent=["Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px",f.detail+"× surface LOD · "+fmt(f.fine_faces)+" detail faces",pitch,(f.reused?"Solid layer reused":"Fresh raster")+" · "+(f.delta?"Δ ":"")+fmt(f.pixels.length)+" B",
-    f.fine_axis?metric((state.cell_mm||250)/f.fine_axis)+" mm fine · "+fmt(f.edited_blocks)+"/"+fmt(f.fine_chunks)+" edited blocks drawn · "+fmt(f.fine_grains)+" active grains":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
+   const pitch=state.cube_mode||state.mixed_mode?metric(state.cube_size_mm)+" mm physical edge":state.cell_mm?metric(state.cell_mm/f.detail)+" mm surface pitch · "+metric(state.width*state.cell_mm/1000)+" m wide":"";
+   $("frameReport").textContent=["Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px",state.mixed_mode?"Native mixed material bodies":state.cube_mode?"Independent native body faces":f.detail+"× surface LOD · "+fmt(f.fine_faces)+" detail faces",pitch,(f.reused?"Solid layer reused":"Fresh raster")+" · "+(f.delta?"Δ ":"")+fmt(f.pixels.length)+" B",
+    state.mixed_mode?"120 Hz native mixed authority · nominal liquid parcels":state.cube_mode?"Axis-aligned contacts · 120 Hz substeps":f.fine_axis?metric((state.cell_mm||250)/f.fine_axis)+" mm fine · "+fmt(f.edited_blocks)+"/"+fmt(f.fine_chunks)+" edited blocks drawn · "+fmt(f.fine_grains)+" active grains":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
    canvas.dataset.lod=f.detail;canvas.dataset.tick=f.tick;canvas.dataset.renderer="native";
    canvas.dataset.cameraPreview=String(cameraMoving);canvas.dataset.livePreview=String(playing);
 
    if(serial!==frameSerial)continue;
    break;
   }
- })().catch(error=>{setPlaying(false);status(error.message);nativeImage=null}).finally(()=>{
+ })().catch(error=>{setPlaying(false);status(error.message);nativeImage=null;materialSerial=0}).finally(()=>{
   frameTask=null;canvas.setAttribute("aria-busy","false");
  });
+ return frameTask;
 }
 
-let state=null,grid=null,nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,zoom=1,panX=0,panY=0;
+let state=null,grid=null,nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,panX=0,panY=0;
+let mixedSelection=null;
 let playing=false,mode="hand",width=0,height=0,transform=null,drag=null,renderMs=0;
 let requestCount=0,showGrid=false,loopToken=0,clockLast=0,clockDebt=0,autoSettling=false,quietTicks=0;
 const fmt=n=>typeof n==="string"&&/^\d{16,}$/.test(n)?BigInt(n).toLocaleString("en-US"):Number(n).toLocaleString("en-US");
 const metric=n=>Number(n.toPrecision(9));
-const worlds=new Set([8,12,13,15,17]);
-const sceneKinds=["Granular · 2D","Fluid · 2D","Structures","Structures","City","Stress test","Sandbox","Atmosphere","Water","Micro · 2D","Micro · 3D","Contacts","Coast","Highlands","Contacts","Islands","Planar · Blood raster","Lake"];
+const worlds=new Set([8,12,13,15,17,18]);
+const sceneKinds=["Granular · 2D","Fluid · 2D","Structures","Structures","City","Stress test","Sandbox","Atmosphere","Water","Micro · 2D","Micro · 3D","Contacts","Coast","Highlands","Contacts","Islands","Planar · Blood raster","Lake","Large solid physics","Mixed materials · 120 Hz"];
 scenarios.forEach((s,i)=>{
  const b=document.createElement("button");b.className="scene";b.dataset.scenario=i;
  b.setAttribute("aria-label",s[1]+" · "+s[2]+" · "+sceneKinds[i]);
@@ -139,7 +138,15 @@ $("sceneFilter").onclick=e=>{
 };
 filterScenes("nature");
 function status(text){$("status").textContent=text}
-function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?1000/Number($("tickRate").value):0}playing=value;$("play").querySelector("span").textContent=value?"Pause":"Play";
+// Playback controls wall-clock pacing only. The Blood step itself has a
+// fixed native duration; changing speed never changes gravity, dt or quality.
+function nativePlaybackHz(s=state){
+ if(s?.environment?.weather_ticks>0)return s.environment.weather_hz;
+ if(s?.bodies?.length)return 30; // eight 240 Hz rigid substeps per world tick
+ return Number(s?.physics_hz)||60;
+}
+function playbackQuantum(s=state){return 1000/(nativePlaybackHz(s)*Number($("tickRate").value))}
+function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?playbackQuantum():0}playing=value;canvas.dataset.livePreview=String(value);$("play").querySelector("span").textContent=value?"Pause":"Play";
  $("play").title=value?"Pause simulation":"Play simulation";
  $("play").classList.toggle("playing",value);}
 async function call(args){
@@ -162,20 +169,34 @@ function decode(s){
 }
 function updateStats(result){
  const s=result.state;
- $("physicalCubeSize").textContent=s.physical?"Cube "+metric(s.cell_mm)+" mm":"Cube "+(s.bodies?.length?"rigid":"1 grid unit");
+ $("nativeClock").textContent=nativePlaybackHz(s)+" Hz native · "+(1000/nativePlaybackHz(s)).toFixed(2)+" ms per tick";
+ $("physicalCubeSize").textContent=s.bodies?.length?"Rigid workshop":"Cube "+metric(s.cube_size_mm||s.cell_mm||250)+" mm";
+ $("physicalCubeSize").disabled=!!s.bodies?.length;
+ $("physicalCubeSize").title=s.cube_resize_supported?"Edit physical cube edge (mm); center stays fixed":"Physical resizing is available in solid-only scenes; large worlds support aligned shrinking.";
+ if(s.cube_mode||s.mixed_mode){
+  $("environment").hidden=true;document.querySelector(".powers").hidden=true;
+  for(const id of ["solver","grid","radius","material","viscosity","microDemoOpen","settings","detail"])$(id).disabled=true;
+  for(const el of document.querySelectorAll("[data-mode]"))el.disabled=!(s.mixed_mode?["pan","inspect"]:["pan","hand","inspect"]).includes(el.dataset.mode);
+  $("effectState").textContent="INDEPENDENT NATIVE CUBES";$("effectMoves").textContent=fmt(s.cube_count)+" bodies · "+metric(s.cube_size_mm)+" mm edge";
+ }
  const env=s.environment;
- $("environment").hidden=s.depth===1||!env;
+ $("environment").hidden=s.cube_mode||s.mixed_mode||s.depth===1||!env;
+ $("mixedHeatPanel").hidden=!s.mixed_mode;
+ if(s.mixed_mode){$("mixedHeatApply").disabled=!mixedSelection;
+  if(mixedSelection){const c=[...s.mixed.solids,...s.mixed.water].find(c=>c.id===mixedSelection.id);if(c)showMixedInspection(c);}
+ }
  if(env){
   const flow=env.projected?"CFD · 8 × 8":env.detailed?"CFD waiting for open water":env.flow?"Shallow water · 8 × 8":"";
   const lines=[];
   if(flow)lines.push(flow,"Origin "+env.x0+", "+env.y0+" · "+env.wet+"/64 wet","Hydro "+fmt(env.hydro_steps)+" · CFD "+fmt(env.cfd_steps));
   if(env.supply_nl)lines.push("Rain · "+env.rain_ticks+" ticks left","Runoff "+fmt(env.runoff_cells)+" cells · Soil "+(env.soil_nl/1e9).toFixed(2)+" L","Stored "+(env.retained_nl/1e9).toFixed(2)+" L · Eroded "+fmt(env.eroded));
+  if(env.runoff_transport_nl)lines.push("Downhill runoff "+(env.runoff_transport_nl/1e9).toFixed(2)+" L · "+fmt(env.runoff_moves)+" moves");
   if(s.wind?.length)lines.push("Breeze · "+s.wind.length/2+" samples");
   if(env.thermal_contacts)lines.push("Heat exchanges "+fmt(env.thermal_contacts));
   $("climateReport").textContent=lines.join("\n");
  }
  $("viscosity").value=String(s.water_resistance||0);
- $("viscosity").disabled=!!s.bodies?.length;
+ $("viscosity").disabled=s.cube_mode||s.mixed_mode||!!s.bodies?.length;
  $("tiles").textContent=fmt(s.mesh_tiles||0);
  $("occupied").textContent=fmt(s.occupied);$("capacity").textContent=fmt(s.width*s.depth*s.height);
 
@@ -184,10 +205,12 @@ function updateStats(result){
  $("roundtrip").textContent=result.roundtrip_ms.toFixed(1)+" ms";
  $("releasedCells").textContent=fmt(s.released_total||0);$("looseCells").textContent=fmt(s.loose_cells||0);
  $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=(s.orb_hit_id||s.contact_id)?fmt(s.orb_hit_id||s.contact_id):"—";
- $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.bodies?.length?" · 240 Hz":s.physical?" · "+(s.cell_mm>=10?metric(s.cell_mm/10)+" cm":s.cell_mm+" mm")+" cells / "+s.physics_hz+" Hz":"");
+ $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.cube_mode?" · "+metric(s.cube_size_mm)+" mm bodies / 60 Hz":s.bodies?.length?" · 240 Hz":s.physical?" · "+(s.cell_mm>=10?metric(s.cell_mm/10)+" cm":s.cell_mm+" mm")+" cells / "+s.physics_hz+" Hz":"");
  const active=s.effect_running??(s.effect_kind&&s.effect_age<s.effect_duration);
- if(env?.weather_ticks>0){$("effectState").textContent=["","RAIN","WIND","RAINSTORM"][env.weather_mode]+" · NATIVE";$("effectMoves").textContent=(env.weather_ticks/env.weather_hz).toFixed(1)+" s remaining";return}
+ if(env?.weather_ticks>0){$("effectState").textContent=["","RAIN","WIND","RAINSTORM","LONG WAVE","EMBER SHOWER"][env.weather_mode]+" · NATIVE";$("effectMoves").textContent=(env.weather_ticks/env.weather_hz).toFixed(1)+" s remaining";return}
  $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.orb_state===3?"NO CONTACT / MISSED":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
+ if(s.mixed_mode){const m=s.mixed;$("effectState").textContent="NATIVE MIXED MATERIALS";$("effectMoves").textContent=fmt(m.solids.length)+" solids · "+fmt(m.water.length)+" water parcels · "+m.ice_mass_kg.toFixed(3)+" kg ice";return}
+ if(s.cube_mode){$("effectState").textContent="INDEPENDENT NATIVE CUBES";$("effectMoves").textContent=fmt(s.cube_count)+" bodies · "+metric(s.cube_size_mm)+" mm edge";return}
  if(s.bodies?.length){
   $("effectState").textContent=s.bodies.length+" RIGID DISKS";
   $("effectMoves").textContent=s.rigid_ticks+" substeps · 240 Hz";
@@ -196,12 +219,31 @@ function updateStats(result){
  }
  $("effectMoves").textContent=s.assembly_state===2?fmt(s.assembly_fragments)+" original fragments":s.assembly_state===1?fmt(s.assembly_moves)+" grouped moves":fmt(s.effect_total||0)+" force inputs";
 }
-function apply(result,force=false){
+function applyPlayback(result){
+ const packet=result.state,s=packet.snapshot;
+ if(packet.material_delta){
+  if(!state||state.cube_mode||s.cube_mode||state.mixed_mode||s.mixed_mode||packet.material_base!==materialSerial||grid.length!==s.width*s.depth*s.height)throw Error("Missing native material baseline");
+  const patch=packet.material_patch;
+  if(!Array.isArray(patch)||patch.length%2)throw Error("Invalid native material patch");
+  let last=-1;
+  for(let i=0;i<patch.length;i+=2){
+   const k=patch[i],m=patch[i+1];
+   if(!Number.isInteger(k)||k<=last||k>=grid.length||!Number.isInteger(m)||m<0||m>12)throw Error("Invalid native material patch");
+   last=k;
+  }
+  for(let i=0;i<patch.length;i+=2)grid[patch[i]]=patch[i+1];
+  state=s;lastRuns=null;updateStats({state:s,roundtrip_ms:result.roundtrip_ms});
+ }else{apply({state:s,roundtrip_ms:result.roundtrip_ms},true,false)}
+ materialSerial=packet.material_serial;
+}
+function apply(result,force=false,draw=true){
+ materialSerial=0;
  const s=result.state;
  const changed=force||!state||state.width!==s.width||state.depth!==s.depth||state.height!==s.height||!lastRuns||lastRuns.length!==s.runs.length||s.runs.some((v,i)=>v!==lastRuns[i]);
  state=s;
+ if(s.cube_mode||s.mixed_mode){grid=new Uint8Array(1);lastRuns=[];updateStats(result);if(draw)render();return}
  if(changed){grid=decode(s);lastRuns=s.runs}
- updateStats(result);render();
+ updateStats(result);if(draw)render();
 }
 // Serialize user actions behind any current native tick. Only automatic
 // playback may skip a request. Never let an old response start another loop.
@@ -217,13 +259,13 @@ function action(fn){
  return enqueue(fn);
 }
 function resume(auto=true){
- if(!playing&&pending<=1){autoSettling=auto;quietTicks=0;liveTier=1;liveFast=liveSlow=0;setPlaying(true);loop()}
+ if(!playing&&pending<=1){autoSettling=auto;quietTicks=0;setPlaying(true);loop()}
 }
 // Automatic settling is bounded by native activity, not by a browser animation.
 // Explicit Play remains continuous, and Pause sends no further step requests.
 function settled(s,steps){
  if(!autoSettling||!s)return false;
- const active=s.effect_running||s.scanned>0||s.moves>0||s.airborne_loose>0||s.assembly_state===1||s.drops?.length>0||s.environment?.rain_ticks>0||s.environment?.weather_ticks>0;
+ const active=s.cube_mode||s.mixed_mode?s.moves>0:s.effect_running||s.scanned>0||s.moves>0||s.airborne_loose>0||s.assembly_state===1||s.drops?.length>0||s.environment?.rain_ticks>0||s.environment?.weather_ticks>0;
  quietTicks=active?0:quietTicks+steps;
  return quietTicks>=12;
 }
@@ -247,7 +289,7 @@ function tool(next){
  $("throw").querySelector("span").textContent=aiming?"Cancel aim":"Aim bomb";
  document.body.classList.toggle("aiming",aiming);
  const hints={paint:"Place "+$("material").selectedOptions[0].text+" on a face",erase:"Erase · "+$("radius").selectedOptions[0].text,inspect:"Click to inspect material and identity",ripple:"Click water to send a ripple",micro_open:"Select a block · Shift for adjacent air",cut_column:"Click to remove a vertical column"};
- document.querySelector(".hint").textContent=hints[mode]||climateTips[mode]||(aiming?"Click a voxel to drop · Esc cancels":mode==="hand"?"Drag to lift · Wheel while holding for depth · Esc cancels":mode==="pan"?"Drag to move the camera · Wheel to zoom":"Click a pixel · Shift-drag to pan · Wheel to zoom");
+ document.querySelector(".hint").textContent=hints[mode]||climateTips[mode]||(aiming?"Click a voxel to drop · Esc cancels":mode==="hand"?"Drag to lift · Wheel while holding for depth · Esc cancels":mode==="pan"?"Drag to move the camera":"Click a pixel · Shift-drag to pan");
  for(const button of document.querySelectorAll("[data-mode]")){
   const selected=button.dataset.mode===mode;
   button.classList.toggle("active",selected);button.setAttribute("aria-pressed",String(selected));
@@ -265,18 +307,18 @@ function previewScene(i){
 function load(i){if(hosted&&!hostedConnected){previewScene(i);return Promise.resolve()}return action(()=>resetScene(i))}
 async function resetScene(i){
  status("Building scene in Blood…");
- const profile=i!==16&&prefs.edge?{edge_dmm:Math.round(prefs.edge*10),gravity_mm:prefs.gravity}:{};
+ const profile=i!==16&&i!==19&&prefs.edge?{edge_dmm:Math.round(prefs.edge*10),gravity_mm:prefs.gravity}:{};
  const result=await call({op:"reset",scenario:i,divisions:prefs.divisions,...profile});
  const s=result.state,flat=s.depth===1,rigid=!!s.bodies?.length;
   document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
- clearTimeout(cameraTimer);cameraMoving=false;nativeImage=null;scene=i;rotation=0;zoom=prefs.zoom;panX=panY=0;tool(rigid?"pan":"hand");
+ clearTimeout(cameraTimer);cameraMoving=false;nativeImage=null;scene=i;rotation=0;panX=panY=0;mixedSelection=null;tool(s.mixed_mode?"inspect":rigid?"pan":"hand");
  for(const b of document.querySelectorAll(".scene")){
   const selected=Number(b.dataset.scenario)===i;
   b.classList.toggle("active",selected);b.setAttribute("aria-current",String(selected));
   b.setAttribute("aria-pressed",String(b.classList.contains("active")));
  }
  $("sceneName").textContent=scenarios[i][1];$("description").textContent=scenarios[i][3];
- $("rotate").disabled=flat;$("renderer").disabled=rigid;
+ $("rotate").disabled=flat;$("renderer").disabled=rigid;$("microDemoOpen").disabled=false;$("settings").disabled=false;$("detail").disabled=false;closeCubeEditor();
  for(const id of ["solver","grid","radius","material"])$(id).disabled=rigid;
  for(const button of document.querySelectorAll("[data-mode]")){
   button.disabled=(rigid&&button.id!=="pan")||(flat&&(button.dataset.mode==="ripple"||Object.hasOwn(climateTips,button.dataset.mode)));
@@ -284,12 +326,16 @@ async function resetScene(i){
  for(const id of ["effect","weather","stopFx","throw","bomb"])$(id).hidden=flat||s.assembly_state!==0;
  document.querySelector(".powers").hidden=flat||s.assembly_state!==0;
  $("weather").value="1";
- $("tickRate").value=s.physical?"30":"60";
+ $("tickRate").value="1";
  $("inspector").textContent="No selection";apply(result,true);
- status(rigid?"Rigid workshop · Play, step or reset":"Native engine ready · click a voxel to edit");
+ status(s.mixed_mode?"Native mixed tank · select a body to inspect or apply heat":rigid?"Rigid workshop · Play, step or reset":"Native engine ready · click a voxel to edit");
 }
 async function advance(steps=Number($("batch").value)){
- apply(await call({op:"step",steps,cached:$("solver").value==="cached",compact:nativeView()}));
+ // Wait for any camera-only native response so the advance owns a single
+ // state+frame transaction. A gesture during this request redraws only;
+ // it must never cause a second physical step.
+ if(frameTask)await frameTask;
+ await requestFrame(steps);
  if(state.orb_state===1)status(state.drops.length+" falling · "+state.impacts+" contacts");
  else if(state.orb_state===2)status("Prism contact #"+state.orb_hit_id+" · "+fmt(state.effect_total)+" force inputs");
  else if(state.orb_state===3)status("Miss · no material on that path");
@@ -298,16 +344,25 @@ async function advance(steps=Number($("batch").value)){
 }
 async function loop(generation=loopToken){
  if(!playing||generation!==loopToken)return;
- const quantum=1000/(state?.environment?.weather_ticks>0?state.environment.weather_hz:Number($("tickRate").value)),now=performance.now();
- clockDebt=Math.min(quantum*5,clockDebt+Math.max(0,now-clockLast));clockLast=now;
+ const quantum=playbackQuantum(),now=performance.now();
+ clockDebt+=Math.max(0,now-clockLast);clockLast=now;
+ // Keep elapsed time while ordinary frames are pending. Explicitly pause
+ // instead of silently clamping wall-clock backlog on sustained overload.
+ if(clockDebt>1000){
+  const pendingMs=clockDebt, pendingTicks=Math.floor(pendingMs/quantum);
+  setPlaying(false);
+  status("Playback paused · native backlog "+pendingMs.toFixed(1)+" ms wall / "+pendingTicks+" ticks not simulated; press Play to start a new interval");
+  return;
+ }
  const steps=Math.min(nativeView()?Math.max(2,Number($("batch").value)):Number($("batch").value),Math.floor(clockDebt/quantum));
- if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps));if(playing&&settled(state,steps)){setPlaying(false);status("World settled · paused automatically");render()}}
+ if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps));if(playing&&settled(state,steps)){setPlaying(false);status("World settled · paused automatically")}}
  if(playing&&generation===loopToken)setTimeout(()=>loop(generation),Math.max(0,quantum-clockDebt-(performance.now()-clockLast)))
 }
+$("tickRate").onchange=()=>{clockLast=performance.now();clockDebt=0;};
 for(const id of ["radius","material"])$(id).addEventListener("change",()=>{
  if(mode==="paint"||mode==="erase")tool(mode);
 });
-$("play").onclick=()=>{if(playing){setPlaying(false);enqueue(()=>render())}else enqueue(()=>resume(false))};
+$("play").onclick=()=>{if(playing)setPlaying(false);else enqueue(()=>resume(false))};
 $("step").onclick=()=>action(()=>advance());
 $("reset").onclick=()=>load(scene);
 function startWeather(kind){
@@ -324,7 +379,7 @@ $("throw").onclick=()=>{
 document.addEventListener("keydown",e=>{
  if(document.querySelector("dialog[open]")||e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||e.target.closest("input,select,textarea,[contenteditable]"))return;
  if(e.key==="Escape"){
-  cancelDrag();tool(state?.bodies?.length?"pan":"hand");return;
+  cancelDrag();tool(state?.mixed_mode?"inspect":state?.bodies?.length?"pan":"hand");return;
  }
  if(!state||drag||e.repeat)return;
  if(e.code==="Space"&&e.target.closest("button,summary,a"))return;
@@ -356,13 +411,13 @@ for(const id of ["tools","climateTools","belt"])$(id).onclick=e=>{
  const b=e.target.closest("button[data-mode]");if(!b||b.disabled)return;
  tool(b.dataset.mode);status("Tool · "+(b.querySelector("span")?.textContent||b.textContent));
 };
-const defaults={divisions:100,edge:0,gravity:9810,zoom:1,shadows:true,auto:true};
+const defaults={divisions:100,edge:0,gravity:9810,shadows:true,auto:true};
 const prefKey="vloodx.settings.v1";
 function readPrefs(){
  try{
   const p=JSON.parse(localStorage.getItem(prefKey));
   if(p&&Number.isInteger(p.divisions??100)&&(p.divisions??100)>=1&&(p.divisions??100)<=10000&&Number.isInteger(p.edge*10)&&p.edge>=0&&p.edge<=1000&&[1620,3710,9810,19620].includes(p.gravity)&&
-   [.75,1,1.25,1.5,2].includes(p.zoom)&&typeof p.shadows==="boolean"&&typeof p.auto==="boolean")return {...p,divisions:p.divisions??100};
+   typeof p.shadows==="boolean"&&typeof p.auto==="boolean")return {...p,divisions:p.divisions??100};
  }catch{}
  return {...defaults};
 }
@@ -370,7 +425,7 @@ let prefs=readPrefs();
 function draft(){
  const divisions=Number($("divisions").value==="custom"?$("customDivisions").value:$("divisions").value);
  const edge=$("cubeSize").value==="custom"?Math.round(Number($("customEdge").value)*10000)/10:Number($("cubeSize").value);
- return {divisions,edge,gravity:Number($("gravity").value),zoom:Number($("startZoom").value),shadows:$("shadows").checked,auto:$("autoPlay").checked};
+ return {divisions,edge,gravity:Number($("gravity").value),shadows:$("shadows").checked,auto:$("autoPlay").checked};
 }
 function needsReset(p){
  return scene!==16&&(prefs.edge!==p.edge||p.edge&&p.gravity!==prefs.gravity);
@@ -395,7 +450,7 @@ function fillPrefs(p){
  $("customDivisions").value=p.divisions;
  $("cubeSize").value=[0,.1,10,50,100,125,250,500,1000].includes(p.edge)?String(p.edge):"custom";
  $("customEdge").value=metric((p.edge||10)/1000);
- $("gravity").value=String(p.gravity);$("startZoom").value=String(p.zoom);
+ $("gravity").value=String(p.gravity);
  $("shadows").checked=p.shadows;$("autoPlay").checked=p.auto;describeSettings();
 }
 let resumeSettings=false;
@@ -423,7 +478,7 @@ $("settingsForm").onsubmit=e=>{
      document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
      if([4,8,16].includes(prefs.divisions))$("detail").value=String(prefs.divisions);
     }
-    if(previous.zoom!==prefs.zoom){zoom=prefs.zoom;panX=panY=0}
+
     render();
    }
   }catch(error){prefs=previous;$("settingsNotice").textContent=error.message;return}
@@ -441,13 +496,19 @@ function resize(){
 new ResizeObserver(resize).observe(canvas);
 function render(){
  if(!state||!grid||width<1||height<1)return;
- $("detail").disabled=state.depth===1;
+ $("detail").disabled=state.depth===1||state.cube_mode||state.mixed_mode;
  requestFrame();
 }
 function pick(px,py){
  if(state?.bodies?.length)return null;
  const f=nativeImage;if(!f||px<0||py<0||px>=width||py>=height)return null;
- const hit=faceAt(f.owners[Math.floor(py*f.height/height)*f.width+Math.floor(px*f.width/width)],state,f.turn);
+ const owner=f.owners[Math.floor(py*f.height/height)*f.width+Math.floor(px*f.width/width)];
+ if(state.mixed_mode){
+  const index=(owner>>>2)-1,id=f.mixedOwnerIds[index];
+  return owner&&typeof id==="string"&&/^\d+$/.test(id)?{mixedId:id}:null;
+ }
+ if(state.cube_mode){const index=(owner>>>2)-1;return owner&&index>=0&&index<state.cube_count?{bodyIndex:index}:null;}
+ const hit=faceAt(owner,state,f.turn);
  if(hit)hit.material=cell(hit.x,hit.y,hit.z);
  return hit;
 }
@@ -455,8 +516,35 @@ function edit(px,py,openAir=false){
  if(!state||state.bodies?.length)return;
  const hit=pick(px,py);
  if(!hit){status("Click a visible voxel");return}
+ if(state.mixed_mode){
+  if(mode!=="inspect")return;
+  const id=Number(hit.mixedId);
+  if(!Number.isSafeInteger(id)||id<1){status("Exact owner #"+hit.mixedId+" exceeds bounded Lab command range");return}
+  action(async()=>{const c=(await call({op:"mixed_inspect",id})).state;
+   mixedSelection={id,scene};showMixedInspection(c);$("mixedHeatApply").disabled=false;status("Native mixed body inspected");});
+  return;
+ }
+ if(state.cube_mode){
+  if(mode==="inspect")action(async()=>{const c=(await call({op:"cube_inspect",body_index:hit.bodyIndex})).state;
+   $("inspector").textContent=names[c.material]+" #"+c.id+" · "+c.edge_mm+" mm · ("+[c.x_mm,c.y_mm,c.z_mm].map(v=>v.toFixed(1)).join(", ")+") mm";status("Native body inspected");});
+  return;
+ }
  editHit(hit,mode,openAir);
 }
+function showMixedInspection(c){
+ const edge=c.edge_m??c.nominal_edge_m;
+ $("inspector").textContent="Body #"+c.id+" · "+c.phase+" · "+c.temperature_c.toFixed(2)+" °C · "+c.enthalpy_j.toFixed(3)+" J · "+(edge*1000).toFixed(1)+" mm";
+}
+$("mixedHeatApply").onclick=()=>{
+ if(!state?.mixed_mode||!mixedSelection||mixedSelection.scene!==scene)return;
+ const id=mixedSelection.id,delta_j=Number($("mixedHeatJ").value);
+ if(!Number.isFinite(delta_j)||Math.abs(delta_j)>100000000){status("Enter a valid signed heat energy in joules");return}
+ action(async()=>{
+  apply(await call({op:"mixed_heat",id,delta_j}),true);
+  showMixedInspection((await call({op:"mixed_inspect",id})).state);
+  status("Native heat applied · Step or Play for phase changes");
+ });
+};
 function editHit(hit,op,openAir=false){
  const args={op,x:hit.x,y:hit.y,z:hit.z};
  const m=cell(hit.x,hit.y,hit.z);
@@ -521,8 +609,8 @@ canvas.addEventListener("pointerdown",e=>{
  if(hit){
   const {x,y,z}=hit;
   action(async()=>{
-   const s=(await call({op:"inspect",x,y,z})).state;
-   d.id=s.id;d.hit.material=s.material;if(drag!==d)return;
+   const s=(await call(state.cube_mode?{op:"cube_inspect",body_index:hit.bodyIndex}:{op:"inspect",x,y,z})).state;
+   d.id=s.id;d.hit.material=s.material;if(state.cube_mode)d.air=true;if(drag!==d)return;
    status("Holding "+names[s.material]+" #"+s.id+(d.air?" · lift to drop · wheel for depth":" · release on a face"));
 
   });
@@ -554,6 +642,13 @@ canvas.addEventListener("pointerup",e=>{
    status(names[d.hit.material]+" #"+d.id+" · drag to a different face");
    if(d.playing)resume();return;
   }
+  if(state.cube_mode){
+   const dx=Math.round((e.clientX-d.x)*1000/d.scale),dy=Math.round((e.clientY-d.y)*1000/d.scale);
+   const c=(await call({op:"cube_release",body_index:d.hit.bodyIndex,id:d.id,dx,dy,reach:d.reach,turn:d.turn})).state;
+   apply(await call({op:"snapshot"}),true);
+   $("inspector").textContent="Released #"+c.id+" · "+c.z_mm.toFixed(1)+" mm altitude";
+   status("Released native body under gravity");if(d.playing||prefs.auto)resume();return;
+  }
   if(d.air){
    const dx=Math.round((e.clientX-d.x)*1000/d.scale),dy=Math.round((e.clientY-d.y)*1000/d.scale);
    const pos=(await call({op:"release",x,y,z,dx,dy,reach:d.reach,turn:d.turn,id:d.id})).state;
@@ -575,10 +670,30 @@ canvas.addEventListener("contextmenu",e=>e.preventDefault());
 canvas.addEventListener("wheel",e=>{e.preventDefault();if(drag?.hit){
  if(drag.air){drag.reach=Math.max(-192,Math.min(192,drag.reach-Math.sign(e.deltaY)));status("Grip depth offset · "+drag.reach+" cells")}
  return;
-}zoom=Math.min(nativeView()?16:5,Math.max(.02,zoom*Math.exp(-e.deltaY*.001)));cameraMotion()},{passive:false});
-$("zoomIn").onclick=()=>{zoom=Math.min(nativeView()?16:5,zoom*1.23);cameraMotion()};
-$("zoomOut").onclick=()=>{zoom=Math.max(.02,zoom/1.23);cameraMotion()};
-$("fit").onclick=()=>{zoom=1;panX=panY=0;render()};
+}},{passive:false});
+function closeCubeEditor(){
+ $("cubeSizeEditor").hidden=true;$("physicalCubeSize").hidden=false;
+}
+$("physicalCubeSize").onclick=()=>{
+ if(!state)return;
+ $("physicalSizeInput").min=state.mixed_mode?20:1;$("physicalSizeInput").max=state.mixed_mode?400:1000;
+ $("physicalSizeInput").value=String(state.cube_size_mm||state.cell_mm||250);
+ $("physicalCubeSize").hidden=true;$("cubeSizeEditor").hidden=false;
+ $("physicalSizeInput").focus();$("physicalSizeInput").select();
+};
+function applyCubeSize(){
+ const mm=Number($("physicalSizeInput").value);
+ const min=state?.mixed_mode?20:1,max=state?.mixed_mode?400:1000;
+ if(!Number.isFinite(mm)||mm<min||mm>max){status("Physical cube edge must be between "+min+" and "+max+" mm.");return}
+ closeCubeEditor();
+ action(async()=>{
+  const result=await call({op:"resize_blocks",edge_dmm:Math.round(mm*10)});
+  apply(result,true);$("tickRate").value="1";tool(state.mixed_mode?"inspect":"hand");status("Centers preserved · native contact and gravity");if(!state.mixed_mode)resume();
+ });
+}
+$("applyCubeSize").onclick=applyCubeSize;
+$("physicalSizeInput").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();applyCubeSize()}else if(e.key==="Escape"){e.preventDefault();closeCubeEditor()}});
+$("fit").onclick=()=>{panX=panY=0;render()};
 $("rotate").onclick=()=>{rotation=(rotation+1)%4;render()};
 $("focus").onclick=()=>{const active=document.body.classList.toggle("focus-lab");$("focus").setAttribute("aria-pressed",String(active));resize()};
 $("grid").onclick=()=>{showGrid=!showGrid;$("grid").setAttribute("aria-pressed",String(showGrid));$("grid").classList.toggle("active",showGrid);render()};

@@ -7,6 +7,9 @@ pub fn version()->u32 { 1 }
 
 @export("vloodx_world_create")
 pub fn create(width:u32,depth:u32,height:u32)->u64 {
+    allocate_create(width,depth,height)
+}
+priv fn allocate_create(width:u32,depth:u32,height:u32)->u64 {
     let .Some(world)=vloodx.voxel.new(width.to_u64(),depth.to_u64(),height.to_u64()) else { return 0 }
     match std.hot.try_box_new<vloodx.voxel.World>(move world) {
         .Ok(handle)=>handle,
@@ -21,16 +24,16 @@ pub fn destroy(handle:u64)->u32 {
 
 @export("vloodx_world_put")
 pub fn put(handle:u64,x:i32,y:i32,z:i32,material:u32)->u32 {
-    if material<1 || material>12 { return 0 }
+    if !vloodx.materials.grid_supported(material) { return 0 }
     std.hot.try_with_box_mut<vloodx.voxel.World,u32>(handle, |mut w| {
-        if vloodx.voxel.put(mut w,x.to_i64(),y.to_i64(),z.to_i64(),material.to_u8()) { 1u32 } else { 0u32 }
+        if vloodx.voxel.host_grid_active(w) && vloodx.voxel.put(mut w,x.to_i64(),y.to_i64(),z.to_i64(),material.to_u8()) { 1u32 } else { 0u32 }
     }) ?? 0
 }
 
 @export("vloodx_world_erase")
 pub fn erase(handle:u64,x:i32,y:i32,z:i32)->u32 {
     std.hot.try_with_box_mut<vloodx.voxel.World,u32>(handle, |mut w| {
-        if vloodx.voxel.erase(mut w,x.to_i64(),y.to_i64(),z.to_i64()) { 1u32 } else { 0u32 }
+        if vloodx.voxel.host_grid_active(w) && vloodx.voxel.erase(mut w,x.to_i64(),y.to_i64(),z.to_i64()) { 1u32 } else { 0u32 }
     }) ?? 0
 }
 
@@ -40,15 +43,10 @@ pub fn erase(handle:u64,x:i32,y:i32,z:i32)->u32 {
 @export("vloodx_world_copy_materials")
 pub fn copy_materials(handle:u64,mut output:[u8])->u64 {
     std.hot.try_with_box<vloodx.voxel.World,u64>(handle, |w| {
-        let snap=vloodx.voxel.snapshot(w)
-        let required=snap.width*snap.depth*snap.height
-        if output.len()<required { return required }
-        let offset:u64=0
-        for i in 0..snap.runs.len()/2 {
-            let count=snap.runs[2*i]
-            let mat=snap.runs[2*i+1].to_u8()
-            for _ in 0..count { output[offset]=mat; offset+=1 }
-        }
+        if !vloodx.voxel.host_grid_active(w) {return 0}
+        let required=vloodx.voxel.host_material_count(w)
+        if output.len()<required {return required}
+        for i in 0..required {output[i]=vloodx.voxel.host_material_at(w,i)}
         required
     }) ?? 0
 }
@@ -57,7 +55,11 @@ pub fn copy_materials(handle:u64,mut output:[u8])->u64 {
 pub fn step(handle:u64,steps:u32)->u32 {
     if steps<1 || steps>5 { return 0 }
     std.hot.try_with_box_mut<vloodx.voxel.World,u32>(handle, |mut w| {
-        for _ in 0..steps { vloodx.voxel.step(mut w,true) }
+        for _ in 0..steps {
+            let before=vloodx.voxel.world_tick(w)
+            vloodx.voxel.step(mut w,true)
+            if vloodx.voxel.world_tick(w)!=before+1 {return 0u32}
+        }
         1u32
     }) ?? 0
 }
@@ -65,6 +67,7 @@ pub fn step(handle:u64,steps:u32)->u32 {
 @export("vloodx_world_material")
 pub fn material(handle:u64,x:i32,y:i32,z:i32)->u32 {
     std.hot.try_with_box<vloodx.voxel.World,u32>(handle, |w| {
+        if !vloodx.voxel.host_grid_active(w) {return 255u32}
         if vloodx.voxel.at(w,x.to_i64(),y.to_i64(),z.to_i64()) is .Some(cell) { cell.material.to_u32() } else { 255u32 }
     }) ?? 255
 }
@@ -72,8 +75,158 @@ pub fn material(handle:u64,x:i32,y:i32,z:i32)->u32 {
 @export("vloodx_world_id")
 pub fn identity(handle:u64,x:i32,y:i32,z:i32)->u64 {
     std.hot.try_with_box<vloodx.voxel.World,u64>(handle, |w| {
+        if !vloodx.voxel.host_grid_active(w) {return 0u64}
         if vloodx.voxel.at(w,x.to_i64(),y.to_i64(),z.to_i64()) is .Some(cell) { cell.id } else { 0u64 }
     }) ?? 0
 }
 
 pub fn main()->u8 { 0 }
+
+// Additive ABI 1 capabilities: bit 0 = direct native pixels, bit 1 = host
+// clock and metric-grid configuration, bit 2 = ordinary weather, bit 3 = native scenario/cube adapters, bit 4 = native dense checkpoint/move, bit 5 = standalone sparse world, bit 6 = native caller-owned sparse streaming, bit 7 = separate native coupled continuous world, bit 8 = sparse native sensible heat and moisture, bit 9 = same-world mixed migration, bit 10 = native geometry query, bit 11 = managed aggregate host admission, bit 12 = native dry cube constraints, bit 13 = sparse atomic region transactions, bit 14 = native oriented multi-body world, bit 15 = native scoped foreign-thread pooled framebuffer, bit 16 = actual cube material state, bit 17 = per-world capability contract.
+@export("vloodx_sdk_capabilities")
+pub fn capabilities()->u64 { 6442450943 }
+
+@export("vloodx_world_configure_grid")
+pub fn configure_grid(handle:u64,edge_dmm:u32,gravity_mm:u32)->u32 {
+    std.hot.try_with_box_mut<vloodx.voxel.World,u32>(handle, |mut w| {
+        if vloodx.voxel.configure_host_grid(mut w,edge_dmm.to_u64(),gravity_mm.to_u64()) { 1u32 } else { 0u32 }
+    }) ?? 0
+}
+
+@export("vloodx_world_tick")
+pub fn tick(handle:u64)->u64 {
+    std.hot.try_with_box<vloodx.voxel.World,u64>(handle, |w| {vloodx.voxel.world_tick(w)}) ?? std.u64.MAX
+}
+
+@export("vloodx_world_weather_start")
+pub fn weather_start(handle:u64,mode:u32)->u32 {
+    std.hot.try_with_box_mut<vloodx.voxel.World,u32>(handle, |mut w| {
+        if vloodx.voxel.start_host_weather(mut w,mode.to_u64()) { 1u32 } else { 0u32 }
+    }) ?? 0
+}
+
+@export("vloodx_world_weather_stop")
+pub fn weather_stop(handle:u64)->u32 {
+    std.hot.try_with_box_mut<vloodx.voxel.World,u32>(handle, |mut w| {
+        if !vloodx.voxel.host_grid_active(w) {return 0u32}
+        vloodx.voxel.stop_weather(mut w)
+        1u32
+    }) ?? 0
+}
+
+@export("vloodx_world_weather_remaining")
+pub fn weather_remaining(handle:u64)->u64 {
+    std.hot.try_with_box<vloodx.voxel.World,u64>(handle, |w| {vloodx.voxel.weather_remaining(w)}) ?? std.u64.MAX
+}
+
+@export("vloodx_world_precipitation_supplied")
+pub fn precipitation_supplied(handle:u64)->u64 {
+    std.hot.try_with_box<vloodx.voxel.World,u64>(handle, |w| {vloodx.voxel.precipitation_supplied(w)}) ?? std.u64.MAX
+}
+
+// Native fixed quality render; output is an array of w*h uint64 values,
+// each holding (face owner in bits 24..47, RGB24 in bits 0..23).
+// Caller supplies the storage. A size query does not render or modify it.
+// flags: bit 0 = shadows, bit 1 = grid, bit 2 = optional SI dry surface recipe. Other bits rejected.
+@export("vloodx_world_render_pixels")
+pub fn render_pixels(handle:u64,width:u32,height:u32,turn:u32,detail:u32,zoom:u32,pan_x:i32,pan_y:i32,flags:u32,mut output:[u64])->u64 {
+    if width<96 || width>1920 || height<96 || height>1280 || width.to_u64()*height.to_u64()>2073600 || turn>3 ||
+        (detail!=0 && detail!=1 && detail!=2 && detail!=4 && detail!=8 && detail!=16) || zoom<1 || zoom>16000 ||
+        pan_x< -100000 || pan_x>100000 || pan_y< -100000 || pan_y>100000 || flags>7 {return 0}
+    std.hot.try_with_box_mut<vloodx.voxel.World,u64>(handle, |mut w| {
+        if (flags&4)!=0 && !vloodx.voxel.surface_materials_supported(w) {return 0}
+        let required=width.to_u64()*height.to_u64()
+        if output.len()<required {return required}
+        let view=vloodx.voxel.View{width:width.to_u64(),height:height.to_u64(),turn:turn.to_u64(),detail:detail.to_u64(),zoom:zoom.to_u64(),
+            pan_x:pan_x.to_i64(),pan_y:pan_y.to_i64(),shadows:(flags&1)!=0,grid:(flags&2)!=0,surface_materials:(flags&4)!=0}
+        let .Some(frame)=vloodx.voxel.raster_buffer(mut w,view) else {return 0}
+        if frame.pixels.len()!=required {return 0}
+        for k in 0..required {output[k]=frame.pixels[k]}
+        required
+    }) ?? 0
+}
+
+
+// Native ordinary starter fixtures use the same owned world as create().
+@export("vloodx_world_create_scenario")
+pub fn create_scenario(id:u32)->u64 {
+    allocate_create_scenario(id)
+}
+priv fn allocate_create_scenario(id:u32)->u64 {
+    let .Some(w)=vloodx.voxel.host_scenario(id.to_u64()) else {return 0}
+    match std.hot.try_box_new<vloodx.voxel.World>(move w) {
+        .Ok(handle)=>handle,
+        .Err(_)=>0
+    }
+}
+
+@export("vloodx_world_resize_blocks")
+pub fn resize_blocks(handle:u64,edge_dmm:u32)->u32 {
+    std.hot.try_with_box_mut<vloodx.voxel.World,u32>(handle,|mut w| {
+        if vloodx.voxel.resize_blocks(mut w,edge_dmm.to_u64()) {1u32} else {0u32}
+    }) ?? 0
+}
+
+@export("vloodx_world_cube_count")
+pub fn cube_count(handle:u64)->u64 {
+    std.hot.try_with_box<vloodx.voxel.World,u64>(handle,|w| {vloodx.voxel.host_cube_count(w)}) ?? 0
+}
+
+// Two caller-owned buffers keep IDs precisely represented as integers.
+// metadata[0..2] = stable ID, material; coordinates[0..4] = x,y,z,edge mm.
+@export("vloodx_world_cube_inspect")
+pub fn cube_inspect(handle:u64,index:u64,mut metadata:[u64],mut coordinates:[f64])->u32 {
+    if metadata.len()<2 || coordinates.len()<4 {return 0}
+    std.hot.try_with_box<vloodx.voxel.World,u32>(handle,|w| {
+        let .Some(b)=vloodx.voxel.inspect_cube(w,index) else {return 0u32}
+        metadata[0]=b.id
+        metadata[1]=b.material.to_u64()
+        coordinates[0]=b.x_mm
+        coordinates[1]=b.y_mm
+        coordinates[2]=b.z_mm
+        coordinates[3]=b.edge_mm
+        1u32
+    }) ?? 0
+}
+
+@export("vloodx_world_cube_move")
+pub fn cube_move(handle:u64,index:u64,id:u64,x_mm:f64,y_mm:f64,z_mm:f64)->u32 {
+    std.hot.try_with_box_mut<vloodx.voxel.World,u32>(handle,|mut w| {
+        if vloodx.voxel.move_cube_center(mut w,index,id,x_mm,y_mm,z_mm).is_some() {1u32} else {0u32}
+    }) ?? 0
+}
+
+// Physical solver tick rate independent of camera, raster or host display.
+@export("vloodx_world_model_hz")
+pub fn model_hz(handle:u64)->u64 {
+    std.hot.try_with_box<vloodx.voxel.World,u64>(handle,|w| {vloodx.voxel.model_hz(w)}) ?? 0
+}
+
+// Read-only ordinary metric geometry query. Return 1 on actual hit,
+// 0 on miss/invalid handle/invalid buffers, 2 unsupported body authority.
+// metadata[0..2] = id/material; output[0..7] = distance, xyz, normal xyz.
+@export("vloodx_world_geometry_query")
+pub fn world_geometry_query(handle:u64,ox:f64,oy:f64,oz:f64,dx:f64,dy:f64,dz:f64,limit_m:f64,mut metadata:[u64],mut output:[f64])->u32 {
+    if metadata.len()<2 || output.len()<7 {return 0}
+    std.hot.try_with_box<vloodx.voxel.World,u32>(handle,|w| {
+        if !vloodx.voxel.host_grid_active(w) && !vloodx.voxel.independent_cubes(w) && !vloodx.voxel.mixed_authority(w) {return 2u32}
+        let .Some(h)=vloodx.voxel.geometry_query(w,vloodx.contact3d.v(ox,oy,oz),vloodx.contact3d.v(dx,dy,dz),limit_m) else {return 0u32}
+        metadata[0]=h.id
+        metadata[1]=h.material.to_u64()
+        output[0]=h.distance_m
+        output[1]=h.x_m
+        output[2]=h.y_m
+        output[3]=h.z_m
+        output[4]=h.nx
+        output[5]=h.ny
+        output[6]=h.nz
+        1u32
+    }) ?? 0
+}
+
+// Capability bit 32 is global; this checks the actual owning authority.
+@export("vloodx_world_surface_materials_supported")
+pub fn surface_materials_supported(handle:u64)->u32 {
+    std.hot.try_with_box<vloodx.voxel.World,u32>(handle,|w| {if vloodx.voxel.surface_materials_supported(w) {1u32} else {0u32}}) ?? 0
+}

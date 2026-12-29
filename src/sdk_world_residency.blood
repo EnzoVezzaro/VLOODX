@@ -1,0 +1,102 @@
+namespace vloodx.sdk
+
+@derive(std.Json)
+priv struct SuspensionPlanOutput {info:vloodx.voxel.MixedSuspensionInfo,token:str,checkpoint:str,receipt:str}
+priv fn residency_clock(input:[u8])->Option<Option<vloodx.scheduler.ExactClock>> {
+    if input.len()==0 {return .Some(.None)}
+    if input.len()>256 {return .None}
+    let .Some(text)=read_text(input) else {return .None}
+    let state=try {std.json.decode<vloodx.scheduler.ExactClockState>(text)?} catch {std.json.Bad{..}=>return .None}
+    let .Some(clock)=vloodx.scheduler.restore_exact_clock_state(state) else {return .None}
+    .Some(.Some(clock))
+}
+priv fn residency_child(s:HostSession,child:u64,kind:u32)->bool {
+    for c in s.children {if c.handle==child && c.kind==kind {return true}}
+    false
+}
+// Prepare exact native checkpoint/receipt; result is caller-owned JSON.
+@export("vloodx_session_world_suspend_prepare")
+pub fn session_world_suspend_prepare(context:u64,world:u64,clock_state:[u8],mut output:[u8])->u64 {
+    if !(std.hot.try_with_box<HostSession,bool>(context,|s| {residency_child(s,world,1)}) ?? false) {return 0}
+    let .Some(clock)=residency_clock(clock_state) else {return 0}
+    let text=std.hot.try_with_box<vloodx.voxel.World,str>(world,|w| {
+        let .Some(p)=vloodx.voxel.prepare_mixed_suspend(w,clock) else {return ""}
+        std.json.encode(SuspensionPlanOutput{info:move p.info,token:move p.token,checkpoint:move p.checkpoint,receipt:move p.receipt})
+    }) ?? ""
+    write_text(text,mut output)
+}
+// Caller supplies the checkpoint and receipt bytes read back from its
+// durable store. The live handle is retired only after exact validation and
+// dormant handle allocation. Keep its original reservation for resume.
+@export("vloodx_session_world_suspend_commit")
+pub fn session_world_suspend_commit(context:u64,world:u64,clock_state:[u8],token_bytes:[u8],checkpoint_bytes:[u8],receipt_bytes:[u8])->u64 {
+    if token_bytes.len()!=64 || receipt_bytes.len()>4096 {return 0}
+    let .Some(clock)=residency_clock(clock_state) else {return 0}
+    let .Some(token)=read_text(token_bytes) else {return 0}
+    let .Some(checkpoint)=read_text(checkpoint_bytes) else {return 0}
+    let .Some(receipt)=read_text(receipt_bytes) else {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let handle=0u64
+    for i in 0..s.children.len() {
+        let c=s.children[i]
+        if c.handle!=world || c.kind!=1 {continue}
+        let valid=std.hot.try_with_box<vloodx.voxel.World,bool>(world,|w| {
+            let .Some(p)=vloodx.voxel.prepare_mixed_suspend(w,clock) else {return false}
+            p.token==token && p.checkpoint==checkpoint && p.receipt==receipt
+        }) ?? false
+        if !valid {break}
+        let .Some(dormant)=vloodx.voxel.load_mixed_suspension(receipt) else {break}
+        let .Ok(next)=std.hot.try_box_new<vloodx.voxel.SuspendedMixedWorld>(move dormant) else {break}
+        if !drop_child(c) {let _=std.hot.try_box_drop<vloodx.voxel.SuspendedMixedWorld>(next);break}
+        s.children[i]=Child{handle:next,kind:5,units:c.units}
+        handle=next
+        break
+    }
+    if settle(context,move s) {handle}else{0}
+}
+// Reopen caller-owned durable receipt after process restart. Host must
+// enforce exclusive lease; metadata is not an uncopyable identity.
+@export("vloodx_session_world_suspension_load")
+pub fn session_world_suspension_load(context:u64,receipt_bytes:[u8])->u64 {
+    if receipt_bytes.len()>4096 {return 0}
+    let .Some(receipt)=read_text(receipt_bytes) else {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let units=1048576u64
+    let handle=0u64
+    if admit(s,units) {
+        if vloodx.voxel.load_mixed_suspension(receipt) is .Some(dormant) {
+            if std.hot.try_box_new<vloodx.voxel.SuspendedMixedWorld>(move dormant) is .Ok(h) {handle=h}
+        }
+    }
+    finish_create(context,move s,5,units,handle)
+}
+// Return a new live handle. Caller must provide 256 bytes for restored
+// exact clock JSON (null for direct-tick mode) and one written count.
+@export("vloodx_session_world_resume")
+pub fn session_world_resume(context:u64,dormant:u64,checkpoint_bytes:[u8],mut clock_output:[u8],mut written:[u64])->u64 {
+    if clock_output.len()<256 || written.len()<1 {return 0}
+    let .Some(checkpoint)=read_text(checkpoint_bytes) else {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let handle=0u64
+    let clock_text=""
+    for i in 0..s.children.len() {
+        let c=s.children[i]
+        if c.handle!=dormant || c.kind!=5 {continue}
+        let receipt=std.hot.try_with_box<vloodx.voxel.SuspendedMixedWorld,str>(dormant,|d| {vloodx.voxel.save_mixed_suspension(d) ?? ""}) ?? ""
+        let .Some(staged)=vloodx.voxel.load_mixed_suspension(receipt) else {break}
+        let .Ok(out)=vloodx.voxel.resume_mixed_suspend(move staged,checkpoint) else {break}
+        let units=vloodx.voxel.mixed_region_units(out.world)
+        if units==0 || units>c.units {break}
+        let state:Option<vloodx.scheduler.ExactClockState>=if out.clock is .Some(clock) {.Some(vloodx.scheduler.exact_clock_state(clock))} else {.None}
+        let text=std.json.encode(state)
+        if std.bytes.of_str(text).len()>clock_output.len() {break}
+        let .Ok(next)=std.hot.try_box_new<vloodx.voxel.World>(move out.world) else {break}
+        if !drop_child(c) {let _=std.hot.try_box_drop<vloodx.voxel.World>(next);break}
+        s.children[i]=Child{handle:next,kind:1,units:c.units}
+        handle=next;clock_text=text
+        break
+    }
+    if !settle(context,move s) || handle==0 {return 0}
+    written[0]=write_text(clock_text,mut clock_output)
+    handle
+}

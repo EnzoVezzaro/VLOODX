@@ -23,6 +23,21 @@ pub struct World {
     priv author:u64
     priv mesh:MeshCache
     priv rigid:vloodx.rigid.Scene
+    priv oriented_mode:bool
+    priv oriented:vloodx.cuboid.OrientedWorld
+    priv oriented_materials:Vec<OwnedOrientedMaterial>
+    priv oriented_origin_tick:u64
+    priv oriented_origin_hz:u64
+    priv cube_mode:bool
+    priv mixed_mode:bool
+    priv mixed_origin_tick:u64
+    priv mixed_origin_hz:u64
+    priv mixed:vloodx.mixed_world.World
+    priv cube_edge_dmm:u64
+    priv cube_bodies:Vec<vloodx.contact3d.CubeBody>
+    priv cube_layout:Option<CubeColumnLayout>
+    priv cube_pins:Vec<u64>
+    priv cube_links:Vec<CubeDistanceLink>
     pub fine:vloodx.microcells.MicroWorld
     priv last_fine_revision:u64
     priv linked:bool
@@ -80,18 +95,27 @@ pub struct World {
 
 priv fn empty() -> Voxel { Voxel { heat:0,moisture:0,owner:0,id: 0, material: 0, moved: 0, mode: 0, bonds:0, vx:0,vy:0,vz:0,rx:0,ry:0,rz:0 } }
 
-pub fn new(width: u64, depth: u64, height: u64) -> Option<World> {
+pub fn new(width:u64,depth:u64,height:u64)->Option<World> {new_storage(width,depth,height,true)}
+
+// A verified checkpoint already has its actual body authority; allocating a
+// full empty dense cell lattice and dropping it immediately would double
+// peak live storage and duplicate initialization work on large restores.
+priv fn new_body_storage(width:u64,depth:u64,height:u64)->Option<World> {new_storage(width,depth,height,false)}
+priv fn new_storage(width:u64,depth:u64,height:u64,lattice:bool)->Option<World> {
     if width < 1 || depth < 1 || height < 1 || width > 192 || depth > 128 || height > 96 {
         return .None
     }
     let size = width * depth * height
     if size>1048576 { return .None }
+    let grid_size=if lattice {size} else {0u64}
     let .Some(fine)=vloodx.microcells.new(width,depth,height,size,1048576) else { return .None }
-    .Some(World { env:environment_new(),author:0,mesh:mesh_new(width,depth,height),rigid:vloodx.rigid.new(),fine:move fine,last_fine_revision:0,linked:false,
+    let .Some(mixed)=vloodx.mixed_world.new(vloodx.contact3d.v(1.0,1.0,1.0),0.1) else {return .None}
+    let .Some(oriented)=vloodx.cuboid.oriented_new(vloodx.contact3d.v(0.0,0.0,-9.81),true) else {return .None}
+    .Some(World { oriented_mode:false,oriented:move oriented,oriented_materials:[],oriented_origin_tick:0,oriented_origin_hz:0,env:environment_new(),author:0,mesh:mesh_new(width,depth,height),rigid:vloodx.rigid.new(),cube_mode:false,mixed_mode:false,mixed_origin_tick:0,mixed_origin_hz:0,mixed:move mixed,cube_edge_dmm:0,cube_bodies:[],cube_layout:.None,cube_pins:[],cube_links:[],fine:move fine,last_fine_revision:0,linked:false,
         edge_dmm:2500,gravity_mm:9810,physical:false, width, depth, height,
-        cells: Vec.filled(size, empty()), supported: Vec.filled(size, 0),
-        dynamic_ix: [], dynamic_slots: Vec.filled(size, 0),
-        dirty: true, unsupported: 0, released_total:0,released_step:0,contacts:0,contact_id:0,dynamic: 0, live: 0, next_id: 1,
+        cells: Vec.filled(grid_size, empty()), supported: Vec.filled(grid_size, 0),
+        dynamic_ix: [], dynamic_slots: Vec.filled(grid_size, 0),
+        dirty: lattice, unsupported: 0, released_total:0,released_step:0,contacts:0,contact_id:0,dynamic: 0, live: 0, next_id: 1,
         tick: 0, removed: 0, last_moves: 0, resting:false, scanned: 0, step_ns: 0,
         effect_kind: 0, effect_age: 0, effect_duration: 0, effect_running:false,effect_x: 0, effect_y: 0,
         effect_z: 0, effect_moves: 0, effect_total: 0,
@@ -102,7 +126,7 @@ pub fn new(width: u64, depth: u64, height: u64) -> Option<World> {
 }
 
 priv fn in_bounds(w: World, x: i64, y: i64, z: i64) -> bool {
-    x >= 0 && y >= 0 && z >= 0 && x.to_u64() < w.width && y.to_u64() < w.depth && z.to_u64() < w.height
+    !w.oriented_mode && !w.mixed_mode && !w.cube_mode && x >= 0 && y >= 0 && z >= 0 && x.to_u64() < w.width && y.to_u64() < w.depth && z.to_u64() < w.height
 }
 
 priv fn ix(w: World, x: i64, y: i64, z: i64) -> u64 {
@@ -119,7 +143,7 @@ pub fn at(w: World, x: i64, y: i64, z: i64) -> Option<Voxel> {
 }
 
 pub fn put(mut w: World, x: i64, y: i64, z: i64, material: u8) -> bool {
-    if !in_bounds(w,x,y,z) || material == 0 || material > 12 || w.next_id == std.u64.MAX { return false }
+    if !in_bounds(w,x,y,z) || !vloodx.materials.grid_supported(material.to_u32()) || w.next_id == std.u64.MAX { return false }
     let i = ix(w,x,y,z)
     if w.cells[i].material != 0 { return false }
     if w.linked && (vloodx.microcells.reserved(w.fine,i) || !vloodx.microcells.set_block(mut w.fine,x.to_u64(),y.to_u64(),z.to_u64(),material)) { return false }
@@ -218,12 +242,27 @@ priv fn dynamic_move(mut w: World, i: u64, x: i64, y: i64, z: i64, sign: i64, li
 }
 
 pub fn step(mut w: World, cached: bool) {
+    if w.oriented_mode {let _=step_owned_oriented(mut w);return}
     if w.tick == std.u64.MAX { return }
     let begin = std.perf.now_ns()
     w.tick += 1
     w.last_moves = 0
     w.released_step=0
     w.scanned = 0
+    if w.mixed_mode {
+        let ok=vloodx.mixed_world.step(mut w.mixed,1)
+        if !ok {w.tick-=1;return}
+        w.scanned=vloodx.mixed_world.entity_count(w.mixed)
+        w.last_moves=vloodx.mixed_world.moving_count(w.mixed)
+        w.contacts=vloodx.mixed_world.contacts(w.mixed)
+        w.step_ns=std.perf.now_ns()-begin
+        return
+    }
+    if w.cube_mode {
+        step_cube_bodies(mut w)
+        w.step_ns=std.perf.now_ns()-begin
+        return
+    }
     if w.rigid.bodies.len()>0 {
         for _ in 0..8 { if !vloodx.rigid.step(mut w.rigid,9.81) { break } }
         w.scanned=w.rigid.bodies.len()
@@ -307,6 +346,14 @@ pub struct Snapshot {
     pub bodies:Vec<vloodx.rigid.Body>
     pub planes:Vec<vloodx.rigid.Plane>
     pub rigid_ticks:u64
+    pub cube_mode:bool
+    pub mixed_mode:bool
+    pub mixed_origin_tick:u64
+    pub mixed_origin_hz:u64
+    pub mixed:Option<vloodx.mixed_world.Snapshot>
+    pub cube_size_mm:f64
+    pub cube_resize_supported:bool
+    pub cube_count:u64
     pub physical:bool
     pub gravity_mm:u64
     pub cell_mm:f64
@@ -364,20 +411,62 @@ pub fn snapshot(w:World)->Snapshot { pack_snapshot(w,false,false) }
 // The native raster owns surface generation; clients only need material runs and diagnostics.
 pub fn raster_snapshot(w:World)->Snapshot { pack_snapshot(w,true,true) }
 
+// A playback packet is presentation-only. All scalar world diagnostics
+// and material occupancy remain authoritative; inspectors can still request
+// the unabridged snapshot. The material baseline is a native byte vector.
+@derive(std.Json)
+pub struct PlaybackSnapshot {
+    pub state:Snapshot
+    pub material_patch:Vec<u64>
+    pub material_delta:bool
+}
+pub fn playback_snapshot(w:World,mut prior:Vec<u8>,delta:bool)->PlaybackSnapshot {
+    let incremental=delta && !w.oriented_mode && !w.cube_mode && !w.mixed_mode && prior.len()==w.cells.len()
+    if !incremental {
+        prior=if w.oriented_mode || w.cube_mode || w.mixed_mode { [] } else { Vec.filled(w.cells.len(),0) }
+    }
+    let patch:Vec<u64>=[]
+    let state=pack_snapshot_core(w,true,true,true,mut prior,mut patch,incremental)
+    // Dense edits use the existing full RLE, never an unbounded delta.
+    let use_delta=incremental && patch.len()<=262144
+    if incremental && !use_delta {
+        patch=[]
+        let runs:Vec<u64>=[]
+        let material=prior[0]
+        let count:u64=0
+        for m in prior {
+            if m==material {count+=1} else {runs.push(count);runs.push(material.to_u64());material=m;count=1}
+        }
+        runs.push(count);runs.push(material.to_u64())
+        state.runs=move runs
+    }
+    PlaybackSnapshot {state:move state,material_patch:move patch,material_delta:use_delta}
+}
 priv fn pack_snapshot(w:World,cached:bool,compact:bool)->Snapshot {
+    let prior:Vec<u8>=[]
+    let patch:Vec<u64>=[]
+    pack_snapshot_core(w,cached,compact,false,mut prior,mut patch,false)
+}
+priv fn pack_snapshot_core(w:World,cached:bool,compact:bool,playback:bool,mut prior:Vec<u8>,mut patch:Vec<u64>,delta:bool)->Snapshot {
     let runs: Vec<u64> = []
-    let material: u8 = w.cells[0].material
+    let material:u8=if w.oriented_mode || w.mixed_mode || w.cube_mode {0} else {w.cells[0].material}
     let n: u64 = 0
     let drops:Vec<Drop>=[]
     for d in w.drops { drops.push(d) }
     let hits:Vec<u64>=[]
-    for hit in w.env.rain_hits { hits.push(hit) }
+    if !playback {for hit in w.env.rain_hits { hits.push(hit) }}
     let marks:Vec<u64>=[]
     let loose_cells:u64=0
     let airborne_loose:u64=0
     let plane=w.width*w.depth
-    let reuse=cached && w.mesh.reusable
-    if reuse {
+    let reuse=cached && w.mesh.reusable && !playback
+    if w.oriented_mode {loose_cells=w.live}
+    else if w.mixed_mode {
+        loose_cells=vloodx.mixed_world.solid_count(w.mixed)
+    } else if w.cube_mode {
+        // Independent body poses, not this old lattice, are authoritative.
+        loose_cells=w.cube_bodies.len()
+    } else if reuse {
         runs=w.mesh.materials.clone()
         marks=w.mesh.marks.clone()
         loose_cells=w.mesh.loose
@@ -385,7 +474,11 @@ priv fn pack_snapshot(w:World,cached:bool,compact:bool)->Snapshot {
     } else {
         for i in 0..w.cells.len() {
             let c=w.cells[i]
-            if c.mode==3 || c.mode==4 || c.moisture>0 {
+            if playback {
+                if delta && prior[i]!=c.material && patch.len()<=262144 {patch.push(i);patch.push(c.material.to_u64())}
+                prior[i]=c.material
+            }
+            if !playback && (c.mode==3 || c.mode==4 || c.moisture>0) {
                 marks.push(i)
                 marks.push(if c.moisture>0 { 5 } else { c.mode.to_u64() })
             }
@@ -393,28 +486,29 @@ priv fn pack_snapshot(w:World,cached:bool,compact:bool)->Snapshot {
                 loose_cells+=1
                 if i>=plane && w.cells[i-plane].material==0 { airborne_loose+=1 }
             }
-            if c.material == material { n += 1 } else {
-                runs.push(n)
-                runs.push(material.to_u64())
-                material = c.material
-                n = 1
+            if !delta {
+                if c.material == material { n += 1 } else {
+                    runs.push(n)
+                    runs.push(material.to_u64())
+                    material = c.material
+                    n = 1
+                }
             }
         }
-        runs.push(n)
-        runs.push(material.to_u64())
+        if !delta {runs.push(n);runs.push(material.to_u64())}
     }
     let mesh_begin=std.perf.now_ns()
-    let mesh:Vec<u64>=if compact { [] } else if reuse { w.mesh.surfaces.clone() } else { encode_mesh(w,cached) }
+    let mesh:Vec<u64>=if compact || w.oriented_mode || w.cube_mode || w.mixed_mode { [] } else if reuse { w.mesh.surfaces.clone() } else { encode_mesh(w,cached) }
     let surface_ns=if compact { 0 } else { std.perf.now_ns()-mesh_begin }
     let bodies:Vec<vloodx.rigid.Body>=[]
     let planes:Vec<vloodx.rigid.Plane>=[]
     for body in w.rigid.bodies { bodies.push(vloodx.rigid.copy_body(body)) }
     for p in w.rigid.planes { planes.push(p) }
     Snapshot {
-        impacts:w.impacts,drops:move drops,flow_samples:flow_samples(w),wind:w.env.wind.clone(),rain_hits:move hits,
+        impacts:w.impacts,drops:move drops,flow_samples:if playback {[]} else {flow_samples(w)},wind:w.env.wind.clone(),rain_hits:move hits,
         environment:report_environment(w.env.report),phase_marks:move marks,water_transfers:w.water.transfers,water_resistance:w.water.resistance,
-        bodies:move bodies,planes:move planes,rigid_ticks:w.rigid.ticks,
-        physical:w.physical,gravity_mm:if w.physical { w.gravity_mm } else { 0 },cell_mm:if w.physical { w.edge_dmm.to_f64()/10.0 } else { 0.0 },physics_hz:if w.physical { vloodx.microcells.rate(w.edge_dmm) } else { 0 },
+        bodies:move bodies,planes:move planes,rigid_ticks:w.rigid.ticks,cube_mode:w.cube_mode,mixed_mode:w.mixed_mode,mixed_origin_tick:w.mixed_origin_tick,mixed_origin_hz:w.mixed_origin_hz,mixed:mixed_snapshot(w),cube_size_mm:if w.mixed_mode {vloodx.mixed_world.nominal_edge(w.mixed)*1000.0} else if w.cube_mode {w.cube_edge_dmm.to_f64()/10.0} else {w.edge_dmm.to_f64()/10.0},cube_resize_supported:can_resize_blocks(w),cube_count:w.cube_bodies.len(),
+        physical:w.physical||w.oriented_mode||w.cube_mode||w.mixed_mode,gravity_mm:if w.physical||w.oriented_mode||w.cube_mode||w.mixed_mode { w.gravity_mm } else { 0 },cell_mm:if w.physical||w.oriented_mode||w.cube_mode||w.mixed_mode { w.edge_dmm.to_f64()/10.0 } else { 0.0 },physics_hz:model_hz(w),
         width: w.width, depth: w.depth, height: w.height, tick: w.tick,
         occupied: w.live, removed: w.removed, moves: w.last_moves, scanned: w.scanned,
         step_ns: w.step_ns,released_total:w.released_total,released_step:w.released_step,loose_cells,airborne_loose,contacts:w.contacts,contact_id:w.contact_id,effect_kind: w.effect_kind, effect_age: w.effect_age,
@@ -422,7 +516,7 @@ priv fn pack_snapshot(w:World,cached:bool,compact:bool)->Snapshot {
         effect_z: w.effect_z, effect_moves: w.effect_moves, effect_total: w.effect_total,
         assembly_state: w.assembly_state, assembly_fragments: w.assembly_fragments, assembly_moves: w.assembly_moves, fracture_tick: w.fracture_tick,
         orb_state: w.orb_state, orb_age: w.orb_age, orb_x: w.orb_x, orb_y: w.orb_y, orb_z: w.orb_z,orb_hit_id:w.orb_hit_id,
-        mesh_tiles:0,runs: move runs,surface_runs:move mesh,surface_ns,water_runs:water_runs(w),water_balance_q:water_balance(w),water_amplitude_q:water_amplitude(w)
+        mesh_tiles:0,runs: move runs,surface_runs:move mesh,surface_ns,water_runs:if playback || w.mixed_mode || w.oriented_mode {[]} else {water_runs(w)},water_balance_q:water_balance(w),water_amplitude_q:water_amplitude(w)
     }
 }
 
@@ -442,6 +536,7 @@ pub fn refine(mut w:World)->bool {
 }
 
 pub fn refine_at(mut w:World,n:u64)->bool {
+    if w.oriented_mode || w.mixed_mode || w.cube_mode {return false}
     if w.linked { return vloodx.microcells.stats(w.fine).cells_per_axis==n }
     let packet=snapshot(w)
     let .Some(fine)=vloodx.microcells.from_runs_at(w.width,w.depth,w.height,packet.runs,w.cells.len(),1048576,n) else { return false }
@@ -516,6 +611,7 @@ priv fn liquid_cell(c:Voxel)->bool { c.material==3 && c.mode==0 }
 
 // Resolution edits preserve the existing coarse world and its clock.
 pub fn resize_fine(mut w:World,n:u64)->bool {
+    if w.oriented_mode || w.mixed_mode || w.cube_mode {return false}
     if !w.linked { return refine_at(mut w,n) }
     if !vloodx.microcells.regrid(mut w.fine,n) { return false }
     invalidate_packet(mut w)

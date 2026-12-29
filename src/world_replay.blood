@@ -1,0 +1,180 @@
+namespace vloodx.replay
+
+// A bounded, versioned command journal for the authoritative voxel engine.
+// No raster or separate simulation participates in restoration. Callers own
+// storage of the returned JSON; this library does not require filesystem IO.
+pub const SCHEMA:u64=1
+pub const MAX_CELLS:u64=65536
+pub const MAX_COMMANDS:u64=4096
+pub const MAX_CELL_TICKS:u64=20000000
+pub const MAX_SAVE_BYTES:u64=2097152
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Config {
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+    pub edge_dmm:u64
+    pub gravity_mm:u64
+}
+
+// op: 1 insert, 2 erase, 3 hand move, 4 fixed-step batch, 5 temperature edit,
+// 6 rain/wind, 7 stop weather. No action has a presentation-dependent input.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Command {
+    pub op:u8
+    pub x:i64=0
+    pub y:i64=0
+    pub z:i64=0
+    pub tx:i64=0
+    pub ty:i64=0
+    pub tz:i64=0
+    pub id:u64=0
+    pub value:u32=0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Journal {
+    version:u64
+    config:Config
+    commands:Vec<Command>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Save {
+    sha256:str
+    payload:str
+}
+
+pub struct Session {
+    priv world:vloodx.voxel.World
+    priv journal:Journal
+    priv steps:u64
+}
+
+pub fn new(config:Config)->Option<Session> {
+    if config.width<1 || config.width>192 || config.depth<1 || config.depth>128 || config.height<1 || config.height>96 {return .None}
+    if config.width*config.depth*config.height>MAX_CELLS {return .None}
+    let .Some(w)=vloodx.voxel.new(config.width,config.depth,config.height) else {return .None}
+    if !vloodx.voxel.configure_edge(mut w,config.edge_dmm,config.gravity_mm) {return .None}
+    .Some(Session{world:move w,journal:Journal{version:SCHEMA,config,commands:[]},steps:0})
+}
+
+pub fn record(mut s:Session,c:Command)->bool {
+    if s.journal.commands.len()>=MAX_COMMANDS {return false}
+    let value=c.value.to_u64()
+    let ok=match c.op {
+        1 => {
+            value>=1 && value<=12 && vloodx.voxel.put(mut s.world,c.x,c.y,c.z,value.to_u8())
+        },
+        2 => {vloodx.voxel.erase(mut s.world,c.x,c.y,c.z)},
+        3 => {c.id>0 && vloodx.voxel.carry(mut s.world,c.x,c.y,c.z,c.tx,c.ty,c.tz,c.id)},
+        4 => {
+            if value<1 || value>600 {return false}
+            let config=s.journal.config
+            let cells=config.width*config.depth*config.height
+            if (s.steps+value)*cells>MAX_CELL_TICKS {return false}
+            for _ in 0..value {vloodx.voxel.step(mut s.world,true)}
+            s.steps+=value
+            true
+        },
+        5 => {value>=1 && value<=4 && vloodx.voxel.climate_brush(mut s.world,c.x,c.y,c.z,value)},
+        6 => {value>=1 && value<=3 && vloodx.voxel.start_weather(mut s.world,value)},
+        7 => {vloodx.voxel.stop_weather(mut s.world); true},
+        _ => false
+    }
+    if !ok {return false}
+    s.journal.commands.push(c)
+    true
+}
+
+pub fn at(s:Session,x:i64,y:i64,z:i64)->Option<vloodx.voxel.Voxel> {vloodx.voxel.at(s.world,x,y,z)}
+pub fn snapshot(s:Session)->vloodx.voxel.Snapshot {vloodx.voxel.raster_snapshot(s.world)}
+pub fn length(s:Session)->u64 {s.journal.commands.len()}
+// Transfer the reconstructed authoritative world to existing render/SDK
+// integrations. Consuming the session ends journaling.
+pub fn into_world(move s:Session)->vloodx.voxel.World {move s.world}
+
+priv fn digest(payload:str)->str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload)))
+}
+
+pub fn save(s:Session)->str {
+    let payload=std.json.encode(s.journal)
+    std.json.encode(Save{sha256:digest(payload),payload:move payload})
+}
+
+pub fn restore(text:str)->Option<Session> {
+    if std.bytes.of_str(text).len()>MAX_SAVE_BYTES {return .None}
+    let envelope=try {std.json.decode<Save>(text)?} catch {std.json.Bad{..} => return .None}
+    if digest(envelope.payload)!=envelope.sha256 {return .None}
+    let journal=try {std.json.decode<Journal>(envelope.payload)?} catch {std.json.Bad{..} => return .None}
+    if journal.version!=SCHEMA || journal.commands.len()>MAX_COMMANDS {return .None}
+    let .Some(s)=new(journal.config) else {return .None}
+    for c in journal.commands {if !record(mut s,c) {return .None}}
+    .Some(move s)
+}
+
+test "voxel journal restores identities, material states and continues native physics" {
+    let config=Config{width:12,depth:12,height:12,edge_dmm:2500,gravity_mm:9810}
+    let .Some(a)=new(config) else {assert false;return}
+    for y in 0..12 {for x in 0..12 {assert record(mut a,Command{op:1,x:x.to_i64(),y:y.to_i64(),z:0,value:1})}}
+    assert record(mut a,Command{op:1,x:4,y:4,z:6,value:2})
+    assert record(mut a,Command{op:1,x:5,y:5,z:1,value:3})
+    assert record(mut a,Command{op:5,x:5,y:5,z:1,value:1})
+    assert record(mut a,Command{op:1,x:8,y:8,z:1,value:4})
+    let .Some(solid)=at(a,8,8,1) else {assert false;return}
+    assert record(mut a,Command{op:3,x:8,y:8,z:1,tx:8,ty:8,tz:5,id:solid.id})
+    assert record(mut a,Command{op:4,value:10})
+    assert record(mut a,Command{op:6,value:1})
+    assert record(mut a,Command{op:4,value:10})
+    let encoded=save(a)
+    let .Some(b)=restore(encoded) else {assert false;return}
+    assert save(b)==encoded
+    assert length(a)==length(b)
+    assert std.json.encode(snapshot(a).environment)==std.json.encode(snapshot(b).environment)
+    assert snapshot(a).water_balance_q==snapshot(b).water_balance_q
+    for z in 0..12 {for y in 0..12 {for x in 0..12 {
+        assert std.json.encode(at(a,x.to_i64(),y.to_i64(),z.to_i64()))==std.json.encode(at(b,x.to_i64(),y.to_i64(),z.to_i64()))
+    }}}
+    assert record(mut a,Command{op:7})
+    assert record(mut b,Command{op:7})
+    assert record(mut a,Command{op:4,value:40})
+    assert record(mut b,Command{op:4,value:40})
+    assert snapshot(a).tick==snapshot(b).tick
+    assert std.json.encode(snapshot(a).environment)==std.json.encode(snapshot(b).environment)
+    assert snapshot(a).water_balance_q==snapshot(b).water_balance_q
+    for z in 0..12 {for y in 0..12 {for x in 0..12 {
+        assert std.json.encode(at(a,x.to_i64(),y.to_i64(),z.to_i64()))==std.json.encode(at(b,x.to_i64(),y.to_i64(),z.to_i64()))
+    }}}
+    assert save(a)==save(b)
+    let w=into_world(move b)
+    assert vloodx.voxel.snapshot(w).tick==snapshot(a).tick
+}
+
+test "voxel journal rejects malformed, tampered and over-budget history" {
+    let .Some(s)=new(Config{width:8,depth:8,height:8,edge_dmm:2500,gravity_mm:9810}) else {assert false;return}
+    assert !record(mut s,Command{op:99})
+    assert !record(mut s,Command{op:1,x:-1,value:1})
+    assert !record(mut s,Command{op:4,value:601})
+    assert length(s)==0
+    assert restore("not json").is_none()
+    assert restore("{\"sha256\":\"bad\",\"payload\":\"{}\"}").is_none()
+    let wrong=std.json.encode(Journal{version:2,config:s.journal.config,commands:[]})
+    assert restore(std.json.encode(Save{sha256:digest(wrong),payload:move wrong})).is_none()
+    let invalid=std.json.encode(Journal{version:SCHEMA,config:s.journal.config,commands:[Command{op:1,x:1000,value:1}]})
+    assert restore(std.json.encode(Save{sha256:digest(invalid),payload:move invalid})).is_none()
+    let original=save(s)
+    assert !record(mut s,Command{op:3,id:123,x:1,y:1,z:1,tx:2,ty:2,tz:1})
+    assert save(s)==original
+    let large=Config{width:32,depth:32,height:64,edge_dmm:2500,gravity_mm:9810}
+    let .Some(b)=new(large) else {assert false;return}
+    assert !record(mut b,Command{op:4,value:306})
+    assert length(b)==0 && snapshot(b).tick==0
+    let excessive=std.json.encode(Journal{version:SCHEMA,config:large,commands:[Command{op:4,value:306}]})
+    assert restore(std.json.encode(Save{sha256:digest(excessive),payload:move excessive})).is_none()
+}

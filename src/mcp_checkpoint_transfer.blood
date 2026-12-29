@@ -1,0 +1,108 @@
+namespace vloodx.mcp_server
+
+// Each chunk is a bounded ASCII segment of the native JSON checkpoint;
+// even maximal JSON escaping leaves the packet below the stdio limit.
+pub const TRANSFER_CHUNK_BYTES:u64=262144
+
+pub struct CheckpointTransfer {
+    pub serial:u64
+    pub mode:u8
+    pub size:u64
+    pub offset:u64
+    pub sha256:str
+    pub text:str
+    pub buffer:std.bytes.Bytes
+}
+
+@derive(std.Json)
+pub struct TransferManifest {
+    pub transfer_id:u64
+    pub bytes:u64
+    pub sha256:str
+    pub chunk_bytes:u64
+    pub offset:u64
+}
+@derive(std.Json)
+pub struct TransferChunk {
+    pub transfer_id:u64
+    pub offset:u64
+    pub next_offset:u64
+    pub text:str
+}
+
+pub fn new_checkpoint_transfer()->CheckpointTransfer {
+    CheckpointTransfer{serial:0,mode:0,size:0,offset:0,sha256:"",text:"",buffer:std.bytes.Bytes.with_capacity(0)}
+}
+
+priv fn transfer_manifest(t:CheckpointTransfer)->mcp.Tool.Result {
+    mcp.Tool.Result.structured(TransferManifest{transfer_id:t.serial,bytes:t.size,sha256:t.sha256.clone(),chunk_bytes:TRANSFER_CHUNK_BYTES,offset:t.offset}) ?? mcp.Tool.Result.error("checkpoint transfer encoding failed")
+}
+priv fn clear_transfer(mut t:CheckpointTransfer) {
+    t.mode=0
+    t.size=0
+    t.offset=0
+    t.sha256=""
+    t.text=""
+    t.buffer=std.bytes.Bytes.with_capacity(0)
+}
+priv fn transfer_digest(text:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))}
+
+pub fn execute_transfer(mut state:AgentWorld,a:WorldArgs)->mcp.Tool.Result {
+    if a.op=="checkpoint_prepare" || a.op=="checkpoint_import_begin" {
+        if state.transfer.mode!=0 || state.transfer.serial>=9007199254740990 {return mcp.Tool.Result.error("checkpoint transfer already active; abort before starting another")}
+        if a.op=="checkpoint_prepare" {
+            let .Some(text)=vloodx.voxel.save_world(state.world) else {return mcp.Tool.Result.error("checkpoint unavailable")}
+            state.transfer.size=std.bytes.of_str(text).len()
+            state.transfer.sha256=transfer_digest(text)
+            state.transfer.text=move text
+            state.transfer.mode=1
+        } else {
+            if a.bytes==0 || a.bytes>vloodx.voxel.WORLD_CHECKPOINT_BYTES || std.bytes.of_str(a.sha256).len()!=64 || !std.enc.is_lower_hex(a.sha256) {return mcp.Tool.Result.error("invalid checkpoint transfer manifest")}
+            state.transfer.size=a.bytes
+            state.transfer.sha256=a.sha256.clone()
+            state.transfer.buffer=std.bytes.Bytes.with_capacity(a.bytes)
+            state.transfer.mode=2
+        }
+        state.transfer.serial+=1
+        state.transfer.offset=0
+        return transfer_manifest(state.transfer)
+    }
+    if state.transfer.mode==0 || a.transfer_id!=state.transfer.serial {return mcp.Tool.Result.error("stale or absent checkpoint transfer")}
+    if a.op=="checkpoint_transfer_abort" {
+        clear_transfer(mut state.transfer)
+        return transfer_manifest(state.transfer)
+    }
+    if a.op=="checkpoint_export_chunk" {
+        if state.transfer.mode!=1 || a.offset>=state.transfer.size || a.offset%TRANSFER_CHUNK_BYTES!=0 {return mcp.Tool.Result.error("invalid checkpoint export offset")}
+        let end=std.num.min(state.transfer.size,a.offset+TRANSFER_CHUNK_BYTES)
+        let source=std.bytes.of_str(state.transfer.text)
+        let bytes=std.bytes.Bytes.with_capacity(end-a.offset)
+        for i in a.offset..end {bytes.push_byte(source[i])}
+        let text=std.bytes.Bytes.into_str(move bytes) ?? ""
+        return mcp.Tool.Result.structured(TransferChunk{transfer_id:state.transfer.serial,offset:a.offset,next_offset:end,text:move text}) ?? mcp.Tool.Result.error("checkpoint chunk encoding failed")
+    }
+    if state.transfer.mode!=2 {return mcp.Tool.Result.error("checkpoint import not active")}
+    if a.op=="checkpoint_import_append" {
+        let source=std.bytes.of_str(a.text)
+        let expected=std.num.min(TRANSFER_CHUNK_BYTES,state.transfer.size-state.transfer.offset)
+        if a.offset!=state.transfer.offset || expected==0 || source.len()!=expected {return mcp.Tool.Result.error("invalid or out-of-order checkpoint chunk")}
+        for b in source {if b<32 || b>126 {return mcp.Tool.Result.error("checkpoint chunk must be ASCII JSON")}}
+        for b in source {state.transfer.buffer.push_byte(b)}
+        state.transfer.offset+=source.len()
+        return transfer_manifest(state.transfer)
+    }
+    if a.op=="checkpoint_import_commit" {
+        if state.transfer.offset!=state.transfer.size {return mcp.Tool.Result.error("incomplete checkpoint transfer")}
+        let text=std.bytes.Bytes.into_str(move state.transfer.buffer) ?? ""
+        state.transfer.buffer=std.bytes.Bytes.with_capacity(0)
+        let expected=state.transfer.sha256.clone()
+        clear_transfer(mut state.transfer)
+        if transfer_digest(text)!=expected {return mcp.Tool.Result.error("checkpoint transfer checksum mismatch; active world unchanged")}
+        let .Some(w)=vloodx.voxel.load_world(text) else {return mcp.Tool.Result.error("checkpoint validation failed; active world unchanged")}
+        let .Some(c)=vloodx.scheduler.exact_clock(vloodx.voxel.model_hz(w),8) else {return mcp.Tool.Result.error("native_clock_unavailable")}
+        state.world=move w
+        state.world_clock=c
+        return transfer_manifest(state.transfer)
+    }
+    mcp.Tool.Result.error("unknown checkpoint transfer operation")
+}

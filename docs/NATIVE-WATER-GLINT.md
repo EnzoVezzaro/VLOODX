@@ -1,0 +1,7 @@
+# Native water surface illumination
+
+The native 12-cell optical approximation uses actual head-derived water normals, the actual reflected viewing ray, fixed directional sun and geometry shadow, and rejects glint if a local reflected ray encounters an opaque cell. A bounded rough-water lobe changes RGB only. No procedural time/noise highlight, physics mutation, alternate geometry or global ray tracing is claimed.
+
+Actual fixed-quality 1920×1080, native LOD8, rain archipelago tick30 before/after: 193,137 RGB samples changed out of 674,269 visible; max channel difference 29, average changed max delta 6.598; every native physical state digest (occupied cell records, coordinates, water head, both momentum fields), depth and owner buffer is exact. Water ledger residual zero. Exact analytic direction/sky/shadow and actual opaque obstruction test; native scalar/parallel parity.
+
+Three alternating actual M2 landscape pairs: archipelago combined median p95 15.351→15.153 ms, scene12 13.505→13.644, scene13 13.911→13.707. Candidate 1,072/1,080 transactions within 16.67 ms, baseline 1,078/1,080; eight misses clustered in one archipelago run, disclose variability rather than claim universal speedup. This change is a measured improvement in appearance, not an optimization guarantee. All six candidate median p95s remain less than 16.67 ms; 120 Hz remains incomplete. [Raw M2 repeats](../benchmarks/results/m2-native-water-glint-2026-12-29.json), [Cloud exact-state evidence](../benchmarks/results/cloud-native-water-glint-2026-12-29.log).
