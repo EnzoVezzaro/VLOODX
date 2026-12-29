@@ -1,0 +1,25 @@
+# Bounded general dry cube contact convergence
+
+Native Blood 0.0.26, Linux x86_64, exact base 8bc808f. The 129–4096 independent dry body general path uses buffered sparse neighbors and up to 128 deterministic sequential contact sweeps per 120 Hz substep. The buffer searches across adjacent buckets of width 1.25 times the cube edge. Rebuild before a post-sweep residual if any center has traveled more than half the skin on any coordinate. Thus no actual contact can be outside the candidates used for the convergence decision. The exact aligned-column path and small all-pairs solver are unchanged. Actual pair contact retains the same mass, friction, restitution and angular contact-point velocity calculation.
+
+Fixture: 161 dry 125 mm cubes of two densities in 25 separate off-lattice columns of varied heights (5–8), gravity 9.81 m/s², 180 native 60 Hz ticks. Same fixture and full O(N²) independent residual measurement in both builds. IDs and materials preserved, mass error zero. Gate for settled example: <=1.25 mm overlap and cumulative stack-center error, <=1 mm/s maximum velocity and normal closing. Strict adaptive solver target is 1 µm penetration and 10 µm/s normal closing; reaching the 128 cap is not declared convergence. `medium_cube_contact_report` exposes actual final pair residual, targets, tick, count, strict convergence and iteration ceiling for this general dry domain.
+
+| Actual metric | Original two-pass | Adaptive buffered |
+|---|---:|---:|
+| Maximum overlap | 53.833 mm | 0.002183 mm |
+| Maximum stack-center error | 122.819 mm | 0.005025 mm |
+| Maximum closing velocity | 511.484 mm/s | 0.260 mm/s |
+| Maximum center speed | 1107.086 mm/s | 0.599 mm/s |
+| Mass error | 0 kg | 0 kg |
+| Median step on cloud | 0.152 ms | 6.222 ms |
+| p95 step on cloud | 0.309 ms | 10.559 ms |
+
+The original is much faster on this fixture but fails the settled engineering gate. Timing is not matched-quality and cloud is not M2. Candidate meets engineering gate but not strict solver convergence. The 1734-body ordinary workshop (mostly separated bodies; 61 ticks) measured 3.221/4.246 ms original median/p95 versus 0.755/2.390 ms candidate. Its full ordered body hash changed (original `1fd6e93a25652d99dab272a420853a94c341a7dc57e374a6b912e6e59f16a0fc`, candidate `cd866ec193ca1475ddcdf6ebf40bc2962919635fca0ff0f8a8df8b6c74023e8f`); corrected contact is not identical state. Free-fall and inelastic momentum gates and small/large aligned stack gates still pass. Timings not proof of arbitrary 4096 active contacts or displayed FPS, no guarantee all arbitrary contact configurations converge. This is AABB contact, not general oriented cuboid constraints.
+
+Run the native ordinary fixture explicitly:
+```sh
+blood test -k 'medium ordinary irregular' --release --show-output
+blood test -k 'sparse cube residual includes new neighbors' --release --show-output
+blood build vloodx.native_medium_cube_benchmark.main --release -o /tmp/vloodx-medium-cubes
+/tmp/vloodx-medium-cubes
+```

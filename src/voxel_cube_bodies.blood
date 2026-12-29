@@ -371,6 +371,97 @@ priv fn step_cube_bodies(mut w:World) {
     step_larger_cube_bodies(mut w)
 }
 
+// A buffered neighbor list is valid while each center remains within half
+// its skin of the list-build pose. This is a deterministic broadphase, not
+// a contact approximation: every actual overlap appears in its candidates.
+priv struct SparseCubeNeighbors {
+    priv reference:Vec<vloodx.contact3d.Vec3>
+    priv pairs:Vec<(u64,u64)>
+}
+priv fn sparse_cube_neighbors(w:World,reach:f64)->SparseCubeNeighbors {
+    let reference:Vec<vloodx.contact3d.Vec3>=[]
+    let pairs:Vec<(u64,u64)>=[]
+    let buckets:Map<(i64,i64,i64),Vec<u64>>=Map.new()
+    for i in 0..w.cube_bodies.len() {
+        reference.push(w.cube_bodies[i].body.position)
+        let key=cube_bucket(w.cube_bodies[i],reach)
+        let bucket:Vec<u64>=buckets.remove(key) ?? []
+        bucket.push(i);buckets.insert(key,move bucket)
+    }
+    for i in 0..w.cube_bodies.len() {
+        let (x,y,z)=cube_bucket(w.cube_bodies[i],reach)
+        for dx in 0..3 {for dy in 0..3 {for dz in 0..3 {
+            let .Some(bucket)=buckets.get_view((x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)) else {continue}
+            for j in bucket {
+                if j<=i {continue}
+                let d=vloodx.contact3d.sub(reference[j],reference[i])
+                if std.f64.abs(d.x)<=reach && std.f64.abs(d.y)<=reach && std.f64.abs(d.z)<=reach {pairs.push((i,j))}
+            }
+        }}}
+    }
+    SparseCubeNeighbors{reference,pairs}
+}
+priv fn sparse_cube_neighbors_valid(w:World,n:SparseCubeNeighbors,half_skin:f64)->bool {
+    for i in 0..w.cube_bodies.len() {
+        let d=vloodx.contact3d.sub(w.cube_bodies[i].body.position,n.reference[i])
+        if std.f64.abs(d.x)>half_skin || std.f64.abs(d.y)>half_skin || std.f64.abs(d.z)>half_skin {return false}
+    }
+    true
+}
+priv fn sparse_cube_residual(w:World,n:SparseCubeNeighbors)->CubeContactResidual {
+    let r=CubeContactResidual{penetration_m:0.0,closing_mps:0.0}
+    for (i,j) in n.pairs {
+        let p=cube_pair_residual(w.cube_bodies[i],w.cube_bodies[j])
+        r.penetration_m=std.num.max(r.penetration_m,p.penetration_m)
+        r.closing_mps=std.num.max(r.closing_mps,p.closing_mps)
+    }
+    r
+}
+priv fn solve_sparse_cube_contacts(mut w:World,edge:f64,xmax:f64,ymax:f64)->SmallContactResult {
+    for i in 0..w.cube_bodies.len() {constrain_small_cube(mut w.cube_bodies[i],xmax,ymax)}
+    let skin=edge*0.25
+    let n=sparse_cube_neighbors(w,edge+skin)
+    let r=sparse_cube_residual(w,n)
+    let passes:u64=0
+    while passes<128 && (r.penetration_m>0.000001 || r.closing_mps>0.00001) {
+        for (i,j) in n.pairs {
+            let .Some(hit)=dry_material_contact(w.cube_bodies[i],w.cube_bodies[j]) else {continue}
+            w.cube_bodies[i]=move hit.a
+            w.cube_bodies[j]=move hit.b
+            constrain_small_cube(mut w.cube_bodies[i],xmax,ymax)
+            constrain_small_cube(mut w.cube_bodies[j],xmax,ymax)
+        }
+        passes+=1
+        // The post-sweep check must use complete candidates even when the
+        // sweep itself moved bodies farther than its buffered neighborhood.
+        if !sparse_cube_neighbors_valid(w,n,skin*0.5) {n=sparse_cube_neighbors(w,edge+skin)}
+        r=sparse_cube_residual(w,n)
+    }
+    SmallContactResult{passes,residual:r}
+}
+
+// Read-only actual post-step diagnostic for the bounded general dry path.
+@derive(std.Json)
+pub struct MediumCubeContactReport {
+    pub tick:u64
+    pub bodies:u64
+    pub strict_converged:bool
+    pub penetration_m:f64
+    pub closing_mps:f64
+    pub penetration_target_m:f64
+    pub closing_target_mps:f64
+    pub max_passes_per_substep:u64
+}
+pub fn medium_cube_contact_report(w:World)->Option<MediumCubeContactReport> {
+    let count=w.cube_bodies.len()
+    if !w.cube_mode || w.mixed_mode || constrained_cube_authority(w) || count<=128 || count>4096 || cube_column_layout(w).is_some() {return .None}
+    let edge=w.cube_edge_dmm.to_f64()/10000.0
+    let n=sparse_cube_neighbors(w,edge*1.25)
+    let r=sparse_cube_residual(w,n)
+    .Some(MediumCubeContactReport{tick:w.tick,bodies:count,strict_converged:r.penetration_m<=0.000001 && r.closing_mps<=0.00001,
+        penetration_m:r.penetration_m,closing_mps:r.closing_mps,penetration_target_m:0.000001,closing_target_mps:0.00001,max_passes_per_substep:128})
+}
+
 priv fn step_larger_cube_bodies(mut w:World) {
     let dt=1.0/120.0
     let edge=w.cube_edge_dmm.to_f64()/10000.0
@@ -388,40 +479,7 @@ priv fn step_larger_cube_bodies(mut w:World) {
             constrain_cube(mut c,xmax,ymax)
             w.cube_bodies[i]=move c
         }
-        // Preserve the existing larger-body two-pass spatial budget.
-        for _ in 0..2 {
-            let contact_found=false
-            let buckets:Map<(i64,i64,i64),Vec<u64>>=Map.new()
-            for i in 0..count {
-                let key=cube_bucket(w.cube_bodies[i],edge)
-                let bucket:Vec<u64>=buckets.remove(key) ?? []
-                bucket.push(i)
-                buckets.insert(key,move bucket)
-            }
-            for i in 0..count {
-                let (x,y,z)=cube_bucket(w.cube_bodies[i],edge)
-                for dx in 0..3 {
-                    for dy in 0..3 {
-                        for dz in 0..3 {
-                            let .Some(bucket)=buckets.get_view((x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)) else {continue}
-                            for j in bucket {
-                                if j<=i {continue}
-                                let .Some(hit)=dry_material_contact(w.cube_bodies[i],w.cube_bodies[j]) else {continue}
-                                contact_found=true
-                                w.cube_bodies[i]=move hit.a
-                                w.cube_bodies[j]=move hit.b
-                                constrain_cube(mut w.cube_bodies[i],xmax,ymax)
-                                constrain_cube(mut w.cube_bodies[j],xmax,ymax)
-                            }
-                        }
-                    }
-                }
-            }
-            // No contact means no mutation; another identical pass cannot
-            // discover a new pair. The larger active-contact budget is
-            // still at most two passes, exactly as before.
-            if !contact_found {break}
-        }
+        let _=solve_sparse_cube_contacts(mut w,edge,xmax,ymax)
     }
     let moved:u64=0
     for i in 0..count { if vloodx.contact3d.norm(vloodx.contact3d.sub(w.cube_bodies[i].body.position,start[i]))>0.00001 { moved+=1 } }
