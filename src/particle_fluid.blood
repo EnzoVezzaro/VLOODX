@@ -108,7 +108,7 @@ priv fn inside(f:Fluid,p:Vec3)->bool {
 }
 
 pub fn add(mut f:Fluid,position:Vec3,velocity:Vec3)->bool {
-    if f.positions.len()>=512 || !finite(position) || !finite(velocity) ||
+    if f.positions.len()>=2048 || !finite(position) || !finite(velocity) ||
        !inside(f,position) || length2(velocity)>2304.0*f.spacing*f.spacing { return false }
     // Reject degenerate coincident seeds (vanishing radial kernel gradient).
     for p in f.positions {
@@ -138,29 +138,83 @@ priv fn gradient(f:Fluid,r:Vec3)->Vec3 {
     scaled(r,-6.0*coeff*q*q/h2)
 }
 
-priv fn density(f:Fluid)->Density {
+// Support radius is the bucket edge. A valid domain is <128 buckets per
+// axis; one surrounding bucket on each side includes every possible
+// compact-kernel neighbor exactly once, including bucket boundaries.
+// Sorted particle indices preserve the original scalar summation order.
+priv fn bucket_at(p:Vec3,h:f64)->(i64,i64,i64) {
+    ((p.x/h).floor().to_i64(),(p.y/h).floor().to_i64(),(p.z/h).floor().to_i64())
+}
+
+priv fn bucket_key(x:i64,y:i64,z:i64)->u64 {
+    (x+1).to_u64()+((y+1).to_u64()<<9)+((z+1).to_u64()<<18)
+}
+
+priv fn neighbors(f:Fluid)->Vec<Vec<u64>> {
+    let result:Vec<Vec<u64>>=[]
+    let count=f.positions.len()
+    let h2=f.h*f.h
+    if count<64 {
+        for i in 0..count {
+            let near:Vec<u64>=[]
+            for j in 0..count {
+                if i!=j && length2(minus(f.positions[i],f.positions[j]))<h2 {near.push(j)}
+            }
+            result.push(move near)
+        }
+        return move result
+    }
+    let buckets:Map<u64,Vec<u64>>=Map.new()
+    for i in 0..count {
+        let (x,y,z)=bucket_at(f.positions[i],f.h)
+        let key=bucket_key(x,y,z)
+        let ids=buckets.remove(key) ?? []
+        ids.push(i)
+        buckets.insert(key,move ids)
+    }
+    for i in 0..count {
+        let near:Vec<u64>=[]
+        let p=f.positions[i]
+        let (x,y,z)=bucket_at(p,f.h)
+        for dz in 0..3 {
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    let key=bucket_key(x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)
+                    let .Some(ids)=buckets.get_view(key) else {continue}
+                    for j in ids {
+                        if j!=i && length2(minus(p,f.positions[j]))<h2 {near.push(j)}
+                    }
+                }
+            }
+        }
+        near.sort()
+        result.push(move near)
+    }
+    move result
+}
+
+priv fn density(f:Fluid)->Density { density_from(f,neighbors(f)) }
+
+priv fn density_from(f:Fluid,near:Vec<Vec<u64>>)->Density {
     let n=f.positions.len()
     if n==0 { return Density { mean:0.0,max_compression:0.0,mean_compression:0.0,mean_neighbors:0.0 } }
     let total=0.0
     let compression=0.0
     let max_compression=0.0
-    let neighbors:u64=0
+    let count:u64=0
     for i in 0..n {
         let rho=kernel(f,0.0)
-        for j in 0..n {
-            if i==j { continue }
+        for j in near[i] {
             let r2=length2(minus(f.positions[i],f.positions[j]))
-            if r2<f.h*f.h {
-                rho+=kernel(f,r2)
-                neighbors+=1
-            }
+            rho+=kernel(f,r2)
+            count+=1
         }
         let excess=std.num.max(0.0,rho-1.0)
         total+=rho
         compression+=excess
         max_compression=std.num.max(max_compression,excess)
     }
-    Density { mean:total/n.to_f64(),max_compression,mean_compression:compression/n.to_f64(),mean_neighbors:neighbors.to_f64()/n.to_f64() }
+    Density { mean:total/n.to_f64(),max_compression,mean_compression:compression/n.to_f64(),mean_neighbors:count.to_f64()/n.to_f64() }
 }
 
 priv fn bounded(mut f:Fluid,p:Vec3)->Vec3 {
@@ -175,16 +229,19 @@ priv fn bounded(mut f:Fluid,p:Vec3)->Vec3 {
 // unilateral compression constraint avoids pulling sparse free surfaces
 // toward neighbors. The positive regularization has dimensions m^-2.
 priv fn project(mut f:Fluid) {
+    let near=neighbors(f)
+    project_from(mut f,near)
+}
+
+priv fn project_from(mut f:Fluid,near:Vec<Vec<u64>>) {
     let n=f.positions.len()
     let lambdas:Vec<f64>=[]
     for i in 0..n {
         let rho=kernel(f,0.0)
         let grad_i=vec(0.0,0.0,0.0)
         let sum_grad=0.0
-        for j in 0..n {
-            if i==j { continue }
+        for j in near[i] {
             let r=minus(f.positions[i],f.positions[j])
-            if length2(r)>=f.h*f.h { continue }
             rho+=kernel(f,length2(r))
             let g=gradient(f,r)
             grad_i=plus(grad_i,g)
@@ -197,10 +254,8 @@ priv fn project(mut f:Fluid) {
     let delta:Vec<Vec3>=[]
     for i in 0..n {
         let corr=vec(0.0,0.0,0.0)
-        for j in 0..n {
-            if i==j { continue }
+        for j in near[i] {
             let r=minus(f.positions[i],f.positions[j])
-            if length2(r)>=f.h*f.h { continue }
             corr=plus(corr,scaled(gradient(f,r),lambdas[i]+lambdas[j]))
         }
         // Bound the magnitude of one correction for a stable reference step.
@@ -236,9 +291,12 @@ priv fn tick(mut f:Fluid) {
         let predicted=plus(p,scaled(limit(velocity,speed_cap),dt))
         f.positions[i]=bounded(mut f,predicted)
     }
-    f.pressure_before=density(f).mean_compression
-    for _ in 0..4 { project(mut f) }
-    f.pressure_after=density(f).mean_compression
+    let near=neighbors(f)
+    f.pressure_before=density_from(f,near).mean_compression
+    project_from(mut f,near)
+    for _ in 0..3 { project(mut f) }
+    let final_neighbors=neighbors(f)
+    f.pressure_after=density_from(f,final_neighbors).mean_compression
     for i in 0..n {
         let v=scaled(minus(f.positions[i],previous[i]),1.0/dt)
         f.velocities[i]=damp_walls(f,f.positions[i],v)
@@ -250,8 +308,7 @@ priv fn tick(mut f:Fluid) {
     for i in 0..n {
         let sum=vec(0.0,0.0,0.0)
         let weights=0.0
-        for j in 0..n {
-            if i==j { continue }
+        for j in final_neighbors[i] {
             let weight=kernel(f,length2(minus(f.positions[i],f.positions[j])))
             if weight>0.0 {
                 sum=plus(sum,scaled(minus(f.velocities[j],f.velocities[i]),weight))
@@ -267,7 +324,7 @@ priv fn tick(mut f:Fluid) {
     f.tick+=1
 }
 
-// 1..120 native 120 Hz steps per call. Work is bounded by 512 particles,
+// 1..120 native 120 Hz steps per call. Work is bounded by 2,048 particles,
 // 4 position iterations and a fixed domain; no rendering or GPU dependency.
 pub fn step(mut f:Fluid,steps:u64)->bool {
     if steps<1 || steps>120 || f.tick>std.u64.MAX-steps { return false }
@@ -312,7 +369,7 @@ pub fn couple_cubes(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>)->Optio
             }
         }
     }
-    f.pressure_after=density(f).mean_compression
+    if contacts>0 { f.pressure_after=density(f).mean_compression }
     .Some(contacts)
 }
 
@@ -518,4 +575,38 @@ pub fn main()->u8 needs { std.sys.Stdio } {
     let output=std.json.encode(results)
     std.sys.Stdio.write_out("$output\n") ?? ()
     0
+}
+
+
+test "sparse particle neighborhood exactly matches reference across support-radius bucket edges" {
+    let .Some(f)=tank(8,8,8) else {assert false;return}
+    for pass in 0..4 {
+        let near=neighbors(f)
+        for i in 0..f.positions.len() {
+            let expected:Vec<u64>=[]
+            for j in 0..f.positions.len() {
+                if i!=j && length2(minus(f.positions[i],f.positions[j]))<f.h*f.h {expected.push(j)}
+            }
+            assert near[i]==expected
+        }
+        assert step(mut f,10+pass)
+    }
+}
+
+test "expanded sparse liquid world stores and moves more than the old 512 parcel limit" {
+    let .Some(f)=new(vec(2.5,2.5,2.0),0.1) else {assert false;return}
+    for z in 0..8 {
+        for y in 0..16 {
+            for x in 0..16 {
+                assert add(mut f,vec(0.18+x.to_f64()*0.1,0.18+y.to_f64()*0.1,0.38+z.to_f64()*0.1),vec(0.0,0.0,0.0))
+            }
+        }
+    }
+    let before=stats(f)
+    assert before.particles==2048
+    assert !add(mut f,vec(2.3,2.3,1.8),vec(0.0,0.0,0.0))
+    assert step(mut f,4)
+    let after=stats(f)
+    assert after.particles==before.particles && after.mass_kg==before.mass_kg && after.nominal_volume_m3==before.nominal_volume_m3
+    assert after.min_z_m<before.min_z_m
 }

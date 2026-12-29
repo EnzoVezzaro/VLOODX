@@ -4,7 +4,7 @@ The native position-based particle reference solver can perform one 120 Hz subst
 
 Validated: equal/opposite linear impulse conservation, separation, interior and corner contact, actual movement changes in a mixed ordinary tank, retained cube ID, liquid particle count, nominal volume, and mass. Three new native tests plus five existing particle-fluid tests pass.
 
-This is a bounded CPU reference: at most 512 liquid particles and 128 solid cubes. The liquid contact envelope is spherical, not a physically exact cube-shaped water parcel. Coupled contact takes place after density projection; repeated iterations do not constitute a validated free-surface CFD solution. No pressure-derived buoyancy, dynamic rotation integration, continuous contact, wetting or thermal transfer is claimed by this adapter.
+This is a bounded CPU reference: at most 2,048 liquid particles and 128 solid cubes. The liquid contact envelope is spherical, not a physically exact cube-shaped water parcel. Coupled contact takes place after density projection; repeated iterations do not constitute a validated free-surface CFD solution. No pressure-derived buoyancy, dynamic rotation integration, continuous contact, wetting or thermal transfer is claimed by this adapter.
 
 ## Integration gate
 
