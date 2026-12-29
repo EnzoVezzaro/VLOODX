@@ -2,7 +2,7 @@ use std::time::Instant;
 const EDGE: usize = 16;
 const CELLS: usize = EDGE * EDGE * EDGE;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct Cell { id: u64, material: u8 }
+struct Cell { id: u64, material: u8, moved_tick: u64 }
 struct Chunk { cells: Box<[Cell; CELLS]>, occupied: usize, dirty: u64, active: bool }
 struct World {
     dims: [usize; 3], chunks: Vec<Option<Chunk>>, max_chunks: usize, allocated: usize,
@@ -25,7 +25,7 @@ impl World {
     }
     fn put(&mut self,x:usize,y:usize,z:usize,m:u8)->bool {
         if x>=self.dims[0]||y>=self.dims[1]||z>=self.dims[2]||m==0||m>12||self.get(x,y,z).material!=0{return false}
-        let id=self.next_id; if !self.write(x,y,z,Cell{id,material:m}){return false}
+        let id=self.next_id; if !self.write(x,y,z,Cell{id,material:m,moved_tick:0}){return false}
         self.next_id+=1; true
     }
     fn write(&mut self,x:usize,y:usize,z:usize,cell:Cell)->bool {
