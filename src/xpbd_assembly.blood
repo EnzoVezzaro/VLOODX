@@ -1,0 +1,489 @@
+namespace vloodx.xpbd
+
+// Native SI extended position-based dynamics (XPBD) constraints. This
+// bounded reusable assembly component uses Vloodx's 3D vector primitives;
+// it does not replace the voxel or rigid-body world, fluid or renderer.
+priv const MAX_NODES:u64=4096
+priv const MAX_CONSTRAINTS:u64=16384
+priv const PI:f64=3.141592653589793
+
+@derive(Copy)
+pub struct NodeState {
+    pub id:u64
+    pub position:vloodx.contact3d.Vec3
+    pub velocity:vloodx.contact3d.Vec3
+    pub mass_kg:f64
+    pub pinned:bool
+}
+
+@derive(Copy)
+pub struct ConstraintState {
+    pub id:u64
+    pub kind:u8
+    pub a:u64
+    pub b:u64
+    pub c:u64
+    pub rest:f64
+    pub compliance:f64
+    // Distance λ / dt² is force (N); angle λ / dt² is torque (N m).
+    pub lambda:f64
+}
+
+pub struct Assembly {
+    priv nodes:Vec<NodeState>
+    priv constraints:Vec<ConstraintState>
+    priv node_indices:Map<u64,u64>
+    priv constraint_indices:Map<u64,u64>
+    priv tick:u64
+}
+
+@derive(Copy)
+pub struct StepReport {
+    pub tick:u64
+    pub nodes:u64
+    pub constraints:u64
+    pub iterations:u64
+    pub singular:u64
+    pub max_distance_error_m:f64
+    pub max_bend_error_rad:f64
+    pub max_distance_residual_m:f64
+    pub max_bend_residual_rad:f64
+    pub kinetic_j:f64
+    pub gravity_j:f64
+    pub elastic_j:f64
+}
+
+@derive(Copy)
+priv struct Gradient {
+    priv error:f64
+    priv ga:vloodx.contact3d.Vec3
+    priv gb:vloodx.contact3d.Vec3
+    priv gc:vloodx.contact3d.Vec3
+    priv singular:bool
+}
+
+priv fn v(x:f64,y:f64,z:f64)->vloodx.contact3d.Vec3 {vloodx.contact3d.v(x,y,z)}
+priv fn add(a:vloodx.contact3d.Vec3,b:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {vloodx.contact3d.add(a,b)}
+priv fn sub(a:vloodx.contact3d.Vec3,b:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {vloodx.contact3d.sub(a,b)}
+priv fn mul(a:vloodx.contact3d.Vec3,s:f64)->vloodx.contact3d.Vec3 {vloodx.contact3d.mul(a,s)}
+priv fn dot(a:vloodx.contact3d.Vec3,b:vloodx.contact3d.Vec3)->f64 {vloodx.contact3d.dot(a,b)}
+priv fn norm(a:vloodx.contact3d.Vec3)->f64 {vloodx.contact3d.norm(a)}
+priv fn bounded(a:f64)->bool {a>=-1000000.0&&a<=1000000.0}
+priv fn bounded_vec(a:vloodx.contact3d.Vec3)->bool {bounded(a.x)&&bounded(a.y)&&bounded(a.z)}
+priv fn inv_mass(n:NodeState)->f64 {if n.pinned {0.0} else {1.0/n.mass_kg}}
+
+pub fn new()->Assembly {Assembly{nodes:[],constraints:[],node_indices:Map.new(),constraint_indices:Map.new(),tick:0}}
+pub fn add_node(mut a:Assembly,id:u64,position:vloodx.contact3d.Vec3,velocity:vloodx.contact3d.Vec3,mass_kg:f64,pinned:bool)->bool {
+    if id==0 || a.node_indices.contains(id) || a.nodes.len()>=MAX_NODES || !bounded_vec(position)||!bounded_vec(velocity)||
+        !(mass_kg>=0.000001&&mass_kg<=1000000.0) {return false}
+    a.node_indices.insert(id,a.nodes.len())
+    a.nodes.push(NodeState{id,position,velocity:if pinned {v(0.0,0.0,0.0)} else {velocity},mass_kg,pinned})
+    true
+}
+pub fn node(a:Assembly,id:u64)->Option<NodeState> {
+    let .Some(i)=a.node_indices.get_view(id) else {return .None}
+    .Some(a.nodes[i])
+}
+pub fn constraint(a:Assembly,id:u64)->Option<ConstraintState> {
+    let .Some(i)=a.constraint_indices.get_view(id) else {return .None}
+    let c=a.constraints[i]
+    .Some(ConstraintState{id:c.id,kind:c.kind,a:a.nodes[c.a].id,b:a.nodes[c.b].id,c:if c.kind==1 {a.nodes[c.c].id} else {0},
+        rest:c.rest,compliance:c.compliance,lambda:c.lambda})
+}
+priv fn valid_constraint(a:Assembly,id:u64,compliance:f64)->bool {
+    id!=0 && !a.constraint_indices.contains(id) && a.constraints.len()<MAX_CONSTRAINTS &&
+        (compliance==0.0 || compliance>=0.000000000001) && compliance<=1000000.0
+}
+// Input compliance is m/N, inverse spring stiffness; zero makes a hard
+// distance constraint. Stable IDs are resolved once to immutable indices.
+pub fn add_distance(mut a:Assembly,id:u64,first:u64,second:u64,rest_m:f64,compliance_m_per_n:f64)->bool {
+    if !valid_constraint(a,id,compliance_m_per_n)||first==second||!(rest_m>=0.000001&&rest_m<=1000000.0) {return false}
+    let .Some(i)=a.node_indices.get_view(first) else {return false}
+    let .Some(j)=a.node_indices.get_view(second) else {return false}
+    a.constraint_indices.insert(id,a.constraints.len())
+    a.constraints.push(ConstraintState{id,kind:0,a:i,b:j,c:0,rest:rest_m,compliance:compliance_m_per_n,lambda:0.0})
+    true
+}
+// True three-point bend angle at middle, not an outer-point distance
+// disguised as bending. Compliance rad/(N m), with rad dimensionless.
+pub fn add_bend(mut a:Assembly,id:u64,first:u64,middle:u64,last:u64,rest_rad:f64,compliance_rad_per_nm:f64)->bool {
+    if !valid_constraint(a,id,compliance_rad_per_nm)||first==middle||first==last||middle==last||!(rest_rad>=0.0&&rest_rad<=PI) {return false}
+    let .Some(i)=a.node_indices.get_view(first) else {return false}
+    let .Some(j)=a.node_indices.get_view(middle) else {return false}
+    let .Some(k)=a.node_indices.get_view(last) else {return false}
+    a.constraint_indices.insert(id,a.constraints.len())
+    a.constraints.push(ConstraintState{id,kind:1,a:i,b:j,c:k,rest:rest_rad,compliance:compliance_rad_per_nm,lambda:0.0})
+    true
+}
+priv fn geometry(nodes:Vec<NodeState>,c:ConstraintState)->Gradient {
+    let zero=v(0.0,0.0,0.0)
+    let d=sub(nodes[c.a].position,nodes[c.b].position)
+    let length=norm(d)
+    if c.kind==0 {
+        if length<0.0000000001 {return Gradient{error:length-c.rest,ga:zero,gb:zero,gc:zero,singular:true}}
+        let g=mul(d,1.0/length)
+        return Gradient{error:length-c.rest,ga:g,gb:mul(g,-1.0),gc:zero,singular:false}
+    }
+    let e=sub(nodes[c.c].position,nodes[c.b].position)
+    let other=norm(e)
+    if length<0.0000000001 || other<0.0000000001 {
+        return Gradient{error:0.0,ga:zero,gb:zero,gc:zero,singular:true}
+    }
+    let u=mul(d,1.0/length)
+    let q=mul(e,1.0/other)
+    let cosine=std.num.max(-1.0,std.num.min(1.0,dot(u,q)))
+    let sine=norm(vloodx.contact3d.cross(u,q))
+    let angle=std.f64.atan2(sine,cosine)
+    let error=angle-c.rest
+    // At a straight satisfied rest configuration the gradient need not be
+    // evaluated. At an inconsistent collinear angle it is non-unique:
+    // report the singularity, do not invent a bend direction.
+    if sine<0.000000001 {
+        return Gradient{error,ga:zero,gb:zero,gc:zero,singular:std.f64.abs(error)>0.00000001}
+    }
+    let ga=mul(sub(q,mul(u,cosine)),-1.0/(length*sine))
+    let gc=mul(sub(u,mul(q,cosine)),-1.0/(other*sine))
+    Gradient{error,ga,gb:mul(add(ga,gc),-1.0),gc,singular:false}
+}
+priv fn apply_gradient(mut n:NodeState,g:vloodx.contact3d.Vec3,factor:f64) {
+    if !n.pinned {n.position=add(n.position,mul(g,inv_mass(n)*factor))}
+}
+priv fn project(mut nodes:Vec<NodeState>,c:ConstraintState,old_lambda:f64,dt:f64)->f64 {
+    let g=geometry(nodes,c)
+    if g.singular {return old_lambda}
+    let alpha=c.compliance/(dt*dt)
+    let weight=inv_mass(nodes[c.a])*dot(g.ga,g.ga)+inv_mass(nodes[c.b])*dot(g.gb,g.gb)+
+        (if c.kind==1 {inv_mass(nodes[c.c])*dot(g.gc,g.gc)} else {0.0})
+    let denominator=weight+alpha
+    if denominator<0.000000000000001 {return old_lambda}
+    // XPBD constraint stationarity C + alpha_tilde * lambda = 0.
+    // Lambda accumulates across iterations in this substep; it is reset
+    // when the next time integrator step begins, not per iteration.
+    let delta=(-g.error-alpha*old_lambda)/denominator
+    apply_gradient(mut nodes[c.a],g.ga,delta)
+    apply_gradient(mut nodes[c.b],g.gb,delta)
+    if c.kind==1 {apply_gradient(mut nodes[c.c],g.gc,delta)}
+    old_lambda+delta
+}
+
+// Explicit actual constraint residual and stored elastic energy. An
+// elastic constraint has nonzero C at equilibrium; report C+αλ separately
+// rather than treating physically correct stretch as solver failure.
+priv fn report(nodes:Vec<NodeState>,constraints:Vec<ConstraintState>,lambdas:Vec<f64>,tick:u64,dt:f64,
+    iterations:u64,gravity:vloodx.contact3d.Vec3)->StepReport {
+    let r=StepReport{tick,nodes:nodes.len(),constraints:constraints.len(),iterations,singular:0,
+        max_distance_error_m:0.0,max_bend_error_rad:0.0,max_distance_residual_m:0.0,max_bend_residual_rad:0.0,
+        kinetic_j:0.0,gravity_j:0.0,elastic_j:0.0}
+    for n in nodes {
+        r.kinetic_j+=0.5*n.mass_kg*dot(n.velocity,n.velocity)
+        r.gravity_j-=n.mass_kg*dot(gravity,n.position)
+    }
+    for i in 0..constraints.len() {
+        let c=constraints[i]
+        let g=geometry(nodes,c)
+        if g.singular {r.singular+=1}
+        let error=std.f64.abs(g.error)
+        let residual=std.f64.abs(g.error+c.compliance/(dt*dt)*lambdas[i])
+        if c.kind==0 {
+            r.max_distance_error_m=std.num.max(r.max_distance_error_m,error)
+            r.max_distance_residual_m=std.num.max(r.max_distance_residual_m,residual)
+        } else {
+            r.max_bend_error_rad=std.num.max(r.max_bend_error_rad,error)
+            r.max_bend_residual_rad=std.num.max(r.max_bend_residual_rad,residual)
+        }
+        if c.compliance>0.0 && !g.singular {r.elastic_j+=0.5*g.error*g.error/c.compliance}
+    }
+    r
+}
+pub fn step(mut a:Assembly,dt:f64,gravity:vloodx.contact3d.Vec3,iterations:u64)->Option<StepReport> {
+    if !(dt>=0.00001&&dt<=1.0/30.0)||!bounded_vec(gravity)||iterations<1||iterations>64||
+        a.nodes.len()==0||a.tick==std.u64.MAX {return .None}
+    // Work in temporary positions and lambda values. Invalid numeric or
+    // out-of-range states fail before mutating authoritative node records.
+    let predicted=a.nodes.clone()
+    for i in 0..predicted.len() {
+        if predicted[i].pinned {continue}
+        predicted[i].velocity=add(predicted[i].velocity,mul(gravity,dt))
+        predicted[i].position=add(predicted[i].position,mul(predicted[i].velocity,dt))
+    }
+    let lambdas:Vec<f64>=Vec.filled(a.constraints.len(),0.0)
+    for _ in 0..iterations {
+        for i in 0..a.constraints.len() {
+            lambdas[i]=project(mut predicted,a.constraints[i],lambdas[i],dt)
+            if !(lambdas[i]>=-1000000000000000000.0&&lambdas[i]<=1000000000000000000.0) {return .None}
+        }
+    }
+    for i in 0..predicted.len() {
+        let n=predicted[i]
+        if !n.pinned {n.velocity=mul(sub(n.position,a.nodes[i].position),1.0/dt)}
+        if !bounded_vec(n.position)||!bounded_vec(n.velocity) {return .None}
+        predicted[i]=n
+    }
+    let r=report(predicted,a.constraints,lambdas,a.tick+1,dt,iterations,gravity)
+    a.nodes=move predicted
+    for i in 0..a.constraints.len() {a.constraints[i].lambda=lambdas[i]}
+    a.tick+=1
+    .Some(r)
+}
+pub fn state_digest(a:Assembly)->str {
+    let text="tick=${a.tick};"
+    for n in a.nodes {
+        text.push("${n.id},${n.position.x},${n.position.y},${n.position.z},${n.velocity.x},${n.velocity.y},${n.velocity.z},${n.mass_kg},${n.pinned};")
+    }
+    for c in a.constraints {text.push("${c.id},${c.kind},${c.a},${c.b},${c.c},${c.rest},${c.compliance},${c.lambda};")}
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn near(a:f64,b:f64,tol:f64)->bool {std.f64.abs(a-b)<=tol}
+priv fn hanging_equilibrium(dt:f64)->Option<StepReport> {
+    let a=new()
+    let rest=0.5
+    let alpha=0.01
+    let extension=9.81*alpha
+    if !add_node(mut a,101,v(0.0,0.0,1.0),v(0.0,0.0,0.0),1.0,true)||
+        !add_node(mut a,202,v(0.0,0.0,1.0-rest-extension),v(0.0,0.0,0.0),1.0,false)||
+        !add_distance(mut a,9001,101,202,rest,alpha){return .None}
+    for _ in 0..240 {
+        let .Some(r)=step(mut a,dt,v(0.0,0.0,-9.81),8) else {return .None}
+        let .Some(n)=node(a,202) else {return .None}
+        let .Some(c)=constraint(a,9001) else {return .None}
+        if !near(n.position.z,1.0-rest-extension,0.00000001)||norm(n.velocity)>0.00000001||
+            !near(-c.lambda/(dt*dt),9.81,0.00000001)||r.max_distance_residual_m>0.00000001 {return .None}
+    }
+    step(mut a,dt,v(0.0,0.0,-9.81),8)
+}
+
+test "XPBD SI hanging spring equilibrium equals mg compliance at both 60 and 120 Hz" {
+    for dt in [1.0f64/60.0,1.0f64/120.0] {
+        let .Some(r)=hanging_equilibrium(dt) else {assert false;return}
+        assert near(r.max_distance_error_m,0.0981,0.00000001)
+        assert near(r.elastic_j,0.5*0.0981*0.0981/0.01,0.00000001)
+        assert r.max_distance_residual_m<0.00000001
+    }
+}
+test "XPBD free unequal masses preserve center-of-mass velocity under elastic distance correction" {
+    let a=new()
+    assert add_node(mut a,11,v(0.0,0.0,0.0),v(0.2,0.0,0.0),1.0,false)
+    assert add_node(mut a,90,v(0.8,0.0,0.0),v(-0.1,0.0,0.0),2.0,false)
+    assert add_distance(mut a,4,11,90,1.0,0.001)
+    let initial=1.6/3.0
+    let energy=20.0+0.5*1.0*0.2*0.2+0.5*2.0*0.1*0.1
+    for _ in 0..600 {
+        let .Some(r)=step(mut a,1.0/120.0,v(0.0,0.0,0.0),8) else {assert false;return}
+        let .Some(n)=node(a,11) else {assert false;return}
+        let .Some(m)=node(a,90) else {assert false;return}
+        assert norm(add(n.velocity,mul(m.velocity,2.0)))<0.00000001
+        assert near((n.position.x+2.0*m.position.x)/3.0,initial,0.00000001)
+        // XPBD uses implicit/position projection, so mechanical energy is
+        // allowed to dissipate. It may not create energy in this fixture.
+        assert r.kinetic_j+r.elastic_j<=energy+0.000001
+    }
+}
+
+test "XPBD true angular bend reaches hard rest angle while preserving hard adjacent length" {
+    let a=new()
+    assert add_node(mut a,1,v(-1.0,0.0,0.0),v(0.0,0.0,0.0),1.0,true)
+    assert add_node(mut a,2,v(0.0,0.0,0.0),v(0.0,0.0,0.0),1.0,true)
+    assert add_node(mut a,3,v(0.5,0.8660254037844386,0.0),v(0.0,0.0,0.0),1.0,false)
+    assert add_distance(mut a,12,2,3,1.0,0.0)
+    assert add_bend(mut a,23,1,2,3,PI*0.5,0.0)
+    for _ in 0..3 {
+        let .Some(r)=step(mut a,1.0/120.0,v(0.0,0.0,0.0),32) else {assert false;return}
+        assert r.max_distance_error_m<0.00000001 && r.max_bend_error_rad<0.00000001 && r.singular==0
+    }
+    let .Some(n)=node(a,3) else {assert false;return}
+    assert near(n.position.x,0.0,0.00000001) && near(norm(n.position),1.0,0.00000001)
+}
+
+test "XPBD stable IDs reject duplicates and invalid step without mutation; singular bend is reported" {
+    let a=new()
+    assert add_node(mut a,3,v(-1.0,0.0,0.0),v(0.0,0.0,0.0),1.0,true)
+    assert add_node(mut a,8,v(0.0,0.0,0.0),v(0.0,0.0,0.0),1.0,true)
+    assert add_node(mut a,13,v(1.0,0.0,0.0),v(0.0,0.0,0.0),1.0,false)
+    assert !add_node(mut a,3,v(0.0,0.0,0.0),v(0.0,0.0,0.0),1.0,false)
+    assert !add_distance(mut a,5,3,99,1.0,0.0)
+    assert !add_distance(mut a,5,3,8,1.0,-1.0)
+    assert add_bend(mut a,5,3,8,13,PI*0.5,0.001)
+    assert !add_distance(mut a,5,3,8,1.0,0.0)
+    let before=state_digest(a)
+    assert step(mut a,0.0,v(0.0,0.0,0.0),8).is_none()
+    assert before==state_digest(a)
+    let .Some(r)=step(mut a,1.0/120.0,v(0.0,0.0,0.0),8) else {assert false;return}
+    assert r.singular==1 && near(r.max_bend_error_rad,PI*0.5,0.00000001)
+    let .Some(c)=constraint(a,5) else {assert false;return}
+    assert c.a==3 && c.b==8 && c.c==13
+}
+
+priv fn chain_fixture()->Option<Assembly> {
+    let a=new()
+    for i in 0..12 {
+        // Ordinary stretched horizontal row; one held endpoint, equal
+        // masses and a known rest spacing. A hard-distance convergence
+        // fixture, not a fracture or collision model.
+        if !add_node(mut a,100+i,v(i.to_f64()*0.27,0.0,0.0),v(0.0,0.0,0.0),0.2,i==0) {return .None}
+        if i>0 && !add_distance(mut a,1000+i,100+i-1,100+i,0.25,0.0) {return .None}
+    }
+    .Some(move a)
+}
+priv fn chain_residual(iterations:u64)->Option<f64> {
+    let .Some(a)=chain_fixture() else {return .None}
+    let .Some(r)=step(mut a,1.0/120.0,v(0.0,0.0,0.0),iterations) else {return .None}
+    .Some(r.max_distance_residual_m)
+}
+test "XPBD hard chain measured constraint residual decreases with solver iterations" {
+    let .Some(low)=chain_residual(2) else {assert false;return}
+    let .Some(high)=chain_residual(64) else {assert false;return}
+    assert low>0.01
+    assert high<low*0.5
+}
+priv fn cloth_fixture()->Option<Assembly> {
+    let side:u64=9
+    let pitch=0.12
+    let zero=v(0.0,0.0,0.0)
+    let a=new()
+    for y in 0..side {
+        for x in 0..side {
+            let id=1000+y*side+x
+            if !add_node(mut a,id,v(x.to_f64()*pitch,y.to_f64()*pitch,1.2),zero,0.05,x==0) {return .None}
+        }
+    }
+    let id:u64=10000
+    // Structural stretch, diagonal shear and actual three-point bending;
+    // no display proxy and no duplicated position authority.
+    for y in 0..side {
+        for x in 0..side {
+            let n=1000+y*side+x
+            if x+1<side {
+                if !add_distance(mut a,id,n,n+1,pitch,0.0001) {return .None}
+                id+=1
+            }
+            if y+1<side {
+                if !add_distance(mut a,id,n,n+side,pitch,0.0001) {return .None}
+                id+=1
+            }
+            if x+1<side && y+1<side {
+                if !add_distance(mut a,id,n,n+side+1,pitch*2.0f64.sqrt(),0.0002) {return .None}
+                id+=1
+                if !add_distance(mut a,id,n+1,n+side,pitch*2.0f64.sqrt(),0.0002) {return .None}
+                id+=1
+            }
+            if x+2<side {
+                if !add_bend(mut a,id,n,n+1,n+2,PI,10.0) {return .None}
+                id+=1
+            }
+            if y+2<side {
+                if !add_bend(mut a,id,n,n+side,n+side*2,PI,10.0) {return .None}
+                id+=1
+            }
+        }
+    }
+    .Some(move a)
+}
+
+test "XPBD ordinary elastic cloth deforms under gravity and repeats deterministic native state" {
+    let .Some(a)=cloth_fixture() else {assert false;return}
+    let .Some(b)=cloth_fixture() else {assert false;return}
+    for _ in 0..601 {
+        let .Some(ra)=step(mut a,1.0/120.0,v(0.0,0.0,-9.81),12) else {assert false;return}
+        let .Some(rb)=step(mut b,1.0/120.0,v(0.0,0.0,-9.81),12) else {assert false;return}
+        assert ra.singular==0 && rb.singular==0
+    }
+    assert state_digest(a)==state_digest(b)
+    let .Some(anchor)=node(a,1000) else {assert false;return}
+    let .Some(tip)=node(a,1008) else {assert false;return}
+    assert anchor.pinned && anchor.position.z==1.2 && norm(anchor.velocity)==0.0
+    // No analytical cloth-tip target is claimed: require a nontrivial
+    // out-of-plane deflection exceeding one 0.12m mesh spacing.
+    assert tip.position.z<anchor.position.z-0.12
+}
+
+pub fn benchmark()->u8 needs {std.sys.Stdio} {
+    for dt in [1.0f64/60.0,1.0f64/120.0] {
+        let .Some(r)=hanging_equilibrium(dt) else {return 1}
+        let hz=1.0/dt
+        std.sys.Stdio.write_out("hanging spring hz=$hz extension_m=${r.max_distance_error_m} stationarity_m=${r.max_distance_residual_m} elastic_j=${r.elastic_j} kinetic_j=${r.kinetic_j}\n") ?? ()
+        let .Some(h)=angular_equilibrium(dt) else {return 1}
+        std.sys.Stdio.write_out("angular hinge hz=$hz bend_error_rad=${h.bend_error_rad} max_stationarity_rad=${h.stationarity_rad} max_length_error_m=${h.length_error_m} max_position_error_m=${h.position_error_m} max_speed_mps=${h.speed_mps} max_torque_error_nm=${h.torque_error_nm}\n") ?? ()
+        if h.position_error_m>=0.001 || h.torque_error_nm>=0.092 || h.stationarity_rad>=0.00000001 {return 1}
+    }
+    let base_residual:f64=0.0
+    for iterations in [2u64,8u64,32u64,64u64] {
+        let .Some(residual)=chain_residual(iterations) else {return 1}
+        std.sys.Stdio.write_out("hard 12-node elastic chain iterations=$iterations residual_m=$residual\n") ?? ()
+        if iterations==2 {base_residual=residual}
+        if iterations==64 && residual>=base_residual*0.5 {return 1}
+    }
+    let .Some(a)=cloth_fixture() else {return 1}
+    let times:Vec<u64>=[]
+    let max_singular:u64=0
+    let report:Option<StepReport>=.None
+    for i in 0..601 {
+        let begin=std.perf.now_ns()
+        let .Some(r)=step(mut a,1.0/120.0,v(0.0,0.0,-9.81),12) else {return 1}
+        if i>0 {times.push(std.perf.now_ns()-begin)}
+        report=.Some(r)
+        max_singular=std.num.max(max_singular,r.singular)
+    }
+    let .Some(r)=report else {return 1}
+    let min_z:f64=1.2
+    for n in a.nodes {min_z=std.num.min(min_z,n.position.z)}
+    times.sort()
+    let median=times[300].to_f64()/1000.0
+    let p95=times[569].to_f64()/1000.0
+    let hash=state_digest(a)
+    std.sys.Stdio.write_out("hanging sheet ticks=${r.tick} nodes=${r.nodes} constraints=${r.constraints} max_singular=$max_singular lowest_z_m=$min_z stretch_m=${r.max_distance_error_m} bend_rad=${r.max_bend_error_rad} distance_stationarity_m=${r.max_distance_residual_m} bend_stationarity_rad=${r.max_bend_residual_rad} energy_kinetic_j=${r.kinetic_j} energy_elastic_j=${r.elastic_j} median_step_us=$median p95_step_us=$p95 state_sha256=$hash\n") ?? ()
+    if max_singular==0 && min_z<0.9 {0} else {1}
+}
+
+@derive(Copy)
+priv struct AngularEvidence {
+    priv position_error_m:f64
+    priv speed_mps:f64
+    priv torque_error_nm:f64
+    priv bend_error_rad:f64
+    priv stationarity_rad:f64
+    priv length_error_m:f64
+}
+
+priv fn angular_equilibrium(dt:f64)->Option<AngularEvidence> {
+    let a=new()
+    let phi=0.35
+    let compliance=0.02
+    let expected_torque=9.81*std.f64.cos(phi)
+    let expected_error=compliance*expected_torque
+    let rest=PI-phi-expected_error
+    let initial=v(std.f64.cos(phi),0.0,std.f64.sin(phi))
+    let zero=v(0.0,0.0,0.0)
+    // An ordinary unit-length hinged rod at a prescribed static load.
+    // The rest angle follows balance between spring torque
+    // (theta-rest)/compliance and m g r cos(phi).
+    if !add_node(mut a,10,v(-1.0,0.0,0.0),zero,1.0,true)||
+        !add_node(mut a,20,zero,zero,1.0,true)||
+        !add_node(mut a,30,initial,zero,1.0,false)||
+        !add_distance(mut a,1,20,30,1.0,0.0)||
+        !add_bend(mut a,2,10,20,30,rest,compliance) {return .None}
+    let evidence=AngularEvidence{position_error_m:0.0,speed_mps:0.0,torque_error_nm:0.0,bend_error_rad:0.0,stationarity_rad:0.0,length_error_m:0.0}
+    let ticks=(4.0/dt).to_u64()
+    for _ in 0..ticks {
+        let .Some(r)=step(mut a,dt,v(0.0,0.0,-9.81),32) else {return .None}
+        let .Some(n)=node(a,30) else {return .None}
+        let .Some(c)=constraint(a,2) else {return .None}
+        evidence.position_error_m=std.num.max(evidence.position_error_m,norm(sub(n.position,initial)))
+        evidence.speed_mps=std.num.max(evidence.speed_mps,norm(n.velocity))
+        evidence.torque_error_nm=std.num.max(evidence.torque_error_nm,std.f64.abs(-c.lambda/(dt*dt)-expected_torque))
+        evidence.stationarity_rad=std.num.max(evidence.stationarity_rad,r.max_bend_residual_rad)
+        evidence.length_error_m=std.num.max(evidence.length_error_m,r.max_distance_error_m)
+        evidence.bend_error_rad=r.max_bend_error_rad
+    }
+    .Some(evidence)
+}
+test "XPBD compliant angular hinge converges under static analytical gravitational torque" {
+    let .Some(coarse)=angular_equilibrium(1.0/60.0) else {assert false;return}
+    let .Some(fine)=angular_equilibrium(1.0/120.0) else {assert false;return}
+    // Compare measured numerical errors with explicit 0.1% length and
+    // 1% torque engineering gates, and timestep refinement.
+    assert coarse.position_error_m<0.001 && fine.position_error_m<0.001
+    assert coarse.torque_error_nm<0.092 && fine.torque_error_nm<0.092
+    assert fine.position_error_m<coarse.position_error_m
+    assert fine.stationarity_rad<0.00000001
+}
