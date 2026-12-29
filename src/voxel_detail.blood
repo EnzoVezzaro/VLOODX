@@ -1,0 +1,186 @@
+namespace vloodx.voxel
+
+// Material-scale surface geometry. Uniform blocks keep the collision
+// envelope of their parent. Linked edits carry independent fine occupancy.
+priv fn detail_light(m:u8,x:u64,y:u64,z:u64,face:u64,n:u64)->u64 {
+    let noise=((x*137+y*97+z*191+x*y*17)%101)
+    if m==9 {
+        if face==1 { return if x%2==0 { 278 } else { 208+noise/3 } }
+        return if z%2==0 { 188 } else { 255 }
+    }
+    if m==12 {
+        let along=if face==2 { y } else { x }
+        return if along%n==0 { 184 } else { 217+(along*7)%31+noise/5 }
+    }
+    if m==11 || m==8 { return 184+noise*13/10 }
+    if m==6 {
+        let along=if face==2 { y } else { x }
+        return 192+z%n*62/n+(along+z)%n*32/n
+    }
+    if m==4 || m==1 || m==10 {
+        let across=if face==2 { y } else { x }
+        let row=if face==1 { y } else { z }
+        if n>=4 && (across+row/2*2)%4==0 && row%2==0 { return 192 }
+        return 223+((across/3+row/2*7)*31)%51+noise/6
+    }
+    241+noise/5
+}
+
+priv fn tile_x(a:u64,b:u64,t:u64,n:u64)->u64 {
+    if t==0 { a } else if t==1 { n-1-b } else if t==2 { n-1-a } else { b }
+}
+priv fn tile_y(a:u64,b:u64,t:u64,n:u64)->u64 {
+    if t==0 { b } else if t==1 { a } else if t==2 { n-1-b } else { n-1-a }
+}
+
+priv fn exposed_tiles(mut f:Film,c:Voxel,x:u64,y:u64,z:u64,u:f64,v:f64,mask:u64,owner:u64,light:u64) {
+    let n=f.view.detail
+    let q=1.0/n.to_f64()
+    let t=f.view.turn
+    let color=pigment(c)
+    let before=f.faces
+    // Build only camera-facing outer layers. Each material tile has its
+    // own projected extent and depth. Roof ridges and leaves have relief.
+    for a in 0..n {
+        for b in 0..n {
+            if (mask&1)!=0 {
+                let gx=x*n+tile_x(a,b,t,n)
+                let gy=y*n+tile_y(a,b,t,n)
+                let local=detail_light(c.material,gx,gy,z*n+n-1,1,n)
+                let layers:u64=0
+                if n>=4 {
+                    if c.material==11 {
+                        // Curved blade arcs grouped around branching veins.
+                        let vein=(gx+gy/2+z)%n
+                        let ridge=std.num.min(vein,n-vein)
+                        layers=(n/2-ridge)/2+(if local>267 { 1 } else { 0 })
+                    } else if c.material==9 {
+                        let pitch=n/2
+                        let crest=std.num.min(gx%pitch,pitch-gx%pitch)
+                        layers=crest/2+(if gy%n==0 || crest>0 { 1 } else { 0 })
+                    } else if c.material==8 && local>301 { layers=1+(gx+gy)%(n/4) }
+                }
+                let raised=layers>0
+                let h=layers.to_f64()*q
+                cube(mut f,u+a.to_f64()*q,v+b.to_f64()*q,(z+1).to_f64()+h,q,h,if raised { 7 } else { 1 },owner,color,light*local/256)
+            }
+            for side in [2u64,4u64] {
+                if (mask&side)==0 { continue }
+                let da=if side==2 { n-1 } else { a }
+                let db=if side==4 { n-1 } else { a }
+                let gx=x*n+tile_x(da,db,t,n)
+                let gy=y*n+tile_y(da,db,t,n)
+                let face=if t%2==0 { side } else { 6-side }
+                let local=detail_light(c.material,gx,gy,z*n+b,face,n)
+                let du=u+da.to_f64()*q
+                let dv=v+db.to_f64()*q
+                let top=z.to_f64()+(b+1).to_f64()*q
+                let mullion=c.material==6 && n>=4 && (a==0 || b==0 || (n>=8 && a==n/2))
+                if mullion {
+                    let su=if side==2 { q } else { 0.0 }
+                    let sv=if side==4 { q } else { 0.0 }
+                    cube(mut f,du+su,dv+sv,top,q,q,7,owner,0x885f40,light)
+                } else { cube(mut f,du,dv,top,q,q,side,owner,color,light*local/256) }
+            }
+        }
+    }
+    f.fine_faces+=f.faces-before
+}
+
+// At most 16³ bytes of scratch per block. No fine geometry is inferred
+// from a coarse color when a linked block contains material edits.
+priv fn edited_tiles(w:World,mut f:Film,x:u64,y:u64,z:u64,u:f64,v:f64,owner:u64,light:u64) {
+    let n=vloodx.microcells.stats(w.fine).cells_per_axis
+    let plane=n*n
+    let count=n*plane
+    let q=1.0/n.to_f64()
+    let t=f.view.turn
+    let before=f.faces
+    let materials:Vec<u8>=Vec.filled(count,0)
+    for i in 0..count {
+        let gx=x*n+tile_x(i%n,i/n%n,t,n)
+        let gy=y*n+tile_y(i%n,i/n%n,t,n)
+        materials[i]=vloodx.microcells.material_at(w.fine,gx,gy,z*n+i/plane) ?? 0
+    }
+    for i in 0..count {
+        if materials[i]==0 { continue }
+        let mask:u64=0
+        if i+plane>=count || materials[i+plane]==0 { mask+=1 }
+        if i%n==n-1 || materials[i+1]==0 { mask+=2 }
+        if i/n%n==n-1 || materials[i+n]==0 { mask+=4 }
+        if mask==0 { continue }
+        let cell=empty()
+        cell.material=materials[i]
+        cube(mut f,u+(i%n).to_f64()*q,v+(i/n%n).to_f64()*q,z.to_f64()+(i/plane+1).to_f64()*q,q,q,mask,owner,pigment(cell),light)
+    }
+    f.fine_faces+=f.faces-before
+    f.edited_blocks+=1
+}
+
+test "fourfold surface resolution preserves extent and resolves a single actual painted fine cell" {
+    let .Some(w)=new(6,6,6) else { assert false }
+    assert put(mut w,3,3,1,4)
+    let id=w.cells[ix(w,3,3,1)].id
+    let v=View {width:400,height:360,turn:0,zoom:1500,pan_x:0,pan_y:0,grid:false,shadows:true,detail:1}
+    let .Some(base)=raster(mut w,v) else { assert false }
+    v.detail=4
+    let .Some(detail)=raster(mut w,v) else { assert false }
+    assert base.scale==detail.scale && detail.visible_pixels==base.visible_pixels
+    assert detail.fine_faces==48 && base.faces==3 && detail.pixels!=base.pixels
+    assert refine_at(mut w,4)
+    assert vloodx.microcells.set_cell(mut w.fine,13,13,7,6)
+    let .Some(glass)=raster(mut w,v) else { assert false }
+    assert glass.edited_blocks==1 && !glass.reused
+    assert vloodx.microcells.set_cell(mut w.fine,13,13,7,11)
+    let .Some(leaf)=raster(mut w,v) else { assert false }
+    assert leaf.pixels!=glass.pixels && leaf.visible_pixels==glass.visible_pixels
+    assert w.cells[ix(w,3,3,1)].id==id && w.live==1 && vloodx.microcells.stats(w.fine).occupied==64
+    v.detail=3
+    assert raster(mut w,v).is_none()
+}
+
+test "live terrain resolution preserves time parent identity and original edited pixels" {
+    let .Some(w)=scenario(12) else { assert false }
+    step(mut w,true)
+    let id=w.cells[ix(w,15,58,8)].id
+    let clock=w.tick
+    let count=w.live
+    assert resize_fine(mut w,4)
+    assert vloodx.microcells.set_cell(mut w.fine,63,235,35,10)
+    let v=View {width:640,height:480,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:4}
+    let .Some(first)=raster(mut w,v) else { assert false }
+    assert resize_fine(mut w,16)
+    assert w.tick==clock && w.live==count && w.cells[ix(w,15,58,8)].id==id
+    assert vloodx.microcells.stats(w.fine).occupied==count*4096
+    assert vloodx.microcells.material_at(w.fine,255,943,143)==.Some(10)
+    assert resize_fine(mut w,4)
+    let .Some(back)=raster(mut w,v) else { assert false }
+    assert back.pixels==first.pixels && w.tick==clock
+}
+
+test "seam support wakes sleeping grain and deleted air edits invalidate owner pixels" {
+    let .Some(w)=new(18,3,18) else { assert false }
+    box_fill(mut w,17,1,0,1,1,16,1)
+    assert put(mut w,16,1,15,1)
+    assert resize_fine(mut w,8)
+    assert vloodx.microcells.set_cell(mut w.fine,128,8,128,2)
+    assert vloodx.microcells.activate(mut w.fine,128,8,128)
+    step(mut w,true)
+    let id=vloodx.microcells.grain_id(w.fine,128,8,128)
+    assert id>0 && vloodx.microcells.stats(w.fine).settled_particles==1
+    assert !resize_fine(mut w,16)
+    assert erase(mut w,16,1,15)
+    for _ in 0..32 { step(mut w,true) }
+    assert vloodx.microcells.grain_id(w.fine,128,8,0)==id
+    let v=View {width:640,height:480,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:false,detail:8}
+    let .Some(first)=raster(mut w,v) else { assert false }
+    assert first.edited_blocks==1 && first.visible_pixels>0
+    let .Some(still)=raster(mut w,v) else { assert false }
+    assert still.reused && still.pixels==first.pixels
+    assert vloodx.microcells.set_cell(mut w.fine,127,8,0,8)
+    let .Some(added)=raster(mut w,v) else { assert false }
+    assert added.edited_blocks==2 && added.pixels!=first.pixels
+    assert vloodx.microcells.set_cell(mut w.fine,127,8,0,0)
+    let .Some(gone)=raster(mut w,v) else { assert false }
+    assert !gone.reused && gone.edited_blocks==1 && gone.pixels==first.pixels
+}

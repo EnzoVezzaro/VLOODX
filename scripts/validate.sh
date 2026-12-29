@@ -14,6 +14,7 @@ blood build vloodx.mcp_server.main -o build/vloodx-mcp
 python3 scripts/verify-mcp.py
 blood build vloodx.lab.main --release -o build/vloodx-lab
 python3 scripts/verify-lab.py
+python3 scripts/verify-unified-world.py
 
 python3 scripts/verify-effects.py
 
@@ -28,3 +29,5 @@ blood build vloodx.rigid.main --release -o build/vloodx-rigid
 ./build/vloodx-rigid
 blood build vloodx.environment_benchmark.main --release -o build/vloodx-environment
 ./build/vloodx-environment
+blood build vloodx.raster_benchmark.main --release -o build/vloodx-raster
+./build/vloodx-raster

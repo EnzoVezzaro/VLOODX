@@ -1,3 +1,4 @@
+import {unpackFrame,faceAt} from "./native-frame.mjs";
 "use strict";
 import {ISO_Y,ISO_Z,projectIso,extentFor,nearestFace,rasterFace} from "./depth.mjs";
 const $=id=>document.getElementById(id);
@@ -13,7 +14,7 @@ const scenarios=[
  ["06","City stress test","96 × 96 × 40","The larger district increases world volume, occupancy and rendering work."],
  ["07","Prism burst","64 × 64 × 36","A luminous crystal sculpture disperses into its individual native material voxels."],
  ["08","Storm vortex","72 × 72 × 40","A stylized rotating funnel carries loose matter and decorative voxels through a town."],
- ["09","Living fountain","56 × 56 × 32","A continuous native water-cell pump with a deeper, physically authored basin."],
+ ["09","Living fountain","56 × 56 × 32","Conservative basin pump · fractional depth · approximate sky, scene reflections and refraction in Blood CPU."],
  ["10","Micro glass workshop","192 × 1 × 96","A kinematic glass object made from small pixels translates intact and releases each pixel on contact."],
  ["11","Micro ceramic vase","144 × 56 × 56","A detailed hollow ceramic assembly moves as a unit until blocked, then its original voxels settle independently."],
  ["12","Gravity & contacts","48 × 40 × 32","Three loose voxels touch an intact column but must fall; authored beam constraints remain independent of contact."],
@@ -165,10 +166,9 @@ function initGPU(){
  gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
  gpuResolution=gl.getUniformLocation(gpuProgram,"u_resolution");
   gpuName="WebGL2";return true
- }catch(e){console.warn("WebGL unavailable",e.message);gl=null;$("renderer").value="canvas";$("renderer").options[0].disabled=true;return false}
+ }catch(e){console.warn("WebGL unavailable",e.message);gl=null;$("renderer").value="canvas";$("renderer").querySelector('[value="gpu"]').disabled=true;return false}
 }
 let timerExt=null,pendingGPU=null;
-initGPU();
 function vertex(q,c,i,m){gpuVertices[gpuCount++]=q[0];gpuVertices[gpuCount++]=q[1];gpuVertices[gpuCount++]=q[2];gpuVertices[gpuCount++]=c[0];gpuVertices[gpuCount++]=c[1];gpuVertices[gpuCount++]=c[2];
  gpuVertices[gpuCount++]=i===1||i===2?1:0;
  gpuVertices[gpuCount++]=i>=2?1:0;
@@ -198,17 +198,96 @@ function flushGPU(reuse){
  gl.drawArrays(gl.TRIANGLES,0,gpuCount/9);
  if(measure){gl.endQuery(timerExt.TIME_ELAPSED_EXT);requestAnimationFrame(readGPU)}
 }
+let frameSerial=0,frameTask=null,nativeImage=null;
+function nativeView(){return $("renderer").value==="native"&&!state?.bodies?.length}
+function frameRequest(){
+ const factor=Math.min(devicePixelRatio||1,1920/width,1280/height,Math.sqrt(1200000/(width*height)));
+ return {op:"frame",fw:Math.max(96,Math.floor(width*factor)),fh:Math.max(96,Math.floor(height*factor)),
+  pan_x:Math.round(panX*factor),pan_y:Math.round(panY*factor),turn:rotation,
+  zoom:Math.max(1,Math.min(16000,Math.round(zoom*1000))),grid:showGrid,shadows:prefs.shadows,detail:Number($("detail").value)};
+}
+function requestFrame(){
+ frameSerial++;
+ canvas.setAttribute("aria-busy","true");
+ if(frameTask)return;
+ frameTask=(async()=>{
+  while(nativeView()){
+   const serial=frameSerial,started=performance.now(),request=frameRequest();
+   const key=JSON.stringify(request);
+   if(nativeImage?.key===key)request.base=nativeImage.serial;
+   const {state:f}=await call(request);
+   if(!nativeView())break;
+   if(serial!==frameSerial)continue;
+   if(f.tick!==state.tick)throw Error("Frame tick changed · refresh the scene");
+   const {rgba,owners}=unpackFrame(f,nativeImage);
+   if(canvas.width!==f.width||canvas.height!==f.height){canvas.width=f.width;canvas.height=f.height}
+   ctx.putImageData(new ImageData(rgba,f.width,f.height),0,0);
+   nativeImage={width:f.width,height:f.height,owners,rgba,key,turn:f.turn,serial:f.serial};
+   transform={flat:state.depth===1,scale:f.scale*width/f.width,ox:f.ox*width/f.width,oy:f.oy*height/f.height};
+   // Retain a visible top-face selection for existing center-target controls.
+   faces=[];
+   for(let r=0;r<Math.max(f.width,f.height)&&faces.length===0;r+=2){
+    for(const sign of [-1,1]){
+     const row=Math.floor(f.height/2)+r*sign;if(row<0||row>=f.height)continue;
+     for(let col=0;col<f.width;col++){
+      const tag=owners[row*f.width+col];if(!tag||(tag&3))continue;
+      const hit=faceAt(tag,state,f.turn),x=col*width/f.width,y=row*height/f.height;
+      faces.push({...hit,minX:x,maxX:x,minY:y,maxY:y});
+     }
+    }
+   }
+   nativeFaceCells=f.cells;renderMs=performance.now()-started;
+   $("nativeSurfaceCells").textContent=fmt(f.cells);$("submitted").textContent=fmt(f.faces);
+   $("viewBadge").textContent="BLOOD CPU · "+f.width+" × "+f.height;
+   $("gpuMs").textContent="—";$("drawMs").textContent=(f.raster_ns/1e6).toFixed(2)+" ms";
+   $("pixelScale").textContent=(f.scale*(transform.flat?1:2)).toFixed(1)+" buffer px / cell · "+renderMs.toFixed(1)+" ms frame";
+   const pitch=state.cell_mm?metric(state.cell_mm/f.detail)+" mm surface pitch · "+metric(state.width*state.cell_mm/1000)+" m wide":"";
+   $("frameReport").textContent=["Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px",f.detail+"× surface LOD · "+fmt(f.fine_faces)+" detail faces",pitch,(f.reused?"Solid layer reused":"Fresh raster")+" · "+(f.delta?"Δ ":"")+fmt(f.pixels.length)+" B",
+    f.fine_axis?metric((state.cell_mm||250)/f.fine_axis)+" mm fine · "+fmt(f.edited_blocks)+"/"+fmt(f.fine_chunks)+" edited blocks drawn · "+fmt(f.fine_grains)+" active grains":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
+   canvas.dataset.lod=f.detail;canvas.dataset.tick=f.tick;canvas.dataset.renderer="native";
+   break;
+  }
+ })().catch(error=>{setPlaying(false);status(error.message);nativeImage=null}).finally(()=>{
+  frameTask=null;canvas.setAttribute("aria-busy","false");
+ });
+}
+
 let state=null,grid=null,nativeSurfaces=[],nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,zoom=1,panX=0,panY=0;
 let playing=false,mode="hand",width=0,height=0,transform=null,drag=null,renderMs=0;
 let requestCount=0,showGrid=false,loopToken=0,clockLast=0,clockDebt=0;
 const fmt=n=>typeof n==="string"&&/^\d{16,}$/.test(n)?BigInt(n).toLocaleString("en-US"):Number(n).toLocaleString("en-US");
 const metric=n=>Number(n.toPrecision(9));
+const worlds=new Set([8,12,13,15,17]);
+const sceneKinds=["Granular · 2D","Fluid · 2D","Structures","Structures","City","Stress test","Sandbox","Atmosphere","Water","Micro · 2D","Micro · 3D","Contacts","Coast","Highlands","Contacts","Islands","Planar · legacy view","Lake"];
 scenarios.forEach((s,i)=>{
  const b=document.createElement("button");b.className="scene";b.dataset.scenario=i;
- const num=document.createElement("em");num.textContent=s[0];const body=document.createElement("div");
- const label=document.createElement("b");label.textContent=s[1];const dimensions=document.createElement("small");dimensions.textContent=s[2];
- body.append(label,dimensions);b.append(num,body);b.onclick=()=>load(i);$("scenes").append(b);
+ b.setAttribute("aria-label",s[1]+" · "+s[2]+" · "+sceneKinds[i]);
+ b.setAttribute("aria-current","false");
+ const preview=document.createElement("span");preview.className="scene-preview";
+ if(i===16) {const tag=document.createElement("span");tag.className="scene-planar";tag.textContent="2D";preview.append(tag)}
+ else{const img=document.createElement("img");img.src="/thumbnails/"+String(i).padStart(2,"0")+".webp";img.alt="";img.loading="lazy";img.width=256;img.height=144;preview.append(img)}
+ const num=document.createElement("em");num.textContent=s[0];preview.append(num);
+ const body=document.createElement("div");body.className="scene-info";
+ const label=document.createElement("b");label.textContent=s[1];
+ const kind=document.createElement("span");kind.className="scene-kind";kind.textContent=sceneKinds[i];
+ const dimensions=document.createElement("small");dimensions.textContent=s[2];
+ body.append(kind,label,dimensions);b.append(preview,body);b.onclick=()=>load(i);$("scenes").append(b);
 });
+function filterScenes(filter){
+ let count=0;
+ for(const b of $("sceneFilter").children)b.setAttribute("aria-pressed",String(b.dataset.filter===filter));
+ for(const button of $("scenes").children){
+  const nature=worlds.has(Number(button.dataset.scenario));
+  button.hidden=filter!=="all"&&nature!==(filter==="nature");
+  if(!button.hidden)count++;
+ }
+ $("sceneCount").textContent=count+" "+(filter==="nature"?"worlds":filter==="labs"?"physics labs":"scenes")+" · native frame previews";
+}
+$("sceneFilter").onclick=e=>{
+ const option=e.target.closest("button[data-filter]");
+ if(option)filterScenes(option.dataset.filter);
+};
+filterScenes("nature");
 function status(text){$("status").textContent=text}
 function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?1000/Number($("tickRate").value):0}playing=value;$("play").querySelector("span").textContent=value?"Pause":"Play";
  $("play").title=value?"Pause simulation":"Play simulation";
@@ -216,7 +295,7 @@ function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance
 async function call(args){
  const response=await fetch("/api/lab",{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)});
  // Preserve exact u64 counts beyond the JavaScript safe integer range.
- const result=args.op.startsWith("micro_")?JSON.parse((await response.text()).replace(/("(?:occupied|logical_capacity)"\s*:\s*)(\d{16,})/g,'$1"$2"')):await response.json();
+ const result=(args.op.startsWith("micro_")||args.op==="resolution")?JSON.parse((await response.text()).replace(/("(?:occupied|logical_capacity)"\s*:\s*)(\d{16,})/g,'$1"$2"')):await response.json();
  if(!response.ok)throw new Error(result.error||"Native engine error");
  requestCount++; return result;
 }
@@ -281,6 +360,7 @@ function updateStats(result){
   const lines=[];
   if(flow)lines.push(flow,"Origin "+env.x0+", "+env.y0+" · "+env.wet+"/64 wet","Hydro "+fmt(env.hydro_steps)+" · CFD "+fmt(env.cfd_steps));
   if(env.supply_nl)lines.push("Rain · "+env.rain_ticks+" ticks left","Runoff "+fmt(env.runoff_cells)+" cells · Soil "+(env.soil_nl/1e9).toFixed(2)+" L","Stored "+(env.retained_nl/1e9).toFixed(2)+" L · Eroded "+fmt(env.eroded));
+  if(s.wind?.length)lines.push("Breeze · "+s.wind.length/2+" samples");
   if(env.thermal_contacts)lines.push("Heat exchanges "+fmt(env.thermal_contacts));
   $("climateReport").textContent=lines.join("\n");
  }
@@ -293,7 +373,7 @@ function updateStats(result){
  $("scanned").textContent=fmt(s.scanned);$("drawMs").textContent=renderMs.toFixed(1)+" ms";
  $("roundtrip").textContent=result.roundtrip_ms.toFixed(1)+" ms";
  $("releasedCells").textContent=fmt(s.released_total||0);$("looseCells").textContent=fmt(s.loose_cells||0);
- $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=s.orb_hit_id?fmt(s.orb_hit_id):"—";
+ $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=(s.orb_hit_id||s.contact_id)?fmt(s.orb_hit_id||s.contact_id):"—";
  $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.bodies?.length?" · 240 Hz":s.physical?" · "+(s.cell_mm>=10?metric(s.cell_mm/10)+" cm":s.cell_mm+" mm")+" cells / "+s.physics_hz+" Hz":"");
  const active=s.effect_running??(s.effect_kind&&s.effect_age<s.effect_duration);
  $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.orb_state===3?"NO CONTACT / MISSED":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
@@ -315,7 +395,9 @@ function apply(result,force=false){
  }
  const waveChanged=!lastWaterRuns||lastWaterRuns.length!==(s.water_runs||[]).length||(s.water_runs||[]).some((v,i)=>v!==lastWaterRuns[i]);const changed=force||phaseChanged||!state||state.width!==s.width||state.depth!==s.depth||state.height!==s.height||!lastRuns||lastRuns.length!==s.runs.length||s.runs.some((v,i)=>v!==lastRuns[i]);
  state=s;
- if(changed){grid=decode(s);decodeNativeSurfaces(s);shadows=lightField(s);lastRuns=s.runs}
+ if(changed){grid=decode(s);lastRuns=s.runs}
+ if(nativeView()){updateStats(result);render();return}
+ if(changed){decodeNativeSurfaces(s);shadows=lightField(s)}
  if(changed||waveChanged||s.bodies?.length){decodeWater(s);lastWaterRuns=s.water_runs||[];render(!changed&&waveChanged)}
  updateStats(result);refreshAtmosphere();
 }
@@ -324,7 +406,7 @@ function apply(result,force=false){
 let tail=Promise.resolve(),pending=0;
 function enqueue(fn){
  pending++;
- const task=tail.then(fn);
+ const task=tail.then(async()=>{await fn();await frameTask});
  tail=task.catch(e=>{setPlaying(false);status(e.message)}).finally(()=>pending--);
  return tail;
 }
@@ -354,7 +436,8 @@ function tool(next){
  $("throw").title=aiming?"Cancel aiming (Esc)":"Select a target in the world";
  $("throw").querySelector("span").textContent=aiming?"Cancel aim":"Aim bomb";
  document.body.classList.toggle("aiming",aiming);
- document.querySelector(".hint").textContent=aiming?"Click a voxel to drop · Esc cancels":mode==="hand"?"Drag a cube · Shift-drag to pan · Wheel to zoom":mode==="pan"?"Drag to move the camera · Wheel to zoom":"Click a pixel · Shift-drag to pan · Wheel to zoom";
+ const hints={paint:"Place "+$("material").selectedOptions[0].text+" on a face",erase:"Erase · "+$("radius").selectedOptions[0].text,inspect:"Click to inspect material and identity",ripple:"Click water to send a ripple",micro_open:"Select a block · Shift for adjacent air",cut_column:"Click to remove a vertical column"};
+ document.querySelector(".hint").textContent=hints[mode]||climateTips[mode]||(aiming?"Click a voxel to drop · Esc cancels":mode==="hand"?"Drag to lift · Wheel while holding for depth · Esc cancels":mode==="pan"?"Drag to move the camera · Wheel to zoom":"Click a pixel · Shift-drag to pan · Wheel to zoom");
  for(const button of document.querySelectorAll("[data-mode]")){
   const selected=button.dataset.mode===mode;
   button.classList.toggle("active",selected);button.setAttribute("aria-pressed",String(selected));
@@ -366,14 +449,17 @@ async function resetScene(i){
  const profile=i!==16&&prefs.edge?{edge_dmm:Math.round(prefs.edge*10),gravity_mm:prefs.gravity}:{};
  const result=await call({op:"reset",scenario:i,divisions:prefs.divisions,...profile});
  const s=result.state,flat=s.depth===1,rigid=!!s.bodies?.length;
+ if(rigid&&$("renderer").value==="native"){$("renderer").value="canvas";$("renderer").dataset.restore="native"}
+ else if(!rigid&&$("renderer").dataset.restore){$("renderer").value="native";delete $("renderer").dataset.restore}
  document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
- scene=i;rotation=0;zoom=prefs.zoom;panX=panY=0;tool(rigid?"pan":"hand");setPalette(i);
+ nativeImage=null;scene=i;rotation=0;zoom=prefs.zoom;panX=panY=0;tool(rigid?"pan":"hand");setPalette(i);
  for(const b of document.querySelectorAll(".scene")){
-  b.classList.toggle("active",Number(b.dataset.scenario)===i);
+  const selected=Number(b.dataset.scenario)===i;
+  b.classList.toggle("active",selected);b.setAttribute("aria-current",String(selected));
   b.setAttribute("aria-pressed",String(b.classList.contains("active")));
  }
  $("sceneName").textContent=scenarios[i][1];$("description").textContent=scenarios[i][3];
- for(const id of ["rotate","renderer"])$(id).disabled=flat;
+ $("rotate").disabled=flat;$("renderer").disabled=rigid;
  for(const id of ["solver","grid","radius","material"])$(id).disabled=rigid;
  for(const button of document.querySelectorAll("[data-mode]")){
   button.disabled=(rigid&&button.id!=="pan")||(flat&&(button.dataset.mode==="ripple"||Object.hasOwn(climateTips,button.dataset.mode)));
@@ -401,11 +487,14 @@ async function loop(generation=loopToken){
  if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps))}
  if(playing&&generation===loopToken)setTimeout(()=>loop(generation),Math.max(2,quantum-clockDebt))
 }
-$("hand").onclick=()=>tool("hand");
-$("pan").onclick=()=>tool("pan");
+for(const id of ["radius","material"])$(id).addEventListener("change",()=>{
+ if(mode==="paint"||mode==="erase")tool(mode);
+});
 $("play").onclick=()=>{if(playing)setPlaying(false);else enqueue(resume)};
 $("step").onclick=()=>action(()=>advance());
 $("reset").onclick=()=>load(scene);
+$("breeze").onclick=()=>action(async()=>{apply(await call({op:"breeze"}));resume()});
+$("rainAll").onclick=()=>action(async()=>{apply(await call({op:"effect",kind:5}));resume()});
 $("effect").onclick=()=>{
  const kind=Number($("weather").value);
  action(async()=>{
@@ -421,8 +510,15 @@ $("throw").onclick=()=>{
  status(mode==="drop"?"Choose a voxel for the arcade prism":"Aim cancelled");
 };
 document.addEventListener("keydown",e=>{
- if(e.key==="Escape"&&!document.querySelector("dialog[open]")){
-  cancelDrag();tool(state?.bodies?.length?"pan":"hand");
+ if(document.querySelector("dialog[open]")||e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||e.target.closest("input,select,textarea,[contenteditable]"))return;
+ if(e.key==="Escape"){
+  cancelDrag();tool(state?.bodies?.length?"pan":"hand");return;
+ }
+ if(!state||drag||e.repeat)return;
+ if(e.code==="Space"&&e.target.closest("button,summary,a"))return;
+ const button=e.code==="Space"?$("play"):e.key==="."?$("step"):/^[1-6]$/.test(e.key)?$("belt").children[Number(e.key)-1]:null;
+ if(button&&!button.disabled){
+  e.preventDefault();button.click();canvas.focus({preventScroll:true});
  }
 });
 $("bomb").onclick=()=>{
@@ -442,14 +538,19 @@ $("viscosity").onchange=()=>{
  const viscosity=Number($("viscosity").value);
  enqueue(async()=>{apply(await call({op:"resistance",viscosity}));status("Native flow resistance updated")});
 };
+$("detail").onchange=()=>render();
 $("renderer").onchange=()=>{
+ if($("renderer").value==="gpu"&&!gl)initGPU();
+ if(!nativeView()){
+  decodeNativeSurfaces(state);shadows=lightField(state);decodeWater(state);lastWaterRuns=state.water_runs||[];
+ }
  if(showGrid&&$("renderer").value==="gpu"){showGrid=false;$("grid").setAttribute("aria-pressed","false");$("grid").classList.remove("active")}
- render()
+ resize()
 };
 $("solver").onchange=()=>status($("solver").value==="cached"?"Active-cell traversal enabled":"Dense reference traversal enabled");
-for(const id of ["tools","climateTools"])$(id).onclick=e=>{
+for(const id of ["tools","climateTools","belt"])$(id).onclick=e=>{
  const b=e.target.closest("button[data-mode]");if(!b||b.disabled)return;
- tool(b.dataset.mode);status("Tool · "+b.textContent);
+ tool(b.dataset.mode);status("Tool · "+(b.querySelector("span")?.textContent||b.textContent));
 };
 const defaults={divisions:100,edge:0,gravity:9810,zoom:1,shadows:true,auto:true};
 const prefKey="vloodx.settings.v1";
@@ -468,7 +569,7 @@ function draft(){
  return {divisions,edge,gravity:Number($("gravity").value),zoom:Number($("startZoom").value),shadows:$("shadows").checked,auto:$("autoPlay").checked};
 }
 function needsReset(p){
- return scene!==16&&(prefs.divisions!==p.divisions||prefs.edge!==p.edge||p.edge&&p.gravity!==prefs.gravity);
+ return scene!==16&&(prefs.edge!==p.edge||p.edge&&p.gravity!==prefs.gravity);
 }
 function describeSettings(){
  const p=draft(),edge=p.edge||250;
@@ -481,19 +582,27 @@ function describeSettings(){
  $("scaleReadout").textContent=scene===16?"The rigid workshop uses fixed SI geometry. Select a voxel scene to change cube size.":
   !$("customEdge").validity.valid||!$("customDivisions").validity.valid?"Use 0.0001–1 m in steps of 0.0001 m and 1–10000 whole divisions.":
   (p.edge||state.physical?[state.width,state.depth,state.height].map(v=>metric(v*edge/1000)).join(" × ")+" m world. ":"25 cm reference grid. ")+
-  metric(edge/p.divisions)+" mm per fine cube · "+fmt(p.divisions**3)+" per base cube. Subdivision preserves world size. Open the microscope to edit fine cubes.";
- $("settingsNotice").textContent=needsReset(p)?"Changing physics rebuilds this scene and clears its edits.":"Saved on this browser for future scenes.";
+  metric(edge/p.divisions)+" mm per fine cube · "+fmt(p.divisions**3)+" per base cube. Fixed extent. Edited blocks render through 16×, larger ratios use the microscope.";
+ $("settingsNotice").textContent=needsReset(p)?"Changing physics rebuilds this scene and clears its edits.":"Live changes keep time and compatible edits. Limit 1,048,576 overrides and 256 edited blocks per frame. Active or sleeping grains lock pitch.";
  $("saveSettings").textContent=needsReset(p)?"Apply & reset scene":"Apply";
 }
 function fillPrefs(p){
- $("divisions").value=[25,100,1000,2500].includes(p.divisions)?String(p.divisions):"custom";
+ $("divisions").value=[4,8,16,25,100,1000,2500].includes(p.divisions)?String(p.divisions):"custom";
  $("customDivisions").value=p.divisions;
  $("cubeSize").value=[0,.1,10,50,100,125,250,500,1000].includes(p.edge)?String(p.edge):"custom";
  $("customEdge").value=metric((p.edge||10)/1000);
  $("gravity").value=String(p.gravity);$("startZoom").value=String(p.zoom);
  $("shadows").checked=p.shadows;$("autoPlay").checked=p.auto;describeSettings();
 }
-$("settings").onclick=()=>action(()=>{fillPrefs(prefs);$("settingsDialog").showModal()});
+let resumeSettings=false;
+$("settings").onclick=()=>{
+ resumeSettings=playing;
+ action(()=>{fillPrefs(prefs);$("settingsDialog").showModal()});
+};
+$("settingsDialog").onclose=()=>{
+ if(resumeSettings)resume();
+ resumeSettings=false;
+};
 $("settingsForm").onchange=describeSettings;
 $("settingsForm").oninput=describeSettings;
 $("defaults").onclick=()=>fillPrefs(defaults);
@@ -503,12 +612,18 @@ $("settingsForm").onsubmit=e=>{
  action(async()=>{
   prefs=next;
   try{
-   if(reset)await resetScene(scene);
+   if(reset){await resetScene(scene);resumeSettings=false}
    else{
+    if(previous.divisions!==prefs.divisions&&scene!==16){
+     await call({op:"resolution",divisions:prefs.divisions});
+     document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
+     if([4,8,16].includes(prefs.divisions))$("detail").value=String(prefs.divisions);
+    }
     if(previous.zoom!==prefs.zoom){zoom=prefs.zoom;panX=panY=0}
-    shadows=lightField(state);render();
+    if(!nativeView())shadows=lightField(state);render();
    }
   }catch(error){prefs=previous;$("settingsNotice").textContent=error.message;return}
+  if(!prefs.auto&&previous.auto)resumeSettings=false;
   $("settingsDialog").close();
   try{localStorage.setItem(prefKey,JSON.stringify(prefs));status("Settings saved")}
   catch{status("Settings applied for this tab only")}
@@ -627,6 +742,13 @@ function renderIso(reuse){
 }
 function render(wavesOnly=false){
  if(!state||!grid||width<1||height<1)return;
+ $("detail").disabled=!nativeView()||state.depth===1;
+ if(nativeView()){
+  useGPU=false;gpuCanvas.style.visibility="hidden";fxCanvas.style.visibility="hidden";
+  requestFrame();return;
+ }
+ frameSerial++;nativeImage=null;canvas.dataset.renderer="legacy";
+ fxCanvas.style.visibility="visible";$("frameReport").textContent="Legacy browser renderer";
  let started=performance.now();ctx.clearRect(0,0,width,height);
  const reuse=wavesOnly&&useGPU&&state.depth>1&&!!gl&&!showGrid&&$("renderer").value==="gpu";
  if(reuse)faces.length=staticFaces;else faces=[];
@@ -637,7 +759,7 @@ function render(wavesOnly=false){
  $("submitted").textContent=fmt(faces.length);
  if(!useGPU||!timerExt)$("gpuMs").textContent="—";
  if(useGPU)flushGPU(reuse);else if(state.depth>1)renderReference();
- $("viewBadge").textContent=state.depth===1?"2D · CANVAS":(useGPU?"ISO · WEBGL2 DEPTH":"ISO · CPU DEPTH");
+ $("viewBadge").textContent=state.depth===1?"LEGACY · 2D CANVAS":(useGPU?"LEGACY · WEBGL2 DEPTH":"LEGACY · JS CPU DEPTH");
  renderMs=performance.now()-started;$("drawMs").textContent=renderMs.toFixed(1)+" ms";$("pixelScale").textContent=(transform.scale*(transform.flat?1:2)*(canvas.width/width)).toFixed(1)+" device px / cell width"+(state.cell_mm&&scene!==16?" · "+metric(state.width*state.cell_mm/1000)+" m wide":"");refreshAtmosphere();
 }
 // Cosmetic atmospheric rendering reads native effect phase and position.
@@ -660,6 +782,11 @@ function drawEnvironment(){
    fx.beginPath();fx.moveTo(a,b);fx.lineTo(a+(c-a)*scale,b+(d-b)*scale);fx.stroke();
    fx.fillStyle=fx.strokeStyle;fx.fillRect(a-1,b-1,2,2);
   }
+ }
+ fx.strokeStyle="#c1eee0";fx.globalAlpha=.72;
+ for(let i=0;i<state.wind.length;i+=2){
+  const col=state.wind[i],z=state.wind[i+1],x=col%state.width,y=Math.floor(col/state.width);
+  fx.beginPath();fx.moveTo(...worldPoint(x,y,z));fx.lineTo(...worldPoint(x+2,y,z));fx.stroke();
  }
  const hits=state.rain_hits||[];
  fx.strokeStyle="#a1deff";fx.lineWidth=1.5;
@@ -699,9 +826,15 @@ function drawAtmosphere(){
   fx.strokeRect(drag.px-r,drag.py-r,2*r,2*r);
  }
 }
-function refreshAtmosphere(){if(fxFrame)cancelAnimationFrame(fxFrame);fxFrame=requestAnimationFrame(drawAtmosphere)}
+function refreshAtmosphere(){if(nativeView())return;if(fxFrame)cancelAnimationFrame(fxFrame);fxFrame=requestAnimationFrame(drawAtmosphere)}
 
 function pick(px,py){
+ if(nativeView()){
+  const f=nativeImage;if(!f||px<0||py<0||px>=width||py>=height)return null;
+  const hit=faceAt(f.owners[Math.floor(py*f.height/height)*f.width+Math.floor(px*f.width/width)],state,f.turn);
+  if(hit)hit.material=cell(hit.x,hit.y,hit.z);
+  return hit;
+ }
  if(!transform)return null;
  if(transform.flat){let x=Math.floor((px-transform.ox)/transform.scale),z=state.height-1-Math.floor((py-transform.oy)/transform.scale);if(x>=0&&x<state.width&&z>=0&&z<state.height)return{x,y:0,z,normal:[0,0,1]};return null}
  return nearestFace(faces,px,py)
@@ -753,10 +886,13 @@ function editHit(hit,op,openAir=false){
   if(prefs.auto)resume();
  });
 }
-function cancelDrag(){
+function cancelDrag(cancelled=true){
  const d=drag;drag=null;
  if(d&&canvas.hasPointerCapture(d.pointer))canvas.releasePointerCapture(d.pointer);
  canvas.classList.remove("grabbing");refreshAtmosphere();
+ if(cancelled&&d?.hit){
+  enqueue(async()=>{status("Grab cancelled · world unchanged");if(d.playing&&d.scene===scene)resume()});
+ }
 }
 function localPoint(e){
  const r=canvas.getBoundingClientRect();
@@ -768,21 +904,25 @@ canvas.addEventListener("pointerdown",e=>{
  if(!pan&&(mode!=="hand"||e.button!==0))return;
  const [px,py]=localPoint(e),hit=pan?null:pick(px,py);
  if(!pan&&!hit)return;
- const d={pointer:e.pointerId,x:e.clientX,y:e.clientY,panX,panY,hit,px,py,scene,playing};
+ const d={scale:transform.scale,turn:rotation,reach:0,air:$("releaseMode").value==="air",pointer:e.pointerId,x:e.clientX,y:e.clientY,panX,panY,hit,px,py,scene,playing};
  drag=d;canvas.setPointerCapture(e.pointerId);canvas.classList.add("grabbing");e.preventDefault();
  if(hit){
   const {x,y,z}=hit;
   action(async()=>{
    const s=(await call({op:"inspect",x,y,z})).state;
-   d.id=s.id;d.hit.material=s.material;
-   status("Holding "+names[s.material]+" #"+s.id+" · release on a face");
+   d.id=s.id;d.hit.material=s.material;if(drag!==d)return;
+   status("Holding "+names[s.material]+" #"+s.id+(d.air?" · lift to drop · wheel for depth":" · release on a face"));
    refreshAtmosphere();
   });
  }
 });
 canvas.addEventListener("pointermove",e=>{
  if(!drag||drag.pointer!==e.pointerId)return;
- if(drag.hit){[drag.px,drag.py]=localPoint(e);refreshAtmosphere();return}
+ if(drag.hit){
+  [drag.px,drag.py]=localPoint(e);
+  if(drag.air)status("Holding "+names[drag.hit.material]+" · depth offset "+drag.reach+" · release to drop · Esc cancels");
+  refreshAtmosphere();return
+ }
  panX=drag.panX+e.clientX-drag.x;panY=drag.panY+e.clientY-drag.y;render();
 });
 canvas.addEventListener("pointercancel",cancelDrag);
@@ -791,16 +931,27 @@ canvas.addEventListener("pointerup",e=>{
  const [px,py]=localPoint(e);
  if(!drag){if(e.button===0&&mode!=="hand"&&mode!=="pan")edit(px,py,e.shiftKey);return}
  if(drag.pointer!==e.pointerId)return;
- const d=drag;cancelDrag();
+ const d=drag;cancelDrag(false);
  if(!d.hit)return;
  const dest=pick(px,py);
  action(async()=>{
-  if(scene!==d.scene||!d.id)return;
+  if(scene!==d.scene)return;
+  if(!d.id){status("No material at grab point");if(d.playing)resume();return}
   const {x,y,z}=d.hit;
-  if(!dest||Math.hypot(e.clientX-d.x,e.clientY-d.y)<3){
+  if(!d.reach&&Math.hypot(e.clientX-d.x,e.clientY-d.y)<3){
    status(names[d.hit.material]+" #"+d.id+" · drag to a different face");
    if(d.playing)resume();return;
   }
+  if(d.air){
+   const dx=Math.round((e.clientX-d.x)*1000/d.scale),dy=Math.round((e.clientY-d.y)*1000/d.scale);
+   const pos=(await call({op:"release",x,y,z,dx,dy,reach:d.reach,turn:d.turn,id:d.id})).state;
+   apply(await call({op:"snapshot"}),true);
+   $("inspector").textContent="Released #"+pos.id+" · ("+[pos.x,pos.y,pos.z].join(", ")+") · initial v = 0";
+   status(prefs.auto||d.playing?"Released under gravity":"Released · press Step or Play");
+   if(d.playing||prefs.auto)resume();
+   return;
+  }
+  if(!dest){status("Surface placement needs a face · cube unchanged");if(d.playing)resume();return}
   const normal=cell(dest.x,dest.y,dest.z)?dest.normal:[0,0,0];
   const tx=dest.x+normal[0],ty=dest.y+normal[1],tz=dest.z+normal[2];
   apply(await call({op:"move",x,y,z,tx,ty,tz,id:d.id}),true);
@@ -809,8 +960,11 @@ canvas.addEventListener("pointerup",e=>{
  });
 });
 canvas.addEventListener("contextmenu",e=>e.preventDefault());
-canvas.addEventListener("wheel",e=>{e.preventDefault();zoom=Math.min(5,Math.max(.02,zoom*Math.exp(-e.deltaY*.001)));render()},{passive:false});
-$("zoomIn").onclick=()=>{zoom=Math.min(5,zoom*1.23);render()};
+canvas.addEventListener("wheel",e=>{e.preventDefault();if(drag?.hit){
+ if(drag.air){drag.reach=Math.max(-192,Math.min(192,drag.reach-Math.sign(e.deltaY)));status("Grip depth offset · "+drag.reach+" cells")}
+ return;
+}zoom=Math.min(nativeView()?16:5,Math.max(.02,zoom*Math.exp(-e.deltaY*.001)));render()},{passive:false});
+$("zoomIn").onclick=()=>{zoom=Math.min(nativeView()?16:5,zoom*1.23);render()};
 $("zoomOut").onclick=()=>{zoom=Math.max(.02,zoom/1.23);render()};
 $("fit").onclick=()=>{zoom=1;panX=panY=0;render()};
 $("pixel").onclick=()=>{if(!transform)return;const target=1/(canvas.width/width)/(transform.flat?1:2);zoom*=target/transform.scale;panX=panY=0;render();status("Exact one-device-pixel projected cell width. Fit restores overview.")};
@@ -879,7 +1033,9 @@ async function openMicroDemo(){
  await microCommand({op:"micro_demo"})
 }
 $("microClose").onclick=()=>{stopMicro();$("microDialog").close()};
-$("microDialog").addEventListener("close",stopMicro);
+$("microDialog").addEventListener("close",()=>{
+ stopMicro();if(!microIsDemo&&nativeView())microTail.then(()=>render());
+});
 $("microDemo").onclick=openMicroDemo;
 $("microDemoOpen").onclick=()=>action(openMicroDemo);
 $("microDemoStep").onclick=()=>{stopMicro();microCommand({op:"micro_demo_step",steps:12})};
@@ -898,3 +1054,17 @@ $("microView").onclick=e=>{
  microCommand({op:e.altKey?"micro_activate":"micro_set",...pos,material:Number($("microMaterial").value)});
 };
 load(scene);
+
+// This optional film is independent of the native scene clock.
+const reducedMotion=matchMedia("(prefers-reduced-motion: reduce)");
+function syncBrandFilm(){
+ const video=$("brandFilm");
+ if(reducedMotion.matches||document.hidden||!$("aboutBlood").open){
+  video.pause();return;
+ }
+ if(!video.hasAttribute("src"))video.src="/brand-motion.mp4";
+ video.play().catch(()=>{video.controls=true});
+}
+$("aboutBlood").addEventListener("toggle",syncBrandFilm);
+reducedMotion.addEventListener("change",syncBrandFilm);
+document.addEventListener("visibilitychange",syncBrandFilm);

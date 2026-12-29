@@ -31,7 +31,7 @@ priv fn phase_update(mut w:World,i:u64) {
     if mode!=w.cells[i].mode {
         w.resting=false
         w.water.stale=true
-        w.mesh.reusable=false
+        invalidate_packet(mut w)
         w.cells[i].mode=mode
         w.cells[i].vx=0
         w.cells[i].vy=0
@@ -165,7 +165,7 @@ priv fn deliver(mut w:World,x:u64,y:u64,amount:u64) {
         if soil(w.cells[i].material) && w.cells[i].heat>0 {
             let capacity=std.num.max(1,volume/4)
             let absorbed=std.num.min(w.env.store[col],capacity-w.cells[i].moisture)
-            w.mesh.reusable=false
+            invalidate_packet(mut w)
             w.cells[i].moisture+=absorbed
             w.env.store[col]-=absorbed
             w.env.report.retained_nl-=absorbed
@@ -183,8 +183,9 @@ priv fn deliver(mut w:World,x:u64,y:u64,amount:u64) {
 priv fn environment_step(mut w:World) {
     heat_step(mut w)
     w.env.rain_hits=[]
-    if w.env.report.rain_ticks==0 { return }
-    w.env.report.rain_ticks=0
+    scene_weather(mut w)
+    if w.env.fronts.len()==0 { return }
+    w.env.report.rain_ticks=if w.fields[5]>0 { w.fields[5]-1 } else { 0 }
     for i in 0..w.env.fronts.len() {
         if w.env.fronts[i].ticks==0 { continue }
         vloodx.atmosphere.step(mut w.env.fronts[i].air)
@@ -288,4 +289,84 @@ priv fn init_coupled_case(mut w:World) {
     let _=water_ripple(mut w,4,4)
     let _=shower(mut w,12,6)
     let _=climate_brush(mut w,2,9,2,1)
+}
+
+// One stratified sample per tile. Bound cost even on large landscapes.
+// Integer mixing keeps the same coverage on replay and on reversed scans.
+priv fn sample_column(w:World,k:u64,nx:u64,ny:u64)->u64 {
+    let x=k%nx
+    let y=k/nx
+    let x0=x*w.width/nx
+    let y0=y*w.depth/ny
+    let seed=((w.tick%65521)*997+k*431+137)%65521
+    let a=(seed*seed+53*seed+113)%65521
+    let b=(a*a+79*seed+37)%65521
+    (y0+b%((y+1)*w.depth/ny-y0))*w.width+x0+a%((x+1)*w.width/nx-x0)
+}
+
+pub fn breeze(mut w:World)->bool {
+    if w.depth<2 || rigid_scene(w) { return false }
+    w.env.breeze=120
+    true
+}
+
+priv fn scene_weather(mut w:World) {
+    w.env.wind=[]
+    let rain=w.fields[5]>0
+    if !rain && w.env.breeze==0 { return }
+    let nx=std.num.min(w.width,8)
+    let ny=std.num.min(w.depth,8)
+    // Accelerated external precipitation, distinct from the local warm
+    // rain model. Only accepted water enters the supply ledger.
+    let dose=std.num.max(1,parcel_nl(w)/4)
+    if rain && w.env.store.len()==0 { w.env.store=Vec.filled(w.width*w.depth,0) }
+    if rain { w.env.report.rain_ticks=w.fields[5]-1 }
+    for k in 0..nx*ny {
+        let col=sample_column(w,k,nx,ny)
+        if rain && w.env.report.supply_nl<=std.u64.MAX-dose {
+            w.env.report.supply_nl+=dose
+            deliver(mut w,col%w.width,col/w.width,dose)
+        }
+        if w.env.breeze>0 {
+            let z=w.height
+            while z>0 && w.cells[(z-1)*w.width*w.depth+col].material==0 { z-=1 }
+            w.env.wind.push(col)
+            w.env.wind.push(z+1)
+            if z>0 && liquid_cell(w.cells[(z-1)*w.width*w.depth+col]) && col%w.width+1<w.width {
+                let force:i64=if w.water.open_sea { 384 } else { 2 }
+                w.water.east_q[col]=wave_clamp(w.water.east_q[col]+force,-16*force,16*force)
+            }
+        }
+    }
+    if w.env.breeze>0 { w.env.breeze-=1 }
+}
+
+test "scene rain and breeze sample all quadrants with exact external supply" {
+    let .Some(w)=new(47,31,10) else { assert false }
+    floor(mut w,1)
+    assert breeze(mut w)
+    step(mut w,true)
+    assert w.live==47*31 && w.env.wind.len()==128 && w.env.report.supply_nl==0
+    assert trigger(mut w,5)
+    let seen:Map<u64,bool>=Map.new()
+    for _ in 0..40 {
+        step(mut w,true)
+        assert w.env.rain_hits.len()==192 && w.env.wind.len()==128
+        let mask:u64=0
+        for k in 0..64 {
+            let col=w.env.rain_hits[k*3]
+            assert col==w.env.wind[k*2]
+            seen.insert(col,true)
+            let quadrant=(col%47*2/47)+2*(col/47*2/31)
+            mask=mask | (1u64<<quadrant)
+        }
+        assert mask==15
+        let r=w.env.report
+        assert r.supply_nl==r.retained_nl+r.runoff_cells*parcel_nl(w)
+        assert w.live==47*31+r.runoff_cells
+    }
+    assert seen.len()>1000
+    stop_effect(mut w)
+    step(mut w,true)
+    assert w.env.rain_hits.len()==0 && w.env.wind.len()==0
 }

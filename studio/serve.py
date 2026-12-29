@@ -84,7 +84,15 @@ def main():
             if self.path=="/":
                 content=(STUDIO/"index.html").read_text().replace("__SESSION_TOKEN__",token)
                 return self.reply(200,content.encode(),"text/html; charset=utf-8")
-            files={"/lab.js":("lab.js","text/javascript"),"/depth.mjs":("depth.mjs","text/javascript"),"/style.css":("style.css","text/css")}
+            files={"/native-frame.mjs":("native-frame.mjs","text/javascript"),"/lab.js":("lab.js","text/javascript"),"/depth.mjs":("depth.mjs","text/javascript"),"/style.css":("style.css","text/css")}
+            files.update({
+                "/brand.css": ("brand.css", "text/css"),
+                "/brand.svg": (ROOT / "docs/brand/vloodx.svg", "image/svg+xml"),
+                "/brand-motion.mp4": (ROOT / "docs/brand/crimson-native.mp4", "video/mp4"),
+            })
+            for index in range(18):
+                if index != 16:
+                    files[f"/thumbnails/{index:02}.webp"] = (f"thumbnails/{index:02}.webp", "image/webp")
             if self.path in files:
                 f,typ=files[self.path]
                 return self.reply(200,(STUDIO/f).read_bytes(),typ)

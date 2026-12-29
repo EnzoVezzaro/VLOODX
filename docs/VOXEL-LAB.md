@@ -3,8 +3,12 @@
 A working browser front end for the **native Blood** voxel solver. It is not a
 JavaScript simulation or a pre-rendered sequence. Every edit and step passes
 to a persistent native executable through the official MCP stdio package.
-The browser only decodes authoritative snapshots, projects visible faces,
-renders, and picks a voxel under the pointer.
+The default voxel view uses the Blood CPU rasterizer. Blood selects mesh
+faces, projects the camera, shades surfaces, tests depth and sends the
+finished RGB buffer and face tags. The browser decodes runs, presents
+the buffer, and sends input. The WebGL2 and JavaScript triangle views
+remain labeled legacy references. The planar disk workshop and the
+separate microscope slice still use browser presentation.
 
 ## Start
 
@@ -27,8 +31,9 @@ tool, not an authenticated hosted service.
   (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase, gravity and contacts, Caribbean coastal plaza, river highlands, calibrated cube workshop, tidal archipelago, rolling and impacts, and lake spillway.
 - Play/pause, single-step, reset, 1/2/5 steps per request.
 - Dense reference solver or active-cell optimized solver.
-- WebGL2 batched visible faces or Canvas reference; the optional voxel grid
-  uses Canvas for individual edge overlays. Rotate, fit, zoom, pan; Focus expands the viewport. The 1 px control sets one device pixel of projected cell width, not world scale.
+- The Blood CPU view has a depth-tested grid option, rotation, fit, zoom,
+  pan and focus. The 1 px control targets a projected base cell one buffer
+  pixel wide. Legacy browser renderers are available for comparison.
 - Erase exactly one cell by default, or select a bounded spherical brush.
   Paint adjacent cells of any supported material. Inspect stable identity.
 
@@ -58,15 +63,16 @@ Native snapshots contain dimensions, tick, occupied count, removed count,
 motion transfers, motion visits, native step time in ns and material RLE
 pairs (count, material), physical profile metadata and native exposed-face RLE. Rendering is derived from state; snapshots are
 not persistence files. CPU step time excludes native snapshot encoding,
-IPC, browser mesh building, and GPU work. UI shows round-trip and CPU draw
-submission separately; neither is display FPS. WebGL2 renders the actual
-exposed faces in a batch; the solver remains native CPU. No GPU physics claim.
+IPC and rasterization. In native mode Draw CPU is the Blood raster time.
+The frame HUD includes transport, decoding and the canvas write. Neither
+counter measures monitor refresh. The separate step round trip includes
+the simulation snapshot and does not include the frame request.
 
 ## Native MCP lab
 
 `blood build vloodx.lab.main --release -o build/vloodx-lab`
 runs the native MCP server standalone. It exposes one tool
-`vloodx_lab` with op reset/step/erase/paint/inspect/snapshot/effect/stop_effect/throw/drop/ripple/cut_column/resistance and the micro operations in agent/mcp/README.md. Reset requires
+`vloodx_lab` with op reset/resolution/step/erase/paint/inspect/snapshot/effect/stop_effect/throw/drop/ripple/cut_column/resistance and the micro operations in agent/mcp/README.md. Reset requires
 scenario 0..17; step 1..5; erase radius 0..3; coords bounded by world; material
 1..12. Changes affect only the ephemeral world, never project files.
 The original read-only `vloodx-mcp` server remains available for isolated
@@ -154,8 +160,8 @@ including material conservation and object IDs. See
 - Tests check half-second free fall against the analytical distance within
   grid quantization, equal acceleration for unlike materials, stable
   stacking, sliding to rest, no spontaneous creation or loss of matter.
-- Native Blood extracts the exposed face mask; the renderer decodes
-  native surface runs and uses a real depth buffer or CPU z-buffer.
+- Blood extracts the exposed face mask. The native renderer reads masks
+  directly and resolves color and picking against the same depth buffer.
   Fixed-point cell coordinates remain the authoritative physical state.
 - Water lateral transfer requires a loaded column, with corner blocking;
   the fountain pump runs continuously until stopped. Whole-cell water
@@ -168,21 +174,19 @@ quarter-meter scale is separate from the projected screen-pixel size.
 
 ## Matter Lab 0.5: microscopic material editing, water and weather
 
-- Choose **Settings → Subdivisions per edge** to keep the landscape dimensions
+- Choose **Settings → Fine cubes · live** to keep the landscape dimensions
   fixed. Each 25 cm base block supports 1–10,000 subdivisions per edge.
   Choose 25 for 0.01 m or 2500 for 0.0001 m fine cubes. A uniform block uses one record. Individual edits
-  allocate sparse exceptions. Changing subdivisions resets the scene.
+  allocate sparse exceptions. Compatible subdivision changes preserve the scene.
 - Select **Microscope** and click a block to link the current world. Each
   native slice contains up to 100 × 100 cells. At 1000× choose X and Y ranges
   and a layer from 0 to 999. Click to paint or erase one fine cell.
-  The main view still draws the base mesh. The standalone grain test keeps
-  its original scale.
+  The native main view resolves bounded edits through 16×. The separate
+  grain test keeps its original scale.
 - Native water stores signed surface displacement and edge momentum.
   Conservative pairwise flux, damping, reflecting dry/solid boundaries and
-  same-level basin connectivity produce evolving waves. They are seeded in
-  broad water and can be disturbed using **Ripple water**. Subcell rendering
-  interpolates native surface heights at shared corners. The solver remains
-  a shallow-surface approximation, not a complete 3D fluid simulation.
+  gravity-driven flow produce evolving waves. Only the connected seaward
+  boundary receives initial swell. Use **Ripple water** to disturb still water.
 - Coastal architecture has varied roofs, balconies, masonry, wooden
   waterfront structures, paving, planted areas and market details. River
   highlands has more varied terrain strata, forest, field walls and a
@@ -254,8 +258,8 @@ native solver supports 64 simultaneous drops. Each applies a fictional
 impulse at contact. Gravity and swept collision determine travel.
 
 Settings saves the cube edge, gravity, starting zoom, sun shadows and
-play-after-edit preference in this browser. Changing a physical profile
-resets the scene. View settings leave material edits intact. The edge changes
+play-after-edit preference in this browser. Changing **World scale · reset** or the gravity profile
+rebuilds the scene and discards its edits. View settings leave material edits intact. The edge changes
 world dimensions and calibrated loose-body gravity at fixed cell count.
 Custom base edges span 0.0001–1 m in 0.0001 m increments. The ruler
 and material shading use the native edge. Fit frames the entire extent.
@@ -307,6 +311,120 @@ Whole-cell exchanges retain parcel IDs, heat, moisture and carved detail.
 
 In optimized mode a stable grid can report zero motion visits while the
 surface waves continue. Material edits, support loss, impulses and phase
-changes wake the grid. Linked microcell worlds and hydraulic transport with
-viscous credit continue to check motion each tick. Full traversal remains
+changes wake the grid. Linked grids wake on fine revision changes. The fine scheduler and
+hydraulic transport with viscous credit keep their own motion checks. Full traversal remains
 available to compare results.
+
+### Hand and weather controls
+
+Free air is the default hand mode. Drag vertically to lift the grasped
+point, horizontally to translate across the view, and use the wheel during
+a grab to shift depth. Escape abandons the pending edit. Release rounds to
+the nearest grid address on that plane. Blocked paths and out-of-world
+releases are rejected. With play after edit disabled, Step or Play starts
+the fall. Choose Place on surface for the previous explicit placement mode.
+
+Scene rain uses an accelerated external dose of a quarter parcel (minimum
+1 nL) per sample over a stratified grid up to 8 × 8. Local rain keeps
+the warm-rain model on a separate brush. Breeze drives exposed water and
+reports air samples without detaching solids. Sculpt / erase permanently
+removes the selected material for this session until scene reset.
+
+### Native resolution and verification
+
+**Fine cubes · live** under Settings changes Blood material storage without
+resetting the scene, camera, parent IDs, simulation tick or prior compatible
+edits. The scene clock pauses while the dialog is open. The default 25 cm
+parent supports 62.5 mm at 4×, 31.25 mm at 8× and 15.625 mm at 16×.
+The plaza stays 48 × 32 × 10 m. Open the microscope, paint a patch or erase
+a fine cell and close the dialog. A 4× exception becomes 64 entries at 16×.
+Coarsening requires each resulting group to be homogeneous. Non-integer
+ratios with existing exceptions, grain identity conflicts and quota overruns
+leave the old world intact. World scale and gravity remain a distinct reset.
+
+**Surface LOD** sets the maximum uniform surface subdivision. Adaptive
+16× uses 4× below four projected half-width pixels per parent and 8×
+below eight. Zoom changes projected width. It never changes stored pitch.
+Material relief, window bars, leaves and roof tiles are derived geometry.
+Edited blocks through 16× sample the actual linked material grid even
+when the uniform LOD is lower. At most 256 in-view edited blocks are
+resolved per frame in lattice order, with up to 4,096 scratch bytes per
+block reused sequentially. The other blocks use coarse occupancy.
+Above 16× the microscope presents exact edits. Coarse collision envelopes,
+hand selection and world sculpting still address parents. Only activated
+air grains have independent fine gravity and contacts. The 2D workshop,
+microscope and planar rigid view have separate presentation paths.
+
+There are at most 1,048,576 chunk records and 1,048,576 exceptions per
+grid, plus up to 10,000 tracked grains. Regridding briefly holds both
+grids and key lists until the new grid is accepted. These are count limits,
+not a byte cap on hash-table overhead. Support edits flag a sleeper check
+before the next fine substep, across every chunk. Deleted air keys vanish
+from the next native scan. A revision counter survives empty chunk deletion. Changed revisions invalidate the solid layer. A
+complete depth/owner rebuild and comparison against prior pixels clears
+deleted faces, including the last edit at a coordinate. No PR #5 chunk
+version or wake behavior is assumed.
+
+The HUD distinguishes occupied cells, candidate surface cells, submitted
+faces, detail faces before depth rejection and final visible pixels.
+Reused layers carry their original submission counts. The framebuffer is
+bounded to 1.2 million pixels. A stationary scene retains at most
+one solid color/depth layer plus liquid indices. The incremental stream
+keeps one previous packed pixel buffer. Each color/owner or depth array
+uses eight bytes per pixel in Blood. Camera changes invalidate the layer.
+Moving or linked scenes may require full geometry work every tick.
+
+**Chrome evidence** from the real CPU render path is available for the
+[same camera at 1×](evidence/native/base.png) and [4×](evidence/native/fine.png),
+the [full plaza](evidence/native/fine-fit.png), [release](evidence/native/release.png),
+[rest](evidence/native/rest.png), [rain](evidence/native/rainAll.png)
+and [breeze](evidence/native/breeze.png).
+
+Run the browser checks only against a newly started disposable studio.
+Both commands reset the scene and the quality test changes material.
+Use an unused port and verify the server started successfully.
+
+```sh
+node scripts/browser-quality.cjs PORT
+node scripts/browser-stream.cjs PORT
+```
+
+### Living fountain
+
+Scene 09 starts with 1,147 parcel volumes over 697 wet columns. The
+native closed-basin model keeps integer parcel identities plus signed
+volume corrections in 1/256 cell units. Neighboring supported columns
+with overlapping wet intervals exchange equal and opposite flux driven
+by total head. Pressure uses gravity, step duration, pitch and depth with
+a bounded coefficient and damped momentum. A central pump redistributes
+volume from neighboring intakes. After motion decays, a connected-component
+hydrostatic solve distributes residual integer units at rest, preserving
+the component sum. Dry faces reflect. Whole parcels handle falls and
+entry into dry cells. Fractional exchange is bounded by the top parcel
+and one cell of headroom. This is a shallow approximation for the
+fountain, with separate parcel transport in the spillway and boundary
+waves at sea. It does not model arbitrary 3D liquid breakup.
+
+Native tops lie at the total column elevation. Vertical faces close wet
+steps and exposed shores. Gradient normals drive Fresnel blending and
+Snell refraction. Rays sample solid pigment at half-cell intervals for
+up to 12 cells. Sky radiance and attenuation are approximations. The
+floor inlay is editable material. No clock enters the optics. See
+[rest](evidence/native/pool-still.png) and [pump disturbance](evidence/native/pool-flow.png).
+
+### Standalone sparse chunk contract
+
+The separate `vloodx.chunks` API wakes an edited resident chunk and
+resident face neighbors across touched 16-cell seams. Granular activity
+has its own cell worklist. A renderer must compare `stats.dirty_version`
+with its last synchronized epoch. On change, reconcile coordinate keys
+against `resident_chunks`, evict missing keys and remesh changed chunks
+and their face neighbors, including neighbors of deletions. The sorted
+resident list includes sleeping chunks. An empty in-bounds coordinate
+returns dirty version zero, so polling just the active list is insufficient.
+
+### World library and integrated verification
+
+The World Library opens on five landscapes and separates thirteen focused labs. Seventeen thumbnails are captured from idle native Blood frames, then cropped for navigation; the planar rigid workshop is explicitly labelled as a separate presentation. The thumbnails do not substitute for the live scene. Use the six accessible tool slots, keys 1–6, period to step, and Space to play/pause. On mobile the tool belt remains touch-sized.
+
+Run `python3 scripts/verify-unified-world.py` after building the native lab to exercise the same coastal world without resetting it between gravity, resolution, waves, thermal phase changes, atmospheric sampling and microcell edits. Run `node scripts/browser-unified-world.cjs PORT` only in a disposable lab; it checks the actual browser framebuffer, filters, keyboard and mobile controls. See [v0.7.0 integrated verification](evidence/2026-12-29-v070-integrated/README.md).

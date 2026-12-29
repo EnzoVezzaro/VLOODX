@@ -134,3 +134,59 @@ For voxel snapshots, scanned counts motion visits only. It can be zero
 while water_runs changes. Inspect the same column before and after stepping
 to follow a released dense block as it exchanges places with water. A
 water surface can still be visible when a solid is submerged.
+
+The lab release command accepts the inspected x,y,z,id, signed dx and dy
+in thousandths of the projected half-width of a voxel (±1000000), turn
+0..3 and depth offset reach −192..192. Blood resolves the screen-plane
+offset, validates clearance and returns x,y,z,id. Read snapshot or inspect
+before stepping to verify zero velocity. Cancel locally before sending
+release. The move operation remains available for explicit placement.
+
+effect kind 5 supplies a 40-tick scene rain field. shower retains the
+eight-column local model. breeze supplies a 120-tick surface wind field.
+wind contains column and elevation pairs. Each field samples at most
+64 stratified columns per tick. stop_effect clears pending weather.
+
+frame is a read-only snapshot of the native voxel camera. The planar
+rigid workshop uses its own legacy presentation. fw and fh are pixel
+dimensions (96–1920 and 96–1280, product ≤ 1200000), zoom is per mille
+(1–16000), pan_x and pan_y are signed framebuffer offsets (±100000),
+turn is 0–3. shadows and grid are booleans. The response includes tick,
+projection, face counts, visible pixel count, native draw and pack times.
+pixels uses nine printable ASCII digits per horizontal run in row-major
+order, permitting runs across rows. Subtract 48 from each six-bit digit.
+First digit is run length minus one, next four encode RGB24 least significant
+digit first, final four encode a face tag in the same order. Zero is the
+background. For voxel index i the tag is 4 × (i+1) plus 0 for top, 1 for
+the positive camera U face or 2 for the positive camera V face.
+
+frame detail accepts 0 (auto), 1 (default), 2, 4, 8 or 16. Auto selects 2× from
+1.6 and 4× from 3.6 projected half-width pixels. detail in the response
+is the chosen multiplier. Requested 8× or 16× is capped at 4× below
+four projected half-width pixels and 8× below eight. fine_faces counts submitted solid detail faces
+before depth rejection and is included in faces. edited_blocks counts
+candidate blocks meshed from linked exceptions through 16× (256 max).
+fine_axis is the linked ratio or zero. fine_chunks, fine_overrides and
+fine_grains count edited parents, material exceptions and active grains.
+Larger ratios retain the separate microscope. reused indicates a retained native
+solid color/depth layer. The liquid surface is still drawn at every tick.
+
+Omit base or send zero for a self-contained frame. To request incremental
+transport, echo the previous frame serial as base. If delta is true,
+initialize the output from that exact previous frame and decode the same
+runs. ASCII 47 followed by four six-bit digits encodes a count of unchanged
+pixels to skip. Every other record overwrites both RGB and face owner.
+An unexpected base or a size change produces a full frame. Clients must
+reject malformed runs, missing bases and incomplete buffers.
+
+Use op `resolution` with integer `divisions` in 1–10000 for a live
+transaction. Success returns MicroStats and closes the previous slice.
+Reopen a parent with micro_open before editing. Uniform chunks can
+change to any allowed ratio. With exceptions use integer refinements
+or homogeneous integer reductions. The transaction rejects tracked grains,
+incompatible material edits and allocation overruns before replacing state.
+World dimensions, parent IDs and tick remain unchanged. A reset is separate.
+
+### Live world resolution and native LOD
+
+`vloodx_lab` accepts `{"op":"resolution","divisions":8}` without resetting the active world. Aligned edits and quotas are validated; an unsupported resize is rejected rather than discarded. A fine logical resolution is not a guarantee that every cell is physically resolved at full scene scale. Native `frame` detail supports adaptive 0, 1, 2, 4, 8, and 16; the actual selected LOD is returned as `detail`. A fit view may reduce the requested LOD when projected cells are too small.

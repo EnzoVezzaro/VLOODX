@@ -1,137 +1,94 @@
 # Roadmap
 
-This roadmap is staged around verifiable deliverables. It is not a promise that every listed capability already exists.
+This roadmap is staged around verifiable deliverables. It is not a promise that every listed capability already exists. The [complete engine platform plan](docs/ENGINE-PLATFORM-PLAN.md) contains the full capability catalogue, current implementation status, reference research and Blood module ownership.
 
-## M0 — Repository and toolchain foundation
+## M0 — Toolchain and repository foundation
+- [x] Pin Blood 0.0.26 and add CI for check, test, lint and build.
+- [x] Adopt the MIT license.
+- [ ] Finalize coordinate, unit, timestep, error and determinism contracts.
 
-**Goal:** establish a trustworthy development baseline.
-
-- [x] Verify current Blood compiler/toolchain release and supported version from upstream documentation.
-- [x] Pin the initial Blood compiler version in the root package manifest.
-- [x] Add CI for type-checking, tests, and linting using the pinned compiler.
-- [x] Confirm CI passes on a clean checkout.
-- [ ] Record minimal format and package workflows.
-- [ ] Decide license with repository owner.
-- [ ] Define full coordinate, timestep, error, and determinism contracts.
-
-## M1 — Scalar world core
-
-**Goal:** represent and inspect a physical-pixel world.
-
-- [x] World creation and append-only pixel storage.
-- [x] Dense structure-of-arrays storage prototype.
-- [x] Monotonic stable pixel IDs and lookup by ID.
-- [x] Basic world inspection and pixel count.
-- [ ] Chunk addressing and sparse allocation.
-- [x] Per-world material registry with validated density and restitution.
-- [ ] Compact material identifiers and material schema/version policy.
-- [ ] Safe removal, compaction, and documented ID lifetime semantics.
-- [ ] Snapshot/restore and deterministic command application.
-- [ ] Structured diagnostics and memory accounting.
+## M1 — World core and identity
+- [x] Bounded 2D and 3D world prototypes with stable voxel/pixel identity.
+- [x] Dense SoA continuous-motion prototype.
+- [x] Typed 24-material catalogue.
+- [ ] Stable public handles, schema versioning, safe compaction and canonical snapshots.
+- [x] Standalone 16³ sparse chunk prototype with stable cell IDs, quotas, dirty versions, sleep/wake and boundary tests.
+- [x] Deterministic active-chunk worklist with O(1) sleep/wake membership updates.
+- [ ] Integrate sparse storage into `voxel.World`, add chunk halos, memory accounting and deterministic cross-chunk updates.
 
 ## M2 — Motion and collision
+- [x] Discrete cellular motion and limited continuous free-pixel contacts.
+- [x] Experimental sparse granular solver with active-cell worklist, downward/diagonal motion, settled-cell sleep and neighbor wake-up.
+- [ ] General 3D collision manifolds, friction, resting contacts, collision filters and CCD.
+- [ ] Deterministic mixed-world reference scenarios.
 
-**Goal:** make free physical elements behave as matter.
+## M3 — Structures and deformation
+- [x] Authored voxel bonds and connectivity-based support release.
+- [ ] Rigid assemblies with mass, inertia and angular motion.
+- [ ] Joints, constraints, sleeping/waking and solver islands.
+- [ ] Stress/strain, deformable structures, crack propagation and fracture.
 
-- [x] Semi-implicit Euler integration for free pixels.
-- [x] Scalar world-step operation for free pixels under uniform acceleration.
-- [x] Uniform-grid broadphase over one-unit cells and neighboring buckets.
-- [x] AABB contact resolution for free, equal-mass, unit-square pixels.
-- [x] Separate overlapping pixels and exchange normal velocity for closing contacts.
-- [x] Density-weighted contact separation and restitution-aware normal impulse.
-- [ ] Improve dense-cell worst-case behavior and add measured broadphase benchmarks.
-- [ ] World boundaries and static obstacles.
-- [x] Material-dependent mass and restitution.
-- [ ] Material-dependent friction.
-- [ ] Robust contact iteration and resting/stability behavior.
-- [ ] Continuous collision handling for fast-moving pixels.
-- [ ] Deterministic reference scenarios across mixed scenes.
+## M4 — Unified material physics
+- [ ] Wire the shared material catalogue into applicable solvers.
+- [ ] Declarative reaction registry with mass/species and energy ledgers.
+- [ ] Coupled heat transfer, combustion, cooking, drying, phase change and decomposition.
+- [ ] Typed exchange adapters across solids, fluids, gases and thermal domains.
 
-## M3 — Structures and fracture
+## M5 — Fluids and atmosphere
+- [x] Separate shallow-water, particle-fluid, CFD and atmospheric prototypes.
+- [ ] Fluid-solid momentum exchange, wetting/porosity and coupled thermal effects.
+- [ ] Clearly bounded model selection and conformance tests.
 
-**Goal:** support connected matter and real structural failure.
+## M6 — Sparse worlds, scheduling and persistence
+- [ ] Benchmark-selected sparse chunks, halo exchange and chunk lifecycle.
+- [x] Fixed-step integer-nanosecond accumulator with bounded catch-up, interpolation remainder and dropped-time accounting (utility, not yet wired into every solver).
+- [ ] Integrate scheduler with solver stepping, active sets, dirty regions and wake propagation.
+- [ ] Versioned save/load, snapshots, deltas, migration and deterministic replay.
+- [ ] Seeded world generation and world streaming.
 
-- [ ] Connectivity and support representation.
-- [ ] Load/support evaluation.
-- [ ] Break thresholds and fracture events.
-- [ ] Fragment creation and transition to free simulation.
-- [ ] Tests for unsupported collapse and fragmentation.
+## M7 — Rendering and asset pipeline
+- [x] Native snapshot presentation in local WebGL2/Canvas Matter Lab.
+- [ ] Renderer-independent extraction, greedy/exposed-face meshers and chunk mesh cache.
+- [ ] Smooth meshing and LOD as optional presentation paths.
+- [ ] Volume ray traversal, occlusion acceleration, lighting and debug views.
+- [ ] MagicaVoxel VOX, glTF and image-slice import/export with palette/hierarchy preservation.
 
-## M4 — Deformation and material interactions
+## M8 — Performance backends
+- [x] Scalar CPU baseline and measured workloads.
+- [x] Matched Blood/Rust sparse storage benchmark harness with deterministic state-parity checks; collect repeated platform-specific evidence before conclusions.
+- [ ] Job graph with safe parallel chunk/island execution.
+- [ ] SIMD where Blood/toolchain support and profiling justify it.
+- [ ] GPU compute/render backend and scalar conformance suite.
 
-**Goal:** broaden physical behavior without losing testability.
+## M9 — Developer SDK and agent tooling
+- [x] Native CLI, bounded MCP foundation and initial skills.
+- [ ] Stable versioned C ABI, host bindings, ownership and thread-safety rules.
+- [ ] CLI for import, validate, simulate, inspect, benchmark, replay and package.
+- [ ] Full MCP tool/resource/prompt coverage with authorization and resource limits.
+- [ ] Headless CI fixtures, structured diagnostics and regression reports.
 
-- [ ] Constraint-based deformation prototype.
-- [ ] Breakable constraints and stable failure semantics.
-- [ ] Heat transfer and thermal state.
-- [ ] Burning, melting, freezing, and reaction framework.
-- [ ] Conservation and stability tests.
+## M10 — Game/runtime layer
+- [ ] Entity/component or archetype runtime and stable entity handles.
+- [ ] Scenes, transforms, prefabs, events and gameplay command queue.
+- [ ] Input, camera, character controllers, animation/rig hooks and navigation.
+- [ ] Audio integration and spatial audio hooks.
+- [ ] Sandboxed scripting/plugin boundary and public-SDK examples.
 
-## M5 — Fluids and large-world scheduling
+## M11 — Multiplayer and distributed worlds
+- [ ] Server-authoritative world and validated destructive commands.
+- [ ] Ownership leases and optional client prediction.
+- [ ] Snapshot/delta replication, quantization, reconciliation and supported rollback.
+- [ ] Interest management, chunk streaming and atomic assembly streaming.
+- [ ] Network security, abuse limits and bandwidth/latency benchmarks.
 
-**Goal:** support fluid-like behavior and scale active simulation.
+## M12 — Studio, packaging and release
+- [ ] Optional authoring Studio for worlds, materials, constraints and physics debugging.
+- [ ] Reproducible project manifests, build/package CLI and content delivery.
+- [ ] Desktop/mobile/server capability matrix and platform CI.
+- [ ] Documentation, examples, migration policy and compatibility guarantees.
 
-- [ ] Water and gas simulation prototypes.
-- [ ] Flow through gaps and interaction with solids.
-- [ ] Active-region scheduling and sleeping chunks.
-- [ ] Dirty-region propagation.
-- [ ] Large-world stress fixtures.
+## Performance and completion policy
 
-## M6 — Rendering and SDK
+Candidate workloads include 100k, 1M and 10M active physical elements, with separate measurements for motion, collision, structures, fluids, chunk streaming, rendering and mixed scenes. Report hardware, compiler, build mode, timestep, dimensions, active fraction, backend, warm-up, repetitions and percentiles. Targets are not results.
 
-**Goal:** make the engine usable by external applications.
-
-- [ ] Derived render data and backend abstraction.
-- [ ] First validated renderer integration.
-- [ ] Public API and C ABI.
-- [ ] Ownership, errors, thread safety, and ABI version policy.
-- [ ] Minimal host-language integration example.
-
-## M7 — Performance backends
-
-**Goal:** improve throughput based on evidence.
-
-- [ ] Establish baseline benchmark suite and hardware reporting.
-- [ ] Profile memory bandwidth, scheduling, collision, and structural workloads.
-- [ ] SIMD implementation where justified.
-- [ ] GPU compute prototype where justified and supported.
-- [ ] Backend conformance and regression suite.
-
-## M8 — Agent-native release
-
-**Goal:** make engine workflows discoverable and safely operable by agents.
-
-- [ ] MCP server with tools, resources, prompts, schemas, and tests.
-- [ ] Stable CLI with machine-readable output and exit codes.
-- [ ] Core skills for world building, simulation, debugging, profiling, and engine development.
-- [ ] Headless verification workflows.
-- [ ] Agent compatibility and security documentation.
-
-## Performance targets
-
-Performance goals must not be treated as results. Candidate workloads include 100k, 1M, and 10M active physical elements, with separate measurements for free motion, collision, structures, fluids, and mixed scenes. Report hardware, build mode, timestep, world dimensions, active fraction, backend, warm-up, repetitions, and percentile timings. Establish numeric budgets only after a baseline is measured.
-
-## Release policy
-
-A milestone is complete only when its exit criteria are met, tests are reproducible, documentation matches implementation, and unsupported features are clearly labeled.
-
-## Implementation checkpoint: scalar world and MCP
-
-- [x] Verified Blood v0.0.26 compiler locally on Apple Silicon.
-- [x] Dense bounded world API, stable identity, fixed material catalog, deterministic
-  cellular movement and closed boundaries, conservation/scenario tests.
-- [x] Native executable CLI and bounded MCP tool/resource/prompt; real protocol tests.
-- [x] Native release benchmark entry with repeat measurements.
-- [ ] Complete M1 sparse chunk storage and general material registry.
-- [ ] Complete M2 continuous force/collision integration, support and structural solver.
-- [ ] C ABI, renderer, GPU/SIMD and production-grade physical effects remain open.
-
-- [x] Native 3D voxel world, six live scenarios, editable isometric city, connectivity collapse, dense and active-cell exact parity, and WebGL2/Canvas presentation.
-- [ ] Spatial chunked storage, chunk-local render updates, structural stress, more realistic fluids, C ABI and hardware-accelerated simulation.
-
-- [x] Live artistic native material effects, clickable fictional throw marker, two original-identity micro-pixel assembly/fragment fixtures and one-device-pixel inspection.
-- [ ] General rigid-body/fracture stress model, adaptive micro-pixel chunk storage, production atmospheric renderer and GPU simulation.
-
-- [x] Persistent authored bond graph, loose fixed-point gravity and material contact response, grid sweep/miss events, native airborne diagnostics and regression settlement.
-- [x] Source-backed ten-engine physics playbook and user-directed visual acceptance ladder.
-- [ ] Unified rotational/contact manifold and constraint solver, dirty chunks, textured physical surfaces and playable Caribbean plaza.
+A milestone is complete only when native Blood implementation, public contract, tests/invariants, runnable example, diagnostics and relevant measurements exist. A reference-engine feature, roadmap entry, screenshot or demo alone is not implementation evidence.

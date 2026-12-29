@@ -1,0 +1,465 @@
+namespace vloodx.voxel
+
+// Orthographic isometric projection. The same depth plane is evaluated
+// at each pixel center for drawing and picking. No painter-order sorting.
+@derive(Copy)
+pub struct View {
+    pub width:u64
+    pub height:u64
+    pub turn:u64
+    pub zoom:u64
+    pub pan_x:i64
+    pub pan_y:i64
+    pub shadows:bool
+    pub grid:bool
+    pub detail:u64
+}
+
+@derive(std.Json)
+pub struct Frame {
+    pub serial:u64
+    pub base:u64
+    pub delta:bool
+    pub width:u64
+    pub height:u64
+    pub turn:u64
+    pub tick:u64
+    pub scale:f64
+    pub ox:f64
+    pub oy:f64
+    pub cells:u64
+    pub faces:u64
+    pub detail:u64
+    pub fine_axis:u64
+    pub fine_overrides:u64
+    pub fine_chunks:u64
+    pub fine_grains:u64
+    pub edited_blocks:u64
+    pub fine_faces:u64
+    pub visible_pixels:u64
+    pub raster_ns:u64
+    pub reused:bool
+    pub pack_ns:u64
+    pub pixels:str
+}
+
+priv struct Film {
+    water:Vec<u64>
+    reused:bool
+    requested:u64
+    view:View
+    scale:f64
+    ox:f64
+    oy:f64
+    depth:Vec<f64>
+    pixels:Vec<u64>
+    cells:u64
+    faces:u64
+    edited_blocks:u64
+    fine_revision:u64
+    linked_detail:bool
+    fine_faces:u64
+}
+
+priv fn camera(w:World,v:View)->Film {
+    let u=(if v.turn%2==0 { w.width } else { w.depth }).to_f64()
+    let d=(if v.turn%2==0 { w.depth } else { w.width }).to_f64()
+    let width=v.width.to_f64()
+    let height=v.height.to_f64()
+    let h=w.height.to_f64()
+    let flat=w.depth==1
+    let span=if flat { u } else { u+d+2.0 }
+    let rise=if flat { h } else { (u+d)*0.49+h*0.94+2.0 }
+    let s=std.num.min((width-50.0)/span,(height-60.0)/rise)*v.zoom.to_f64()/1000.0
+    let ox=width*0.5+v.pan_x.to_f64()+(if flat { -u } else { d-u })*s*0.5
+    let oy=height*0.5+v.pan_y.to_f64()+(if flat { -h } else { h*0.94-(u+d)*0.49 })*s*0.5
+    let view=v
+    if flat { view.detail=1 }
+    else if view.detail==0 { view.detail=if s>=3.6 { 4 } else if s>=1.6 { 2 } else { 1 } }
+    // Subpixel uniform surfaces use a cheaper LOD. Native edited blocks
+    // retain their actual pitch independently of the uniform surface LOD.
+    if view.detail>4 { view.detail=std.num.min(view.detail,if s>=8.0 { 16 } else if s>=4.0 { 8 } else { 4 }) }
+    let stats=vloodx.microcells.stats(w.fine)
+    let linked_detail=w.linked && !flat && stats.cells_per_axis<=16 && stats.edited_chunks>0
+    Film { fine_revision:vloodx.microcells.revision(w.fine),water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:Vec.filled(v.width*v.height,-10000.0),
+        pixels:Vec.filled(v.width*v.height,0x101b28),cells:0,faces:0,fine_faces:0 }
+}
+
+priv fn tint(rgb:u64,light:u64)->u64 {
+    let r=std.num.min(255,(rgb>>16)*light/256)
+    let g=std.num.min(255,(rgb>>8&255)*light/256)
+    let b=std.num.min(255,(rgb&255)*light/256)
+    (r<<16)+(g<<8)+b
+}
+
+priv fn pigment(c:Voxel)->u64 {
+    if c.mode==3 { return 0xb8ecfa }
+    if c.mode==4 { return 0xe8eef5 }
+    if c.moisture>0 { return 0x775338 }
+    let palette:[u64;13]=[0,0x958879,0xe8be81,0x168fa5,0xd9895b,0xe7c69a,0x46829a,0x646c70,0x7b9d51,0xc85632,0xf6e0bb,0x358452,0xa77850]
+    palette[c.material.to_u64()]
+}
+
+priv fn occluded(w:World,x:u64,y:u64,z:u64)->bool {
+    for k in 1..13 {
+        if k>x || z+k>=w.height { break }
+        let c=w.cells[((z+k)*w.depth+y)*w.width+x-k]
+        if c.material!=0 && !liquid_cell(c) { return true }
+    }
+    false
+}
+
+priv fn screen_u(w:World,x:u64,y:u64,t:u64)->f64 {
+    (if t==0 { x } else if t==1 { y } else if t==2 { w.width-1-x } else { w.depth-1-y }).to_f64()
+}
+
+priv fn screen_v(w:World,x:u64,y:u64,t:u64)->f64 {
+    (if t==0 { y } else if t==1 { w.width-1-x } else if t==2 { w.depth-1-y } else { x }).to_f64()
+}
+
+priv fn write_pixel(mut f:Film,k:u64,d:f64,p:u64) {
+    if d>f.depth[k] || (d==f.depth[k] && p>f.pixels[k]) {
+        f.depth[k]=d
+        f.pixels[k]=p
+    }
+}
+
+// The top diamond and two camera-facing parallelograms have affine depth.
+// Scan columns directly rather than allocating six triangles per voxel.
+priv fn cube(mut f:Film,u:f64,v:f64,top:f64,size:f64,high:f64,mask:u64,owner:u64,color:u64,light:u64) {
+    let s=f.scale*size
+    let cx=f.ox+(u-v)*f.scale
+    let cy=f.oy+((u+v)*0.49-top*0.94)*f.scale
+    let width=f.view.width
+    let height=f.view.height
+    if cx+s<0.0 || cx-s>=width.to_f64() || cy>=height.to_f64() || cy+s+high*f.scale<0.0 { return }
+    let left=std.num.max(0,(cx-s).to_i64()).to_u64()
+    let right=std.num.min(width,(cx+s+1.0).to_u64())
+    let base=u+v+top*0.98/0.94
+    let paint=owner<<24
+    let roof=paint+tint(color,light)
+    let a=paint+(1u64<<24)+tint(color,light*64/100)
+    let b=paint+(2u64<<24)+tint(color,light*83/100)
+    if (mask&1)!=0 { f.faces+=1 }
+    if (mask&2)!=0 { f.faces+=1 }
+    if (mask&4)!=0 { f.faces+=1 }
+    for x in left..right {
+        let q=(x.to_f64()+0.5-cx)/s
+        let r=if q<0.0 { -q } else { q }
+        if r>=1.0 { continue }
+        let start=cy+r*0.49*s
+        let seam=cy+(2.0-r)*0.49*s
+        let end=seam+high*0.94*f.scale
+        let side=if q>=0.0 { 2u64 } else { 4u64 }
+        let low=if (mask&1)!=0 { start } else { seam }
+        let limit=if (mask&side)!=0 { end } else { seam }
+        if limit<=0.0 || low>=height.to_f64() { continue }
+        let y0=std.num.max(0,low.to_i64()).to_u64()
+        let y1=std.num.min(height,(limit+1.0).to_u64())
+        for y in y0..y1 {
+            let py=y.to_f64()+0.5
+            if py<low || py>=limit { continue }
+            let d=if py<seam { base+(py-cy)/(0.49*f.scale) }
+                else { base+(2.0-r)*size-(py-seam)*0.98/(0.94*0.94*f.scale) }
+            let pixel=if py<seam { roof } else if q>=0.0 { a } else { b }
+            if f.view.grid && s>4.0 && (py-start<0.85 || (py>=seam && py-seam<0.85)) {
+                pixel=(pixel>>24<<24)+0x243446
+            }
+            write_pixel(mut f,y*width+x,d,pixel)
+        }
+    }
+}
+
+priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
+    let x=i%w.width
+    let y=i/w.width%w.depth
+    let z=i/(w.width*w.depth)
+    let c=w.cells[i]
+    let owner=(i+1)*4
+    let color=pigment(c)
+    if w.depth==1 {
+        let left=f.ox+x.to_f64()*f.scale
+        let top=f.oy+(w.height-1-z).to_f64()*f.scale
+        let right=left+f.scale
+        let bottom=top+f.scale
+        if right<=0.0 || bottom<=0.0 || left>=f.view.width.to_f64() || top>=f.view.height.to_f64() { return }
+        for py in std.num.max(0,top.to_i64()).to_u64()..std.num.min(f.view.height,(bottom+1.0).to_u64()) {
+            for px in std.num.max(0,left.to_i64()).to_u64()..std.num.min(f.view.width,(right+1.0).to_u64()) {
+                if px.to_f64()+0.5>=left && px.to_f64()+0.5<right && py.to_f64()+0.5>=top && py.to_f64()+0.5<bottom {
+                    write_pixel(mut f,py*f.view.width+px,1.0,(owner<<24)+color)
+                }
+            }
+        }
+        f.faces+=1
+        return
+    }
+    let t=f.view.turn
+    let u=screen_u(w,x,y,t)
+    let v=screen_v(w,x,y,t)
+    let top=(z+1).to_f64()
+    let center=f.ox+(u-v)*f.scale
+    let edge=f.oy+((u+v)*0.49-top*0.94)*f.scale
+    if center+f.scale<0.0 || center-f.scale>=f.view.width.to_f64() || edge+2.0*f.scale<0.0 || edge-f.scale>=f.view.height.to_f64() { return }
+    let light=262+(x*17+y*31+z*47)%29
+    if f.view.shadows && occluded(w,x,y,z) { light=light*68/100 }
+    if f.linked_detail && f.edited_blocks<256 && vloodx.microcells.edited_block(w.fine,i) {
+        edited_tiles(w,mut f,x,y,z,u,v,owner,light)
+        return
+    }
+    if liquid_cell(c) && (mask&1)!=0 {
+        let shade:u64=if light<240 { 168 } else { 256 }
+        let col=y*w.width+x
+        let h=head_at(w,col,z)
+        let water=water_light(w,x,y,z,h,t,shade,0.5,0.5)
+        // Supersample optical paths when the projected cell spans many
+        // pixels. All rays originate on the same conserved column top.
+        if f.scale>=6.0 && f.view.detail>1 && !f.view.grid {
+            let samples=std.num.min(4,f.view.detail)
+            let size=1.0/samples.to_f64()
+            for b in 0..samples {
+                for a in 0..samples {
+                    let du=a.to_f64()*size
+                    let dv=b.to_f64()*size
+                    let sample=water_light(w,x,y,z,h,t,shade,du+size*0.5,dv+size*0.5)
+                    cube(mut f,u+du,v+dv,h,size,0.0,1,owner,sample,256)
+                }
+            }
+        } else { cube(mut f,u,v,h,1.0,0.0,1,owner,water,256) }
+        // Face heights close exactly against lower wet neighbors and dry banks.
+        for side in 0..2 {
+            let dir=(t+side)%4
+            let bit=if side==0 { 2u64 } else { 4u64 }
+            let j=adjacent(w,col,dir)
+            let floor=z.to_f64()
+            let side_light:u64=256
+            if j!=col && w.water.surface[j]>0 && w.water.surface[col]==z+1 && wave_connected(w.water,col,j) {
+                floor=elevation_q(w.water,j).to_f64()/256.0
+                // The inter-column step belongs to this optical water
+                // sample. Cancel the solid block's baked side darkening.
+                side_light=if side==0 { 400 } else { 309 }
+            } else if (mask&bit)==0 { continue }
+            if h>floor { cube(mut f,u,v,h,1.0,h-floor,bit,owner,water,side_light) }
+        }
+        return
+    }
+    if f.view.detail>1 && !liquid_cell(c) {
+        exposed_tiles(mut f,c,x,y,z,u,v,mask,owner,light)
+    } else { cube(mut f,u,v,top,1.0,1.0,mask,owner,color,light) }
+}
+
+priv fn draw_world(w:World,mut f:Film,defer_water:bool) {
+    let t=f.view.turn
+    let ub=[2u64,8u64,4u64,16u64]
+    let vb=[8u64,4u64,16u64,2u64]
+    for i in 0..w.cells.len() {
+        let raw=if w.depth==1 { if w.cells[i].material==0 { 0u64 } else { 1u64 } } else { w.mesh.masks[i].to_u64() }
+        // A carved interior block or a grain in an air parent may have
+        // no coarse mask. Reconcile from coordinates on every edited frame.
+        if f.linked_detail && f.edited_blocks<256 && vloodx.microcells.edited_block(w.fine,i) {
+            draw_cell(w,mut f,i,7)
+            continue
+        }
+        if raw==0 { continue }
+        let mask=(raw&1)+(if (raw&ub[t])!=0 { 2 } else { 0 })+(if (raw&vb[t])!=0 { 4 } else { 0 })
+        if mask==0 { continue }
+        f.cells+=1
+        if defer_water && liquid_cell(w.cells[i]) {
+            f.water.push(i*8+mask)
+            continue
+        }
+        draw_cell(w,mut f,i,mask)
+    }
+}
+
+priv fn streak(w:World,mut f:Film,col:u64,z:u64,rain:bool) {
+    let x=col%w.width
+    let y=col/w.width
+    let u=screen_u(w,x,y,f.view.turn)
+    let v=screen_v(w,x,y,f.view.turn)
+    let px=(f.ox+(u-v)*f.scale).to_i64()
+    let py=(f.oy+((u+v+1.0)*0.49-z.to_f64()*0.94)*f.scale).to_i64()
+    for j in 0..14 {
+        let a=px+(if rain { 0 } else { j.to_i64() })
+        let b=py-(if rain { j.to_i64() } else { j.to_i64()/3 })
+        if a<0 || b<0 || a>=f.view.width.to_i64() || b>=f.view.height.to_i64() { continue }
+        let i=b.to_u64()*f.view.width+a.to_u64()
+        if f.depth[i]>u+v+2.0+z.to_f64()*0.98/0.94+j.to_f64()/f.scale { continue }
+        f.pixels[i]=(f.pixels[i]>>24<<24)+(if rain { 0x94d8fa } else { 0xb7eadc })
+    }
+}
+
+// 9 printable bytes per run: count minus one, RGB24, face owner24.
+// Each group uses six-bit digits starting at ASCII 48, little endian.
+priv fn pack_film(f:Film,start:u64,history:FrameHistory,base:u64)->Frame {
+    let delta=base>0 && base==history.serial && f.view.width==history.width &&
+        f.view.height==history.height && f.pixels.len()==history.previous.len()
+    let now=std.perf.now_ns()
+    let out=std.bytes.Bytes.with_capacity(f.pixels.len())
+    let i:u64=0
+    let visible:u64=0
+    while i<f.pixels.len() {
+        if delta && history.previous[i]==f.pixels[i] {
+            let first=i
+            while i<f.pixels.len() && history.previous[i]==f.pixels[i] {
+                if f.pixels[i]>>24!=0 { visible+=1 }
+                i+=1
+            }
+            out.push_byte(47)
+            for shift in 0..4 { out.push_byte((48+(((i-first)>>(shift*6))&63)).to_u8()) }
+            continue
+        }
+        let p=f.pixels[i]
+        let j=i+1
+        while j<f.pixels.len() && j-i<64 && f.pixels[j]==p { j+=1 }
+        if p>>24!=0 { visible+=j-i }
+        out.push_byte((47+j-i).to_u8())
+        for shift in 0..8 { out.push_byte((48+((p>>(shift*6))&63)).to_u8()) }
+        i=j
+    }
+    let pixels=std.bytes.Bytes.into_str(move out) ?? ""
+    Frame { fine_axis:0,fine_overrides:0,fine_chunks:0,fine_grains:0,delta,base:if delta { base } else { 0 },serial:history.serial%2147483647+1,reused:f.reused,width:f.view.width,height:f.view.height,turn:f.view.turn,tick:0,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,
+        detail:f.view.detail,edited_blocks:f.edited_blocks,fine_faces:f.fine_faces,visible_pixels:visible,raster_ns:now-start,pack_ns:std.perf.now_ns()-now,pixels:move pixels }
+}
+
+pub struct FrameHistory {
+    priv previous:Vec<u64>
+    priv serial:u64
+    priv width:u64
+    priv height:u64
+}
+
+pub fn empty_history()->FrameHistory {
+    FrameHistory { previous:[],serial:0,width:0,height:0 }
+}
+
+pub fn raster(mut w:World,v:View)->Option<Frame> {
+    let history=empty_history()
+    next_frame(mut w,v,mut history,0)
+}
+
+pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> {
+    if v.detail!=0 && v.detail!=1 && v.detail!=2 && v.detail!=4 && v.detail!=8 && v.detail!=16 { return .None }
+    if v.width<96 || v.height<96 || v.width>1920 || v.height>1280 || v.width*v.height>1200000 || v.turn>3 ||
+        v.zoom<1 || v.zoom>16000 || v.pan_x< -100000 || v.pan_x>100000 || v.pan_y< -100000 || v.pan_y>100000 || rigid_scene(w) { return .None }
+    let start=std.perf.now_ns()
+    let _=rebuild(mut w)
+    let _=water_refresh(mut w)
+    let f=base_layer(mut w,v)
+    for k in 0..f.water.len() {
+        let tag=f.water[k]
+        draw_cell(w,mut f,tag/8,tag%8)
+    }
+    for k in 0..w.env.rain_hits.len()/3 { streak(w,mut f,w.env.rain_hits[k*3],w.env.rain_hits[k*3+1],true) }
+    for k in 0..w.env.wind.len()/2 { streak(w,mut f,w.env.wind[k*2],w.env.wind[k*2+1],false) }
+    let result=pack_film(f,start,history,base)
+    history.serial=result.serial
+    history.width=v.width
+    history.height=v.height
+    history.previous=move f.pixels
+    if w.linked {
+        let stats=vloodx.microcells.stats(w.fine)
+        result.fine_axis=stats.cells_per_axis
+        result.fine_overrides=stats.overrides
+        result.fine_chunks=stats.edited_chunks
+        result.fine_grains=stats.active_particles
+    }
+    result.tick=w.tick
+    .Some(move result)
+}
+
+test "native depth, clipping and camera turns retain closest owner" {
+    let .Some(w)=new(9,9,8) else { assert false }
+    assert put(mut w,4,4,3,4) && put(mut w,4,4,4,12)
+    let _=rebuild(mut w)
+    for t in 0..4 {
+        let v=View {width:320,height:240,turn:t,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:false,detail:1}
+        let a=camera(w,v)
+        let b=camera(w,v)
+        let i=ix(w,4,4,3)
+        let j=ix(w,4,4,4)
+        draw_cell(w,mut a,i,6); draw_cell(w,mut a,j,7)
+        draw_cell(w,mut b,j,7); draw_cell(w,mut b,i,6)
+        assert a.pixels==b.pixels && a.depth==b.depth
+        assert (a.pixels[119*320+160]>>26)==j+1
+        let .Some(first)=raster(mut w,v) else { assert false }
+        let .Some(second)=raster(mut w,v) else { assert false }
+        assert first.pixels==second.pixels && first.visible_pixels>0
+        let bad=v
+        bad.width=1921
+        assert raster(mut w,bad).is_none()
+        bad.width=320
+        bad.pan_x= -9000
+        let .Some(blank)=raster(mut w,bad) else { assert false }
+        assert blank.visible_pixels==0
+    }
+}
+
+// Keep at most one native color/depth layer per world. Its invalidation
+// follows structural, material, moisture and phase changes. Liquid is
+// depth-tested against the retained solid image on every frame.
+priv fn same_camera(f:Film,v:View)->bool {
+    let a=f.view
+    a.width==v.width && a.height==v.height && a.turn==v.turn && a.zoom==v.zoom &&
+        a.pan_x==v.pan_x && a.pan_y==v.pan_y && a.grid==v.grid && a.shadows==v.shadows && f.requested==v.detail
+}
+
+priv fn clone_layer(f:Film,reused:bool)->Film {
+    Film { fine_revision:f.fine_revision,view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
+        edited_blocks:f.edited_blocks,linked_detail:f.linked_detail,requested:f.requested,reused,
+        water:f.water.clone(),depth:f.depth.clone(),pixels:f.pixels.clone() }
+}
+
+priv fn base_layer(mut w:World,v:View)->Film {
+    let retain=w.depth>1 && (w.resting || w.dynamic==0) && (!w.linked || vloodx.microcells.stats(w.fine).active_particles==0)
+    if retain {
+        if w.mesh.layer is .Some(saved) {
+            if same_camera(saved,v) && saved.fine_revision==vloodx.microcells.revision(w.fine) { return clone_layer(saved,true) }
+        }
+    }
+    w.mesh.layer=.None
+    let f=camera(w,v)
+    draw_world(w,mut f,retain)
+    if retain { w.mesh.layer=.Some(clone_layer(f,false)) }
+    move f
+}
+
+test "unchanged terrain reuses depth but fresh water and camera edits invalidate correctly" {
+    let .Some(w)=new(16,14,10) else { assert false }
+    floor(mut w,1)
+    box_fill(mut w,0,0,1,10,14,1,3)
+    box_fill(mut w,11,4,1,4,4,5,9)
+    let v=View {width:512,height:360,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:4}
+    step(mut w,true)
+    let .Some(one)=raster(mut w,v) else { assert false }
+    assert !one.reused && one.fine_faces>0
+    assert water_ripple(mut w,5,5)
+    let .Some(two)=raster(mut w,v) else { assert false }
+    assert two.reused && two.pixels!=one.pixels
+    w.mesh.layer=.None
+    let .Some(fresh)=raster(mut w,v) else { assert false }
+    assert two.pixels==fresh.pixels
+    v.turn=1
+    let .Some(rot)=raster(mut w,v) else { assert false }
+    assert !rot.reused && rot.pixels!=fresh.pixels
+    assert erase(mut w,12,5,5)
+    let .Some(cut)=raster(mut w,v) else { assert false }
+    assert !cut.reused && cut.pixels!=rot.pixels
+}
+
+test "frame history skips identical runs and stale clients get independent full frames" {
+    let .Some(w)=new(12,12,8) else { assert false }
+    floor(mut w,1)
+    let v=View {width:400,height:300,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:false,detail:4}
+    let h=empty_history()
+    let .Some(a)=next_frame(mut w,v,mut h,0) else { assert false }
+    let .Some(b)=next_frame(mut w,v,mut h,a.serial) else { assert false }
+    assert !a.delta && b.delta && b.pixels.len()==5 && b.base==a.serial
+    let .Some(c)=next_frame(mut w,v,mut h,a.serial) else { assert false }
+    assert !c.delta && c.pixels==a.pixels
+    assert put(mut w,4,4,1,4)
+    let .Some(d)=next_frame(mut w,v,mut h,c.serial) else { assert false }
+    assert d.delta && d.pixels.len()>5 && d.pixels.len()<c.pixels.len()
+    v.width+=1
+    let .Some(e)=next_frame(mut w,v,mut h,d.serial) else { assert false }
+    assert !e.delta && e.base==0
+}

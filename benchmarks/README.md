@@ -1,4 +1,6 @@
-# Scalar CPU reference benchmark
+# Scalar CPU and cross-language benchmarks
+
+## Existing Vloodx benchmarks
 
 Run `blood build vloodx.benchmark.main --release -o build/vloodx-bench`
 then `build/vloodx-bench`. Output is native JSON; construction and serialization
@@ -16,6 +18,57 @@ Observed on Apple M2, 16 GiB, macOS 26.6.2 arm64, Blood 0.0.26, release build:
 
 [Raw samples](results/m2-scalar-2026-12-29.json).
 This is one local run, not a comparative or GPU benchmark. No live FPS claim.
+
+## Matched Blood vs Rust sparse storage kernel
+
+[Latest optimized report](results/ci-linux-blood-rust-v2-2026-12-29.md) records the current storage and granular solver comparison. The [initial pre-solver baseline](results/ci-linux-blood-rust-2026-12-29.md) is retained for historical context. Raw JSON and RSS measurements are retained in the [latest workflow artifact](https://github.com/EnzoVezzaro/VLOODX/actions/runs/52523133796).
+
+The first cross-language benchmark is deliberately narrower than a full-engine
+shootout. It compares the same 16³ sparse-chunk storage design and the same
+deterministic operation sequence in native Blood and standalone Rust:
+
+- 128×128×64 logical voxel world, 16³ chunks, bounded at 512 allocated chunks.
+- Deterministic 18% material fill with stable monotonically assigned cell IDs.
+- 500,000 deterministic random reads.
+- 50,000 deterministic insert/erase attempts.
+- Full logical-volume checksum after edits.
+- Five independent fresh-world repetitions per implementation.
+- Separate construction, query, edit and checksum timings.
+
+Run locally:
+
+```sh
+blood test --show-output
+blood build vloodx.chunks_benchmark.main --release -o build/vloodx-chunks-bench
+./build/vloodx-chunks-bench > build/blood-sparse.json
+rustc --edition=2021 -C opt-level=3 benchmarks/reference/rust_sparse_voxels.rs -o build/rust-sparse-voxels
+./build/rust-sparse-voxels > build/rust-sparse.json
+python3 scripts/compare_sparse_benchmarks.py build/blood-sparse.json build/rust-sparse.json
+```
+
+CI runs this comparison on the same Ubuntu runner and uploads raw JSON plus
+the parity/timing summary as an artifact. The script fails if final occupied
+counts, allocated/active chunks, query checksums or full-world checksums differ.
+
+**Interpretation limits:** this isolates a storage/query/edit workload, not
+whole-engine game performance. It does not compare the existing dense Vloodx
+voxel solver, GPU rendering, physics fidelity, multithreaded execution, memory
+RSS, compile times or developer productivity. Blood and Rust use distinct
+runtime/allocator implementations; the measured ratio is a host-specific
+observation, not a universal language ranking. The Rust implementation is a
+small matched reference kernel, not a full substitute game engine. Add
+simulation workloads and peak-memory measurements before selecting a platform.
+
+## Matched granular solver benchmark
+
+The second matched benchmark executes a sparse 32×32×128 world with a fixed floor and a 16×16×8 sand pile starting high above it. It warms one tick, then records 100 granular solver steps over five fresh worlds. Both Blood and Rust compare moves, scanned active cells, occupied cells, active-cell count, chunk count and final checksum before timing is accepted. The summary reports median/p95/p99 step times. This is a deliberately simple cellular-granular model, not a full DEM/contact solver.
+
+Run the complete language comparison workflow or build the native workload with:
+
+```sh
+blood build vloodx.granular_benchmark.main --release -o build/vloodx-granular-bench
+./build/vloodx-granular-bench
+```
 
 ## Interactive voxel lab
 
@@ -173,3 +226,86 @@ changed from 11.14 to 8.55 on the plaza, 11.13 to 8.41 on the highlands,
 10.55 to 8.50 on the archipelago and 1.13 to 1.14 on the spillway.
 All 180 snapshot pairs matched after removing step_ns and surface_ns.
 These timings include stdio and JSON decoding, excluding HTTP and drawing.
+
+### Blood CPU rasterizer and UI transport
+
+The release fixture in src/raster_benchmark.blood measures a first draw
+and nine further frames with one optimized step before each draw. The
+step is outside the raster timer. On Apple M2, macOS, Blood 0.0.26,
+1258 × 572, shadows on, coastal plaza at fit, the first frame used
+180,373 visible pixels at 1× and 180,434 at 4×. Eight subsequent frames
+reused solid color and depth. Columns show submitted geometry, first
+raster time, median subsequent raster and packing times, and mean bytes
+of printable pixel runs before JSON escaping.
+
+| Surface and stream | Faces | Cold ms | Raster ms | Pack ms | Run bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1× full | 54,252 | 16.81 | 1.21 | 0.81 | 753,326 |
+| 2× full | 200,763 | 18.78 | 0.98 | 0.93 | 1,122,029 |
+| 4× full | 854,301 | 36.14 | 1.08 | 1.01 | 1,447,838 |
+| 4× incremental | 854,301 | 37.13 | 1.05 | 0.54 | 76,550 |
+
+A separate 64 × 64 × 32 fixture measured release and 80 steps in 1.92 ms
+and 40 combined rain and breeze steps in 2.29 ms. These single samples
+are regression fixtures, not performance thresholds.
+
+The Chrome stream check ran for 4.5 seconds per mode at 1560 × 990 with a
+30 Hz playback target. After excluding four warm-up frames the 4× view
+averaged 30.12 canvas writes/s with a 38.3 ms p95 gap, 130 incremental
+frames and 80,874 mean run bytes. Canvas writes are not display FPS.
+An earlier 4× full-packet run observed 21.96 HTTP frame responses/s with
+1,449,771 mean run bytes. The same response counter with incremental
+updates observed 29.92/s and 81,034 bytes. Moving the camera, editing or
+changing scene invalidates this steady-state comparison.
+
+The independent triangle oracle checks the calibrated workshop at base
+LOD with shadows disabled. Four rotations showed zero face-owner or RGB
+differences. Chrome canvas bytes matched the unpacked native buffer in
+each rotation. Twelve consecutive wave updates matched an independent
+full frame in both owner and RGBA buffers. These checks do not imply
+pixel parity between different shading models, detail levels or scenes.
+
+For the fractional fountain, the same native fixture at 2× zoom and 4×
+detail with the pump active measured 0.019 ms median step, 3.05 ms
+median raster, 0.55 ms median packing and 2,954 mean incremental run
+bytes on M2. The cold draw took 11.11 ms. The earlier plaza table
+predates the refracted water rays and explicit wet step faces.
+
+### Live material resolution and revised landscapes
+
+M2 release fixture on Blood 0.0.26, 1258 × 572. One plaza run used
+146,353 occupied parent records. Linking at 4× took 10.38 ms. Changing
+4× → 16× took 9.93 ms for 599,461,888 logical material cells and
+16× → 8× took 5.27 ms. No independent grains were active in this fixture.
+At 5.3× zoom, 16× detail with a painted exception submitted 2,735,916
+faces for 719,576 foreground pixels. The first draw was 119.75 ms.
+Eight of nine subsequent frames reused the solid layer. Median raster
+time was 0.81 ms. The static crop encoded as five bytes on average, so
+this result does not represent a moving camera or a water-heavy view.
+
+The revised 4× fit plaza submitted 903,643 faces and 180,396 foreground
+pixels. Median raster time was 2.06 ms for incremental frames, with
+54,414 mean run bytes. Chrome at 1560 × 990 measured 30.09 canvas
+writes/s, 35.6 ms p95 interval and 83,584 mean run bytes. Movement and
+edits can incur the cold cost. The fountain at 2× zoom measured 0.020 ms
+per native step and 2.95 ms median raster. The previous tables describe
+earlier geometry and shaders.
+
+### Independent CI artifact review
+
+The [artifact verification report](../docs/evidence/benchmarks/2026-12-29-ci-artifact-verification.md)
+checks 40 sample records across two runs, including final-state parity,
+medians and peak RSS. The following figures apply only to the AWS runner
+at `62752b3`. The report keeps the earlier Azure results separate.
+
+| Kernel | Blood | Rust |
+| --- | ---: | ---: |
+| Fill, ms | 8.611 | 14.570 |
+| Reads, ms | 3.043 | 1.529 |
+| Edits, ms | 5.805 | 3.467 |
+| Scan, ms | 6.230 | 5.128 |
+| Granular median, ms | 0.598 | 0.703 |
+| Granular p95, ms | 0.620 | 0.724 |
+| Granular p99, ms | 0.644 | 0.785 |
+| Granular 100 ticks, ms | 59.935 | 70.680 |
+| Granular peak RSS, KiB | 3,144 | 3,740 |

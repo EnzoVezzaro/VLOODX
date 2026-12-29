@@ -19,14 +19,16 @@ pub struct WaterField {
     priv resistance:i64
     priv transfers:u64
     priv open_sea:bool
-    priv seeded:bool
+    priv basin:bool
+    priv pressure_q:i64
+    priv bed:Vec<u64>
 }
 
 pub fn water_new(width:u64,depth:u64)->WaterField {
     let n=width*depth
     WaterField { entries:[],stale:true,wet_count:0,wet_ix:[],resistance:0,transfers:0,
         height_q:Vec.filled(n,0),east_q:Vec.filled(n,0),north_q:Vec.filled(n,0),
-        surface:Vec.filled(n,0),next_surface:Vec.filled(n,0),open_sea:false,seeded:false
+        surface:Vec.filled(n,0),next_surface:Vec.filled(n,0),open_sea:false,basin:false,pressure_q:0,bed:Vec.filled(n,0)
     }
 }
 
@@ -58,6 +60,14 @@ priv fn water_refresh(mut w:World)->u64 {
     let changed:bool=false
     for i in 0..n {
         if w.water.next_surface[i]>0 { wet+=1 }
+        if w.water.basin {
+            let bottom=w.water.next_surface[i]
+            while bottom>0 && liquid_cell(w.cells[i+(bottom-1)*n]) { bottom-=1 }
+            // A freely falling parcel has no hydrostatic pressure connection.
+            if bottom>0 && w.cells[i+(bottom-1)*n].material==0 { bottom=w.water.next_surface[i] }
+            if w.water.bed[i]!=bottom { changed=true }
+            w.water.bed[i]=bottom
+        }
         if w.water.surface[i]!=w.water.next_surface[i] {
             changed=true
             if inside_flow(w,i) {
@@ -78,18 +88,21 @@ priv fn water_refresh(mut w:World)->u64 {
         w.water.wet_ix=[]
         // Continuously flowing grids already scan every parcel for pressure.
         // Avoid building a transient index on every hydraulic transfer.
-        if w.water.resistance==0 {
+        if w.water.resistance==0 || w.water.basin {
             for i in 0..n {
                 if w.water.surface[i]>0 { w.water.wet_ix.push(i) }
             }
         }
         if wet>0 { water_rebalance(mut w.water,w.width,w.depth) }
     }
-    if wet==0 { w.water.seeded=false }
+
     wet
 }
 
 priv fn wave_connected(f:WaterField,a:u64,b:u64)->bool {
+    if f.basin {
+        return std.num.max(f.bed[a],f.bed[b])<std.num.min(f.surface[a],f.surface[b])
+    }
     // Equal-level adjacent surfaces represent the same local water layer.
     // Discontinuous falls, dry banks and solid blockers are reflecting edges.
     f.surface[a]>0 && f.surface[a]==f.surface[b]
@@ -146,6 +159,14 @@ priv fn water_rebalance(mut f:WaterField,width:u64,depth:u64) {
 priv fn wave_transfer(mut f:WaterField,a:u64,b:u64,q:i64)->i64 {
     let ha=f.height_q[a]
     let hb=f.height_q[b]
+    if f.basin {
+        let available_a=256+ha
+        let available_b=256+hb
+        let flow=wave_clamp(q,std.num.max(ha-255,1-available_b),std.num.min(available_a-1,255-hb))
+        f.height_q[a]-=flow
+        f.height_q[b]+=flow
+        return flow
+    }
     let lower=std.num.max(ha-128,-128-hb)
     let upper=std.num.min(ha+128,128-hb)
     let moved=wave_clamp(q,lower,upper)
@@ -173,6 +194,19 @@ priv fn wave_edge(mut f:WaterField,a:u64,b:u64,north:bool) {
         if north { f.north_q[a]=retained } else { f.east_q[a]=retained }
         return
     }
+    if f.basin {
+        // Fixed point shallow head gradient including the whole-parcel datum.
+        let head=elevation_q(f,a)-elevation_q(f,b)
+        // Quantization must not pin a shallow slope once inertia has decayed.
+        let depth=std.num.min(elevation_q(f,a)-256*f.bed[a].to_i64(),elevation_q(f,b)-256*f.bed[b].to_i64())
+        let coefficient=wave_clamp(f.pressure_q*depth/256,1,1024)
+        let inertia=(v*3584+head*coefficient)/4096
+        let creep=if head>1 { 1 } else if head< -1 { -1 } else { 0 }
+        let requested=if inertia==0 { creep } else { wave_clamp(inertia,-32,32) }
+        let moved=wave_transfer(mut f,a,b,requested)
+        if north { f.north_q[a]=moved } else { f.east_q[a]=moved }
+        return
+    }
     let desired=wave_clamp(v*248/256 + (f.height_q[a]-f.height_q[b])/16,-32,32)
     let moved=wave_transfer(mut f,a,b,desired)
     if north { f.north_q[a]=moved } else { f.east_q[a]=moved }
@@ -181,7 +215,7 @@ priv fn wave_edge(mut f:WaterField,a:u64,b:u64,north:bool) {
 priv fn ripple_at(mut f:WaterField,x:u64,y:u64,width:u64,depth:u64)->bool {
     let i=y*width+x
     if f.surface[i]==0 { return false }
-    let impulse:i64=if f.height_q[i]>64 { -24 } else { 24 }
+    let impulse:i64=if f.basin { 8 } else if f.height_q[i]>64 { -24 } else { 24 }
     let moved:i64=0
     if x>0 && wave_connected(f,i,i-1) { moved+=wave_transfer(mut f,i-1,i,impulse) }
     if x+1<width && wave_connected(f,i,i+1) { moved+=wave_transfer(mut f,i+1,i,impulse) }
@@ -241,13 +275,25 @@ priv fn advance_surface(mut w:World,cached:bool) {
                 w.water.east_q[i]=wave_clamp(w.water.east_q[i]+stress,-6144,6144)
             }
         }
-    } else if wet>=256 && !w.water.seeded {
-        for i in 0..w.width*w.depth {
-            if i%w.width%23==3 && i/w.width%17==8 && w.water.surface[i]>0 {
-                let _=ripple_at(mut w.water,i%w.width,i/w.width,w.width,w.depth)
+    }
+    if w.water.basin {
+        // g dt² / dx in Q12, multiplied by the local wet depth at the edge.
+        let hz=vloodx.microcells.rate(w.edge_dmm)
+        w.water.pressure_q=(40960*w.gravity_mm/(w.edge_dmm*hz*hz)).to_i64()
+    }
+    if w.water.basin && w.fields[3]>0 && w.width>=5 && w.depth>=5 {
+        let cx=w.width/2
+        let cy=w.depth/2
+        // Central outlet with adjacent intakes. Pressure drives the return flow.
+        for y in cy-1..cy+2 {
+            for x in cx-1..cx+2 {
+                let i=y*w.width+x
+                let j=if x<cx { i-1 } else if x>cx { i+1 } else if y<cy { i-w.width } else { i+w.width }
+                if wave_connected(w.water,i,j) && elevation_q(w.water,i)-elevation_q(w.water,j)<80 {
+                    if wave_transfer(mut w.water,j,i,6)>0 { w.effect_moves+=1; w.effect_total+=1 }
+                }
             }
         }
-        w.water.seeded=true
     }
     let coupled=solve_surface(mut w)
     // Alternating forward/backward sweeps avoid persistent directional
@@ -264,6 +310,7 @@ priv fn advance_surface(mut w:World,cached:bool) {
         if x+1<w.width && !(coupled && inside_flow(w,i) && inside_flow(w,i+1)) { wave_edge(mut w.water,i,i+1,false) }
         if y+1<w.depth && !(coupled && inside_flow(w,i) && inside_flow(w,i+w.width)) { wave_edge(mut w.water,i,i+w.width,true) }
     }
+    if w.water.basin && w.fields[3]==0 && w.tick%16==0 { basin_rest(mut w.water,w.width,w.depth,false) }
 }
 
 // Signed RLE [runCount, displacementQ]. Empty for 2D or still water.
@@ -554,11 +601,24 @@ test "flow releases bank soil without deleting its material or identity" {
 priv fn ocean(mut w:World) {
     w.water.open_sea=true
     let _=water_refresh(mut w)
+    // The resting inland fountains have no connection to incoming swell.
+    let sea:Vec<u8>=Vec.filled(w.width*w.depth,0)
+    let queue:Vec<u64>=[]
+    for y in 0..w.depth {
+        let i=(y+1)*w.width-1
+        if w.water.surface[i]>0 { sea[i]=1; queue.push(i) }
+    }
+    let head:u64=0
+    while head<queue.len() {
+        let i=queue[head]
+        head+=1
+        for dir in 0..4 { wave_enqueue(w.water,mut sea,mut queue,i,adjacent(w,i,dir)) }
+    }
     for y in 0..w.depth {
         let bend=1.1*std.f64.sin(y.to_f64()*0.13)+y.to_f64()*0.058
         for x in 1..w.width {
             let i=y*w.width+x
-            if !wave_connected(w.water,i,i-1) { continue }
+            if sea[i]==0 || !wave_connected(w.water,i,i-1) { continue }
             let phase=(x.to_f64()+bend)*0.53
             let cross=x.to_f64()*0.32-y.to_f64()*0.26
             let short=x.to_f64()*0.83+y.to_f64()*0.57
@@ -570,7 +630,6 @@ priv fn ocean(mut w:World) {
                 +480.0*std.f64.cos(short)+660.0*std.f64.cos(long)).to_i64()
         }
     }
-    w.water.seeded=true
 }
 
 test "native ocean swell changes slopes and preserves volume without browser time" {

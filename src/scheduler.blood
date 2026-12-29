@@ -1,0 +1,124 @@
+namespace vloodx.scheduler
+
+// Fixed-step wall-clock accumulator. Simulation determinism is defined by the
+// integer number of committed ticks; rendering may interpolate the remainder.
+@derive(Copy,std.Json)
+pub struct StepPlan {
+    pub steps:u64
+    pub interpolation_permille:u64
+    pub dropped_ns:u64
+}
+
+@derive(Copy)
+pub struct Fixed {
+    priv tick_ns:u64
+    priv accumulator_ns:u64
+    priv max_steps:u64
+    priv tick:u64
+    priv dropped_total_ns:u64
+}
+
+@derive(Copy,std.Json)
+pub struct FrameResult {
+    pub steps:u64
+    pub interpolation_permille:u64
+    pub dropped_ns:u64
+    pub moves:u64
+    pub scanned:u64
+}
+
+@derive(Copy,std.Json)
+pub struct FixedStats {
+    pub hz:u64
+    pub tick:u64
+    pub accumulator_ns:u64
+    pub dropped_total_ns:u64
+    pub max_steps_per_frame:u64
+}
+
+pub fn new(hz:u64,max_steps:u64)->Option<Fixed> {
+    if hz<1 || hz>1000 || max_steps<1 || max_steps>32 { return .None }
+    .Some(Fixed { tick_ns:1000000000/hz,accumulator_ns:0,max_steps,tick:0,dropped_total_ns:0 })
+}
+
+pub fn advance(mut s:Fixed,elapsed_ns:u64)->Option<StepPlan> {
+    if elapsed_ns>10000000000 || elapsed_ns>std.u64.MAX-s.accumulator_ns { return .None }
+    s.accumulator_ns+=elapsed_ns
+    let steps:u64=0
+    if s.tick>std.u64.MAX-s.max_steps { return .None }
+    while s.accumulator_ns>=s.tick_ns && steps<s.max_steps {
+        s.accumulator_ns-=s.tick_ns
+        s.tick+=1
+        steps+=1
+    }
+    let dropped:u64=0
+    if s.accumulator_ns>=s.tick_ns {
+        dropped=s.accumulator_ns-(s.accumulator_ns%s.tick_ns)
+        s.accumulator_ns%=s.tick_ns
+        if dropped>std.u64.MAX-s.dropped_total_ns { return .None }
+        s.dropped_total_ns+=dropped
+    }
+    .Some(StepPlan { steps,interpolation_permille:s.accumulator_ns*1000/s.tick_ns,dropped_ns:dropped })
+}
+
+// Drive the sparse-world granular reference solver with the same fixed-step
+// accumulator. This is the first end-to-end scheduler/solver integration.
+pub fn advance_granular(mut scheduler:Fixed,mut world:vloodx.chunks.World,elapsed_ns:u64)->Option<FrameResult> {
+    let .Some(plan)=advance(mut scheduler,elapsed_ns) else { return .None }
+    let moves:u64=0
+    let scanned:u64=0
+    for _ in 0..plan.steps {
+        if !vloodx.chunks.step_granular(mut world) { return .None }
+        moves+=vloodx.chunks.stats(world).last_moves
+        scanned+=vloodx.chunks.stats(world).scanned
+    }
+    .Some(FrameResult { steps:plan.steps,interpolation_permille:plan.interpolation_permille,
+        dropped_ns:plan.dropped_ns,moves,scanned })
+}
+
+pub fn stats(s:Fixed)->FixedStats {
+    FixedStats { hz:1000000000/s.tick_ns,tick:s.tick,accumulator_ns:s.accumulator_ns,
+        dropped_total_ns:s.dropped_total_ns,max_steps_per_frame:s.max_steps }
+}
+
+test "fixed scheduler accumulates partial frame and returns interpolation" {
+    let .Some(s)=new(60,8) else { assert false }
+    let .Some(a)=advance(mut s,8000000) else { assert false }
+    assert a.steps==0
+    assert a.interpolation_permille==480
+    let .Some(b)=advance(mut s,9000000) else { assert false }
+    assert b.steps==1
+    assert b.interpolation_permille==20
+    assert stats(s).tick==1
+}
+
+test "fixed scheduler caps catch up and reports discarded wall time" {
+    let .Some(s)=new(60,4) else { assert false }
+    let .Some(p)=advance(mut s,1000000000) else { assert false }
+    assert p.steps==4
+    assert p.dropped_ns>900000000
+    assert p.interpolation_permille==0
+    assert stats(s).tick==4
+    assert stats(s).dropped_total_ns==p.dropped_ns
+}
+
+test "fixed scheduler rejects invalid rate, step budget and extreme elapsed input" {
+    assert new(0,4).is_none()
+    assert new(60,0).is_none()
+    assert new(60,33).is_none()
+    let .Some(s)=new(240,8) else { assert false }
+    assert advance(mut s,10000000001).is_none()
+    assert stats(s).tick==0
+}
+
+test "fixed scheduler drives sparse granular simulation at configured rate" {
+    let .Some(s)=new(60,8) else { assert false }
+    let .Some(w)=vloodx.chunks.new(8,8,8,2) else { assert false }
+    for y in 0..8 { for x in 0..8 { assert vloodx.chunks.put(mut w,x,y,0,1) } }
+    assert vloodx.chunks.put(mut w,3,3,4,2)
+    let .Some(frame)=advance_granular(mut s,mut w,16666666) else { assert false }
+    assert frame.steps==1
+    assert frame.moves==1
+    assert vloodx.chunks.stats(w).tick==1
+    assert vloodx.chunks.stats(w).occupied==65
+}
