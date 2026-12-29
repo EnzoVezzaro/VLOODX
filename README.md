@@ -21,7 +21,11 @@ It treats pixels and voxels as physical matter: independently addressable elemen
 - Native Blood 0.0.26 toolchain, CI, tests and validation scripts.
 - Bounded 2D world with stable pixel identity and deterministic cellular motion.
 - Bounded 3D voxel world with individually editable cells, authored bonds, support connectivity and limited loose-cell motion.
-- Sparse fine-microcell prototype and local Matter Lab.\n- Standalone 16³ sparse chunk store with quotas, stable cell IDs, dirty versions, deterministic active-chunk worklists and sleep/wake state; integration into the current voxel world remains in progress.\n- Experimental sparse granular solver with deterministic active-cell scheduling, downward/diagonal movement, settled-cell sleep and neighbor wake-up; not yet a general rigid/deformable/fluid solver.\n- Fixed-step scheduler utility with bounded catch-up and explicit dropped-time accounting; not yet wired into every solver.\n- Matched Blood/Rust storage benchmark with deterministic parity assertions.
+- Sparse fine-microcell prototype and local Matter Lab.
+- Standalone 16³ sparse chunk store with quotas, stable cell IDs, dirty versions, deterministic active-chunk worklists and sleep/wake state; integration into the current voxel world remains in progress.
+- Experimental sparse granular solver with deterministic active-cell scheduling, downward/diagonal movement, settled-cell sleep and neighbor wake-up; not yet a general rigid/deformable/fluid solver.
+- Fixed-step scheduler utility with bounded catch-up and explicit dropped-time accounting; not yet wired into every solver.
+- Matched Blood/Rust storage benchmark with deterministic parity assertions.
 - Separate continuous free-pixel SoA/collision prototype.
 - Typed 24-material catalogue; not yet wired into every solver.
 - Independent hydrodynamics, particle-fluid, incompressible CFD, atmosphere and thermal experiments; not yet one coupled multiphase solver.
@@ -53,7 +57,25 @@ blood build vloodx.benchmark.main --release -o build/vloodx-bench
 ./build/vloodx-bench
 ```
 
-## Cross-language benchmarks\n\nThe CI compares both sparse storage and the granular solver against matched Rust reference kernels. See [benchmark methodology](benchmarks/README.md).\n\n## Cross-language storage benchmark\n\nRun the native Blood and Rust reference workloads and verify identical final state with:\n\n```sh\nblood build vloodx.chunks_benchmark.main --release -o build/vloodx-chunks-bench\n./build/vloodx-chunks-bench > build/blood-sparse.json\nrustc --edition=2021 -C opt-level=3 benchmarks/reference/rust_sparse_voxels.rs -o build/rust-sparse-voxels\n./build/rust-sparse-voxels > build/rust-sparse.json\npython3 scripts/compare_sparse_benchmarks.py build/blood-sparse.json build/rust-sparse.json\n```\n\nSee [benchmark methodology and limitations](benchmarks/README.md).\n\n## Interactive Matter Lab
+## Cross-language benchmarks
+
+The CI compares both sparse storage and the granular solver against matched Rust reference kernels. See [benchmark methodology](benchmarks/README.md).
+
+## Cross-language storage benchmark
+
+Run the native Blood and Rust reference workloads and verify identical final state with:
+
+```sh
+blood build vloodx.chunks_benchmark.main --release -o build/vloodx-chunks-bench
+./build/vloodx-chunks-bench > build/blood-sparse.json
+rustc --edition=2021 -C opt-level=3 benchmarks/reference/rust_sparse_voxels.rs -o build/rust-sparse-voxels
+./build/rust-sparse-voxels > build/rust-sparse.json
+python3 scripts/compare_sparse_benchmarks.py build/blood-sparse.json build/rust-sparse.json
+```
+
+See [benchmark methodology and limitations](benchmarks/README.md).
+
+## Interactive Matter Lab
 
 Run `./scripts/validate.sh`, then `python3 studio/serve.py --port 4193` and open http://127.0.0.1:4193/. The lab supports native scenarios, pixel/voxel edits, support collapse, effects, fine microcells, surface extraction, camera controls and native snapshot inspection. It is a local development lab, not a production editor or multiplayer runtime.
 
@@ -70,7 +92,8 @@ See [Matter Lab contract](docs/VOXEL-LAB.md), [benchmarks](benchmarks/README.md)
 ## Repository map
 
 - `physics.blood` — continuous free-pixel integration kernel and SoA prototype.
-- `src/` — native world, voxel, sparse chunk storage, scheduler, material, fluid, thermal, environment, CLI, MCP, tests and benchmarks.\n- `benchmarks/reference/` — matched non-Blood reference kernels for cross-language comparison.
+- `src/` — native world, voxel, sparse chunk storage, scheduler, material, fluid, thermal, environment, CLI, MCP, tests and benchmarks.
+- `benchmarks/reference/` — matched non-Blood reference kernels for cross-language comparison.
 - `studio/` — local Matter Lab presentation and interaction host.
 - `scripts/` — reproducible validation and integration tests.
 - `agent/` — MCP documentation, skills and workflows.
