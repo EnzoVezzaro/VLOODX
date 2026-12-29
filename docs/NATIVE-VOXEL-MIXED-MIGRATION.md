@@ -23,3 +23,9 @@ The renderer initially rejects mixed authority until a distinct actual-pose nati
 - Nonzero source clock origin, Q8 fractional position and SI velocity survive migration. A second physical size edit in the live mixed authority preserves its body/parcel centers and velocities, and the next delegated step advances both global and mixed tick counts exactly once.
 
 This is an explicit bounded backend integration, not landscape-wide liquid migration, validated continuum CFD or GPU/render performance evidence. Typed persistence, full thermal/gas/advection and supported dynamic rigid assemblies remain further milestones.
+
+### Larger bounded native fixture
+
+Apple Silicon / Blood release build: a 20³ grid (4 m domain, 200 mm base cells) with 2,048 ordinary liquid parcels and 16 ordinary wooden solids migrates and resizes to nominal 100 mm, then receives an external cooling input on one water parcel. Its actual stable-ID liquid becomes an independent ice body. Sixty 120 Hz outer `World.step` calls perform both component motion and thermal/contact coupling. Migration 7.625 ms; median solver step 5.672 ms; p95 6.767 ms, below 8.333 ms in this particular bounded fixture. 3,027 thermal contacts and 5,427 fluid contacts; mass residual 3.64e-12 kg, energy residual 9.54e-7 J. The final world contains 2,047 liquid parcels and 17 solid bodies with no duplicate backing grid.
+
+Reproduce: `blood build vloodx.mixed_migration_benchmark.main --release -o build/mixed-migration-benchmark`, then run that executable. This is engine-only timing; no raster, transport, display FPS or larger authored landscape claim. It does not imply all 2,048-particle configurations meet the 120 Hz budget (compact water-only particle benchmark has a higher p95).
