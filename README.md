@@ -27,10 +27,10 @@ Vloodx is a reusable physical-pixel engine written in [Blood](https://github.com
 
 Vloodx is an **agent-first engine SDK**, with native CLI, MCP and verified skills included in the distribution. Matter Lab is an optional developer testing interface, not part of the product runtime.
 
-Download the [v0.7.2 pre-alpha distribution](https://github.com/EnzoVezzaro/vloodx/releases/tag/v0.7.2) for macOS ARM64 or Linux x64, or use the versioned checksum-verifying user-local installer:
+Download the [v0.7.3 pre-alpha distribution](https://github.com/EnzoVezzaro/vloodx/releases/tag/v0.7.3) for macOS ARM64 or Linux x64, or use the versioned checksum-verifying user-local installer:
 
 ```sh
-curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.7.2/install.sh
+curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.7.3/install.sh
 bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 vloodx doctor
@@ -67,7 +67,7 @@ Open [localhost:4193](http://127.0.0.1:4193/). The local HTTP adapter forwards b
 
 The v0.7.0 developer preview includes the five-world/thirteen-lab library, actual Blood-rendered thumbnails, accessible tools, live resolution, and a reproducibly verified [same-world integration test](docs/evidence/2026-12-29-v070-integrated/README.md). This is still a bounded experimental engine.
 
-Explore the native voxel scenes, granular and liquid fixtures, gravity and supports, island landscapes, hand editing, sparse fine detail, graphical diagnostics and weather controls. Every live view (including the planar rigid workshop and microscope) uses Blood for scene rasterization. The browser displays native pixel packets and forwards controls; there is no legacy renderer fallback. See [Matter Lab contract](docs/VOXEL-LAB.md) for the exact supported details.
+Explore the native voxel scenes, granular and liquid fixtures, gravity and supports, island landscapes, hand editing, sparse fine detail, graphical diagnostics and weather controls. Every live view (including the planar rigid workshop and microscope) uses Blood for scene rasterization. The browser displays native pixel packets and forwards controls; there is no legacy renderer fallback. Live rendering uses a bounded adaptive native raster, while a paused frame restores the requested detail (up to true 1920×1080 native pixels). See the [measured render performance contract](docs/NATIVE-RENDER-PERFORMANCE.md); full-HD 60 FPS is a target, not a shipped guarantee. See [Matter Lab contract](docs/VOXEL-LAB.md) for the exact supported details.
 
 ![Native Matter Lab with the coastal plaza](docs/evidence/native/fine-fit.png)
 
