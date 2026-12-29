@@ -8,7 +8,7 @@ Start at the [README](../README.md), then explore the native API and lab.
 | World model | [World contract](WORLD-CORE.md) |
 | Interactive UI | [Matter Lab](VOXEL-LAB.md) |
 | Physics methods | [Engine playbook](physics/ENGINE-PLAYBOOK.md), [native reference models](physics/REFERENCE-PORTS.md) |
-| Structure and design | [Architecture](../ARCHITECTURE.md) |
+| Structure and design | [Architecture](../ARCHITECTURE.md), [native world runtime implementation gates](NATIVE-WORLD-RUNTIME.md) |
 | Native CLI and agent tools | [Agent guide](../agent/README.md), [MCP API](../agent/mcp/README.md) |
 | Measure and reproduce | [Benchmarks](../benchmarks/README.md) |
 | Contribute | [Contributing](../CONTRIBUTING.md), [Roadmap](../ROADMAP.md) |

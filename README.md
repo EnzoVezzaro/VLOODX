@@ -80,6 +80,8 @@ blood build vloodx.benchmark.main --release -o build/vloodx-bench
 ./build/vloodx-bench
 ```
 
+The next development milestones and their acceptance checks are tracked in the [native world runtime plan](docs/NATIVE-WORLD-RUNTIME.md).
+
 See [benchmarks and methodology](benchmarks/README.md) and [independent verification of the two CI artifacts](docs/evidence/benchmarks/2026-12-29-ci-artifact-verification.md). On the AWS runner at `62752b3`, the granular median was 0.598 ms in Blood and 0.703 ms in Rust. Blood filled the sparse fixture faster, while Rust completed reads, edits and scans faster. These results describe individual kernels. The earlier Azure run is reported separately.
 
 ## Build an integration
