@@ -24,12 +24,24 @@ priv struct DenseTrace {
     final_checkpoint_sha256:str
 }
 
-pub fn main()->u8 needs {std.sys.Stdio} {
+@derive(std.Json)
+priv struct PhaseTrace {
+    trace:DenseTrace
+    phases:Vec<vloodx.mixed_world.TickPhases>
+    outer_remainder_ns:Vec<u64>
+}
+
+pub fn main()->u8 needs {std.sys.Stdio} {run(false)}
+
+pub fn run(profile:bool)->u8 needs {std.sys.Stdio} {
     let .Some(w)=vloodx.voxel.mixed_dense_grid() else {return 1}
     if !vloodx.voxel.migrate_mixed(mut w,800) {return 2}
     let .Some(before)=vloodx.voxel.mixed_snapshot(w) else {return 3}
     if before.solids.len()!=1024 || before.water.len()!=4096 {return 4}
     if !vloodx.voxel.mixed_heat(mut w,before.water[0].id,-before.water[0].enthalpy_j-10000.0*before.water[0].mass_kg) {return 5}
+    let count=if profile {600u64} else {0u64}
+    let phases:Vec<vloodx.mixed_world.TickPhases>=Vec.with_capacity(count)
+    let remainder:Vec<u64>=Vec.with_capacity(count)
     let times:Vec<u64>=Vec.with_capacity(600)
     let under60:u64=0
     let under120:u64=0
@@ -38,8 +50,19 @@ pub fn main()->u8 needs {std.sys.Stdio} {
     let copies=std.perf.buffer_copies()
     for _ in 0..600 {
         let t=std.perf.now_ns()
-        vloodx.voxel.step(mut w,true)
-        let ns=std.perf.now_ns()-t
+        let ns=if profile {
+            let .Some(row)=vloodx.voxel.profile_mixed_tick(mut w) else {return 9}
+            let elapsed=std.perf.now_ns()-t
+            let measured=row.gravity_support_ns+row.liquid_step_ns+row.coupling_ns+
+                row.vapor_moisture_ns+row.conduction_phase_ns+row.diagnostics_ns
+            if measured>elapsed {return 10}
+            phases.push(row)
+            remainder.push(elapsed-measured)
+            elapsed
+        } else {
+            vloodx.voxel.step(mut w,true)
+            std.perf.now_ns()-t
+        }
         times.push(ns)
         if ns<=16666667 {under60+=1}
         if ns<=8333333 {under120+=1}
@@ -61,7 +84,16 @@ pub fn main()->u8 needs {std.sys.Stdio} {
     let trace=DenseTrace{model_hz:120,physical_ticks:600,samples_ns:move times,p50_ns:p50,p95_ns:p95,p99_ns:p99,max_ns:max,under_60:under60,under_120:under120,
         mass_residual_kg:s.mass_residual_kg,energy_residual_j:s.energy_residual_j,solids:s.solids.len(),liquid:s.water.len(),water_contacts:s.fluid_contacts,thermal_contacts:s.thermal_contacts,
         total_thread_allocs:heap,total_thread_bytes:allocated,total_thread_copies:copied,final_state_sha256:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(snapshot))),final_checkpoint_sha256:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(checkpoint)))}
-    let report=std.json.encode(trace)
+    // Keep the ordinary trace schema. Fail closed on the pinned physical
+    // reference when profiling, but retain the report for debugging.
+    let mismatch=profile && (trace.final_state_sha256!="9555a382748bdc733ec321d6f264c92d360e038eebc2e213f59a1daad1882e06" ||
+        trace.final_checkpoint_sha256!="a88e57d7107b4f02b75c5d491d4c8e0949a4de26e2cbb5e138c4dbb1ad3a4a0c" ||
+        trace.water_contacts!=10726705 || trace.thermal_contacts!=6177421 ||
+        trace.mass_residual_kg!=0.0 || trace.energy_residual_j!=0.00007331371307373047)
+    let report=if profile {
+        std.json.encode(PhaseTrace{trace:move trace,phases:move phases,outer_remainder_ns:move remainder})
+    } else {std.json.encode(trace)}
     std.sys.Stdio.write_out("$report\n") ?? ()
+    if mismatch {return 11}
     0
 }

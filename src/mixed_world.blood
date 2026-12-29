@@ -317,13 +317,41 @@ pub fn resize_all(mut w:World,edge:f64)->bool {
     true
 }
 
+// Profiling only. No timing field is part of World or its checkpoint.
+@derive(Copy,std.Json)
+pub struct TickPhases {
+    pub gravity_support_ns:u64
+    pub liquid_step_ns:u64
+    pub coupling_ns:u64
+    pub vapor_moisture_ns:u64
+    pub conduction_phase_ns:u64
+    pub diagnostics_ns:u64
+}
+
+priv fn empty_phases()->TickPhases {
+    TickPhases{gravity_support_ns:0,liquid_step_ns:0,coupling_ns:0,
+        vapor_moisture_ns:0,conduction_phase_ns:0,diagnostics_ns:0}
+}
+
+pub fn step(mut w:World,steps:u64)->bool {
+    let timing=empty_phases()
+    step_core(mut w,steps,false,mut timing,{ => 0u64 })
+}
+
+pub fn profile_tick(mut w:World)->Option<TickPhases> {
+    let timing=empty_phases()
+    if !step_core(mut w,1,true,mut timing,{ => std.perf.now_ns() }) {return .None}
+    .Some(timing)
+}
+
 // Shared fixed-step scheduler: solid gravity exactly once, native contact
 // support, existing liquid gravity/pressure exactly once, then additional
 // coupled support projection (with no advancement of either component).
-pub fn step(mut w:World,steps:u64)->bool {
+priv fn step_core(mut w:World,steps:u64,profile:bool,mut timing:TickPhases,clock:() -> u64 from { clock })->bool {
     if steps<1 || steps>120 || w.ticks>std.u64.MAX-steps {return false}
     let index=vloodx.cube_broadphase.empty_index()
     for _ in 0..steps {
+        let mark=if profile {clock()} else {0u64}
         // All later optional fluid coupling results depend solely on the
         // unchanged solid count and fluid tick. Admit before any mutation.
         if !vloodx.particle_fluid.coupled_step_admissible(w.water,w.solids.len(),w.ticks) {return false}
@@ -341,27 +369,37 @@ pub fn step(mut w:World,steps:u64)->bool {
         w.ground_scratch=move old
         w.seed_valid=false
         support_cached(mut w,4,mut index)
-        let .Some(contacts)=step_boundary_water(mut w,mut index) else {return false}
+        if profile {let now=clock();timing.gravity_support_ns+=now-mark;mark=now}
+        let .Some(contacts)=step_boundary_water(mut w,mut index,profile,mut timing,clock) else {return false}
         let touched=contacts>0
         w.fluid_contacts+=std.num.min(std.u64.MAX-w.fluid_contacts,contacts)
+        // The first boundary pass encloses the liquid step. Attribute
+        // the remainder (including baffle work) to coupling exactly once.
+        if profile {let now=clock();timing.coupling_ns=now-mark-timing.liquid_step_ns;mark=now}
         for _ in 0..3 {
             for i in 0..w.solids.len() {constrain(mut w.solids[i],w.bounds)}
             support_cached(mut w,2,mut index)
+            if profile {let now=clock();timing.gravity_support_ns+=now-mark;mark=now}
             let .Some(extra)=couple_boundary_water_cached(mut w,mut index) else {return false}
             if extra>0 {touched=true}
             w.fluid_contacts+=std.num.min(std.u64.MAX-w.fluid_contacts,extra)
+            if profile {let now=clock();timing.coupling_ns+=now-mark;mark=now}
         }
         for i in 0..w.solids.len() {constrain(mut w.solids[i],w.bounds)}
         support_cached(mut w,2,mut index)
+        if profile {let now=clock();timing.gravity_support_ns+=now-mark;mark=now}
         if w.vapor.len()>0 {advance_vapor(mut w)}
         let absorbed=if w.max_soil_edge>0.0 {moisture_step(mut w)} else {false}
+        if profile {let now=clock();timing.vapor_moisture_ns+=now-mark;mark=now}
         if w.thermal_active {
             let near=vloodx.particle_fluid.thermal_neighbors(w.water)
             let phase_moved=thermal_step(mut w,near)
+            if profile {let now=clock();timing.conduction_phase_ns+=now-mark;mark=now}
             if phase_moved {vloodx.particle_fluid.refresh_contact_density(mut w.water)}
             else if touched || absorbed {vloodx.particle_fluid.refresh_contact_density_from(mut w.water,near)}
         } else if touched {vloodx.particle_fluid.refresh_contact_density(mut w.water)}
         w.ticks+=1
+        if profile {timing.diagnostics_ns=clock()-mark}
     }
     true
 }
@@ -563,5 +601,29 @@ test "large mixed contact buckets conserve stable native bodies and replay in a 
     for i in 0..64 {
         assert x.solids[i].id==i+1 && x.water[i].id==i+101
         assert x.solids[i].position.z>=0.049999
+    }
+}
+
+test "mixed phase profiler deterministic clock partitions every pass with exact checkpoint parity" {
+    let .Some(a)=mixed_replay_fixture() else {assert false;return}
+    let .Some(b)=mixed_replay_fixture() else {assert false;return}
+    let reads=0u64
+    for i in 0..4 {
+        if i==1 {
+            assert apply_heat(mut a,2,-500000.0)
+            assert apply_heat(mut b,2,-500000.0)
+        }
+        assert step(mut a,1)
+        let timing=empty_phases()
+        let before=reads
+        assert step_core(mut b,1,true,mut timing,{ => reads+=1;reads })
+        assert timing.gravity_support_ns==5 && timing.liquid_step_ns==1
+        assert timing.coupling_ns==5 && timing.vapor_moisture_ns==1
+        assert timing.conduction_phase_ns==(if i==0 {0u64} else {1u64})
+        assert timing.diagnostics_ns==1
+        assert reads-before==14+timing.conduction_phase_ns
+        let .Some(left)=save_checkpoint(a) else {assert false;return}
+        let .Some(right)=save_checkpoint(b) else {assert false;return}
+        assert left==right
     }
 }

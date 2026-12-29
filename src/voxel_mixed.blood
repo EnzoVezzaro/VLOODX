@@ -186,3 +186,62 @@ test "mixed migration preserves nonzero native tick origin velocity fractions an
     assert after.tick==4 && live.ticks==1 && after.physics_hz==120
     assert live.solids[0].position.x>before.solids[0].position.x
 }
+
+// Both owning paths include these counters in the existing Matter Lab
+// step_ns interval. Only the opt-in solver call reads phase timestamps.
+priv fn finish_mixed_tick(mut w:World) {
+    w.tick+=1;w.released_step=0
+    w.scanned=vloodx.mixed_world.entity_count(w.mixed)
+    w.last_moves=vloodx.mixed_world.moving_count(w.mixed)
+    w.contacts=vloodx.mixed_world.contacts(w.mixed)
+}
+
+pub fn profile_mixed_tick(mut w:World)->Option<vloodx.mixed_world.TickPhases> {
+    if !w.mixed_mode || w.oriented_mode || w.tick==std.u64.MAX {return .None}
+    let begin=std.perf.now_ns()
+    let .Some(timing)=vloodx.mixed_world.profile_tick(mut w.mixed) else {return .None}
+    finish_mixed_tick(mut w)
+    w.step_ns=std.perf.now_ns()-begin
+    .Some(timing)
+}
+
+test "mixed phase profiler matches ordinary owning checkpoints before and after freezing" {
+    let .Some(a)=new(8,8,8) else {assert false;return}
+    assert !profile_mixed_tick(mut a).is_some()
+    assert configure(mut a,200,9810)
+    assert put(mut a,2,2,0,4)
+    assert put(mut a,2,2,1,3)
+    assert put(mut a,3,2,1,3)
+    assert migrate_mixed(mut a,1000)
+    let .Some(saved)=save_world(a) else {assert false;return}
+    let .Some(b)=load_world(saved) else {assert false;return}
+    let normal_seen=false
+    let profile_seen=false
+    for i in 0..6 {
+        if i==1 {
+            let .Some(s)=mixed_snapshot(a) else {assert false;return}
+            let p=s.water[0]
+            let delta= -p.enthalpy_j-10000.0*p.mass_kg
+            assert mixed_heat(mut a,p.id,delta)
+            assert mixed_heat(mut b,p.id,delta)
+        }
+        let normal_start=std.perf.now_ns()
+        step(mut a,true)
+        let normal_elapsed=std.perf.now_ns()-normal_start
+        let start=std.perf.now_ns()
+        let .Some(timing)=profile_mixed_tick(mut b) else {assert false;return}
+        let elapsed=std.perf.now_ns()-start
+        assert timing.gravity_support_ns+timing.liquid_step_ns+timing.coupling_ns+
+            timing.vapor_moisture_ns+timing.conduction_phase_ns+timing.diagnostics_ns<=b.step_ns
+        assert a.step_ns<=normal_elapsed && b.step_ns<=elapsed
+        assert snapshot(a).step_ns==a.step_ns && snapshot(b).step_ns==b.step_ns
+        normal_seen=normal_seen || a.step_ns>0
+        profile_seen=profile_seen || b.step_ns>0
+        assert a.tick==i+1 && a.tick==b.tick
+        let .Some(x)=save_world(a) else {assert false;return}
+        let .Some(y)=save_world(b) else {assert false;return}
+        assert x==y
+    }
+    let .Some(after)=mixed_snapshot(b) else {assert false;return}
+    assert after.freeze_count>0 && normal_seen && profile_seen
+}
