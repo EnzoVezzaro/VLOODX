@@ -1,16 +1,16 @@
 const {chromium}=require("playwright"),assert=require("node:assert/strict"),{pathToFileURL}=require("node:url"),path=require("node:path");
 (async()=>{const {unpackFrame}=await import(pathToFileURL(path.resolve(__dirname,"../studio/native-frame.mjs")));const b=await chromium.launch({channel:"chrome"});try{
  const p=await b.newPage({viewport:{width:1920,height:1080},deviceScaleFactor:1});
- const errors=[],ops=[];let pixels=null;
+ const errors=[],ops=[];let pixels=null,decodeTail=Promise.resolve();
  p.on("pageerror",e=>errors.push(e.message));
- p.on("response",async r=>{if(!r.url().endsWith("/api/lab"))return;try{const req=r.request().postDataJSON(),res=await r.json();ops.push({req,res});if(req.op==="frame"&&res.state){const f=res.state;pixels=unpackFrame(f,f.delta?pixels:null);pixels.serial=f.serial}}catch{}});
+ p.on("response",r=>{if(!r.url().endsWith("/api/lab"))return;decodeTail=decodeTail.then(async()=>{try{const req=r.request().postDataJSON(),res=await r.json();ops.push({req,res});if(["frame","step_frame"].includes(req.op)&&res.state){const f=req.op==="step_frame"?res.state.frame:res.state;pixels=unpackFrame(f,f.delta?pixels:null);pixels.serial=f.serial}}catch(error){errors.push(error.message)}})});
  const ready=()=>p.waitForSelector('#view[data-renderer="native"][aria-busy="false"]');
  await p.goto("http://127.0.0.1:"+(process.argv[2]||4247)+"/");await ready();
  await p.click('[data-filter="labs"]');await p.click('[data-scenario="14"]');await p.waitForFunction(()=>document.getElementById("sceneName").textContent==="Calibrated cube workshop");await ready();
  await p.click("#physicalCubeSize");await p.locator("#physicalSizeInput").fill("125");await p.locator("#applyCubeSize").click();
  await p.waitForFunction(()=>document.querySelector("#physicalCubeSize").textContent.includes("125 mm"));await ready();await p.waitForTimeout(300);
  if((await p.locator("#play").innerText()).includes("Pause"))await p.click("#play");
- await ready();await p.waitForTimeout(100);assert(pixels);
+ await ready();await decodeTail;assert(pixels);assert(ops.some(o=>o.req.op==="step_frame"));
  const {width:w,height:h,owners}=pixels;const box=await p.locator("#view").boundingBox();let chosen=null;
  // Pick a visible floor cube near the middle of the native buffer. Owner IDs are
  // carried directly from the Blood framebuffer, never guessed from color.

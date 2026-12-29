@@ -136,7 +136,15 @@ $("sceneFilter").onclick=e=>{
 };
 filterScenes("nature");
 function status(text){$("status").textContent=text}
-function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?1000/Number($("tickRate").value):0}playing=value;canvas.dataset.livePreview=String(value);$("play").querySelector("span").textContent=value?"Pause":"Play";
+// Playback controls wall-clock pacing only. The Blood step itself has a
+// fixed native duration; changing speed never changes gravity, dt or quality.
+function nativePlaybackHz(s=state){
+ if(s?.environment?.weather_ticks>0)return s.environment.weather_hz;
+ if(s?.bodies?.length)return 30; // eight 240 Hz rigid substeps per world tick
+ return Number(s?.physics_hz)||60;
+}
+function playbackQuantum(s=state){return 1000/(nativePlaybackHz(s)*Number($("tickRate").value))}
+function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?playbackQuantum():0}playing=value;canvas.dataset.livePreview=String(value);$("play").querySelector("span").textContent=value?"Pause":"Play";
  $("play").title=value?"Pause simulation":"Play simulation";
  $("play").classList.toggle("playing",value);}
 async function call(args){
@@ -159,6 +167,7 @@ function decode(s){
 }
 function updateStats(result){
  const s=result.state;
+ $("nativeClock").textContent=nativePlaybackHz(s)+" Hz native · "+(1000/nativePlaybackHz(s)).toFixed(2)+" ms per tick";
  $("physicalCubeSize").textContent=s.bodies?.length?"Rigid workshop":"Cube "+metric(s.cube_size_mm||s.cell_mm||250)+" mm";
  $("physicalCubeSize").disabled=!!s.bodies?.length;
  $("physicalCubeSize").title=s.cube_resize_supported?"Edit physical cube edge (mm); center stays fixed":"Physical resizing is available in solid-only scenes; large worlds support aligned shrinking.";
@@ -310,7 +319,7 @@ async function resetScene(i){
  for(const id of ["effect","weather","stopFx","throw","bomb"])$(id).hidden=flat||s.assembly_state!==0;
  document.querySelector(".powers").hidden=flat||s.assembly_state!==0;
  $("weather").value="1";
- $("tickRate").value=s.physical?"30":"60";
+ $("tickRate").value="1";
  $("inspector").textContent="No selection";apply(result,true);
  status(rigid?"Rigid workshop · Play, step or reset":"Native engine ready · click a voxel to edit");
 }
@@ -328,12 +337,13 @@ async function advance(steps=Number($("batch").value)){
 }
 async function loop(generation=loopToken){
  if(!playing||generation!==loopToken)return;
- const quantum=1000/(state?.environment?.weather_ticks>0?state.environment.weather_hz:Number($("tickRate").value)),now=performance.now();
+ const quantum=playbackQuantum(),now=performance.now();
  clockDebt=Math.min(quantum*5,clockDebt+Math.max(0,now-clockLast));clockLast=now;
  const steps=Math.min(nativeView()?Math.max(2,Number($("batch").value)):Number($("batch").value),Math.floor(clockDebt/quantum));
  if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps));if(playing&&settled(state,steps)){setPlaying(false);status("World settled · paused automatically")}}
  if(playing&&generation===loopToken)setTimeout(()=>loop(generation),Math.max(0,quantum-clockDebt-(performance.now()-clockLast)))
 }
+$("tickRate").onchange=()=>{clockLast=performance.now();clockDebt=0;};
 for(const id of ["radius","material"])$(id).addEventListener("change",()=>{
  if(mode==="paint"||mode==="erase")tool(mode);
 });
@@ -635,7 +645,7 @@ function applyCubeSize(){
  closeCubeEditor();
  action(async()=>{
   const result=await call({op:"resize_blocks",edge_dmm:Math.round(mm*10)});
-  apply(result,true);$("tickRate").value=String(result.state.physics_hz||60);tool("hand");status("Centers preserved · native cube contact and gravity");resume();
+  apply(result,true);$("tickRate").value="1";tool("hand");status("Centers preserved · native cube contact and gravity");resume();
  });
 }
 $("applyCubeSize").onclick=applyCubeSize;

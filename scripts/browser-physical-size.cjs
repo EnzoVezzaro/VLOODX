@@ -2,7 +2,7 @@ const {chromium}=require("playwright"),assert=require("node:assert/strict");
 (async()=>{const b=await chromium.launch({channel:"chrome"});try{
  const p=await b.newPage({viewport:{width:1920,height:1080},deviceScaleFactor:1});
  const errors=[],sizes=[],frames=[];p.on("pageerror",e=>{errors.push(e.message);console.error("pageerror",e.message)});
- p.on("response",async r=>{if(!r.url().endsWith("/api/lab"))return;try{const req=r.request().postDataJSON(),res=await r.json();if(req.op==="resize_blocks")sizes.push({req,res});if(req.op==="frame")frames.push({req,state:res.state});}catch{}});
+ p.on("response",async r=>{if(!r.url().endsWith("/api/lab"))return;try{const req=r.request().postDataJSON(),res=await r.json();if(req.op==="resize_blocks")sizes.push({req,res});if(["frame","step_frame"].includes(req.op))frames.push({req,state:req.op==="step_frame"?res.state.frame:res.state});}catch{}});
  const ready=()=>p.waitForSelector('#view[data-renderer="native"][aria-busy="false"]');
  await p.goto("http://127.0.0.1:"+(process.argv[2]||4247)+"/");await ready();
  await p.click('[data-filter="labs"]');await p.click('[data-scenario="14"]');await p.waitForFunction(()=>document.getElementById("sceneName").textContent==="Calibrated cube workshop");await ready();
@@ -16,7 +16,7 @@ const {chromium}=require("playwright"),assert=require("node:assert/strict");
   if((await p.locator("#play").innerText()).includes("Pause"))await p.click("#play");await ready();return result.res.state;
  }
  const a=await resize(125),c=await resize(175);
- assert.equal(a.tick,0);assert(c.tick>=a.tick);assert(frames.every(f=>f.req.zoom===1000));assert.deepEqual(errors,[]);
+ assert.equal(a.tick,0);assert(c.tick>=a.tick);assert(frames.some(f=>f.req.op==="step_frame"&&f.state.tick>0));assert(frames.every(f=>f.req.zoom===1000));assert.deepEqual(errors,[]);
  if(process.env.VLOODX_EVIDENCE)await p.screenshot({path:process.env.VLOODX_EVIDENCE+"/cube-after.png"});
  await p.click('[data-filter="nature"]');await p.click('[data-scenario="13"]');await p.waitForFunction(()=>document.getElementById("sceneName").textContent==="River highlands");await ready();
  const oldEdge=await p.locator("#physicalCubeSize").innerText();
