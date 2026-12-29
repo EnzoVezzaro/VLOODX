@@ -33,6 +33,8 @@ pub struct Index {
     priv pitch:f64
     priv bins:Map<(i64,i64,i64),u64>
     priv sparse_next:Vec<u64>
+    priv sparse_prev:Vec<u64>
+    priv changed:Vec<(u64,(i64,i64,i64))>
     priv sparse_bits:Vec<u64>
     priv cache:Map<(i64,i64,i64),CandidateSpan>
     priv indices:Vec<u64>
@@ -89,29 +91,32 @@ priv fn geometry(cubes:Vec<vloodx.contact3d.CubeBody>,query_radius:f64,tolerance
     (pitch,low,high)
 }
 pub fn empty_index()->Index {
-    Index{pitch:0.0,bins:Map.new(),sparse_next:[],sparse_bits:[],cache:Map.new(),indices:[],keys:[],dense:dense_empty(),
+    Index{pitch:0.0,bins:Map.new(),sparse_next:[],sparse_prev:[],changed:[],sparse_bits:[],cache:Map.new(),indices:[],keys:[],dense:dense_empty(),
         low:vloodx.contact3d.v(0.0,0.0,0.0),high:vloodx.contact3d.v(0.0,0.0,0.0),count:0}
 }
 // Rebuild all derived content from current centers, but retain bounded
-// vector/map capacity across consecutive passes. No old candidate span
-// survives a changed bucket/pitch/count.
+// vector/map capacity across consecutive passes. A full rebuild discards
+// every old span; the sparse incremental path separately validates changes.
 priv fn rebuild_at(mut index:Index,cubes:Vec<vloodx.contact3d.CubeBody>,pitch:f64,low:vloodx.contact3d.Vec3,high:vloodx.contact3d.Vec3) {
     let n=cubes.len()
     index.keys.clear();index.keys.reserve(n)
     for c in cubes {index.keys.push(key(c.body.position,pitch))}
     index.dense=dense_build(index.keys,pitch,low,high)
     index.bins.clear();index.cache.clear()
-    index.sparse_next.clear();index.sparse_bits.clear()
+    index.sparse_next.clear();index.sparse_prev.clear();index.changed.clear();index.sparse_bits.clear()
     index.indices.clear();index.indices.reserve(n*27)
     if index.dense.head.len()==0 {
+        index.changed.reserve(std.num.max(1,n/16)+1)
         index.bins.reserve(n)
         index.cache.reserve(n*4)
-        index.sparse_next.reserve(n)
+        index.sparse_next.reserve(n);index.sparse_prev.reserve(n)
         index.sparse_bits.reserve((n+63)/64)
         for i in 0..n {
             let k=index.keys[i]
             let previous=if index.bins.get_view(k) is .Some(prior) {prior} else {n}
             index.sparse_next.push(previous)
+            index.sparse_prev.push(n)
+            if previous!=n {index.sparse_prev[previous]=i}
             index.bins.insert(k,i)
         }
         for _ in 0..(n+63)/64 {index.sparse_bits.push(0)}
@@ -124,20 +129,92 @@ pub fn build(cubes:Vec<vloodx.contact3d.CubeBody>,query_radius:f64,tolerance:f64
     rebuild_at(mut index,cubes,pitch,low,high)
     move index
 }
-// Reuse candidate rows only after checking every current authoritative
-// body's exact bucket index and the current pitch. The same bucket
-// membership is the complete input to the original ordered candidate rows.
+// Remove only rows whose one-cell neighborhood contains a changed cell.
+priv fn invalidate_sparse_rows(mut index:Index,k0:(i64,i64,i64)) {
+    let (x,y,z)=k0
+    for dz in 0..3 {for dy in 0..3 {for dx in 0..3 {
+        let k=(x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)
+        let _=index.cache.remove(k)
+    }}}
+}
+priv fn relocate_sparse_member(mut index:Index,i:u64,next_key:(i64,i64,i64)) {
+    let old_key=index.keys[i]
+    let n=index.count
+    let previous=index.sparse_prev[i]
+    let next=index.sparse_next[i]
+    if previous==n {
+        if next==n {let _=index.bins.remove(old_key)} else {index.bins.insert(old_key,next)}
+    } else {index.sparse_next[previous]=next}
+    if next!=n {index.sparse_prev[next]=previous}
+    let head=if index.bins.get_view(next_key) is .Some(prior) {prior} else {n}
+    index.sparse_prev[i]=n
+    index.sparse_next[i]=head
+    if head!=n {index.sparse_prev[head]=i}
+    index.bins.insert(next_key,i)
+    index.keys[i]=next_key
+}
+priv fn would_build_dense(n:u64,pitch:f64,low:vloodx.contact3d.Vec3,high:vloodx.contact3d.Vec3)->bool {
+    if n<48 {return false}
+    let (lx,ly,lz)=key(low,pitch)
+    let (hx,hy,hz)=key(high,pitch)
+    let nx=(hx-lx+5).to_u64()
+    let ny=(hy-ly+5).to_u64()
+    let nz=(hz-lz+5).to_u64()
+    if nx>32768 || ny>32768 || nz>32768 {return false}
+    let area=nx*ny*nz
+    area<=32768 && area<=n*12
+}
+// Return true only when the sparse membership was completely checked and
+// advanced. Large drift or a more suitable compact domain takes the exact
+// original fresh rebuild. The row cap bounds dead span storage.
+priv fn refresh_sparse_members(mut index:Index,cubes:Vec<vloodx.contact3d.CubeBody>,pitch:f64,low:vloodx.contact3d.Vec3,high:vloodx.contact3d.Vec3)->bool {
+    let n=cubes.len()
+    if n==0 || index.dense.head.len()!=0 || index.sparse_prev.len()!=n {return false}
+    index.changed.clear()
+    let limit=std.num.max(1,n/16)
+    index.changed.reserve(limit+1)
+    for i in 0..n {
+        let k=key(cubes[i].body.position,pitch)
+        if k!=index.keys[i] {
+            index.changed.push((i,k))
+            if index.changed.len()>limit {return false}
+        }
+    }
+    if index.changed.len()==0 {return true}
+    if would_build_dense(n,pitch,low,high) {return false}
+    let clear_all=index.indices.len()>n*27*2 || index.cache.len()>n*32
+    if clear_all {index.indices.clear();index.cache.clear()}
+    for k in 0..index.changed.len() {
+        let (i,next_key)=index.changed[k]
+        let old_key=index.keys[i]
+        if !clear_all {
+            invalidate_sparse_rows(mut index,old_key)
+            invalidate_sparse_rows(mut index,next_key)
+        }
+        relocate_sparse_member(mut index,i,next_key)
+    }
+    true
+}
+
+// Reuse candidate rows only after checking current authoritative
+// bucket membership and pitch. The same bucket membership is the complete
+// input to the original ordered candidate rows; local changes invalidate
+// only rows with changed membership in their one-cell neighborhood.
 // Narrow phase still reads live positions and all original sweeps run.
 // Update exact bounding extents even when every bucket is unchanged.
 pub fn refresh(mut index:Index,cubes:Vec<vloodx.contact3d.CubeBody>,query_radius:f64,tolerance:f64)->bool {
     let (pitch,low,high)=geometry(cubes,query_radius,tolerance)
     let same=index.count==cubes.len() && index.pitch==pitch
-    if same {
+    if same && index.dense.head.len()==0 && refresh_sparse_members(mut index,cubes,pitch,low,high) {
+        index.low=low;index.high=high
+        return index.changed.len()==0
+    }
+    if same && (index.dense.head.len()>0 || cubes.len()==0) {
         for i in 0..cubes.len() {
             if key(cubes[i].body.position,pitch)!=index.keys[i] {same=false;break}
         }
     }
-    if same {
+    if same && (index.dense.head.len()>0 || cubes.len()==0) {
         index.low=low;index.high=high
         return true
     }
@@ -411,4 +488,40 @@ test "sparse native cube changed-bucket rebuild reuses warm storage with exact f
     assert std.perf.heap_allocs()==alloc && std.perf.heap_bytes()==bytes && std.perf.buffer_copies()==copies
     let fresh=build(cubes,0.0,0.000001)
     for c in cubes {assert candidates(mut index,c.body.position)==candidates(mut fresh,c.body.position)}
+}
+
+test "sparse incremental membership preserves unaffected spans and exact ordered rows after shared-bucket moves" {
+    let cubes:Vec<vloodx.contact3d.CubeBody>=[]
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    for i in 0..96 {
+        let shift=if i>47 {30.0} else {0.0}
+        let p=vloodx.contact3d.v(0.025+(i%8).to_f64()*0.02+shift,0.025+(i/8%6).to_f64()*0.02+shift,0.025+(i/48).to_f64()*0.02+shift)
+        let .Some(c)=vloodx.contact3d.cube_body(i+1,4,p,zero,0.08,1600.0) else {assert false;return}
+        cubes.push(move c)
+    }
+    let index=build(cubes,0.0,0.000001)
+    assert index.dense.head.len()==0
+    let remote=cubes[80].body.position
+    let stable=candidate_span(mut index,remote)
+    let stable_rows=candidates(mut index,remote)
+    let old=cubes[0].body.position
+    let before=candidates(mut index,old)
+    assert before.len()>0
+    // Remove several members from one linked bucket (including interior
+    // members), then insert into one and two different adjacent buckets.
+    cubes[0].body.position.x+=0.25
+    cubes[1].body.position.x+=0.25
+    cubes[2].body.position.y+=0.25
+    assert !refresh(mut index,cubes,0.0,0.000001)
+    assert index.changed.len()==3
+    let after=candidate_span(mut index,remote)
+    assert after.start==stable.start && after.end==stable.end
+    assert candidates(mut index,remote)==stable_rows
+    assert candidates(mut index,old)==reference_candidates(cubes,index,old)
+    for c in cubes {assert candidates(mut index,c.body.position)==reference_candidates(cubes,index,c.body.position)}
+    // More than the bounded incremental allowance must rebuild the index.
+    for i in 10..20 {cubes[i].body.position.z+=0.25}
+    assert !refresh(mut index,cubes,0.0,0.000001)
+    assert index.changed.len()==0 && index.indices.len()==0
+    for c in cubes {assert candidates(mut index,c.body.position)==reference_candidates(cubes,index,c.body.position)}
 }
