@@ -85,3 +85,15 @@ simulating them independently.
 [Native microcell measurements](results/m2-microcells-2026-12-29.json).
 [Native landscape/wave measurements](results/m2-landscapes-water-2026-12-29.json).
 Do not interpret logical cell counts as active particles per frame or display FPS.
+
+### Linked refinement, planar rigid contacts, spillway and mesh cache
+
+Validation includes the release-mode 1,024-grain drop and idle windows
+(120 ticks each), four-disk rolling impact (2,400 ticks at 240 Hz), and
+60-tick landscape runs including a spillway with erosion. Each landscape
+warms a native 8³ tile cache, runs the simulation, compares its surface
+packet to full extraction and immediately encodes an unchanged packet.
+The timings include RLE encoding, which still visits the entire lattice.
+Cache payload counts one byte per address and per tile, excluding allocation
+overhead. The browser receives full snapshots. Wall-clock single samples
+are diagnostic only and should be repeated before drawing conclusions.

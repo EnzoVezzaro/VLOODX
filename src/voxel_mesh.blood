@@ -19,13 +19,15 @@ pub fn surface_mask(w:World,i:u64)->u64 {
     mask
 }
 
-pub fn surface_runs(w:World)->Vec<u64> {
+pub fn surface_runs(w:World)->Vec<u64> { encode_mesh(w,false) }
+
+priv fn encode_mesh(w:World,cached:bool)->Vec<u64> {
     let runs:Vec<u64>=[]
     if w.depth==1 { return move runs }
     let prev:u64=0
     let count:u64=0
     for i in 0..w.cells.len() {
-        let mask=surface_mask(w,i)
+        let mask=if cached { w.mesh.masks[i].to_u64() } else { surface_mask(w,i) }
         let value=if mask>0 { w.cells[i].material.to_u64()*32+mask } else { 0 }
         if count==0 { prev=value }
         if value==prev { count+=1 } else {
@@ -40,4 +42,98 @@ pub fn surface_runs(w:World)->Vec<u64> {
         runs.push(prev)
     }
     move runs
+}
+
+// Keep a byte per lattice address for face visibility. The cache is lazy.
+// Dirty flags are 8³ tiles; changing a boundary also affects the adjacent tile.
+priv struct MeshCache {
+    priv masks:Vec<u8>
+    priv dirty:Vec<u8>
+    priv nx:u64
+    priv ny:u64
+    priv count:u64
+}
+
+priv fn mesh_new(width:u64,depth:u64,height:u64)->MeshCache {
+    let nx=(width+7)/8
+    let ny=(depth+7)/8
+    let n=nx*ny*((height+7)/8)
+    MeshCache { masks:[],dirty:Vec.filled(n,1),nx,ny,count:n }
+}
+
+priv fn mark_tile(mut c:MeshCache,k:u64) {
+    if c.dirty[k]==0 { c.dirty[k]=1; c.count+=1 }
+}
+
+priv fn invalidate(mut w:World,i:u64) {
+    if w.mesh.masks.len()==0 { return }
+    let x=i%w.width
+    let y=i/w.width%w.depth
+    let z=i/(w.width*w.depth)
+    let nx=w.mesh.nx
+    let layer=nx*w.mesh.ny
+    let k=x/8+y/8*nx+z/8*layer
+    mark_tile(mut w.mesh,k)
+    if x%8==0 && x>0 { mark_tile(mut w.mesh,k-1) }
+    if x%8==7 && x+1<w.width { mark_tile(mut w.mesh,k+1) }
+    if y%8==0 && y>0 { mark_tile(mut w.mesh,k-nx) }
+    if y%8==7 && y+1<w.depth { mark_tile(mut w.mesh,k+nx) }
+    if z%8==0 && z>0 { mark_tile(mut w.mesh,k-layer) }
+    if z%8==7 && z+1<w.height { mark_tile(mut w.mesh,k+layer) }
+}
+
+priv fn rebuild(mut w:World)->u64 {
+    if w.depth==1 || w.mesh.count==0 { return 0 }
+    let total=w.mesh.count
+    if w.mesh.masks.len()==0 { w.mesh.masks=Vec.filled(w.cells.len(),0) }
+    for k in 0..w.mesh.dirty.len() {
+        if w.mesh.dirty[k]==0 { continue }
+        let x0=k%w.mesh.nx*8
+        let y0=k/w.mesh.nx%w.mesh.ny*8
+        let z0=k/(w.mesh.nx*w.mesh.ny)*8
+        for z in z0..std.num.min(z0+8,w.height) {
+            for y in y0..std.num.min(y0+8,w.depth) {
+                for x in x0..std.num.min(x0+8,w.width) {
+                    let i=(z*w.depth+y)*w.width+x
+                    let mask=surface_mask(w,i)
+                    w.mesh.masks[i]=mask.to_u8()
+                }
+            }
+        }
+        w.mesh.dirty[k]=0
+    }
+    w.mesh.count=0
+    total
+}
+
+pub fn cached_snapshot(mut w:World)->Snapshot {
+    let start=std.perf.now_ns()
+    let tiles=rebuild(mut w)
+    let elapsed=std.perf.now_ns()-start
+    let packet=pack_snapshot(w,true)
+    packet.mesh_tiles=tiles
+    packet.surface_ns+=elapsed
+    move packet
+}
+
+test "eight-cell seams invalidate both faces including clipped outer tiles" {
+    let .Some(w)=new(17,9,10) else { assert false }
+    box_fill(mut w,0,0,0,17,9,10,1)
+    assert cached_snapshot(mut w).mesh_tiles==12
+    assert cached_snapshot(mut w).mesh_tiles==0
+    assert erase(mut w,7,7,7)
+    let data=cached_snapshot(mut w)
+    assert data.mesh_tiles==4
+    assert data.surface_runs==surface_runs(w)
+    assert put(mut w,7,7,7,3)
+    assert cached_snapshot(mut w).surface_runs==surface_runs(w)
+}
+
+test "moving water invalidates both endpoints with exact surface parity" {
+    let .Some(w)=scenario(17) else { assert false }
+    for _ in 0..32 {
+        let packet=cached_snapshot(mut w)
+        assert packet.surface_runs==surface_runs(w)
+        step(mut w,true)
+    }
 }
