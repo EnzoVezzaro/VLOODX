@@ -1,3 +1,4 @@
+import {unpackFrame,faceAt} from "./native-frame.mjs";
 "use strict";
 import {ISO_Y,ISO_Z,projectIso,extentFor,nearestFace,rasterFace} from "./depth.mjs";
 const $=id=>document.getElementById(id);
@@ -165,10 +166,9 @@ function initGPU(){
  gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
  gpuResolution=gl.getUniformLocation(gpuProgram,"u_resolution");
   gpuName="WebGL2";return true
- }catch(e){console.warn("WebGL unavailable",e.message);gl=null;$("renderer").value="canvas";$("renderer").options[0].disabled=true;return false}
+ }catch(e){console.warn("WebGL unavailable",e.message);gl=null;$("renderer").value="canvas";$("renderer").querySelector('[value="gpu"]').disabled=true;return false}
 }
 let timerExt=null,pendingGPU=null;
-initGPU();
 function vertex(q,c,i,m){gpuVertices[gpuCount++]=q[0];gpuVertices[gpuCount++]=q[1];gpuVertices[gpuCount++]=q[2];gpuVertices[gpuCount++]=c[0];gpuVertices[gpuCount++]=c[1];gpuVertices[gpuCount++]=c[2];
  gpuVertices[gpuCount++]=i===1||i===2?1:0;
  gpuVertices[gpuCount++]=i>=2?1:0;
@@ -198,6 +198,56 @@ function flushGPU(reuse){
  gl.drawArrays(gl.TRIANGLES,0,gpuCount/9);
  if(measure){gl.endQuery(timerExt.TIME_ELAPSED_EXT);requestAnimationFrame(readGPU)}
 }
+let frameSerial=0,frameTask=null,nativeImage=null;
+function nativeView(){return $("renderer").value==="native"&&!state?.bodies?.length}
+function frameRequest(){
+ const factor=Math.min(devicePixelRatio||1,1920/width,1280/height,Math.sqrt(1200000/(width*height)));
+ return {op:"frame",fw:Math.max(96,Math.floor(width*factor)),fh:Math.max(96,Math.floor(height*factor)),
+  pan_x:Math.round(panX*factor),pan_y:Math.round(panY*factor),turn:rotation,
+  zoom:Math.max(1,Math.min(16000,Math.round(zoom*1000))),grid:showGrid,shadows:prefs.shadows,detail:Number($("detail").value)};
+}
+function requestFrame(){
+ frameSerial++;
+ canvas.setAttribute("aria-busy","true");
+ if(frameTask)return;
+ frameTask=(async()=>{
+  while(nativeView()){
+   const serial=frameSerial,started=performance.now(),request=frameRequest();
+   const {state:f}=await call(request);
+   if(!nativeView())break;
+   if(serial!==frameSerial)continue;
+   if(f.tick!==state.tick)throw Error("Frame tick changed · refresh the scene");
+   const {rgba,owners}=unpackFrame(f);
+   if(canvas.width!==f.width||canvas.height!==f.height){canvas.width=f.width;canvas.height=f.height}
+   ctx.putImageData(new ImageData(rgba,f.width,f.height),0,0);
+   nativeImage={width:f.width,height:f.height,owners,turn:f.turn};
+   transform={flat:state.depth===1,scale:f.scale*width/f.width,ox:f.ox*width/f.width,oy:f.oy*height/f.height};
+   // Retain a visible top-face selection for existing center-target controls.
+   faces=[];
+   for(let r=0;r<Math.max(f.width,f.height)&&faces.length===0;r+=2){
+    for(const sign of [-1,1]){
+     const row=Math.floor(f.height/2)+r*sign;if(row<0||row>=f.height)continue;
+     for(let col=0;col<f.width;col++){
+      const tag=owners[row*f.width+col];if(!tag||(tag&3))continue;
+      const hit=faceAt(tag,state,f.turn),x=col*width/f.width,y=row*height/f.height;
+      faces.push({...hit,minX:x,maxX:x,minY:y,maxY:y});
+     }
+    }
+   }
+   nativeFaceCells=f.cells;renderMs=performance.now()-started;
+   $("nativeSurfaceCells").textContent=fmt(f.cells);$("submitted").textContent=fmt(f.faces);
+   $("viewBadge").textContent="BLOOD CPU · "+f.width+" × "+f.height;
+   $("gpuMs").textContent="—";$("drawMs").textContent=(f.raster_ns/1e6).toFixed(2)+" ms";
+   $("pixelScale").textContent=(f.scale*(transform.flat?1:2)).toFixed(1)+" buffer px / cell · "+renderMs.toFixed(1)+" ms frame";
+   $("frameReport").textContent="Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px · "+fmt(f.fine_faces)+" detail faces · "+f.detail+"× surface LOD";
+   canvas.dataset.tick=f.tick;canvas.dataset.renderer="native";
+   break;
+  }
+ })().catch(error=>{setPlaying(false);status(error.message);nativeImage=null}).finally(()=>{
+  frameTask=null;canvas.setAttribute("aria-busy","false");
+ });
+}
+
 let state=null,grid=null,nativeSurfaces=[],nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,zoom=1,panX=0,panY=0;
 let playing=false,mode="hand",width=0,height=0,transform=null,drag=null,renderMs=0;
 let requestCount=0,showGrid=false,loopToken=0,clockLast=0,clockDebt=0;
@@ -316,7 +366,9 @@ function apply(result,force=false){
  }
  const waveChanged=!lastWaterRuns||lastWaterRuns.length!==(s.water_runs||[]).length||(s.water_runs||[]).some((v,i)=>v!==lastWaterRuns[i]);const changed=force||phaseChanged||!state||state.width!==s.width||state.depth!==s.depth||state.height!==s.height||!lastRuns||lastRuns.length!==s.runs.length||s.runs.some((v,i)=>v!==lastRuns[i]);
  state=s;
- if(changed){grid=decode(s);decodeNativeSurfaces(s);shadows=lightField(s);lastRuns=s.runs}
+ if(changed){grid=decode(s);lastRuns=s.runs}
+ if(nativeView()){updateStats(result);render();return}
+ if(changed){decodeNativeSurfaces(s);shadows=lightField(s)}
  if(changed||waveChanged||s.bodies?.length){decodeWater(s);lastWaterRuns=s.water_runs||[];render(!changed&&waveChanged)}
  updateStats(result);refreshAtmosphere();
 }
@@ -325,7 +377,7 @@ function apply(result,force=false){
 let tail=Promise.resolve(),pending=0;
 function enqueue(fn){
  pending++;
- const task=tail.then(fn);
+ const task=tail.then(async()=>{await fn();await frameTask});
  tail=task.catch(e=>{setPlaying(false);status(e.message)}).finally(()=>pending--);
  return tail;
 }
@@ -367,14 +419,16 @@ async function resetScene(i){
  const profile=i!==16&&prefs.edge?{edge_dmm:Math.round(prefs.edge*10),gravity_mm:prefs.gravity}:{};
  const result=await call({op:"reset",scenario:i,divisions:prefs.divisions,...profile});
  const s=result.state,flat=s.depth===1,rigid=!!s.bodies?.length;
+ if(rigid&&$("renderer").value==="native"){$("renderer").value="canvas";$("renderer").dataset.restore="native"}
+ else if(!rigid&&$("renderer").dataset.restore){$("renderer").value="native";delete $("renderer").dataset.restore}
  document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
- scene=i;rotation=0;zoom=prefs.zoom;panX=panY=0;tool(rigid?"pan":"hand");setPalette(i);
+ nativeImage=null;scene=i;rotation=0;zoom=prefs.zoom;panX=panY=0;tool(rigid?"pan":"hand");setPalette(i);
  for(const b of document.querySelectorAll(".scene")){
   b.classList.toggle("active",Number(b.dataset.scenario)===i);
   b.setAttribute("aria-pressed",String(b.classList.contains("active")));
  }
  $("sceneName").textContent=scenarios[i][1];$("description").textContent=scenarios[i][3];
- for(const id of ["rotate","renderer"])$(id).disabled=flat;
+ $("rotate").disabled=flat;$("renderer").disabled=rigid;
  for(const id of ["solver","grid","radius","material"])$(id).disabled=rigid;
  for(const button of document.querySelectorAll("[data-mode]")){
   button.disabled=(rigid&&button.id!=="pan")||(flat&&(button.dataset.mode==="ripple"||Object.hasOwn(climateTips,button.dataset.mode)));
@@ -445,9 +499,14 @@ $("viscosity").onchange=()=>{
  const viscosity=Number($("viscosity").value);
  enqueue(async()=>{apply(await call({op:"resistance",viscosity}));status("Native flow resistance updated")});
 };
+$("detail").onchange=()=>render();
 $("renderer").onchange=()=>{
+ if($("renderer").value==="gpu"&&!gl)initGPU();
+ if(!nativeView()){
+  decodeNativeSurfaces(state);shadows=lightField(state);decodeWater(state);lastWaterRuns=state.water_runs||[];
+ }
  if(showGrid&&$("renderer").value==="gpu"){showGrid=false;$("grid").setAttribute("aria-pressed","false");$("grid").classList.remove("active")}
- render()
+ resize()
 };
 $("solver").onchange=()=>status($("solver").value==="cached"?"Active-cell traversal enabled":"Dense reference traversal enabled");
 for(const id of ["tools","climateTools"])$(id).onclick=e=>{
@@ -509,7 +568,7 @@ $("settingsForm").onsubmit=e=>{
    if(reset)await resetScene(scene);
    else{
     if(previous.zoom!==prefs.zoom){zoom=prefs.zoom;panX=panY=0}
-    shadows=lightField(state);render();
+    if(!nativeView())shadows=lightField(state);render();
    }
   }catch(error){prefs=previous;$("settingsNotice").textContent=error.message;return}
   $("settingsDialog").close();
@@ -630,6 +689,13 @@ function renderIso(reuse){
 }
 function render(wavesOnly=false){
  if(!state||!grid||width<1||height<1)return;
+ $("detail").disabled=!nativeView()||state.depth===1;
+ if(nativeView()){
+  useGPU=false;gpuCanvas.style.visibility="hidden";fxCanvas.style.visibility="hidden";
+  requestFrame();return;
+ }
+ frameSerial++;nativeImage=null;canvas.dataset.renderer="legacy";
+ fxCanvas.style.visibility="visible";$("frameReport").textContent="Legacy browser renderer";
  let started=performance.now();ctx.clearRect(0,0,width,height);
  const reuse=wavesOnly&&useGPU&&state.depth>1&&!!gl&&!showGrid&&$("renderer").value==="gpu";
  if(reuse)faces.length=staticFaces;else faces=[];
@@ -640,7 +706,7 @@ function render(wavesOnly=false){
  $("submitted").textContent=fmt(faces.length);
  if(!useGPU||!timerExt)$("gpuMs").textContent="—";
  if(useGPU)flushGPU(reuse);else if(state.depth>1)renderReference();
- $("viewBadge").textContent=state.depth===1?"2D · CANVAS":(useGPU?"ISO · WEBGL2 DEPTH":"ISO · CPU DEPTH");
+ $("viewBadge").textContent=state.depth===1?"LEGACY · 2D CANVAS":(useGPU?"LEGACY · WEBGL2 DEPTH":"LEGACY · JS CPU DEPTH");
  renderMs=performance.now()-started;$("drawMs").textContent=renderMs.toFixed(1)+" ms";$("pixelScale").textContent=(transform.scale*(transform.flat?1:2)*(canvas.width/width)).toFixed(1)+" device px / cell width"+(state.cell_mm&&scene!==16?" · "+metric(state.width*state.cell_mm/1000)+" m wide":"");refreshAtmosphere();
 }
 // Cosmetic atmospheric rendering reads native effect phase and position.
@@ -707,9 +773,15 @@ function drawAtmosphere(){
   fx.strokeRect(drag.px-r,drag.py-r,2*r,2*r);
  }
 }
-function refreshAtmosphere(){if(fxFrame)cancelAnimationFrame(fxFrame);fxFrame=requestAnimationFrame(drawAtmosphere)}
+function refreshAtmosphere(){if(nativeView())return;if(fxFrame)cancelAnimationFrame(fxFrame);fxFrame=requestAnimationFrame(drawAtmosphere)}
 
 function pick(px,py){
+ if(nativeView()){
+  const f=nativeImage;if(!f||px<0||py<0||px>=width||py>=height)return null;
+  const hit=faceAt(f.owners[Math.floor(py*f.height/height)*f.width+Math.floor(px*f.width/width)],state,f.turn);
+  if(hit)hit.material=cell(hit.x,hit.y,hit.z);
+  return hit;
+ }
  if(!transform)return null;
  if(transform.flat){let x=Math.floor((px-transform.ox)/transform.scale),z=state.height-1-Math.floor((py-transform.oy)/transform.scale);if(x>=0&&x<state.width&&z>=0&&z<state.height)return{x,y:0,z,normal:[0,0,1]};return null}
  return nearestFace(faces,px,py)

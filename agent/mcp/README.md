@@ -146,3 +146,16 @@ effect kind 5 supplies a 40-tick scene rain field. shower retains the
 eight-column local model. breeze supplies a 120-tick surface wind field.
 wind contains column and elevation pairs. Each field samples at most
 64 stratified columns per tick. stop_effect clears pending weather.
+
+frame is a read-only snapshot of the native voxel camera. The planar
+rigid workshop uses its own legacy presentation. fw and fh are pixel
+dimensions (96–1920 and 96–1280, product ≤ 1200000), zoom is per mille
+(1–16000), pan_x and pan_y are signed framebuffer offsets (±100000),
+turn is 0–3. shadows and grid are booleans. The response includes tick,
+projection, face counts, visible pixel count, native draw and pack times.
+pixels uses nine printable ASCII digits per horizontal run in row-major
+order, permitting runs across rows. Subtract 48 from each six-bit digit.
+First digit is run length minus one, next four encode RGB24 least significant
+digit first, final four encode a face tag in the same order. Zero is the
+background. For voxel index i the tag is 4 × (i+1) plus 0 for top, 1 for
+the positive camera U face or 2 for the positive camera V face.

@@ -3,8 +3,12 @@
 A working browser front end for the **native Blood** voxel solver. It is not a
 JavaScript simulation or a pre-rendered sequence. Every edit and step passes
 to a persistent native executable through the official MCP stdio package.
-The browser only decodes authoritative snapshots, projects visible faces,
-renders, and picks a voxel under the pointer.
+The default voxel view uses the Blood CPU rasterizer. Blood selects mesh
+faces, projects the camera, shades surfaces, tests depth and sends the
+finished RGB buffer and face tags. The browser decodes runs, presents
+the buffer, and sends input. The WebGL2 and JavaScript triangle views
+remain labeled legacy references. The planar disk workshop and the
+separate microscope slice still use browser presentation.
 
 ## Start
 

@@ -18,12 +18,13 @@ fs.mkdirSync("build/quality",{recursive:true});
  const click=id=>p.click("#"+id);
  const run=async(op,fn)=>{const response=reply(op);await fn();const result=await(await response).json();assert(result.state,result.error);return result.state};
  const scene=i=>run("reset",()=>p.click('[data-scenario="'+i+'"]'));
- const shot=name=>p.screenshot({path:"build/quality/"+name+".png"});
+ const ready=()=>p.waitForSelector('#view[data-renderer="native"][aria-busy="false"]');
+ const shot=async name=>{await ready();await p.screenshot({path:"build/quality/"+name+".png"})};
  await p.goto(origin);await p.waitForSelector(".scene.active");
  const headers={Origin:origin,"X-Vloodx-Token":await p.locator('meta[name="vloodx-token"]').getAttribute("content")};
  const inspect=async({x,y,z})=>(await(await p.request.post(origin+"/api/lab",{headers,data:{op:"inspect",x,y,z}})).json()).state;
  await click("settings");if(await p.isChecked("#autoPlay"))await click("autoPlay");await click("saveSettings");
- const work=await scene(14);await click("fit");
+ const work=await scene(14);await click("fit");await ready();
  const box=await p.locator("#view").boundingBox();
  const x=box.x+box.width*.45,y=box.y+box.height*.67;
  const grab=async()=>{
@@ -71,8 +72,28 @@ fs.mkdirSync("build/quality",{recursive:true});
   await shot(button);await run("stop_effect",()=>click("stopFx"));
  }
  console.log("PASS global weather quadrants and ledger");
- await scene(12);await p.click('[data-mode="erase"]');
+ await scene(12);await ready();await p.click('[data-mode="erase"]');
  const erased=await run("erase",()=>p.mouse.click(x,y));assert.equal(erased.removed,1);
+ await ready();
+ const {compare}=await import("./raster-parity.mjs");
+ const {unpackFrame}=await import("../studio/native-frame.mjs");
+ await click("settings");if(await p.isChecked("#shadows"))await click("shadows");await click("saveSettings");
+ await ready();
+ const f0=reply("frame");
+ const fixture=await scene(14);
+ for(let t=0;t<4;t++){
+  const f=t===0?(await(await f0).json()).state:await run("frame",()=>click("rotate"));
+  await ready();compare(fixture,f);
+  const rgba=unpackFrame(f).rgba;
+  const hash=require("node:crypto").createHash("sha256").update(rgba).digest("hex");
+  const displayed=await p.locator("#view").evaluate(async c=>{
+   const pixels=c.getContext("2d").getImageData(0,0,c.width,c.height).data;
+   const digest=await crypto.subtle.digest("SHA-256",pixels);
+   return Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,"0")).join("");
+  });
+  assert.equal(hash,displayed);
+ }
+ console.log("PASS exact RGBA canvas match in four rotations");
  assert.deepEqual(errors,[]);
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

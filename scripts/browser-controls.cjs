@@ -49,6 +49,7 @@ fs.mkdirSync("build/controls",{recursive:true});
  const tool=op=>p.click('[data-mode="'+op+'"]');
  const pause=async()=>{if((await read("play")).includes("Pause"))await click("play")};
  await p.goto("http://127.0.0.1:"+port);await p.waitForSelector(".scene.active");
+ await select("renderer","gpu");
  await click("settings");await select("cubeSize",500);await select("gravity",3710);
  await select("startZoom",1.25);await click("shadows");await click("autoPlay");await shot("settings");
  const metric=await post("reset",()=>click("saveSettings"));

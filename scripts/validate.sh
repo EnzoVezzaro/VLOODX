@@ -28,3 +28,5 @@ blood build vloodx.rigid.main --release -o build/vloodx-rigid
 ./build/vloodx-rigid
 blood build vloodx.environment_benchmark.main --release -o build/vloodx-environment
 ./build/vloodx-environment
+blood build vloodx.raster_benchmark.main --release -o build/vloodx-raster
+./build/vloodx-raster
