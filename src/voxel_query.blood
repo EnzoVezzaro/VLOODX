@@ -86,8 +86,55 @@ priv fn boundary_time(origin:f64,d:f64,cell:i64,pitch:f64)->f64 {
     else {1.0e30}
 }
 
-// Read-only ordinary scene selection. Grid mode traverses only intersected
-// cells (3D DDA). Independent cube mode queries actual collider positions,
+// Traverse only the actual fine cells inside an edited coarse envelope.
+// Uniform blocks remain a single slab, so high subdivisions do not expand
+// untouched terrain. All occupancy reads use the linked microcell authority.
+// Static painted cells keep the coarse owner identity; a free grain in air
+// retains its grain ID (zero denotes an unowned painted microcell).
+priv fn edited_grid_hit(w:World,origin:vloodx.contact3d.Vec3,unit:vloodx.contact3d.Vec3,x:i64,y:i64,z:i64,pitch:f64,limit:f64,n:u64,parent:u64)->Option<GeometryHit> {
+    let lo=vloodx.contact3d.v(x.to_f64()*pitch,y.to_f64()*pitch,z.to_f64()*pitch)
+    let hi=vloodx.contact3d.add(lo,vloodx.contact3d.v(pitch,pitch,pitch))
+    let .Some(interval)=ray_box(origin,unit,lo,hi,limit) else {return .None}
+    let q=pitch/n.to_f64()
+    let mnx=x*n.to_i64()
+    let mny=y*n.to_i64()
+    let mnz=z*n.to_i64()
+    let maxx=mnx+n.to_i64()-1
+    let maxy=mny+n.to_i64()-1
+    let maxz=mnz+n.to_i64()-1
+    let p=vloodx.contact3d.add(origin,vloodx.contact3d.mul(unit,interval.enter+q*1e-8))
+    let fx=std.num.max(mnx,std.num.min(maxx,(p.x/q).floor().to_i64()))
+    let fy=std.num.max(mny,std.num.min(maxy,(p.y/q).floor().to_i64()))
+    let fz=std.num.max(mnz,std.num.min(maxz,(p.z/q).floor().to_i64()))
+    for _ in 0..3*n+3 {
+        if fx<mnx || fx>maxx || fy<mny || fy>maxy || fz<mnz || fz>maxz {return .None}
+        let m=vloodx.microcells.material_at(w.fine,fx.to_u64(),fy.to_u64(),fz.to_u64()) ?? 0
+        if m!=0 {
+            let a=vloodx.contact3d.v(fx.to_f64()*q,fy.to_f64()*q,fz.to_f64()*q)
+            let b=vloodx.contact3d.add(a,vloodx.contact3d.v(q,q,q))
+            if ray_box(origin,unit,a,b,limit) is .Some(hit) {
+                let id=if parent!=0 {parent} else {vloodx.microcells.grain_id(w.fine,fx.to_u64(),fy.to_u64(),fz.to_u64())}
+                return .Some(hit_at(id,m,origin,unit,hit))
+            }
+        }
+        let tx=boundary_time(origin.x,unit.x,fx,q)
+        let ty=boundary_time(origin.y,unit.y,fy,q)
+        let tz=boundary_time(origin.z,unit.z,fz,q)
+        let next=std.num.min(tx,std.num.min(ty,tz))
+        if next>interval.leave {return .None}
+        let epsilon=std.num.max(1e-14,q*1e-8)
+        if std.f64.abs(tx-next)<epsilon {fx+=if unit.x>0.0 {1} else {-1}}
+        if std.f64.abs(ty-next)<epsilon {fy+=if unit.y>0.0 {1} else {-1}}
+        if std.f64.abs(tz-next)<epsilon {fz+=if unit.z>0.0 {1} else {-1}}
+    }
+    .None
+}
+
+// Read-only ordinary scene selection. Grid mode traverses intersected
+// occupied cells (3D DDA); linked edited envelopes use exact visual material
+// occupancy. This is not a swept collider: linked coarse-body physics keeps
+// the entire owned envelope, including carved fine details. Independent
+// cube mode queries actual collider positions,
 // not the retained legacy lattice. Mixed mode reads live solid cubes and
 // liquid contacts; other authority modes reject explicitly.
 pub fn geometry_query(w:World,origin:vloodx.contact3d.Vec3,direction:vloodx.contact3d.Vec3,limit_m:f64)->Option<GeometryHit> {
@@ -160,10 +207,14 @@ pub fn geometry_query(w:World,origin:vloodx.contact3d.Vec3,direction:vloodx.cont
     let x=std.num.max(0i64,std.num.min(w.width.to_i64()-1,(inside.x/pitch).floor().to_i64()))
     let y=std.num.max(0i64,std.num.min(w.depth.to_i64()-1,(inside.y/pitch).floor().to_i64()))
     let z=std.num.max(0i64,std.num.min(w.height.to_i64()-1,(inside.z/pitch).floor().to_i64()))
+    let n=if w.linked {vloodx.microcells.stats(w.fine).cells_per_axis} else {0u64}
     for _ in 0..w.width+w.depth+w.height+3 {
         if !in_bounds(w,x,y,z) {return .None}
-        let cell=w.cells[ix(w,x,y,z)]
-        if cell.material!=0 {
+        let key=ix(w,x,y,z)
+        let cell=w.cells[key]
+        if n>0 && vloodx.microcells.edited_block(w.fine,key) {
+            if edited_grid_hit(w,origin,unit,x,y,z,pitch,limit_m,n,cell.id) is .Some(hit) {return .Some(hit)}
+        } else if cell.material!=0 {
             let lo=vloodx.contact3d.v(x.to_f64()*pitch,y.to_f64()*pitch,z.to_f64()*pitch)
             let hi=vloodx.contact3d.add(lo,vloodx.contact3d.v(pitch,pitch,pitch))
             let .Some(hit)=ray_box(origin,unit,lo,hi,limit_m) else {return .None}
@@ -226,4 +277,94 @@ test "mixed ordinary selection reads live physical cube and water contact geomet
     let .Some(shrunk)=geometry_query(w,vloodx.contact3d.v(1.1,1.1,1.5),down,2.0) else {assert false;return}
     assert shrunk.id==2 && std.f64.abs(shrunk.distance_m-0.9825)<0.00000001
     assert w.tick==0
+}
+
+test "ordinary fine excavation query sees the surviving floor instead of erased cells" {
+    let .Some(w)=new(4,4,6) else {assert false;return}
+    assert configure(mut w,250,9810)
+    assert put(mut w,1,1,1,4) && put(mut w,1,1,2,4)
+    let ground=w.cells[ix(w,1,1,1)].id
+    let upper=w.cells[ix(w,1,1,2)].id
+    assert refine_at(mut w,4)
+    let origin=vloodx.contact3d.v(0.34375,0.34375,1.0)
+    let direction=vloodx.contact3d.v(0.0,0.0,-1.0)
+    let .Some(first)=geometry_query(w,origin,direction,1.0) else {assert false;return}
+    assert first.id==upper && std.f64.abs(first.z_m-0.75)<1e-9
+    for z in 8..12 {assert vloodx.microcells.set_cell(mut w.fine,5,5,z,0)}
+    let .Some(second)=geometry_query(w,origin,direction,1.0) else {assert false;return}
+    assert second.id==ground && std.f64.abs(second.z_m-0.5)<1e-9
+    assert vloodx.microcells.set_cell(mut w.fine,5,5,9,4)
+    let .Some(third)=geometry_query(w,origin,direction,1.0) else {assert false;return}
+    assert third.id==upper && std.f64.abs(third.z_m-0.625)<1e-9
+    assert vloodx.microcells.set_cell(mut w.fine,5,5,9,0)
+    let .Some(fourth)=geometry_query(w,origin,direction,1.0) else {assert false;return}
+    assert fourth.id==ground && std.f64.abs(fourth.z_m-0.5)<1e-9
+    let .Some(neighbor)=geometry_query(w,vloodx.contact3d.v(0.40625,0.34375,1.0),direction,1.0) else {assert false;return}
+    assert neighbor.id==upper && std.f64.abs(neighbor.z_m-0.75)<1e-9
+    assert w.tick==0
+}
+
+test "ordinary erased voxel occupancy permits a released solid to settle on the remaining floor" {
+    let .Some(w)=new(8,8,12) else {assert false;return}
+    assert configure(mut w,250,9810)
+    floor(mut w,1)
+    assert put(mut w,3,3,3,4)
+    assert put(mut w,3,3,7,4)
+    let id=w.cells[ix(w,3,3,7)].id
+    assert refine_at(mut w,4)
+    let origin=vloodx.contact3d.v(0.875,0.875,1.5)
+    let down=vloodx.contact3d.v(0.0,0.0,-1.0)
+    let .Some(upper)=geometry_query(w,origin,down,1.5) else {assert false;return}
+    assert std.f64.abs(upper.z_m-1.0)<1e-9
+    assert erase(mut w,3,3,3)
+    let .Some(base)=geometry_query(w,origin,down,1.5) else {assert false;return}
+    assert std.f64.abs(base.z_m-0.25)<1e-9
+    release_cell(mut w,ix(w,3,3,7),0,0,0)
+    for _ in 0..160 {step(mut w,true)}
+    assert w.cells[ix(w,3,3,1)].id==id
+    assert w.cells[ix(w,3,3,3)].material==0
+    assert vloodx.microcells.material_at(w.fine,13,13,13)==.Some(0)
+    let .Some(settled)=geometry_query(w,origin,down,1.5) else {assert false;return}
+    assert settled.id==id && std.f64.abs(settled.z_m-0.5)<1e-9
+}
+
+test "ordinary linked fine query sees horizontal edited occupancy in air and surviving neighbors" {
+    let .Some(w)=new(4,4,4) else {assert false;return}
+    assert configure(mut w,250,9810)
+    assert put(mut w,1,1,1,4)
+    let id=w.cells[ix(w,1,1,1)].id
+    assert refine_at(mut w,8)
+    // An empty horizontal fine row crosses the parent block along x.
+    for x in 8..16 {assert vloodx.microcells.set_cell(mut w.fine,x,9,9,0)}
+    let origin=vloodx.contact3d.v(0.0,0.296875,0.296875)
+    let dir=vloodx.contact3d.v(1.0,0.0,0.0)
+    assert geometry_query(w,origin,dir,1.0).is_none()
+    assert vloodx.microcells.set_cell(mut w.fine,13,9,9,4)
+    let .Some(repaint)=geometry_query(w,origin,dir,1.0) else {assert false;return}
+    assert repaint.id==id && std.f64.abs(repaint.x_m-0.40625)<1e-9
+    assert vloodx.microcells.set_cell(mut w.fine,13,9,9,0)
+    assert vloodx.microcells.set_cell(mut w.fine,18,9,9,6)
+    let .Some(airpaint)=geometry_query(w,origin,dir,1.0) else {assert false;return}
+    assert airpaint.material==6 && std.f64.abs(airpaint.x_m-0.5625)<1e-9
+    assert vloodx.microcells.set_cell(mut w.fine,18,9,9,0)
+    assert geometry_query(w,origin,dir,1.0).is_none()
+    let .Some(neighbor)=geometry_query(w,vloodx.contact3d.v(0.0,0.328125,0.296875),dir,1.0) else {assert false;return}
+    assert neighbor.id==id && std.f64.abs(neighbor.x_m-0.25)<1e-9
+    assert w.tick==0
+}
+
+test "standalone fine ordinary grain falls through exact edited passage to surviving material" {
+    let .Some(m)=vloodx.microcells.new(1,1,3,3,1000) else {assert false;return}
+    assert vloodx.microcells.regrid(mut m,8)
+    assert vloodx.microcells.set_block(mut m,0,0,0,4)
+    assert vloodx.microcells.set_block(mut m,0,0,1,4)
+    for z in 8..16 {assert vloodx.microcells.set_cell(mut m,3,3,z,0)}
+    assert vloodx.microcells.set_cell(mut m,3,3,21,2)
+    assert vloodx.microcells.activate(mut m,3,3,21)
+    assert vloodx.microcells.step_gravity(mut m,240)
+    assert vloodx.microcells.grain_id(m,3,3,8)==1
+    assert vloodx.microcells.material_at(m,3,3,7)==.Some(4)
+    assert vloodx.microcells.material_at(m,3,3,9)==.Some(0)
+    assert vloodx.microcells.stats(m).settled_particles==1
+    assert vloodx.microcells.stats(m).occupied==1017
 }
