@@ -9,7 +9,7 @@
 
 ## Deterministic correctness
 
-<badge>Passed</badge>
+**Parity: passed.**
 
 All five paired samples matched:
 - occupied cells: 188,799
