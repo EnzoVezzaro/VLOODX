@@ -130,3 +130,33 @@ and `python3 scripts/verify-world-stream.py` to exercise external C↔MCP parity
 quota refusal, retired handles, cross-thread rejection, actual occupied page
 readback, empty region switches, guarded operation, exact checkpoint retirement,
 fresh-process recovery, and actual native continuation.
+
+## Strict inactive cold-liquid page extension (same bit 31)
+
+See [NATIVE-MIXED-COLD-LIQUID-PAGE.md](NATIVE-MIXED-COLD-LIQUID-PAGE.md).
+One truly inactive isolated floor-liquid page may alternatively be detached
+(≤32 selected / ≤128 logical liquid IDs, ≤64 KiB packet). It cannot coexist
+with detached stone pages; resident isolated solids are allowed. Native
+pressure and swept geometry/halo guard reject possible neighbor/solid contact,
+active thermal/phase state, or unsupported poses. This is not general liquid
+paging, nor active-fluid streaming. It does not change ABI1, typed stream
+handles, persistent reservation or bit31; tool schemas advertise the exact
+new operations and their narrow scope.
+
+Use `vloodx_stream_liquid_prepare`, `vloodx_stream_liquid_evict`, and
+`vloodx_stream_liquid_restore` with the same caller-buffer and exact token /
+packet readback conventions as the stone counterparts. Local `vloodx_stream`
+operations are `liquid_prepare`, `liquid_evict` and `liquid_restore` with the
+same `region_id`, `token`, and packet `text` fields. The liquid packet must
+not be passed to stone restore. The manifest reports `liquid_page` metadata
+and logical/resident/paged totals; native stream checkpoint schema4 stores
+receipt and actual resident physics, with previous schemas 1–3 accepted.
+Store the separate exact packet before retiring a stream; the host owns
+exclusive lease and durable storage. Actual native physics, exact committed
+clock, and proven stationary wall-contact diagnostics are restored from the
+native packet, without a second live solver.
+
+`python3 scripts/verify-world-cold-liquid-page.py` exercises the generated
+native C ABI, actual local MCP tool discovery, exact caller readback,
+retired handles, fresh recovery, packet-type rejection, exact clock and
+byte-equal final native checkpoint against an unwrapped control.

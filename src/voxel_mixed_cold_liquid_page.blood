@@ -1,0 +1,170 @@
+namespace vloodx.voxel
+
+// Separate strict initial liquid residency scope. Sleeping stone pages and
+// liquid page reservations are mutually exclusive, avoiding mixed detached
+// ledger assumptions until their joint authority is qualified.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ColdLiquidReceipt {
+    pub region_id:u64
+    pub packet_sha256:str
+    pub packet_bytes:u64
+    pub evicted_tick:u64
+    pub scanned_before:u64
+    pub info:vloodx.mixed_world.ColdLiquidPageInfo
+}
+@derive(std.Json)
+pub struct ColdLiquidPlan {pub receipt:ColdLiquidReceipt,pub token:str,pub packet:str}
+priv fn liquid_page_selection(w:World,l:StreamLayout,region_id:u64)->Option<Vec<u64>> {
+    let ids:Vec<u64>=[];let halo=vloodx.mixed_world.nominal_edge(w.mixed)*2.0+0.001
+    for b in vloodx.mixed_world.stream_boxes(w.mixed) {
+        if b.kind!=5 && stream_center_id(l,b.center)==region_id {
+            if b.kind!=2||!page_box_contained(l,b,halo,region_id) {return .None}
+            ids.push(b.id)
+        } else if stream_box_hits(l,b,halo,region_id) {return .None}
+    }
+    if ids.len()==0 {return .None}
+    .Some(move ids)
+}
+priv fn cold_liquid_stream_valid(s:StreamedMixedWorld)->bool {
+    let .Some(p)=s.liquid_page else {return true}
+    if s.pages.len()>0||p.region_id<1||p.region_id>stream_count(s.layout)||s.available[p.region_id-1]||
+        p.packet_bytes<1||p.packet_bytes>65536||std.bytes.of_str(p.packet_sha256).len()!=64||!std.enc.is_lower_hex(p.packet_sha256)||
+        p.evicted_tick>s.world.tick||p.evicted_tick<s.world.mixed_origin_tick||p.evicted_tick-s.world.mixed_origin_tick!=p.info.evicted_tick||
+        p.scanned_before>s.world.live+p.info.ids.len()||s.world.live+p.info.ids.len()>s.world.width*s.world.depth*s.world.height {return false}
+    for id in p.info.ids {if id>=s.world.next_id {return false}}
+    vloodx.mixed_world.cold_liquid_receipt_matches(s.world.mixed,p.info)
+}
+pub fn prepare_mixed_cold_liquid_page(s:StreamedMixedWorld,region_id:u64)->Option<ColdLiquidPlan> {
+    if s.liquid_page.is_some()||s.pages.len()>0||region_id<1||region_id>stream_count(s.layout)||!s.available[region_id-1] {return .None}
+    let .Some(ids)=liquid_page_selection(s.world,s.layout,region_id) else {return .None}
+    let .Some(p)=vloodx.mixed_world.prepare_cold_liquid_page(s.world.mixed,ids) else {return .None}
+    let .Some(checkpoint)=save_mixed_stream(s) else {return .None}
+    let receipt=ColdLiquidReceipt{region_id,packet_sha256:grid_digest(p.text),packet_bytes:std.bytes.of_str(p.text).len(),evicted_tick:s.world.tick,scanned_before:s.world.scanned,info:move p.info}
+    let digest=grid_digest(checkpoint);let text=std.json.encode(receipt)
+    .Some(ColdLiquidPlan{receipt:move receipt,token:grid_digest("vloodx-cold-liquid-page-1:$digest:$text"),packet:move p.text})
+}
+pub fn evict_mixed_cold_liquid_page(mut s:StreamedMixedWorld,region_id:u64,token:str,readback:str)->bool {
+    if std.bytes.of_str(readback).len()>65536 {return false}
+    let .Some(plan)=prepare_mixed_cold_liquid_page(s,region_id) else {return false}
+    if plan.token!=token||plan.packet!=readback {return false}
+    let .Some(cp)=save_world(s.world) else {return false}
+    let .Some(candidate)=load_world(cp) else {return false}
+    let source=move candidate.mixed
+    let .Ok(reduced)=vloodx.mixed_world.consume_cold_liquid_removal(move source,plan.receipt.info.ids,readback) else {return false}
+    candidate.mixed=move reduced;candidate.live-=plan.receipt.info.ids.len();candidate.scanned=std.num.min(candidate.scanned,candidate.live)
+    if save_world(candidate).is_none() {return false}
+    let halo=vloodx.mixed_world.nominal_edge(candidate.mixed)*2.0+0.001
+    for b in vloodx.mixed_world.stream_boxes(candidate.mixed) {if stream_box_hits(s.layout,b,halo,region_id) {return false}}
+    s.world=move candidate;s.available[region_id-1]=false;s.liquid_page=.Some(move plan.receipt)
+    true
+}
+pub fn restore_mixed_cold_liquid_page(mut s:StreamedMixedWorld,readback:str)->bool {
+    let .Some(p)=s.liquid_page else {return false}
+    if std.bytes.of_str(readback).len()!=p.packet_bytes||grid_digest(readback)!=p.packet_sha256||!cold_liquid_stream_valid(s) {return false}
+    let .Some(cp)=save_world(s.world) else {return false}
+    let .Some(candidate)=load_world(cp) else {return false}
+    let source=move candidate.mixed
+    let .Ok(full)=vloodx.mixed_world.consume_cold_liquid_restore(move source,readback,p.info) else {return false}
+    candidate.mixed=move full;candidate.live+=p.info.ids.len()
+    candidate.scanned=if candidate.tick==p.evicted_tick {p.scanned_before}else{candidate.live}
+    let .Some(ids)=liquid_page_selection(candidate,s.layout,p.region_id) else {return false}
+    if ids.len()!=p.info.ids.len() {return false}
+    for id in ids {if !page_has_id(p.info.ids,id) {return false}}
+    if save_world(candidate).is_none() {return false}
+    let halo=vloodx.mixed_world.nominal_edge(candidate.mixed)*2.0+0.001
+    for i in 0..s.available.len() {
+        if s.available[i]||i+1==p.region_id {continue}
+        for b in vloodx.mixed_world.stream_boxes(candidate.mixed) {if stream_box_hits(s.layout,b,halo,i+1) {return false}}
+    }
+    s.world=move candidate;s.available[p.region_id-1]=true;s.liquid_page=.None
+    true
+}
+
+test "native inactive cold liquid page removes actual parcels and restores exact native boundary diagnostics" {
+    let .Some(w)=new(40,40,40) else {assert false;return}
+    assert configure_edge(mut w,1000,9810)
+    assert put(mut w,4,4,25,3) && migrate_mixed(mut w,1000)
+    let floor=0.1*0.35
+    assert mixed_add_water(mut w,vloodx.contact3d.v(0.45,0.45,floor))==2
+    assert mixed_add_water(mut w,vloodx.contact3d.v(3.55,0.45,floor))==3
+    assert mixed_add_water(mut w,vloodx.contact3d.v(1.45,1.45,floor))==4
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(3.55,3.55,0.05),0.1)==5
+    let .Some(cp)=save_world(w) else {assert false;return}
+    let .Some(control)=load_world(cp) else {assert false;return}
+    let .Some(clock)=vloodx.scheduler.exact_clock(120,2) else {assert false;return}
+    let .Ok(s)=consume_mixed_stream(move w,clock,20) else {assert false;return}
+    let original=mixed_stream_manifest(s)
+    let .Some(stale)=prepare_mixed_cold_liquid_page(s,1) else {assert false;return}
+    assert stale.receipt.info.ids==[2,4] && stale.receipt.info.original_order==[1,2,3,4]
+    assert !evict_mixed_cold_liquid_page(mut s,1,stale.token,"${stale.packet}x")
+    let .Some(t)=advance_mixed_stream(mut s,8333334) else {assert false;return}
+    assert t.steps==1;step(mut control,true)
+    assert !evict_mixed_cold_liquid_page(mut s,1,stale.token,stale.packet)
+    let .Some(plan)=prepare_mixed_cold_liquid_page(s,1) else {assert false;return}
+    assert plan.receipt.info.boundary_contacts_per_tick==2
+    assert evict_mixed_cold_liquid_page(mut s,1,plan.token,plan.packet)
+    let .Some(active)=mixed_snapshot(s.world) else {assert false;return}
+    assert active.water.len()==2 && active.water[0].id==1 && active.water[1].id==3 && active.solids.len()==1
+    let m=mixed_stream_manifest(s)
+    assert m.matter_count==5 && m.resident_matter==3 && m.paged_matter==2 && m.regions[0].owner_ids==[2,4] && !m.regions[0].available
+    assert std.f64.abs(m.mass_kg-original.mass_kg)<0.000000001 && std.f64.abs(m.energy_j-original.energy_j)<0.000001
+    assert std.f64.abs(m.mass_residual_kg)<0.000000001 && std.f64.abs(m.energy_residual_j)<0.000001
+    assert prepare_mixed_stream_region(s,1,true).is_none() && prepare_mixed_occupied_page(s,4).is_none() && prepare_mixed_cold_liquid_page(s,2).is_none()
+    let .Err(s)=exit_mixed_stream(move s) else {assert false;return}
+    let .Some(saved)=save_mixed_stream(s) else {assert false;return}
+    let .Some(r)=load_mixed_stream(saved) else {assert false;return}
+    assert save_mixed_stream(r)==.Some(saved.clone())
+    assert !restore_mixed_cold_liquid_page(mut r,"${plan.packet}x") && save_mixed_stream(r)==.Some(saved.clone())
+    // Verify forged receipt cannot reserve a currently resident identity.
+    let e=try {std.json.decode<StreamCheckpointEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let p=try {std.json.decode<StreamCheckpointPayload>(e.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let .Some(forged)=move p.liquid_page else {assert false;return}
+    forged.info.ids[0]=3;p.liquid_page=.Some(move forged)
+    let raw=std.json.encode(p);let invalid=std.json.encode(StreamCheckpointEnvelope{sha256:grid_digest(raw),payload:move raw})
+    assert load_mixed_stream(invalid).is_none()
+    let blocked=false;let moved=0u64
+    for _ in 0..120 {
+        let .Some(a)=advance_mixed_stream(mut r,8333334) else {assert false;return}
+        for _ in 0..a.steps {step(mut control,true)}
+        moved+=a.steps
+        let .Some(q)=mixed_snapshot(r.world) else {assert false;return}
+        assert q.water.len()==2 && q.water[0].id==1 && q.water[1].id==3
+        if a.blocked {blocked=true;break}
+    }
+    assert blocked && moved>5
+    let before=save_mixed_stream(r)
+    let .Some(t)=advance_mixed_stream(mut r,0) else {assert false;return}
+    assert t.steps==0 && t.blocked && save_mixed_stream(r)==before
+    assert restore_mixed_cold_liquid_page(mut r,plan.packet)
+    assert mixed_stream_world_checkpoint(r)==save_world(control)
+    assert !restore_mixed_cold_liquid_page(mut r,plan.packet)
+    let end=mixed_stream_manifest(r)
+    assert end.matter_count==5 && end.paged_matter==0 && end.clock.credit_units>=1000000000
+    let .Some(t)=advance_mixed_stream(mut r,0) else {assert false;return}
+    assert t.steps>0&&!t.blocked
+    for _ in 0..t.steps {step(mut control,true)}
+    assert mixed_stream_world_checkpoint(r)==save_world(control)
+}
+
+test "native inactive cold liquid page rejects pressure neighbors floating parcels and warm state" {
+    let .Some(w)=new(40,40,40) else {assert false;return}
+    assert configure_edge(mut w,1000,9810)
+    assert put(mut w,4,4,25,3) && migrate_mixed(mut w,1000)
+    let floor=0.1*0.35
+    assert mixed_add_water(mut w,vloodx.contact3d.v(0.45,0.45,floor))==2
+    assert mixed_add_water(mut w,vloodx.contact3d.v(0.55,0.45,floor))==3
+    let .Some(clock)=vloodx.scheduler.exact_clock(120,2) else {assert false;return}
+    let .Ok(s)=consume_mixed_stream(move w,clock,20) else {assert false;return}
+    let before=save_mixed_stream(s)
+    assert prepare_mixed_cold_liquid_page(s,1).is_none() && prepare_mixed_cold_liquid_page(s,5).is_none()
+    assert save_mixed_stream(s)==before
+    let .Some(w)=new(40,40,40) else {assert false;return}
+    assert configure_edge(mut w,1000,9810)
+    assert put(mut w,4,4,25,3) && migrate_mixed(mut w,1000)
+    assert mixed_add_water(mut w,vloodx.contact3d.v(0.45,0.45,floor))==2
+    assert mixed_heat(mut w,2,10.0)
+    let .Ok(s)=consume_mixed_stream(move w,clock,20) else {assert false;return}
+    let before=save_mixed_stream(s)
+    assert prepare_mixed_cold_liquid_page(s,1).is_none()&&save_mixed_stream(s)==before
+}
