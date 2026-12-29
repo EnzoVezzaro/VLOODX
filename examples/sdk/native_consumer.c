@@ -209,7 +209,8 @@ static void check_migrated_host(void) {
     assert(vloodx_world_geometry_query(h,0.5,0.5,1.5,0,0,-1,2,meta,2,hit,7)==1);
     assert(meta[0]==2 && fabs(hit[0]-1.1)<1e-9 && vloodx_world_tick(h)==0);
     assert(vloodx_world_migrate_mixed(h,1000)==1 && vloodx_world_model_hz(h)==120);
-    assert(vloodx_world_material(h,2,2,1)==255 && vloodx_world_geometry_query(h,0.5,0.5,1.5,0,0,-1,2,meta,2,hit,7)==2);
+    assert(vloodx_world_material(h,2,2,1)==255 && vloodx_world_geometry_query(h,0.5,0.5,1.5,0,0,-1,2,meta,2,hit,7)==1);
+    assert(meta[0]==2 && fabs(hit[0]-1.15)<1e-9 && vloodx_world_tick(h)==0);
     assert(vloodx_world_step(h,5)==1 && vloodx_world_step(h,1)==1 && vloodx_world_resize_blocks(h,750)==1);
     assert(vloodx_world_mixed_heat(h,4,1000)==1 && vloodx_world_mixed_snapshot(h,NULL,0)>0);
     assert(vloodx_world_destroy(h)==1);
