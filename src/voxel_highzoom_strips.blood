@@ -1,0 +1,131 @@
+namespace vloodx.voxel
+
+priv struct FineStrip {
+    first:u64
+    end:u64
+    tags:Vec<u64>
+}
+priv fn fine_strip_result(w:World,v:View,strip:FineStrip)->Film {
+    let f=camera_geometry(w,v)
+    f.clip_y0=strip.first
+    f.clip_y1=strip.end
+    f.clip_offset=strip.first*v.width
+    allocate_film(mut f)
+    for tag in strip.tags {
+        let i=tag/8
+        let c=w.cells[i]
+        let x=i%w.width
+        let y=i/w.width%w.depth
+        let z=i/(w.width*w.depth)
+        let u=screen_u(w,x,y,v.turn)
+        let vv=screen_v(w,x,y,v.turn)
+        if hidden_detail_parent(f,c,u,vv,z) {continue}
+        draw_cell(w,mut f,i,tag%8)
+    }
+    move f
+}
+
+// Same global projection arithmetic in each disjoint strip; only the
+// storage and row loops are clipped, never the camera or physical world.
+priv fn base_highzoom_parallel(mut w:World,v:View)->Film needs {std.tasks.Tasks} {
+    let retain=w.resting || w.dynamic==0
+    if retain {
+        if w.mesh.layer is .Some(saved) {
+            if same_camera(saved,v) && saved.surface_edge_dmm==w.edge_dmm && saved.fine_revision==vloodx.microcells.revision(w.fine) {return clone_layer(saved,true)}
+        }
+    }
+    w.mesh.layer=.None
+    let f=camera_geometry(w,v)
+    let n=std.num.min(16u64,std.tasks.Tasks.width()*2)
+    let rows=(v.height+n-1)/n
+    let count=(v.height+rows-1)/rows
+    let strips:Vec<FineStrip>=[]
+    for i in 0..count {
+        strips.push(FineStrip{first:i*rows,end:std.num.min((i+1)*rows,v.height),tags:[]})
+    }
+    let t=v.turn
+    let ub=[2u64,8u64,4u64,16u64]
+    let vb=[8u64,4u64,16u64,2u64]
+    let s=f.scale
+    // Build exactly one ordered list per strip. Rank near-to-far as
+    // scalar path; conservative bounds include every relief/mullion.
+    for zi in 0..w.height {
+        let z=w.height-1-zi
+        for yi in 0..w.depth {
+            let y=if t==0 || t==1 {w.depth-1-yi} else {yi}
+            for xi in 0..w.width {
+                let x=if t==0 || t==3 {w.width-1-xi} else {xi}
+                let i=(z*w.depth+y)*w.width+x
+                let raw=w.mesh.masks[i].to_u64()
+                if raw==0 {continue}
+                let mask=(raw&1)+(if (raw&ub[t])!=0 {2} else {0})+(if (raw&vb[t])!=0 {4} else {0})
+                if mask==0 {continue}
+                f.cells+=1
+                let c=w.cells[i]
+                if liquid_cell(c) {f.water.push(i*8+mask);continue}
+                let u=screen_u(w,x,y,t)
+                let vv=screen_v(w,x,y,t)
+                let cx=f.ox+(u-vv)*s
+                let cy=f.oy+((u+vv)*0.49-(z+1).to_f64()*0.94)*s
+                if cx+s<0.0 || cx-s>=v.width.to_f64() || cy+2.0*s<0.0 || cy-s>=v.height.to_f64() {continue}
+                let low=std.num.max(0,(cy-s-1.0).to_i64()).to_u64()
+                let high=std.num.min(v.height,std.num.max(0,(cy+2.1*s+2.0).to_i64()).to_u64())
+                if low>=high {continue}
+                for k in low/rows..(high-1)/rows+1 {strips[k].tags.push(i*8+mask)}
+            }
+        }
+    }
+    let results=std.tasks.par_map_dynamic(strips,1,|stripe|fine_strip_result(w,v,stripe))
+    f.depth=Vec.with_capacity(v.width*v.height)
+    f.pixels=Vec.with_capacity(v.width*v.height)
+    for result in results {
+        f.depth.append_copy(result.depth)
+        f.pixels.append_copy(result.pixels)
+        f.faces+=result.faces
+        f.fine_faces+=result.fine_faces
+    }
+    f.raster_workers=std.num.min(count,std.tasks.Tasks.width())
+    if retain {w.mesh.layer=.Some(clone_layer(f,false))}
+    move f
+}
+
+pub fn benchmark_highzoom_parallel()->u8 needs {std.sys.Stdio,std.tasks.Tasks} {
+    for t in 0..4 {
+        let .Some(a)=scenario(13) else {return 1}
+        let .Some(b)=scenario(13) else {return 1}
+        let v=View{width:1920,height:793,turn:t,zoom:3053,pan_x:if t==3 {113} else {0},pan_y:if t==3 {-79} else {0},shadows:true,grid:false,detail:16}
+        let start=std.perf.now_ns()
+        let .Some(ref)=draw_native_film(mut a,v) else {return 2}
+        let scalar=std.perf.now_ns()-start
+        let start=std.perf.now_ns()
+        let f=grid_parallel_film(mut b,v)
+        let parallel=std.perf.now_ns()-start
+        let exact=ref.pixels==f.pixels && ref.depth==f.depth && ref.cells==f.cells && ref.view.detail==f.view.detail
+        std.sys.Stdio.write_out("turn=$t scalar_ns=$scalar parallel_ns=$parallel workers=${f.raster_workers} faces=${f.faces} exact=$exact\n") ?? ()
+        if !exact {return 3}
+    }
+    0
+}
+
+test "high zoom native pooled rows match scalar exact f64 depth owners and color including odd height and dry material quality" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(a)=new(24,24,20) else {assert false;return}
+        let .Some(b)=new(24,24,20) else {assert false;return}
+        floor(mut a,8);floor(mut b,8)
+        for m in [4u8,6u8,9u8,11u8,12u8] {
+            let x=2+((m.to_u64()*3)%18)
+            let y=2+((m.to_u64()*7)%18)
+            box_fill(mut a,x,y,1,3,3,5,m)
+            box_fill(mut b,x,y,1,3,3,5,m)
+        }
+        box_fill(mut a,0,0,1,3,3,1,3);box_fill(mut b,0,0,1,3,3,1,3)
+        for t in 0..4 {
+            let v=View{width:641,height:473,turn:t,zoom:1700,pan_x:if t%2==0 {17} else {-23},pan_y:if t%2==0 {-13} else {19},shadows:true,grid:false,detail:16,surface_materials:t%2==1}
+            let .Some(ref)=draw_native_film(mut a,v) else {assert false;return}
+            let f=grid_parallel_film(mut b,v)
+            assert ref.pixels==f.pixels && ref.depth==f.depth && ref.view.detail==16 && f.cells==ref.cells
+            let again=grid_parallel_film(mut b,v)
+            assert again.pixels==f.pixels && again.depth==f.depth
+        }
+    }
+}

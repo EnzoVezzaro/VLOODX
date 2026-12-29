@@ -87,6 +87,9 @@ priv struct Film {
     linked_detail:bool
     fine_faces:u64
     surface_edge_dmm:u64
+    clip_y0:u64
+    clip_y1:u64
+    clip_offset:u64
 }
 
 priv fn camera_geometry(w:World,v:View)->Film {
@@ -115,12 +118,12 @@ priv fn camera_geometry(w:World,v:View)->Film {
     let stats=vloodx.microcells.stats(w.fine)
     let linked_detail=w.linked && !flat && stats.cells_per_axis<=16 && stats.edited_chunks>0
     Film { raster_workers:1,mixed_mode:false,mixed_owner_ids:[],recording:false,fragments:[],fine_revision:vloodx.microcells.revision(w.fine),water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:[],
-        pixels:[],cells:0,faces:0,fine_faces:0,surface_edge_dmm:w.edge_dmm }
+        pixels:[],cells:0,faces:0,fine_faces:0,surface_edge_dmm:w.edge_dmm,clip_y0:0,clip_y1:v.height,clip_offset:0 }
 }
 
 priv fn allocate_film(mut f:Film) {
-    f.depth=Vec.filled(f.view.width*f.view.height,-10000.0)
-    f.pixels=Vec.filled(f.view.width*f.view.height,0x101b28)
+    f.depth=Vec.filled(f.view.width*(f.clip_y1-f.clip_y0),-10000.0)
+    f.pixels=Vec.filled(f.view.width*(f.clip_y1-f.clip_y0),0x101b28)
 }
 priv fn camera(w:World,v:View)->Film {
     let f=camera_geometry(w,v)
@@ -173,6 +176,7 @@ priv fn screen_v(w:World,x:u64,y:u64,t:u64)->f64 {
 
 priv fn write_pixel(mut f:Film,k:u64,d:f64,p:u64) {
     if f.recording {f.fragments.push(RasterFragment {k,depth:d,pixel:p})}
+    let k=k.wrapping_sub(f.clip_offset)
     if d>f.depth[k] || (d==f.depth[k] && p>f.pixels[k]) {
         f.depth[k]=d
         f.pixels[k]=p
@@ -186,8 +190,8 @@ priv fn cube(mut f:Film,u:f64,v:f64,top:f64,size:f64,high:f64,mask:u64,owner:u64
     let cx=f.ox+(u-v)*f.scale
     let cy=f.oy+((u+v)*0.49-top*0.94)*f.scale
     let width=f.view.width
-    let height=f.view.height
-    if cx+s<0.0 || cx-s>=width.to_f64() || cy>=height.to_f64() || cy+s+high*f.scale<0.0 { return }
+    let height=f.clip_y1
+    if cx+s<0.0 || cx-s>=width.to_f64() || cy>=height.to_f64() || cy+s+high*f.scale<f.clip_y0.to_f64() { return }
     let left=std.num.max(0,(cx-s).to_i64()).to_u64()
     let right=std.num.min(width,(cx+s+1.0).to_u64())
     let base=u+v+top*0.98/0.94
@@ -208,8 +212,8 @@ priv fn cube(mut f:Film,u:f64,v:f64,top:f64,size:f64,high:f64,mask:u64,owner:u64
         let side=if q>=0.0 { 2u64 } else { 4u64 }
         let low=if (mask&1)!=0 { start } else { seam }
         let limit=if (mask&side)!=0 { end } else { seam }
-        if limit<=0.0 || low>=height.to_f64() { continue }
-        let y0=std.num.max(0,low.to_i64()).to_u64()
+        if limit<=f.clip_y0.to_f64() || low>=height.to_f64() { continue }
+        let y0=std.num.max(f.clip_y0.to_i64(),low.to_i64()).to_u64()
         let y1=std.num.min(height,(limit+1.0).to_u64())
         for y in y0..y1 {
             let py=y.to_f64()+0.5
@@ -273,7 +277,7 @@ priv fn draw_cell_prepared(w:World,mut f:Film,i:u64,mask:u64,prepared:Option<u64
     let top=(z+1).to_f64()
     let center=f.ox+(u-v)*f.scale
     let edge=f.oy+((u+v)*0.49-top*0.94)*f.scale
-    if center+f.scale<0.0 || center-f.scale>=f.view.width.to_f64() || edge+2.0*f.scale<0.0 || edge-f.scale>=f.view.height.to_f64() { return }
+    if center+f.scale<0.0 || center-f.scale>=f.view.width.to_f64() || edge+2.0*f.scale<f.clip_y0.to_f64() || edge-f.scale>=f.clip_y1.to_f64() { return }
     let light=262+(x*17+y*31+z*47)%29
     if prepared.is_none() && f.view.shadows && occluded(w,x,y,z) { light=light*68/100 }
     if f.linked_detail && f.edited_blocks<256 && vloodx.microcells.edited_block(w.fine,i) {
@@ -1208,7 +1212,7 @@ priv fn grid_parallel_film_mode(mut w:World,v:View,retain_depth:bool)->Film need
     // supersampling retain the existing full native path.
     let fast=w.water.wet_count>=2048 && v.width*v.height>=1048576 && w.env.heat_hits.len()==0 && w.drops.len()==0 &&
         (geom.scale<6.0 || geom.view.detail<=1 || geom.view.grid)
-    let f=base_layer_mode(mut w,v,fast && !retain_depth)
+    let f=if !w.linked && !geom.view.grid && geom.view.detail>=16 && geom.scale>=8.0 {base_highzoom_parallel(mut w,v)} else {base_layer_mode(mut w,v,fast && !retain_depth)}
     if fast && f.water.len()>=2048 {
         if f.depth.len()==0 {
             wet_strip_compose(w,mut f,w.mesh.fragment_depth,retain_depth)
@@ -1340,7 +1344,7 @@ priv fn same_camera(f:Film,v:View)->bool {
 priv fn clone_layer(f:Film,reused:bool)->Film {
     Film { raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:f.mixed_owner_ids.clone(),recording:false,fragments:[],fine_revision:f.fine_revision,view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
         edited_blocks:f.edited_blocks,linked_detail:f.linked_detail,requested:f.requested,reused,
-        water:f.water.clone(),depth:f.depth.clone(),pixels:f.pixels.clone(),surface_edge_dmm:f.surface_edge_dmm }
+        water:f.water.clone(),depth:f.depth.clone(),pixels:f.pixels.clone(),surface_edge_dmm:f.surface_edge_dmm,clip_y0:f.clip_y0,clip_y1:f.clip_y1,clip_offset:f.clip_offset }
 }
 
 priv fn base_layer_mode_impl(mut w:World,v:View,cache_depth_only:bool,highzoom:bool)->Film {
