@@ -152,3 +152,45 @@ p=subprocess.run([root/"build/vloodx-mcp"],input="\n".join(map(json.dumps,req))+
 ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in (501,503,505)}
 assert ret[501]==initial and ret[503]==ice and ret[505]==liquid
 print("PASS independent linked C SDK ↔ MCP full mixed thermal snapshots equal across water/ice/water native states.")
+
+# Independent external sparse native thermal / granular authority parity.
+i64=C.c_int64
+sparse_create=bind("vloodx_sparse_create",u64,u64,u64,u64,u64)
+sparse_destroy=bind("vloodx_sparse_destroy",u32,u64)
+sparse_put=bind("vloodx_sparse_put",u32,u64,u64,u64,u64,u32)
+sparse_heat=bind("vloodx_sparse_heat",u32,u64,u64,u64,u64,i64)
+sparse_moisture=bind("vloodx_sparse_moisture",u32,u64,u64,u64,u64,u32)
+sparse_thermal_step=bind("vloodx_sparse_thermal_step",u32,u64,u64,u32)
+sparse_thermal_cell=bind("vloodx_sparse_thermal_cell",u32,u64,u64,u64,u64,C.POINTER(i64),C.c_size_t)
+sparse_thermal_stats=bind("vloodx_sparse_thermal_stats",u64,u64,C.POINTER(C.c_uint8),C.c_size_t)
+sparse_checkpoint=bind("vloodx_sparse_save_checkpoint",u64,u64,C.POINTER(C.c_uint8),C.c_size_t)
+assert enter()==0
+h=sparse_create(16,16,32,4)
+assert h
+try:
+    assert sparse_put(h,4,4,16,2)==1 and sparse_heat(h,4,4,16,4150)==1 and sparse_moisture(h,4,4,16,100)==1
+    assert sparse_thermal_step(h,1000,1)==1
+    cell=(i64*3)()
+    assert sparse_thermal_cell(h,4,4,15,cell,3)==1 and list(cell)[1:]==[4150,100]
+    def fetch(f):
+        count=f(h,None,0)
+        assert count
+        out=(C.c_uint8*count)()
+        assert f(h,out,count)==count
+        return bytes(out)
+    ledger=json.loads(fetch(sparse_thermal_stats))
+    checkpoint=fetch(sparse_checkpoint).decode("utf-8")
+finally:
+    assert sparse_destroy(h)==1
+    leave()
+req=requests[:2]
+for i,(op,args) in enumerate((("create",{"width":16,"depth":16,"height":32,"max_chunks":4}),("put",{"x":4,"y":4,"z":16,"material":2}),
+    ("heat",{"x":4,"y":4,"z":16,"delta_mj":4150}),("moisture",{"x":4,"y":4,"z":16,"amount_mg":100}),("coupled_step",{"steps":1,"dt_ms":1000}),
+    ("temperature",{"x":4,"y":4,"z":15}),("checkpoint",{})),600):
+    req.append({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"vloodx_chunks","arguments":{"op":op,**args}}})
+p=subprocess.run([root/"build/vloodx-mcp"],input="\n".join(map(json.dumps,req))+"\n",text=True,capture_output=True,check=True,timeout=30)
+ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in (604,605,606)}
+assert ret[604]==ledger
+assert [ret[605]["temperature_mc"],ret[605]["cell"]["heat_mj"],ret[605]["cell"]["moisture_mg"]]==list(cell)
+assert ret[606]["text"]==checkpoint
+print("PASS independent linked C SDK ↔ MCP native sparse thermal ledger, exact moved fields and byte-identical authoritative checkpoint.")

@@ -185,10 +185,25 @@ static void check_mixed_host(void) {
     assert(vloodx_mixed_destroy(h)==1);
     free(buf);
 }
+static void check_sparse_thermal_host(void) {
+    const uint64_t h=vloodx_sparse_create(16,16,32,4);
+    assert(h && vloodx_sparse_put(h,4,4,16,2)==1);
+    assert(vloodx_sparse_heat(h,4,4,16,4150)==1 && vloodx_sparse_moisture(h,4,4,16,100)==1);
+    assert(vloodx_sparse_thermal_step(h,1000,1)==1);
+    int64_t cell[3]={0};
+    assert(vloodx_sparse_thermal_cell(h,4,4,15,cell,3)==1 && cell[1]==4150 && cell[2]==100);
+    const uint64_t n=vloodx_sparse_thermal_stats(h,NULL,0);
+    uint8_t *buf=malloc((size_t)n+1);
+    assert(n && buf && vloodx_sparse_thermal_stats(h,buf,(size_t)n)==n);
+    buf[n]=0;
+    assert(strstr((const char*)buf,"\"residual_heat_mj\":0") && strstr((const char*)buf,"\"residual_moisture_mg\":0"));
+    free(buf);
+    assert(vloodx_sparse_destroy(h)==1);
+}
 int main(int argc,char **argv) {
     assert(blood_thread_enter() == 0);
     assert(vloodx_sdk_version() == 1);
-    assert((vloodx_sdk_capabilities()&255)==255);
+    assert((vloodx_sdk_capabilities()&511)==511);
     uint64_t world = vloodx_world_create(8,8,8);
     assert(world != 0);
     for (int x=0; x<8; x++) for (int y=0; y<8; y++)
@@ -216,6 +231,7 @@ int main(int argc,char **argv) {
     check_direct_host_checkpoints();
     check_sparse_native_host();
     check_mixed_host();
+    check_sparse_thermal_host();
     blood_thread_leave();
     printf("Vloodx SDK ABI 1: ordinary sand voxel %" PRIu64 " landed with identity preserved; independent handles, natural weather, invalid inputs and native render verified.\n",id);
     return 0;

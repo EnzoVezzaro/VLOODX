@@ -227,6 +227,23 @@ requests = [
     cuboid(477,"overlap",index=0,other=0),
     mixed(480,"create",bx=2,by=2,bz=2,spacing=0.1),
     mixed(481,"add_water",id=72,x=1.0,y=1.0,z=1.2),
+    chunks(500,"create",width=32,depth=16,height=16,max_chunks=4),
+    chunks(501,"put",x=15,y=4,z=4,material=8),
+    chunks(502,"put",x=16,y=4,z=4,material=4),
+    chunks(503,"heat",x=15,y=4,z=4,delta_mj=40000),
+    chunks(504,"moisture",x=15,y=4,z=4,amount_mg=100),
+    chunks(505,"temperature",x=15,y=4,z=4),
+    chunks(506,"evict_chunk",cx=0,cy=0,cz=0),
+    chunks(507,"thermal_step",steps=1,dt_ms=1000),
+    chunks(508,"temperature",x=16,y=4,z=4),
+    chunks(509,"checkpoint"),
+    chunks(510,"create",width=16,depth=16,height=32,max_chunks=4),
+    chunks(511,"put",x=4,y=4,z=16,material=2),
+    chunks(512,"heat",x=4,y=4,z=16,delta_mj=4150),
+    chunks(513,"moisture",x=4,y=4,z=16,amount_mg=100),
+    chunks(514,"coupled_step",steps=1,dt_ms=1000),
+    chunks(515,"temperature",x=4,y=4,z=15),
+
 
 
 
@@ -393,6 +410,23 @@ freeze=-initial["enthalpy_j"]
 thaw=334000.0001*initial["mass_kg"]
 extra=requests[:2]+[mixed(480,"create",bx=2,by=2,bz=2,spacing=0.1),
     mixed(481,"add_water",id=72,x=1.0,y=1.0,z=1.2),
+    chunks(500,"create",width=32,depth=16,height=16,max_chunks=4),
+    chunks(501,"put",x=15,y=4,z=4,material=8),
+    chunks(502,"put",x=16,y=4,z=4,material=4),
+    chunks(503,"heat",x=15,y=4,z=4,delta_mj=40000),
+    chunks(504,"moisture",x=15,y=4,z=4,amount_mg=100),
+    chunks(505,"temperature",x=15,y=4,z=4),
+    chunks(506,"evict_chunk",cx=0,cy=0,cz=0),
+    chunks(507,"thermal_step",steps=1,dt_ms=1000),
+    chunks(508,"temperature",x=16,y=4,z=4),
+    chunks(509,"checkpoint"),
+    chunks(510,"create",width=16,depth=16,height=32,max_chunks=4),
+    chunks(511,"put",x=4,y=4,z=16,material=2),
+    chunks(512,"heat",x=4,y=4,z=16,delta_mj=4150),
+    chunks(513,"moisture",x=4,y=4,z=16,amount_mg=100),
+    chunks(514,"coupled_step",steps=1,dt_ms=1000),
+    chunks(515,"temperature",x=4,y=4,z=15),
+
     mixed(482,"heat",id=72,delta_j=freeze),mixed(483,"step",steps=1),
     mixed(484,"heat",id=72,delta_j=thaw),mixed(485,"step",steps=1),
     mixed(486,"heat",id=72,delta_j=100000000),mixed(487,"snapshot")]
@@ -406,6 +440,19 @@ assert all(abs(q["mass_residual_kg"])<1e-9 and abs(q["energy_residual_j"])<1e-6 
 assert abs(water["total_water_mass_kg"]-initial["mass_kg"])<1e-9
 assert ret[486]["isError"] and ret[487]["structuredContent"]==water
 print("PASS: native MCP continuous water freezes into physical expanded ice and thaws retaining identity, mass and enthalpy; rejected heat leaves world unchanged.")
+assert result(505)["cell"]["heat_mj"]==40000 and result(505)["cell"]["moisture_mg"]==100
+assert result(507)["paged_heat_mj"]==40000 and result(507)["residual_heat_mj"]==0
+assert result(508)["temperature_mc"]==20000
+assert result(515)["cell"]["id"]==1 and result(515)["cell"]["heat_mj"]==4150 and result(515)["cell"]["moisture_mg"]==100
+assert result(514)["total_heat_mj"]==4150 and result(514)["residual_heat_mj"]==0
+extra=requests[:2]+[chunks(520,"restore_checkpoint",text=result(509)["text"]),chunks(521,"restore_chunk",text=result(506)["text"]),
+    chunks(522,"temperature",x=15,y=4,z=4),chunks(523,"thermal_step",dt_ms=1000,steps=5),chunks(524,"temperature",x=16,y=4,z=4)]
+p=subprocess.run([server],input="\n".join(map(json.dumps,extra))+"\n",capture_output=True,text=True,check=True,timeout=30)
+ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in range(520,525)}
+assert ret[522]["cell"]==result(505)["cell"]
+assert ret[524]["cell"]["heat_mj"]>0 and ret[523]["total_heat_mj"]==40000
+assert ret[523]["total_moisture_mg"]==100 and ret[523]["residual_heat_mj"]==0 and ret[523]["residual_moisture_mg"]==0
+print("PASS: native sparse sensible heat and moisture survive page checkpoint, closed seam insulated, restored seam conducts conservatively, granular transport retains actual fields.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")
