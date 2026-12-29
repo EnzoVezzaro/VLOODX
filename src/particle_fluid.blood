@@ -37,6 +37,10 @@ pub struct Fluid {
     // state. Retain capacity, recompute every entry every projection.
     priv jacobi_lambda:Vec<f64>
     priv jacobi_delta:Vec<Vec3>
+    priv previous_scratch:Vec<Vec3>
+    priv velocity_scratch:Vec<Vec3>
+    priv neighbor_scratch:NeighborGraph
+    priv pressure_scratch:PressureNeighbors
 }
 
 @derive(std.Json)
@@ -103,7 +107,7 @@ pub fn new(bounds:Vec3,spacing:f64)->Option<Fluid> {
        bounds.x>80.0 || bounds.y>80.0 || bounds.z>80.0 { return .None }
     .Some(Fluid {
         bounds,spacing,h:spacing*2.0,radius:spacing*0.35,volume:spacing*spacing*spacing,
-        positions:[],velocities:[],seed_index:Map.new(),seed_valid:false,tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0,jacobi_lambda:[],jacobi_delta:[]
+        positions:[],velocities:[],seed_index:Map.new(),seed_valid:false,tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0,jacobi_lambda:[],jacobi_delta:[],previous_scratch:[],velocity_scratch:[],neighbor_scratch:empty_graph(0),pressure_scratch:empty_pressure()
     })
 }
 
@@ -200,12 +204,13 @@ priv fn bucket_key(x:i64,y:i64,z:i64)->u64 {
 pub struct NeighborGraph {
     priv offsets:Vec<u64>
     priv indices:Vec<u16>
+    priv high_water:u64
 }
 pub fn neighbor_start(g:NeighborGraph,i:u64)->u64 {g.offsets[i]}
 pub fn neighbor_end(g:NeighborGraph,i:u64)->u64 {g.offsets[i+1]}
 pub fn neighbor_index(g:NeighborGraph,k:u64)->u64 {g.indices[k].to_u64()}
 priv fn empty_graph(count:u64)->NeighborGraph {
-    NeighborGraph{offsets:Vec.with_capacity(count+1),indices:Vec.with_capacity(count*16)}
+    NeighborGraph{offsets:if count==0 {[]} else {Vec.with_capacity(count+1)},indices:Vec.with_capacity(count*16),high_water:0}
 }
 priv fn neighbors(f:Fluid)->NeighborGraph {
     let g=empty_graph(f.positions.len())
@@ -303,9 +308,13 @@ priv fn rebuild_neighbors_radius(f:Fluid,mut g:NeighborGraph,pitch:f64) {
             }
             g.offsets.push(g.indices.len())
         }
+        g.high_water=std.num.max(g.high_water,g.indices.len())
         return
     }
-    if dense_neighbors_at(f,mut g,pitch,h2) {return}
+    if dense_neighbors_at(f,mut g,pitch,h2) {
+        g.high_water=std.num.max(g.high_water,g.indices.len())
+        return
+    }
     let buckets:Map<u64,Vec<u64>>=Map.new()
     for i in 0..count {
         let (x,y,z)=bucket_at(f.positions[i],pitch)
@@ -340,6 +349,7 @@ priv fn rebuild_neighbors_radius(f:Fluid,mut g:NeighborGraph,pitch:f64) {
         }
         g.offsets.push(g.indices.len())
     }
+    g.high_water=std.num.max(g.high_water,g.indices.len())
 }
 
 // Reference-position superset used only inside a pressure tick. Every
@@ -351,6 +361,9 @@ priv struct PressureNeighbors {
     priv expanded:NeighborGraph
     priv pitch:f64
     priv limit2:f64
+}
+priv fn empty_pressure()->PressureNeighbors {
+    PressureNeighbors{reference:[],expanded:empty_graph(0),pitch:0.0,limit2:0.0}
 }
 priv fn pressure_neighbors(f:Fluid)->PressureNeighbors {
     let skin=f.h*0.25
@@ -380,6 +393,7 @@ priv fn pressure_rebuild(f:Fluid,mut n:PressureNeighbors,mut g:NeighborGraph) {
         }
         g.offsets.push(g.indices.len())
     }
+    g.high_water=std.num.max(g.high_water,g.indices.len())
 }
 priv fn density(f:Fluid)->Density { density_from(f,neighbors(f)) }
 
@@ -487,19 +501,28 @@ priv fn damp_walls(f:Fluid,p:Vec3,v:Vec3)->Vec3 {
 priv fn tick(mut f:Fluid) {
     invalidate_seed_index(mut f)
     let n=f.positions.len()
-    let previous:Vec<Vec3>=[]
+    f.previous_scratch.clear();f.previous_scratch.reserve(n)
     let dt=1.0/120.0
     let speed_cap=f.spacing*48.0
     for i in 0..n {
         let p=f.positions[i]
-        previous.push(p)
+        f.previous_scratch.push(p)
         let velocity=plus(f.velocities[i],vec(0.0,0.0,-9.81*dt))
         if length2(velocity)>speed_cap*speed_cap { f.velocity_clamps+=1 }
         let predicted=plus(p,scaled(limit(velocity,speed_cap),dt))
         f.positions[i]=bounded(mut f,predicted)
     }
-    let near=empty_graph(n)
-    let buffered=pressure_neighbors(f)
+    // Move out only disposable scratch storage. Reset every geometric
+    // derivative before use; preserve capacity, never prior neighbors.
+    let near=move f.neighbor_scratch
+    f.neighbor_scratch=empty_graph(0)
+    let buffered=move f.pressure_scratch
+    f.pressure_scratch=empty_pressure()
+    buffered.reference.clear()
+    let skin=f.h*0.25
+    let margin=skin*0.499
+    buffered.pitch=f.h+skin
+    buffered.limit2=margin*margin
     let use_buffer=n>=512
     if use_buffer {pressure_rebuild(f,mut buffered,mut near)} else {rebuild_neighbors(f,mut near)}
     f.pressure_before=project_from(mut f,near)
@@ -510,13 +533,13 @@ priv fn tick(mut f:Fluid) {
     if use_buffer {pressure_rebuild(f,mut buffered,mut near)} else {rebuild_neighbors(f,mut near)}
     f.pressure_after=density_from(f,near).mean_compression
     for i in 0..n {
-        let v=scaled(minus(f.positions[i],previous[i]),1.0/dt)
+        let v=scaled(minus(f.positions[i],f.previous_scratch[i]),1.0/dt)
         f.velocities[i]=damp_walls(f,f.positions[i],v)
     }
     // XSPH-style velocity differences from a fixed state, with a bounded
     // smoothing gain. This is a numerical viscosity approximation, not
     // a calibrated molecular viscosity coefficient.
-    let next:Vec<Vec3>=[]
+    f.velocity_scratch.clear();f.velocity_scratch.reserve(n)
     for i in 0..n {
         let sum=vec(0.0,0.0,0.0)
         let weights=0.0
@@ -531,9 +554,17 @@ priv fn tick(mut f:Fluid) {
         let smoothed=plus(f.velocities[i],scaled(sum,0.04/std.num.max(weights,1.0)))
         let v=damp_walls(f,f.positions[i],smoothed)
         if length2(v)>speed_cap*speed_cap { f.velocity_clamps+=1 }
-        next.push(limit(v,speed_cap))
+        f.velocity_scratch.push(limit(v,speed_cap))
     }
-    f.velocities=move next
+    let old_velocity=move f.velocities
+    f.velocities=move f.velocity_scratch
+    f.velocity_scratch=move old_velocity
+    // Do not retain pathological dense-contact graphs across ticks. Peak
+    // row count is tracked across all rebuilds; below this bounded limit,
+    // scratch reuse avoids repeated heap growth with no physical reuse.
+    let cap=std.num.max(4096,n*128)
+    if near.high_water<=cap {f.neighbor_scratch=move near}
+    if use_buffer && buffered.expanded.high_water<=cap {f.pressure_scratch=move buffered}
     f.tick+=1
 }
 
@@ -964,7 +995,7 @@ test "compact adjacency rebuild preserves exact rows after movement and swap rem
 test "compact direct fluid index preserves ordered exact rows and rejects dispersed domains" {
     let .Some(f)=tank(8,8,8) else {assert false;return}
     for pass in 0..3 {
-        let direct=NeighborGraph{offsets:[0],indices:[]}
+        let direct=NeighborGraph{offsets:[0],indices:[],high_water:0}
         assert dense_neighbors(f,mut direct,f.h*f.h)
         let actual=neighbors(f)
         for i in 0..f.positions.len() {
@@ -983,7 +1014,7 @@ test "compact direct fluid index preserves ordered exact rows and rejects disper
             assert add(mut sparse,p,vec(0.0,0.0,0.0))
         }}
     }
-    let n=NeighborGraph{offsets:[0],indices:[]}
+    let n=NeighborGraph{offsets:[0],indices:[],high_water:0}
     assert !dense_neighbors(sparse,mut n,sparse.h*sparse.h)
     assert n.offsets.len()==1 && n.indices.len()==0
     let actual=neighbors(sparse)
@@ -1006,7 +1037,7 @@ test "compact bitset fluid candidate rows stay canonical across 64 bit words and
         assert add(mut f,p,vec(0.0,0.0,0.0))
     }
     for _ in 0..3 {
-        let direct=NeighborGraph{offsets:[0],indices:[]}
+        let direct=NeighborGraph{offsets:[0],indices:[],high_water:0}
         assert dense_neighbors(f,mut direct,f.h*f.h)
         for i in 0..f.positions.len() {
             let expected:Vec<u64>=[]
@@ -1072,4 +1103,32 @@ test "native Jacobi scratch performs no further heap allocation after warming st
         assert diagnostic>=0.0
         assert std.perf.heap_allocs()==before && std.perf.heap_bytes()==bytes && std.perf.buffer_copies()==copies
     }
+}
+
+test "retained pressure scratch rebuilds exact rows after native pose edits and parcel resize" {
+    let .Some(f)=tank(8,8,8) else {assert false;return}
+    assert step(mut f,2)
+    assert f.neighbor_scratch.high_water>0 && f.neighbor_scratch.indices==neighbors(f).indices
+    assert f.pressure_scratch.expanded.high_water>0
+    let .Some(removed)=take_at(mut f,11) else {assert false;return}
+    assert add(mut f,removed.position,removed.velocity)
+    assert resize_spacing(mut f,0.075)
+    assert step(mut f,1)
+    let actual=neighbors(f)
+    assert f.neighbor_scratch.offsets==actual.offsets && f.neighbor_scratch.indices==actual.indices
+    assert f.pressure_scratch.pitch==f.h*1.25
+}
+test "pathologically dense ordinary fluid graph scratch is discarded above bounded retention ceiling" {
+    let .Some(f)=new(vec(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vec(0.0,0.0,0.0)
+    for z in 0..4 {for y in 0..8 {for x in 0..8 {
+        assert add(mut f,vec(0.5+x.to_f64()*0.018,0.5+y.to_f64()*0.018,0.5+z.to_f64()*0.018),zero)
+    }}}
+    let n=f.positions.len()
+    let fresh=neighbors(f)
+    assert fresh.indices.len()>n*128
+    assert step(mut f,1)
+    // The large transient graph was physically evaluated, then not retained.
+    assert f.neighbor_scratch.indices.len()==0 && f.neighbor_scratch.high_water==0
+    assert f.positions.len()==n
 }
