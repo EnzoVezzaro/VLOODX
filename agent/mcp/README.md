@@ -68,13 +68,14 @@ A tool is not ready merely because it is listed in a manifest. It is ready when 
 
 The first native server uses Blood's pinned MCP/stdIO package:
 `blood build vloodx.mcp_server.main -o build/vloodx-mcp`.
-It implements a bounded, read-only isolated scenario. It shares
+It implements a bounded, read-only isolated 2D scenario and a separate session-owned 3D scratch world. The 2D path shares
 `vloodx.run_demo` with the CLI; no agent commands execute arbitrary code or
 read/write paths.
 
 | Actual tool | Parameters | Result |
 | --- | --- | --- |
 | `vloodx_simulate` | integer width, height (12..128), steps (0..600) | Structured snapshot, raster and counts |
+| `vloodx_world` | `op`: create, put, erase, step, inspect, snapshot; dimensions 1..64, steps 1..5 | Real native 3D state; one isolated scratch world per process |
 | Resource `vloodx://engine/contracts` | none | Verified world semantics |
 | Prompt `verify-world` | none | Determinism/conservation verification workflow |
 
@@ -190,3 +191,5 @@ World dimensions, parent IDs and tick remain unchanged. A reset is separate.
 ### Live world resolution and native LOD
 
 `vloodx_lab` accepts `{"op":"resolution","divisions":8}` without resetting the active world. Aligned edits and quotas are validated; an unsupported resize is rejected rather than discarded. A fine logical resolution is not a guarantee that every cell is physically resolved at full scene scale. Native `frame` detail supports adaptive 0, 1, 2, 4, 8, and 16; the actual selected LOD is returned as `detail`. A fit view may reduce the requested LOD when projected cells are too small.
+
+Packaged installation: `vloodx-agent config` emits a client-ready configuration; `vloodx-agent setup codex` or `vloodx-agent setup claude` explicitly registers the server and installs the integration skill. No background server is required. See [integration instructions](../../docs/INTEGRATE.md).

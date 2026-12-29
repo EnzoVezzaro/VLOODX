@@ -4,7 +4,9 @@ import {ISO_Y,ISO_Z,projectIso,extentFor,nearestFace,rasterFace} from "./depth.m
 const $=id=>document.getElementById(id);
 const canvas=$("view"), ctx=canvas.getContext("2d",{alpha:true});
 const gpuCanvas=$("gpu"),fxCanvas=$("fx"),fx=fxCanvas.getContext("2d");
-const token=document.querySelector('meta[name="vloodx-token"]').content;
+let token=document.querySelector('meta[name="vloodx-token"]').content;
+const hosted=token==="__PAGES_PAIRING__";
+let labEndpoint="/api/lab";
 const scenarios=[
  ["01","Granular sandbox","72 × 1 × 40","Small 2D grid. Granular matter settles around a solid obstacle."],
  ["02","Fluid barrier","96 × 1 × 48","Water and sand share a basin. Remove a barrier cell to change the flow."],
@@ -265,7 +267,7 @@ scenarios.forEach((s,i)=>{
  b.setAttribute("aria-current","false");
  const preview=document.createElement("span");preview.className="scene-preview";
  if(i===16) {const tag=document.createElement("span");tag.className="scene-planar";tag.textContent="2D";preview.append(tag)}
- else{const img=document.createElement("img");img.src="/thumbnails/"+String(i).padStart(2,"0")+".webp";img.alt="";img.loading="lazy";img.width=256;img.height=144;preview.append(img)}
+ else{const img=document.createElement("img");img.src="thumbnails/"+String(i).padStart(2,"0")+".webp";img.alt="";img.loading="lazy";img.width=256;img.height=144;preview.append(img)}
  const num=document.createElement("em");num.textContent=s[0];preview.append(num);
  const body=document.createElement("div");body.className="scene-info";
  const label=document.createElement("b");label.textContent=s[1];
@@ -293,7 +295,7 @@ function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance
  $("play").title=value?"Pause simulation":"Play simulation";
  $("play").classList.toggle("playing",value);refreshAtmosphere()}
 async function call(args){
- const response=await fetch("/api/lab",{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)});
+ const response=await fetch(labEndpoint,{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)});
  // Preserve exact u64 counts beyond the JavaScript safe integer range.
  const result=(args.op.startsWith("micro_")||args.op==="resolution")?JSON.parse((await response.text()).replace(/("(?:occupied|logical_capacity)"\s*:\s*)(\d{16,})/g,'$1"$2"')):await response.json();
  if(!response.ok)throw new Error(result.error||"Native engine error");
@@ -1053,7 +1055,23 @@ $("microView").onclick=e=>{
  pos.y+=Math.min(e.currentTarget.height-1,Math.max(0,Math.floor((e.clientY-r.top)/r.height*e.currentTarget.height)));
  microCommand({op:e.altKey?"micro_activate":"micro_set",...pos,material:Number($("microMaterial").value)});
 };
-load(scene);
+if(hosted){
+ const dialog=$("pairDialog");
+ dialog.showModal();
+ dialog.addEventListener("cancel",e=>e.preventDefault());
+ $("pairForm").addEventListener("submit",async e=>{
+  e.preventDefault();
+  const key=$("pairToken").value.trim();const port=Number($("pairPort").value);
+  if(!/^[A-Za-z0-9_-]{24,64}$/.test(key)||!Number.isInteger(port)||port<1024||port>65535){$("pairStatus").textContent="Enter the token printed by the lab and a valid port.";return}
+  token=key;labEndpoint="http://127.0.0.1:"+port+"/api/lab";$("pairConnect").disabled=true;
+  try{
+   await call({op:"snapshot"});
+   $("pairToken").value="";dialog.close();
+   status("Connected to your native Blood process");load(scene);
+  }catch(error){token="__PAGES_PAIRING__";$("pairStatus").textContent="Cannot connect: start the local lab with --allow-pages, check the token, and allow local-network access if asked."}
+  finally{$("pairConnect").disabled=false}
+ });
+}else load(scene);
 
 // This optional film is independent of the native scene clock.
 const reducedMotion=matchMedia("(prefers-reduced-motion: reduce)");
@@ -1062,7 +1080,7 @@ function syncBrandFilm(){
  if(reducedMotion.matches||document.hidden||!$("aboutBlood").open){
   video.pause();return;
  }
- if(!video.hasAttribute("src"))video.src="/brand-motion.mp4";
+ if(!video.hasAttribute("src"))video.src="brand-motion.mp4";
  video.play().catch(()=>{video.controls=true});
 }
 $("aboutBlood").addEventListener("toggle",syncBrandFilm);

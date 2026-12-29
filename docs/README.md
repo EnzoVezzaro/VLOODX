@@ -1,10 +1,10 @@
 # Vloodx guide
 
-Start at the [README](../README.md), then explore the native API and lab.
+Start at [installation and SDK integration](INTEGRATE.md). Matter Lab is optional developer testing, not the engine itself.
 
 | Topic | Guide |
 |---|---|
-| Install and compiler | [Pinned toolchain](decisions/0001-blood-toolchain.md) |
+| Install, SDK, and agent setup | [Integration guide](INTEGRATE.md), [Pinned toolchain](decisions/0001-blood-toolchain.md) |
 | World model | [World contract](WORLD-CORE.md) |
 | Interactive UI | [Matter Lab](VOXEL-LAB.md) |
 | Physics methods | [Engine playbook](physics/ENGINE-PLAYBOOK.md), [native reference models](physics/REFERENCE-PORTS.md) |

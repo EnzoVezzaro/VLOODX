@@ -12,6 +12,8 @@ def message(i, method, params=None):
     return {"jsonrpc": "2.0", "id": i, "method": method, "params": params or {}}
 def tool(i, arguments):
     return message(i, "tools/call", {"name": "vloodx_simulate", "arguments": arguments})
+def world(i, op, **arguments):
+    return message(i, "tools/call", {"name":"vloodx_world","arguments":{"op":op,**arguments}})
 
 args = {"width": 48, "height": 32, "steps": 120}
 requests = [
@@ -30,13 +32,25 @@ requests = [
     message(12,"prompts/get",{"name":"verify-world","arguments":{}}),
     message(13,"resources/read",{"uri":"file:///etc/passwd"}),
     message(14,"prompts/get",{"name":"not-a-prompt","arguments":{}}),
+    world(15,"create",width=8,depth=8,height=8),
+    *[world(20+x*3+y,"put",x=x+2,y=y+2,z=0,material=1) for x in range(3) for y in range(3)],
+    world(30,"put",x=3,y=3,z=5,material=2),
+    world(31,"inspect",x=3,y=3,z=5),
+    world(32,"step",steps=5),
+    world(33,"inspect",x=3,y=3,z=1),
+    world(34,"create",width=65,depth=8,height=8),
+    world(35,"step",steps=6),
+    world(36,"put",x=3,y=3,z=1,material=2),
+    world(37,"snapshot",path="/tmp/forbidden"),
+    world(38,"erase",x=3,y=3,z=1),
+    world(39,"inspect",x=3,y=3,z=1),
 ]
 result = subprocess.run([server], input="\n".join(map(json.dumps,requests))+"\n",
                         capture_output=True, text=True, check=True, timeout=30)
 replies = {r["id"]:r for r in map(json.loads,result.stdout.splitlines()) if "id" in r}
 assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {"tools","resources","prompts"} <= replies[1]["result"]["capabilities"].keys()
-assert [t["name"] for t in replies[2]["result"]["tools"]] == ["vloodx_simulate"]
+assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world"}
 a,b,c = [replies[i]["result"]["structuredContent"] for i in (3,4,5)]
 assert a == b
 assert a["pixels"] != c["pixels"]
@@ -52,6 +66,12 @@ assert replies[11]["result"]["prompts"][0]["name"]=="verify-world"
 assert replies[12]["result"]["messages"]
 assert "error" in replies[13], replies[13]
 assert "error" in replies[14], replies[14]
+before=replies[31]["result"]["structuredContent"];land=replies[33]["result"]["structuredContent"]
+assert before["id"]>0 and land["id"]==before["id"] and land["material"]==2
+assert replies[32]["result"]["structuredContent"]["tick"]==5
+for i in (34,35,36,37):assert replies[i]["result"]["isError"]
+assert replies[39]["result"]["structuredContent"]["material"]==0
+print("PASS: bounded 3D agent scratch world, editable matter, stable native ID, invalid operations rejected.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")

@@ -2,6 +2,10 @@
 
 Agent integration is a first-class Vloodx subsystem, not an optional documentation add-on. People and coding agents should use the same supported public interfaces.
 
+## Get started (bundled distribution)
+
+Run `vloodx doctor`, then `vloodx-agent config` to print your MCP configuration. Opt in with `vloodx-agent setup codex` or `vloodx-agent setup claude`. The integration skill and the native MCP binary are included in the distribution. Read the [SDK integration guide](../docs/INTEGRATE.md).
+
 ## Components
 
 - **MCP server:** tools, resources, and prompts for supported engine operations.
@@ -18,7 +22,7 @@ Agent-facing operations must call the same validated services as the SDK and run
 
 Project lifecycle, world inspection, materials, pixels, physics, structures, simulation, rendering, assets, diagnostics, profiling, testing, and documentation.
 
-Names and schemas are proposals until implemented and versioned. See [MCP architecture](mcp/README.md).
+Implemented tools are `vloodx_simulate` and `vloodx_world`; the other names and schemas are proposals until implemented and versioned. See [MCP architecture](mcp/README.md).
 
 ## Development lifecycle
 

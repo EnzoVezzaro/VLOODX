@@ -8,6 +8,52 @@ pub struct DemoArgs {
     pub steps: u64
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WorldArgs {
+    pub op:str
+    pub width:u64=16
+    pub depth:u64=16
+    pub height:u64=16
+    pub x:i64=0
+    pub y:i64=0
+    pub z:i64=0
+    pub material:u8=1
+    pub steps:u64=1
+}
+
+pub struct AgentWorld { pub world:vloodx.voxel.World }
+
+// One bounded scratch world per MCP session. Explicit operation names;
+// unknown fields and file paths are rejected before reaching the core.
+priv fn execute_world(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<WorldArgs>() else { return mcp.Tool.Result.error("invalid_world_arguments") }
+    match a.op {
+        "create" => {
+            if a.width>64 || a.depth>64 || a.height>64 { return mcp.Tool.Result.error("session world limit: 1..64 per axis") }
+            let .Some(w)=vloodx.voxel.new(a.width,a.depth,a.height) else { return mcp.Tool.Result.error("invalid_world_dimensions") }
+            state.world=move w
+        },
+        "put" => {
+            if !vloodx.voxel.put(mut state.world,a.x,a.y,a.z,a.material) { return mcp.Tool.Result.error("invalid_or_occupied_cell") }
+        },
+        "erase" => {
+            if !vloodx.voxel.erase(mut state.world,a.x,a.y,a.z) { return mcp.Tool.Result.error("invalid_or_empty_cell") }
+        },
+        "step" => {
+            if a.steps<1 || a.steps>5 { return mcp.Tool.Result.error("steps must be 1..5") }
+            for _ in 0..a.steps { vloodx.voxel.step(mut state.world,true) }
+        },
+        "inspect" => {
+            let .Some(c)=vloodx.voxel.at(state.world,a.x,a.y,a.z) else { return mcp.Tool.Result.error("outside_world") }
+            return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("cell_encoding_failed")
+        },
+        "snapshot" => (),
+        _ => return mcp.Tool.Result.error("unknown_world_operation")
+    }
+    mcp.Tool.Result.structured(vloodx.voxel.snapshot(state.world)) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
+}
+
 priv fn execute(call: mcp.Tool.Call) -> mcp.Tool.Result {
     if call.name != "vloodx_simulate" { return mcp.Tool.Result.error("unknown_tool") }
     match try call.decode<DemoArgs>() {
@@ -28,11 +74,13 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     try {
         let schema = mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"width":{"type":"integer","minimum":12,"maximum":128},"height":{"type":"integer","minimum":12,"maximum":128},"steps":{"type":"integer","minimum":0,"maximum":600}},"required":["width","height","steps"]}"#)?
         let tool = mcp.Tool.new("vloodx_simulate", "Run an isolated deterministic scalar CPU scene; return actual cell raster and material counts.", move schema)
+        let world_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","put","erase","step","inspect","snapshot"]},"width":{"type":"integer","minimum":1,"maximum":64},"depth":{"type":"integer","minimum":1,"maximum":64},"height":{"type":"integer","minimum":1,"maximum":64},"x":{"type":"integer","minimum":0,"maximum":63},"y":{"type":"integer","minimum":0,"maximum":63},"z":{"type":"integer","minimum":0,"maximum":63},"material":{"type":"integer","minimum":1,"maximum":12},"steps":{"type":"integer","minimum":1,"maximum":5}},"required":["op"]}"#)?
+        let world_tool=mcp.Tool.new("vloodx_world","Create, inspect and edit one isolated 3D voxel scratch world; step real Blood physics. No persistent project writes.",move world_schema)
         let catalog = mcp.Catalog.new(
             tools: [tool.with_annotations(mcp.Tool.Annotations {
                 read_only_hint: .Some(true), destructive_hint: .Some(false),
                 idempotent_hint: .Some(true), open_world_hint: .Some(false)
-            })],
+            }),world_tool.with_annotations(mcp.Tool.Annotations {read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)})],
             resources: .Static([mcp.Resource {
                 uri: "vloodx://engine/contracts",
                 name: "Scalar world contracts",
@@ -43,12 +91,14 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                 description: .Some("Verify deterministic world behavior using bounded scenarios.")
             }])
         )?
-        let session = mcp.Session.new(mcp.Session.Config.new("vloodx", "0.7.0"), move catalog)?
+        let session = mcp.Session.new(mcp.Session.Config.new("vloodx", "0.7.1"), move catalog)?
+        let .Some(initial)=vloodx.voxel.new(8,8,8) else { return 1 }
+        let state=AgentWorld { world:move initial }
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
             match move event {
                 .CallTool(call) => {
-                    let result = execute(call)
+                    let result = if call.name=="vloodx_world" { execute_world(mut state,call) } else { execute(call) }
                     let _ = session.reply_tool(call.id, move result)
                 },
                 .ReadResource(request) => {
@@ -58,7 +108,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                     }
                     let _ = session.reply_resource_contents(request.id, [.Text {
                         uri: "vloodx://engine/contracts", mime_type: .Some("text/plain"),
-                        text: "Grid cells are authoritative. 0 empty, 1 stone, 2 sand, 3 water. Bottom-up deterministic scan, alternating horizontal direction, at most one cell transfer per tick. No persistent world changes. This is a CPU reference, not Navier-Stokes."
+                        text: "Grid cells are authoritative. 0 empty, 1 stone, 2 sand, 3 water. Bottom-up deterministic scan, alternating horizontal direction, at most one cell transfer per tick. vloodx_world also edits a bounded scratch 3D world (one per MCP process), without filesystem writes. This is a CPU reference, not Navier-Stokes."
                     }])
                 },
                 .GetPrompt(request) => {

@@ -15,6 +15,8 @@ python3 scripts/verify-mcp.py
 blood build vloodx.lab.main --release -o build/vloodx-lab
 python3 scripts/verify-lab.py
 python3 scripts/verify-unified-world.py
+python3 scripts/verify-pages-bridge.py
+./scripts/build-sdk.sh
 
 python3 scripts/verify-effects.py
 

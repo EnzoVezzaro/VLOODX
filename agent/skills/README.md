@@ -2,6 +2,10 @@
 
 Skills teach agents reliable workflows and engineering judgment. They are not a substitute for API references and must never invent commands or capabilities.
 
+## Start here
+
+- [vloodx-integrate](vloodx-integrate/SKILL.md) — installed with the agent companion, verified CLI/MCP and SDK integration.
+
 ## Initial skill set
 
 - [vloodx-fundamentals](vloodx-fundamentals/SKILL.md) — project boundaries, architecture and verification principles.

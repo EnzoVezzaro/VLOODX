@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BLOOD=${BLOOD:-blood}
+mkdir -p build
+case "$(uname -s)" in
+ Darwin) lib=build/libvloodx.dylib; rpath='@loader_path';;
+ Linux) lib=build/libvloodx.so; rpath='$ORIGIN';;
+ *) echo "SDK build not validated on this host." >&2; exit 2;;
+esac
+"$BLOOD" build vloodx.sdk.main --release --emit cdylib --emit-header build/vloodx-sdk.h -o "$lib"
+"${CC:-clang}" -std=c11 -Wall -Wextra -Werror -Ibuild examples/sdk/native_consumer.c -Lbuild -lvloodx "-Wl,-rpath,$rpath" -o build/sdk-consumer
+build/sdk-consumer
