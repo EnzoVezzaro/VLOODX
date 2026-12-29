@@ -100,3 +100,9 @@ The final same-M2 run retained every observation. At 250mm, combined p95 was 17.
 ### Wet archipelago hotspot
 
 A native dirty-mask group skip avoids scanning empty eight-cell mask groups while retaining exact raster depth/owners/RGB, same geometry and same natural rain. Actual matched 182,390-cell scene raster p95 improved from 10.317→9.916ms and 13.342→11.741ms; combined p95 16.183→15.927 and 20.143→19.297ms. Both retained exact visible count and checksum. The second run still fails the strict 60 Hz gate. A wider parallel optics experiment had inconsistent performance and was rejected. [All measured variants](../benchmarks/results/m2-archipelago-native-groups-2026-12-29.json). Instrumented actual profiling highlighted water raster about 4.31ms average, solid mask scan 2.29ms and depth/RGB clone 1.01ms, rather than a display resolution issue.
+
+### Compact native water optics and public SDK renderer
+
+The narrower exact center-optics task path reduces ordinary wet-scene native raster p95 from 10.021/11.849 to 8.685/10.126 ms in paired runs; combined 15.879/18.841 → 14.608/16.924 ms. Same source pixels, depth, ownership, clipping and quality; earlier wide-parallel variant rejected. High-zoom optical supersampling retains its original calculation. The second combined run is still slightly outside 60 Hz; 115/120 sample transactions met that budget. [Matched center results](../benchmarks/results/m2-archipelago-native-center-optics-2026-12-29.json).
+
+The public native C SDK now offers explicit pooled `vloodx_world_render_pixels_parallel` with scoped native Blood task provider on a registered foreign thread. The actual fixed-state FHD 215,448-body C readback (including caller buffer copy) was measured at scalar p95 18.642 vs eight-worker p95 7.779ms (128.5 equivalent readbacks/s), pixel-exact. This is native raster throughput, **not** 120 FPS gameplay or simultaneous physical step + raster; see [SDK evidence](NATIVE-SDK-PARALLEL.md).
