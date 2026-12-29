@@ -37,3 +37,75 @@ pub fn bench_settled_cubes()->u8 needs {std.sys.Stdio} {
     }
     0
 }
+
+// Settled fixed-camera FHD transaction: the same 1920x1080 LOD8 view as
+// native_resize_stress, measured after 120 settling ticks. Reports solver,
+// raster and combined distributions and an FNV-1a digest of every frame's
+// packed RGB+owner words (outside the timer) for cross-build parity.
+pub fn bench_settled_cube_frames()->u8 needs {std.sys.Stdio,std.tasks.Tasks} {
+    let view=View{width:1920,height:1080,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:8}
+    for edge in [2500u64,1250u64,500u64] {
+        let .Some(w)=scenario(18) else {return 1}
+        if !resize_blocks(mut w,edge) {return 2}
+        for _ in 0..120 {step(mut w,true)}
+        let solver:Vec<u64>=[]
+        let raster:Vec<u64>=[]
+        let total:Vec<u64>=[]
+        let digest:u64=14695981039346656037
+        for _ in 0..61 {
+            let start=std.perf.now_ns()
+            step(mut w,true)
+            let mid=std.perf.now_ns()
+            let .Some(f)=raster_buffer_parallel(mut w,view) else {return 3}
+            let end=std.perf.now_ns()
+            if f.pixels.len()!=2073600 {return 4}
+            for p in f.pixels {digest=std.u64.wrapping_mul(digest^p,1099511628211)}
+            solver.push(mid-start);raster.push(end-mid);total.push(end-start)
+        }
+        // Drop the first (warm) sample from each distribution.
+        let s:Vec<u64>=[];let r:Vec<u64>=[];let t:Vec<u64>=[]
+        for i in 1..61 {s.push(solver[i]);r.push(raster[i]);t.push(total[i])}
+        s.sort();r.sort();t.sort()
+        let s50=settled_pct(s,50);let s95=settled_pct(s,95)
+        let r50=settled_pct(r,50);let r95=settled_pct(r,95)
+        let t50=settled_pct(t,50);let t95=settled_pct(t,95)
+        std.sys.Stdio.write_out("frames edge_dmm=$edge tick=${w.tick} solver_p50_ms=$s50 solver_p95_ms=$s95 raster_p50_ms=$r50 raster_p95_ms=$r95 total_p50_ms=$t50 total_p95_ms=$t95 frame_digest=$digest\n") ?? ()
+    }
+    0
+}
+
+test "reused settled body frames equal a fresh exact raster across views, ticks, gravity and edits" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=scenario(18) else {assert false;return}
+        assert resize_blocks(mut w,1250)
+        let views=[
+            View{width:960,height:540,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:8},
+            View{width:960,height:540,turn:1,zoom:1370,pan_x:-17,pan_y:5,grid:true,shadows:true,detail:8}]
+        let reused:u64=0
+        for t in 0..150 {
+            if t==90 {w.gravity_mm=0}
+            if t==100 {w.gravity_mm=9810}
+            if t==120 {
+                let k=w.cube_bodies.len()-1
+                let c=w.cube_bodies[k]
+                let z=(w.height.to_f64()*w.edge_dmm.to_f64()/10000.0-0.5)*1000.0
+                assert move_cube_center(mut w,k,c.id,c.body.position.x*1000.0,c.body.position.y*1000.0,z).is_some()
+            }
+            step(mut w,true)
+            if t%10!=0 && t<140 {continue}
+            for v in views {
+                for _ in 0..2 {
+                    let before=if w.cube_layout is .Some(l) {l.frame_view.is_some() && l.frame_revision==l.revision} else {false}
+                    let .Some(raw)=raster_buffer_parallel(mut w,v) else {assert false;return}
+                    let fresh=independent_body_strips(w,v,false)
+                    assert raw.pixels==fresh.pixels && raw.faces==fresh.faces
+                    let h=empty_history()
+                    let .Some(frame)=next_frame_parallel(mut w,v,mut h,0) else {assert false;return}
+                    assert h.previous==fresh.pixels && frame.tick==w.tick
+                    if before {reused+=1}
+                }
+            }
+        }
+        assert reused>0
+    }
+}

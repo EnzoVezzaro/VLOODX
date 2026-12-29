@@ -1251,12 +1251,48 @@ priv fn body_parallel_supported(w:World,v:View)->bool needs {std.tasks.Tasks} {
     w.cube_mode && w.cube_bodies.len()>4096 && w.cube_edge_dmm<=w.edge_dmm &&
         v.width*v.height>=262144 && v.zoom<=2000 && std.tasks.Tasks.width()>1
 }
+priv fn same_view(a:View,b:View)->bool {
+    a.width==b.width && a.height==b.height && a.fit_width==b.fit_width && a.fit_height==b.fit_height && a.turn==b.turn &&
+        a.zoom==b.zoom && a.pan_x==b.pan_x && a.pan_y==b.pan_y && a.shadows==b.shadows && a.grid==b.grid &&
+        a.detail==b.detail && a.surface_materials==b.surface_materials
+}
+// Exact frame reuse for the large independent-body raster. The frame is a
+// pure function of the body array, world extent/pitch and view. The cached
+// column layout is discarded by every body edit, and its revision advances
+// whenever the solver changes a bit, so an equal view and revision return
+// the previously drawn RGB/owner words unchanged.
+priv fn reused_body_strips(mut w:World,v:View)->Film needs {std.tasks.Tasks} {
+    let cached=move w.cube_layout
+    w.cube_layout=.None
+    if cached is .Some(l) {
+        let hit=false
+        if l.frame_view is .Some(fv) {hit=l.frame_revision==l.revision && same_view(fv,v) && l.frame_pixels.len()==v.width*v.height}
+        if hit {
+            let f=camera_geometry(w,v)
+            f.faces=l.frame_faces
+            f.raster_workers=l.frame_workers
+            f.cells=w.cube_bodies.len()
+            f.pixels=l.frame_pixels.clone()
+            w.cube_layout=.Some(move l)
+            return move f
+        }
+        let f=independent_body_strips(w,v,false)
+        l.frame_view=.Some(v)
+        l.frame_revision=l.revision
+        l.frame_pixels=f.pixels.clone()
+        l.frame_faces=f.faces
+        l.frame_workers=f.raster_workers
+        w.cube_layout=.Some(move l)
+        return move f
+    }
+    independent_body_strips(w,v,false)
+}
 pub fn raster_buffer_parallel(mut w:World,v:View)->Option<NativeRaster> needs {std.tasks.Tasks} {
     if w.oriented_mode {return .None}
     if !view_valid(v) {return .None}
     if !body_parallel_supported(w,v) && !grid_parallel_supported(w,v) {return raster_buffer(mut w,v)}
     let start=std.perf.now_ns()
-    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v,false)} else {grid_parallel_film_mode(mut w,v,false)}
+    let f=if body_parallel_supported(w,v) {reused_body_strips(mut w,v)} else {grid_parallel_film_mode(mut w,v,false)}
     .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:move f.mixed_owner_ids,pixels:move f.pixels})
 }
 pub fn raster_buffer(mut w:World,v:View)->Option<NativeRaster> {
@@ -1290,7 +1326,7 @@ pub fn next_frame_parallel(mut w:World,v:View,mut history:FrameHistory,base:u64)
     if !view_valid(v) {return .None}
     if !body_parallel_supported(w,v) && !grid_parallel_supported(w,v) {return next_frame(mut w,v,mut history,base)}
     let start=std.perf.now_ns()
-    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v,false)} else {grid_parallel_film_mode(mut w,v,false)}
+    let f=if body_parallel_supported(w,v) {reused_body_strips(mut w,v)} else {grid_parallel_film_mode(mut w,v,false)}
     .Some(finish_native_frame(w,move f,mut history,base,start))
 }
 test "direct native framebuffer equals the transported native framebuffer" {
