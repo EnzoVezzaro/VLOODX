@@ -41,6 +41,9 @@ pub struct Frame {
     pub visible_pixels:u64
     pub raster_ns:u64
     pub raster_workers:u64
+    pub mixed_mode:bool
+    // Decimal strings preserve arbitrary native u64 identities in JSON.
+    pub mixed_owner_ids:Vec<str>
     pub reused:bool
     pub pack_ns:u64
     pub pixels:str
@@ -63,6 +66,8 @@ priv struct CellFragments { key:u64
 }
 priv struct Film {
     raster_workers:u64
+    mixed_mode:bool
+    mixed_owner_ids:Vec<u64>
     recording:bool
     fragments:Vec<RasterFragment>
     water:Vec<u64>
@@ -107,7 +112,7 @@ priv fn camera_geometry(w:World,v:View)->Film {
     if view.detail>4 { view.detail=std.num.min(view.detail,if s>=8.0 { 16 } else if s>=4.0 { 8 } else { 4 }) }
     let stats=vloodx.microcells.stats(w.fine)
     let linked_detail=w.linked && !flat && stats.cells_per_axis<=16 && stats.edited_chunks>0
-    Film { raster_workers:1,recording:false,fragments:[],fine_revision:vloodx.microcells.revision(w.fine),water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:[],
+    Film { raster_workers:1,mixed_mode:false,mixed_owner_ids:[],recording:false,fragments:[],fine_revision:vloodx.microcells.revision(w.fine),water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:[],
         pixels:[],cells:0,faces:0,fine_faces:0 }
 }
 
@@ -520,8 +525,10 @@ priv fn pack_film(f:Film,start:u64,history:FrameHistory,base:u64)->Frame {
         i=j
     }
     let pixels=std.bytes.Bytes.into_str(move out) ?? ""
+    let ids:Vec<str>=[]
+    for id in f.mixed_owner_ids {ids.push("$id")}
     Frame { fine_axis:0,fine_overrides:0,fine_chunks:0,fine_grains:0,delta,base:if delta { base } else { 0 },serial:history.serial%2147483647+1,reused:f.reused,width:f.view.width,height:f.view.height,turn:f.view.turn,tick:0,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,
-        detail:f.view.detail,edited_blocks:f.edited_blocks,fine_faces:f.fine_faces,visible_pixels:visible,raster_ns:now-start,raster_workers:f.raster_workers,pack_ns:std.perf.now_ns()-now,pixels:move pixels }
+        detail:f.view.detail,edited_blocks:f.edited_blocks,fine_faces:f.fine_faces,visible_pixels:visible,raster_ns:now-start,raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:move ids,pack_ns:std.perf.now_ns()-now,pixels:move pixels }
 }
 
 pub struct FrameHistory {
@@ -602,6 +609,9 @@ pub struct NativeRaster {
     pub faces:u64
     pub raster_ns:u64
     pub raster_workers:u64
+    pub mixed_mode:bool
+    // Packed owner24 is (one-based table index * 4 + face), not an ID.
+    pub mixed_owner_ids:Vec<u64>
     pub pixels:Vec<u64>
 }
 // Original independent-body raster retained only as a parity-test oracle.
@@ -823,6 +833,58 @@ priv fn independent_body_film(w:World,v:View)->Film {
     move f
 }
 
+// Mixed authority uses the actual native SI positions, not the old
+// lattice (which was released at migration). Collider cubes and nominal
+// liquid parcel volumes are rendered at their actual/nominal edge lengths.
+// Liquid parcel cubes are a bounded matter visualization, not an SPH surface
+// reconstruction or an assertion that the contact sphere is cubic.
+priv fn mixed_shape(mut f:Film,w:World,pitch:f64,position:vloodx.particle_fluid.Vec3,edge:f64,index:u64,color:u64) {
+    let size=edge/pitch
+    let x=position.x/pitch-size*0.5
+    let y=position.y/pitch-size*0.5
+    let top=position.z/pitch+size*0.5
+    let t=f.view.turn
+    let u=if t==0 {x} else if t==1 {y} else if t==2 {w.width.to_f64()-x-size} else {w.depth.to_f64()-y-size}
+    let v=if t==0 {y} else if t==1 {w.width.to_f64()-x-size} else if t==2 {w.depth.to_f64()-y-size} else {x}
+    cube(mut f,u,v,top,size,size,7,index*4,color,270)
+    f.cells+=1
+}
+priv fn mixed_body_film(w:World,v:View)->Option<Film> {
+    let .Some(s)=mixed_snapshot(w) else {return .None}
+    let f=camera(w,v)
+    f.mixed_mode=true
+    // Mixed parcels and collider cubes expose one actual shape per body,
+    // never pretend to have grid microtiles or optical surface subdivisions.
+    f.view.detail=1
+    let ids:Vec<u64>=[]
+    for c in s.solids {ids.push(c.id)}
+    for p in s.water {ids.push(p.id)}
+    ids.sort()
+    // Reserve 0 for background. The 24-bit word has two face bits.
+    if ids.len()>4194303 {return .None}
+    let index:Map<u64,u64>=Map.new()
+    for i in 0..ids.len() {
+        if ids[i]==0 || (i>0 && ids[i-1]==ids[i]) {return .None}
+        index.insert(ids[i],i+1)
+    }
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    for c in s.solids {
+        let .Some(owner)=index.get_view(c.id) else {return .None}
+        let cell=empty()
+        cell.material=c.material
+        // The mixed solver stores frozen water as real solid ice.
+        if c.material==3 {cell.mode=3}
+        mixed_shape(mut f,w,pitch,c.position,c.edge_m,owner,pigment(cell))
+    }
+    for p in s.water {
+        let .Some(owner)=index.get_view(p.id) else {return .None}
+        let cell=empty()
+        cell.material=3
+        mixed_shape(mut f,w,pitch,p.position,p.nominal_edge_m,owner,pigment(cell))
+    }
+    f.mixed_owner_ids=move ids
+    .Some(move f)
+}
 // Shared native validation: atomic step/frame requests must reject invalid
 // projection parameters before advancing the physical clock.
 pub fn view_valid(v:View)->bool {
@@ -832,7 +894,7 @@ pub fn view_valid(v:View)->bool {
         v.zoom<1 || v.zoom>16000 || v.pan_x< -100000 || v.pan_x>100000 || v.pan_y< -100000 || v.pan_y>100000)
 }
 priv fn draw_native_film(mut w:World,v:View)->Option<Film> {
-    if w.mixed_mode {return .None}
+    if w.mixed_mode {return mixed_body_film(w,v)}
     if !view_valid(v) {return .None}
     if w.cube_mode { return .Some(independent_body_film(w,v)) }
     if rigid_scene(w) { return .Some(rigid_film(w,v)) }
@@ -870,12 +932,12 @@ pub fn raster_buffer_parallel(mut w:World,v:View)->Option<NativeRaster> needs {s
     if !body_parallel_supported(w,v) {return raster_buffer(mut w,v)}
     let start=std.perf.now_ns()
     let f=independent_body_strips(w,v)
-    .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,raster_workers:f.raster_workers,pixels:move f.pixels})
+    .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:move f.mixed_owner_ids,pixels:move f.pixels})
 }
 pub fn raster_buffer(mut w:World,v:View)->Option<NativeRaster> {
     let start=std.perf.now_ns()
     let .Some(f)=draw_native_film(mut w,v) else {return .None}
-    .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,raster_workers:f.raster_workers,pixels:move f.pixels})
+    .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:move f.mixed_owner_ids,pixels:move f.pixels})
 }
 priv fn finish_native_frame(w:World,move f:Film,mut history:FrameHistory,base:u64,start:u64)->Frame {
     let result=pack_film(f,start,history,base)
@@ -954,7 +1016,7 @@ priv fn same_camera(f:Film,v:View)->bool {
 }
 
 priv fn clone_layer(f:Film,reused:bool)->Film {
-    Film { raster_workers:f.raster_workers,recording:false,fragments:[],fine_revision:f.fine_revision,view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
+    Film { raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:f.mixed_owner_ids.clone(),recording:false,fragments:[],fine_revision:f.fine_revision,view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
         edited_blocks:f.edited_blocks,linked_detail:f.linked_detail,requested:f.requested,reused,
         water:f.water.clone(),depth:f.depth.clone(),pixels:f.pixels.clone() }
 }
@@ -1113,5 +1175,72 @@ test "native parallel independent body strips match exact full frame and depth a
         let .Some(frame)=next_frame_parallel(mut w,v,mut h,0) else {assert false;return}
         assert raw.tick==frame.tick && raw.pixels==h.previous
         assert raw.raster_workers==frame.raster_workers
+    }
+}
+
+priv fn count_mixed_owner(r:NativeRaster,index:u64)->u64 {
+    let n:u64=0
+    for p in r.pixels {if p>>26==index {n+=1}}
+    n
+}
+
+priv fn mixed_roof_seen(r:NativeRaster,index:u64,color:u64)->bool {
+    let tag=index*4
+    let rgb=tint(color,270)
+    for p in r.pixels {if p>>24==tag && p&0xffffff==rgb {return true}}
+    false
+}
+
+test "mixed native raster uses real parcel positions and preserves exact large u64 pick identity across freeze thaw and size" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,200,9810)
+    assert put(mut w,2,2,2,4)
+    let solid=w.cells[ix(w,2,2,2)].id
+    // Identity exceeds JS safe integers; decimal transport never rounds.
+    w.next_id=9007199254740993
+    assert put(mut w,5,5,4,3)
+    let parcel=w.cells[ix(w,5,5,4)].id
+    assert migrate_mixed(mut w,1000)
+    assert w.cells.len()==0 && mixed_authority(w)
+    let v=View {width:640,height:480,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:8}
+    let .Some(raw)=raster_buffer(mut w,v) else {assert false;return}
+    assert raw.mixed_mode && raw.detail==1 && raw.mixed_owner_ids==[solid,parcel]
+    assert count_mixed_owner(raw,1)>0 && count_mixed_owner(raw,2)>0
+    assert mixed_roof_seen(raw,2,0x168fa5)
+    let history=empty_history()
+    let .Some(first)=next_frame(mut w,v,mut history,0) else {assert false;return}
+    assert first.mixed_mode && first.mixed_owner_ids==["$solid","9007199254740993"]
+    assert raw.pixels==history.previous
+    let .Some(initial)=mixed_snapshot(w) else {assert false;return}
+    assert resize_mixed(mut w,500)
+    let .Some(smaller)=raster_buffer(mut w,v) else {assert false;return}
+    let .Some(resized)=mixed_snapshot(w) else {assert false;return}
+    assert resized.water[0].position.z==initial.water[0].position.z
+    assert resized.water[0].nominal_edge_m==0.05 && smaller.mixed_owner_ids==raw.mixed_owner_ids
+    assert count_mixed_owner(smaller,2)<count_mixed_owner(raw,2)
+    assert smaller.pixels!=raw.pixels
+    // Same stable owner after actual liquid -> collider ice transfer.
+    assert mixed_heat(mut w,parcel,-resized.water[0].enthalpy_j)
+    step(mut w,true)
+    let .Some(ice)=mixed_snapshot(w) else {assert false;return}
+    assert ice.water.len()==0 && ice.solids.len()==2 && ice.solids[1].id==parcel
+    let .Some(frozen)=raster_buffer(mut w,v) else {assert false;return}
+    assert frozen.mixed_owner_ids==raw.mixed_owner_ids && mixed_roof_seen(frozen,2,0xb8ecfa)
+    assert !mixed_roof_seen(frozen,2,0x168fa5)
+    let .Some(delta)=next_frame(mut w,v,mut history,first.serial) else {assert false;return}
+    assert delta.delta && delta.mixed_owner_ids==first.mixed_owner_ids && frozen.pixels==history.previous
+    assert mixed_heat(mut w,parcel,334000.0001*ice.ice_mass_kg-ice.solids[1].enthalpy_j)
+    step(mut w,true)
+    let .Some(liquid)=mixed_snapshot(w) else {assert false;return}
+    assert liquid.water[0].id==parcel && liquid.solids.len()==1
+    let .Some(thawed)=raster_buffer(mut w,v) else {assert false;return}
+    assert thawed.mixed_owner_ids==raw.mixed_owner_ids && mixed_roof_seen(thawed,2,0x168fa5)
+    assert w.cells.len()==0 && std.f64.abs(liquid.mass_residual_kg)<0.000000001
+    for turn in 0..4 {
+        v.turn=turn
+        let .Some(a)=raster_buffer(mut w,v) else {assert false;return}
+        let .Some(b)=next_frame(mut w,v,mut history,0) else {assert false;return}
+        assert b.mixed_owner_ids==first.mixed_owner_ids && a.pixels==history.previous
+        for tag in a.pixels {assert tag>>26<=a.mixed_owner_ids.len()}
     }
 }
