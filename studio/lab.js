@@ -28,7 +28,9 @@ const scenarios=[
  ["19","Dry Highlands · cube physics","144 × 96 × 72","Large solid-only native terrain from the Highlands generator. Edit every physical cube edge and settle vertically at 60 Hz; liquid coupling uses separate wet landscapes."],
  ["20","Mixed water & solids","2 × 2 × 2 m","A bounded native tank with sixteen wooden cubes and 200 water parcels. Inspect actual positions, resize, apply measured heat and step the 120 Hz model."],
 ];
-const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Grass","Roof","Trim","Leaves","Wood"];
+const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Soil / grass","Roof","Trim","Leaves","Wood"];
+names[20]="Steel";names[25]="Quartz crystal";
+const validMaterial=m=>Number.isInteger(m)&&((m>=0&&m<=12)||m===20||m===25);
 let frameSerial=0,materialSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null;
 function cameraMotion(){
  if(!nativeView()){render();return}
@@ -161,7 +163,7 @@ function decode(s){
  const result=new Uint8Array(s.width*s.depth*s.height);let offset=0;
  for(let i=0;i<s.runs.length;i+=2){
   const n=s.runs[i],material=s.runs[i+1];
-  if(!Number.isInteger(n)||n<=0||offset+n>result.length||material<0||material>12) throw Error("Invalid native raster");
+  if(!Number.isInteger(n)||n<=0||offset+n>result.length||!validMaterial(material)) throw Error("Invalid native raster");
   result.fill(material,offset,offset+n);offset+=n;
  }
  if(offset!==result.length) throw Error("Incomplete native raster");
@@ -228,7 +230,7 @@ function applyPlayback(result){
   let last=-1;
   for(let i=0;i<patch.length;i+=2){
    const k=patch[i],m=patch[i+1];
-   if(!Number.isInteger(k)||k<=last||k>=grid.length||!Number.isInteger(m)||m<0||m>12)throw Error("Invalid native material patch");
+   if(!Number.isInteger(k)||k<=last||k>=grid.length||!validMaterial(m))throw Error("Invalid native material patch");
    last=k;
   }
   for(let i=0;i<patch.length;i+=2)grid[patch[i]]=patch[i+1];
@@ -533,7 +535,7 @@ function edit(px,py,openAir=false){
 }
 function showMixedInspection(c){
  const edge=c.edge_m??c.nominal_edge_m;
- $("inspector").textContent="Body #"+c.id+" · "+c.phase+" · "+c.temperature_c.toFixed(2)+" °C · "+c.enthalpy_j.toFixed(3)+" J · "+(edge*1000).toFixed(1)+" mm";
+ $("inspector").textContent="Body #"+c.id+" · "+c.phase+" · "+c.temperature_c.toFixed(2)+" °C · "+c.enthalpy_j.toFixed(3)+" J · "+(c.phase==="vapor"?c.mass_kg.toFixed(6)+" kg · vapor marker":(edge*1000).toFixed(1)+" mm");
 }
 $("mixedHeatApply").onclick=()=>{
  if(!state?.mixed_mode||!mixedSelection||mixedSelection.scene!==scene)return;
