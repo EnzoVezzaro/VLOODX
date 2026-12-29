@@ -51,7 +51,11 @@ python3 studio/serve.py --port 4193
 
 Open [localhost:4193](http://127.0.0.1:4193/). The local HTTP adapter forwards bounded commands to the compiled native Blood process. The UI presents simulation results, not a second physics engine.
 
-Explore the native voxel scenes, granular and liquid fixtures, gravity and supports, island landscapes, hand editing, sparse fine detail, graphical diagnostics and weather controls. The native rendering pipeline and scene controls are evolving; use the renderer label and diagnostics to distinguish the native raster backend from the existing browser render paths. See [Matter Lab contract](docs/VOXEL-LAB.md) for the exact supported details.
+Explore the native voxel scenes, granular and liquid fixtures, gravity and supports, island landscapes, hand editing, sparse fine detail, graphical diagnostics and weather controls. The default 3D view uses Blood for projection, shading, depth, picking and rasterization. The browser displays the frame and forwards controls. The legacy reference views, grain microscope and rigid workshop use separate presentation paths. See [Matter Lab contract](docs/VOXEL-LAB.md) for the exact supported details.
+
+![Native Matter Lab with the coastal plaza](docs/evidence/native/fine-fit.png)
+
+In **Settings → Fine cubes · live**, change subdivision without resizing the landscape. At 16×, the plaza represents 599,461,888 material cells in 146,353 occupied parent records. Uniform surfaces select a level of detail. Up to 256 edited blocks are meshed at their exact pitch through 16×. The sparse chunk prototype and 24-material catalog are separate from the lab's coarse contact solver.
 
 ## Physics
 
@@ -76,11 +80,13 @@ blood build vloodx.benchmark.main --release -o build/vloodx-bench
 ./build/vloodx-bench
 ```
 
-See [benchmarks, raw data and methodology](benchmarks/README.md). The numbers are actual solver measurements; they are not GPU frame rates.
+See [benchmarks and methodology](benchmarks/README.md) and [independent verification of the two CI artifacts](docs/evidence/benchmarks/2026-12-29-ci-artifact-verification.md). On the AWS runner at `62752b3`, the granular median was 0.598 ms in Blood and 0.703 ms in Rust. Blood filled the sparse fixture faster, while Rust completed reads, edits and scans faster. These results describe individual kernels. The earlier Azure run is reported separately.
 
 ## Build an integration
 
-- [Architecture](ARCHITECTURE.md)
+- [Architecture](ARCHITECTURE.md) and [engine platform plan](docs/ENGINE-PLATFORM-PLAN.md)
+- [Material contract](docs/physics/MATERIAL-CONTRACT.md) and [port attribution](docs/physics/PORT-ATTRIBUTION.md)
+- [Reference engine comparison](docs/ALTERNATIVE-ENGINE-COMPARISON.md)
 - [CLI and agent integration](agent/README.md)
 - [MCP quickstart and schema](agent/mcp/README.md)
 - [Agent skills](agent/skills/README.md)

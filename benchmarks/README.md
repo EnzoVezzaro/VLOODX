@@ -1,4 +1,6 @@
-# Scalar CPU reference benchmark
+# Scalar CPU and cross-language benchmarks
+
+## Existing Vloodx benchmarks
 
 Run `blood build vloodx.benchmark.main --release -o build/vloodx-bench`
 then `build/vloodx-bench`. Output is native JSON; construction and serialization
@@ -16,6 +18,57 @@ Observed on Apple M2, 16 GiB, macOS 26.6.2 arm64, Blood 0.0.26, release build:
 
 [Raw samples](results/m2-scalar-2026-12-29.json).
 This is one local run, not a comparative or GPU benchmark. No live FPS claim.
+
+## Matched Blood vs Rust sparse storage kernel
+
+[Latest optimized report](results/ci-linux-blood-rust-v2-2026-12-29.md) records the current storage and granular solver comparison. The [initial pre-solver baseline](results/ci-linux-blood-rust-2026-12-29.md) is retained for historical context. Raw JSON and RSS measurements are retained in the [latest workflow artifact](https://github.com/EnzoVezzaro/VLOODX/actions/runs/52523133796).
+
+The first cross-language benchmark is deliberately narrower than a full-engine
+shootout. It compares the same 16³ sparse-chunk storage design and the same
+deterministic operation sequence in native Blood and standalone Rust:
+
+- 128×128×64 logical voxel world, 16³ chunks, bounded at 512 allocated chunks.
+- Deterministic 18% material fill with stable monotonically assigned cell IDs.
+- 500,000 deterministic random reads.
+- 50,000 deterministic insert/erase attempts.
+- Full logical-volume checksum after edits.
+- Five independent fresh-world repetitions per implementation.
+- Separate construction, query, edit and checksum timings.
+
+Run locally:
+
+```sh
+blood test --show-output
+blood build vloodx.chunks_benchmark.main --release -o build/vloodx-chunks-bench
+./build/vloodx-chunks-bench > build/blood-sparse.json
+rustc --edition=2021 -C opt-level=3 benchmarks/reference/rust_sparse_voxels.rs -o build/rust-sparse-voxels
+./build/rust-sparse-voxels > build/rust-sparse.json
+python3 scripts/compare_sparse_benchmarks.py build/blood-sparse.json build/rust-sparse.json
+```
+
+CI runs this comparison on the same Ubuntu runner and uploads raw JSON plus
+the parity/timing summary as an artifact. The script fails if final occupied
+counts, allocated/active chunks, query checksums or full-world checksums differ.
+
+**Interpretation limits:** this isolates a storage/query/edit workload, not
+whole-engine game performance. It does not compare the existing dense Vloodx
+voxel solver, GPU rendering, physics fidelity, multithreaded execution, memory
+RSS, compile times or developer productivity. Blood and Rust use distinct
+runtime/allocator implementations; the measured ratio is a host-specific
+observation, not a universal language ranking. The Rust implementation is a
+small matched reference kernel, not a full substitute game engine. Add
+simulation workloads and peak-memory measurements before selecting a platform.
+
+## Matched granular solver benchmark
+
+The second matched benchmark executes a sparse 32×32×128 world with a fixed floor and a 16×16×8 sand pile starting high above it. It warms one tick, then records 100 granular solver steps over five fresh worlds. Both Blood and Rust compare moves, scanned active cells, occupied cells, active-cell count, chunk count and final checksum before timing is accepted. The summary reports median/p95/p99 step times. This is a deliberately simple cellular-granular model, not a full DEM/contact solver.
+
+Run the complete language comparison workflow or build the native workload with:
+
+```sh
+blood build vloodx.granular_benchmark.main --release -o build/vloodx-granular-bench
+./build/vloodx-granular-bench
+```
 
 ## Interactive voxel lab
 
@@ -237,3 +290,22 @@ writes/s, 35.6 ms p95 interval and 83,584 mean run bytes. Movement and
 edits can incur the cold cost. The fountain at 2× zoom measured 0.020 ms
 per native step and 2.95 ms median raster. The previous tables describe
 earlier geometry and shaders.
+
+### Independent CI artifact review
+
+The [artifact verification report](../docs/evidence/benchmarks/2026-12-29-ci-artifact-verification.md)
+checks 40 sample records across two runs, including final-state parity,
+medians and peak RSS. The following figures apply only to the AWS runner
+at `62752b3`. The report keeps the earlier Azure results separate.
+
+| Kernel | Blood | Rust |
+| --- | ---: | ---: |
+| Fill, ms | 8.611 | 14.570 |
+| Reads, ms | 3.043 | 1.529 |
+| Edits, ms | 5.805 | 3.467 |
+| Scan, ms | 6.230 | 5.128 |
+| Granular median, ms | 0.598 | 0.703 |
+| Granular p95, ms | 0.620 | 0.724 |
+| Granular p99, ms | 0.644 | 0.785 |
+| Granular 100 ticks, ms | 59.935 | 70.680 |
+| Granular peak RSS, KiB | 3,144 | 3,740 |

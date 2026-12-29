@@ -2,56 +2,34 @@
 
 ## Project identity
 
-Vloodx is a reusable physical-pixel simulation engine. It is not a game, a game-specific framework, or a visual falling-sand toy. Keep the physical world model, public SDK, and agent integration as independent reusable infrastructure.
+Vloodx is a reusable physical-pixel and voxel simulation engine. It is not a game, a game-specific framework, or a visual falling-sand toy. Keep physical world state, public SDK and agent integration independent and reusable.
 
 ## Non-negotiable engineering rules
 
-1. Do not claim a feature, backend, platform, benchmark, or toolchain works without executable evidence.
-2. Do not invent Blood syntax, compiler commands, package APIs, or dependency versions. Verify against the checked-in toolchain and compiler.
-3. Read [ARCHITECTURE.md](ARCHITECTURE.md) and [ROADMAP.md](ROADMAP.md) before making foundational changes.
+1. Do not claim a feature, backend, platform, benchmark or toolchain works without executable evidence.
+2. Do not invent Blood syntax, compiler commands, package APIs or dependency versions. Verify against the pinned toolchain and repository patterns.
+3. Read [ENGINE-PLATFORM-PLAN.md](docs/ENGINE-PLATFORM-PLAN.md) and [ROADMAP.md](ROADMAP.md) before foundational changes.
 4. Keep simulation state authoritative and rendering derived.
-5. Prefer data-oriented designs, but measure before fixing memory layouts or chunk dimensions.
-6. Keep public API and ABI boundaries independent from internal storage.
-7. Treat deterministic behavior, numeric tolerances, ownership, and concurrency as explicit contracts.
-8. Do not add empty placeholder directories or speculative backend implementations.
-9. Add tests with behavior changes. Add benchmark fixtures when changing performance-sensitive paths.
-10. Update docs, MCP schemas, and skills when public behavior or workflows change.
+5. Prefer data-oriented designs, but measure before fixing memory layouts, chunk dimensions or solver rates.
+6. Keep public API/ABI boundaries independent from internal storage.
+7. Treat determinism, units, tolerances, ownership and concurrency as explicit contracts.
+8. Do not create empty placeholder modules or duplicate existing solvers.
+9. Add tests with behavior changes and benchmarks for performance-sensitive changes.
+10. Update docs, MCP schemas, skills and capability status when public behavior changes.
 
 ## Working procedure
 
-Before editing:
-- inspect repository state and relevant source;
-- identify the owning subsystem and public contract;
-- check existing tests and conventions;
-- state assumptions that cannot yet be verified.
+Before editing: inspect repository state and relevant source; identify the owning subsystem and public contract; check tests and conventions; audit upstream provenance and license; record assumptions that cannot yet be verified.
 
-After editing:
-- run the narrowest relevant tests, then broader validation;
-- report exact commands and outcomes;
-- distinguish passed, failed, skipped, and unavailable checks;
-- include benchmark environment and methodology for performance claims;
-- update documentation and agent-facing interfaces together.
-
-## Toolchain verification
-
-The repository is initially documenting architecture. The Blood compiler version and command-line workflow must be established from the current upstream toolchain and local environment before writing source files or CI scripts. Do not copy an old dependency pin from another project without checking compatibility.
+After editing: run narrow tests then full validation; report exact commands and outcomes; distinguish passed, failed, skipped and unavailable checks; include benchmark environment/methodology; update agent-facing interfaces together with public behavior.
 
 ## Simulation quality
 
-For physics changes, consider:
-- timestep sensitivity and numerical stability;
-- collision edge cases and tunneling;
-- material and mode transitions;
-- identity/ownership after split, merge, deletion, or compaction;
-- conservation or intentional dissipation;
-- deterministic replay;
-- worst-case memory and scheduling behavior.
-
-A visual demo is not a substitute for tests.
+For physics changes, consider timestep sensitivity, numerical stability, tunneling, contact edge cases, material/mode transitions, identity after split/merge/deletion/compaction, conservation or intentional dissipation, deterministic replay and worst-case memory/scheduling behavior. A visual demo is not a substitute for tests.
 
 ## Agent and MCP safety
 
-Use supported Vloodx APIs. Read-only inspection should be the default. Mutations must be scoped, validated, and authorized. Do not expose unrestricted native code execution or raw memory editing through MCP. Apply resource limits to simulation and profiling operations.
+Use supported Vloodx APIs. Read-only inspection should be the default. Mutations must be scoped, validated and authorized. Do not expose unrestricted native code execution or raw memory editing through MCP. Apply resource limits to simulation and profiling operations.
 
 ## Pull request checklist
 
@@ -60,5 +38,5 @@ Use supported Vloodx APIs. Read-only inspection should be the default. Mutations
 - [ ] Relevant validation commands and results are recorded.
 - [ ] No unsupported claims or invented toolchain steps.
 - [ ] Public API/ABI changes are versioned and documented.
-- [ ] MCP schemas, skills, and workflows are updated where relevant.
-- [ ] Security and resource implications are considered.
+- [ ] MCP schemas, skills and workflows are updated where relevant.
+- [ ] Security, licensing and resource implications are considered.
