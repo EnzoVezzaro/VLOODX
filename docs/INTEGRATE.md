@@ -156,7 +156,7 @@ vloodx-agent lab
 ```
 Open http://127.0.0.1:4193/ locally. From a source checkout, first build `blood build vloodx.lab.main --release -o build/vloodx-lab`, then `python3 studio/serve.py --port 4193`.
 
-Alternatively open [hosted Lab UI](https://enzovezzaro.github.io/vloodx/lab/) to browse recorded native world frames without pairing. To make the controls live, select Connect engine, start a new disposable local instance with `vloodx-agent lab --allow-pages`, and manually paste the printed pairing token. The official Pages origin alone may request a loopback connection, and commands remain token-protected. Tokens are not stored in URLs/localStorage or shared with third-party sites. Allow local-network access if prompted by the browser; if unavailable, use the local lab. GitHub Pages serves static UI files only, with no server-side Blood process and no fake JS physics fallback.
+Alternatively open the [hosted Lab](https://enzovezzaro.github.io/vloodx/lab/). It runs the same Blood lab engine in the browser as WebAssembly (`docs/lab/vloodx-lab.wasm`, built by `scripts/build-web-engine.sh` from `vloodx.lab.wasm_main`) inside a worker, with no imports, no local process and no pairing. JavaScript only loads the module and presents its native frames; there is no JS physics fallback. WebAssembly runs Blood tasks on one thread, so the multi-threaded native `vloodx-agent lab` remains the faster option.
 
 ### Native world save and restore
 

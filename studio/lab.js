@@ -6,6 +6,16 @@ let token=document.querySelector('meta[name="vloodx-token"]').content;
 const hosted=token==="__PAGES_PAIRING__";
 let labEndpoint="/api/lab";
 let hostedConnected=!hosted, pairing=false;
+// Hosted lab: the Blood engine runs in this page as WebAssembly, in a worker.
+let engine=null,engineSeq=0;const enginePending=new Map();
+function engineCall(args){
+ if(!engine){
+  engine=new Worker(new URL("engine-worker.mjs",import.meta.url),{type:"module"});
+  engine.onmessage=({data})=>{const p=enginePending.get(data.id);enginePending.delete(data.id);if(p)data.error?p.reject(new Error(data.error)):p.resolve(data.text)};
+  engine.onerror=event=>{for(const p of enginePending.values())p.reject(new Error(event.message||"Engine worker failed"));enginePending.clear()};
+ }
+ return new Promise((resolve,reject)=>{const id=++engineSeq;enginePending.set(id,{resolve,reject});engine.postMessage({id,request:JSON.stringify(args)})});
+}
 const scenarios=[
  ["01","Granular sandbox","72 × 1 × 40","Small 2D grid. Granular matter settles around a solid obstacle."],
  ["02","Fluid barrier","96 × 1 × 48","Water and sand share a basin. Remove a barrier cell to change the flow."],
@@ -166,11 +176,16 @@ function setPlaying(value){
  playing=value;canvas.dataset.livePreview=String(value);
  $("liveState").dataset.running=String(value);$("liveState").textContent=value?"LIVE WORLD":"SYNCING WORLD";
 }
+// Preserve exact u64 counts beyond the JavaScript safe integer range.
+const parseReply=(args,text)=>JSON.parse((args.op.startsWith("micro_")||args.op==="resolution")?text.replace(/("(?:occupied|logical_capacity)"\s*:\s*)(\d{16,})/g,'$1"$2"'):text);
 async function call(args){
- if(hosted&&!hostedConnected&&!pairing)throw Error("Connect the native engine to run simulations.");
+ if(hosted){
+  const result=parseReply(args,await engineCall(args));
+  if(result.error)throw new Error(result.error);
+  requestCount++; return result;
+ }
  const response=await fetch(labEndpoint,{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)});
- // Preserve exact u64 counts beyond the JavaScript safe integer range.
- const result=(args.op.startsWith("micro_")||args.op==="resolution")?JSON.parse((await response.text()).replace(/("(?:occupied|logical_capacity)"\s*:\s*)(\d{16,})/g,'$1"$2"')):await response.json();
+ const result=parseReply(args,await response.text());
  if(!response.ok)throw new Error(result.error||"Native engine error");
  requestCount++; return result;
 }
@@ -839,51 +854,20 @@ $("microView").onclick=e=>{
  microCommand({op:e.altKey?"micro_activate":"micro_set",...pos,material:Number($("microMaterial").value)});
 };
 if(hosted){
- const dialog=$("pairDialog"),button=$("connectEngine");
  const controls=[...document.querySelectorAll("aside section button,aside section select,aside #viscosity,.controls button,.controls select,.camera button,#belt button,#settings")];
- const markDisconnected=()=>{controls.forEach(el=>el.disabled=true);document.body.classList.add("offline-lab");$("offlinePreview").hidden=false;button.hidden=false;$("engineState").textContent="Preview · offline";status("Browse the world library. Connect a native engine to simulate.");previewScene(scene)};
- markDisconnected();
- button.onclick=()=>{ $("pairStatus").textContent=""; dialog.showModal(); };
- $("pairCancel").onclick=()=>dialog.close();
- const query=new URLSearchParams(location.search);
- const autoPort=(()=>{const p=Number(query.get("port")||4193);return Number.isInteger(p)&&p>=1024&&p<=65535?p:4193})();
- $("pairPort").value=autoPort;
- // Connect to a native engine with a token; true on success.
- const connectWith=async(key,port,version)=>{
-  token=key;labEndpoint="http://127.0.0.1:"+port+"/api/lab";pairing=true;
+ controls.forEach(el=>el.disabled=true);
+ $("engineState").textContent="Starting engine";status("Loading the Blood engine in this page...");
+ (async()=>{
   try{
    await call({op:"snapshot"});
    hostedConnected=true;controls.forEach(el=>el.disabled=false);
-   document.body.classList.remove("offline-lab");$("offlinePreview").hidden=true;
-   $("pairToken").value="";if(dialog.open)dialog.close();button.hidden=true;
-   $("engineState").textContent=(version?"Vloodx "+version+" · ":"")+"Blood 0.0.26 / Native CPU";
-   status("Connected to your native Blood process");load(scene);
-   return true;
-  }catch(error){token="__PAGES_PAIRING__";return false}
-  finally{pairing=false}
- };
- // A local engine started with --allow-pages hands its session token only
- // to this origin, so the lab pairs by itself as soon as the engine runs.
- const autoPair=async()=>{
-  if(hostedConnected||pairing)return;
-  try{
-   const response=await fetch("http://127.0.0.1:"+autoPort+"/api/pair",{cache:"no-store"});
-   if(!response.ok)return;
-   const info=await response.json();
-   if(typeof info.token==="string"&&/^[A-Za-z0-9_-]{24,64}$/.test(info.token))await connectWith(info.token,autoPort,String(info.version||""));
-  }catch(error){}
- };
- const waiting=()=>{if(!hostedConnected){$("engineState").textContent="Waiting for engine";status("Run vloodx-agent lab --allow-pages on this computer; the lab connects by itself.")}};
- waiting();autoPair();
- const poll=setInterval(()=>{if(hostedConnected){clearInterval(poll);return}autoPair()},3000);
- $("pairForm").addEventListener("submit",async e=>{
-  e.preventDefault();
-  const key=$("pairToken").value.trim();const port=Number($("pairPort").value);
-  if(!/^[A-Za-z0-9_-]{24,64}$/.test(key)||!Number.isInteger(port)||port<1024||port>65535){$("pairStatus").textContent="Enter the token printed by the lab and a valid port.";return}
-  $("pairConnect").disabled=true;
-  try{if(!await connectWith(key,port,""))$("pairStatus").textContent="Cannot connect: start the local lab with --allow-pages, check the token, and allow local-network access if asked."}
-  finally{$("pairConnect").disabled=false}
- });
+   $("engineState").textContent="Blood 0.0.26 / WebAssembly";
+   status("Blood engine running in this page");load(scene);
+  }catch(error){
+   document.body.classList.add("offline-lab");$("offlinePreview").hidden=false;previewScene(scene);
+   $("engineState").textContent="Engine unavailable";status("This browser could not start the Blood WebAssembly engine: "+error.message);
+  }
+ })();
 }else load(scene);
 
 // This optional film is independent of the native scene clock.
