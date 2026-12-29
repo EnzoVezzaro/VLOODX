@@ -20,3 +20,5 @@ All six runs preserved snapshot SHA256 `203b29010962cf1c7f67850b5734cc12a85a6fc8
 Clean rebase onto current integrated `5d9aefe96adf0ecc2612d02477d079fb157054dd`: 12 additional targeted native cases passed (span cache, rain into porous soil, wet-soil checkpoint, saturated elevated/floor behavior, four drainage cases, water/ice/vapor identity, deferred vapor condensation, phase migration). The integrated ordinary legacy 60-tick fixture preserved both exact SHA256 hashes and all listed ledgers. This run was functional verification, not a matched performance timing.
 
 Matched M2 verification (three alternating runs on 2026-12-29, same 5120-body, 60-tick workload): median p50 13.096 → 11.912 ms; median p95 19.601 → 18.516 ms. All six runs retained identical complete snapshot/checkpoint SHA and exact contact/thermal/energy ledgers. This improves the dense physical workload, but still misses the 16.67 ms combined budget and the 8.33 ms 120 Hz budget.
+
+[Raw target M2 measurements](../benchmarks/results/m2-mixed-candidate-spans-2026-12-29.json).

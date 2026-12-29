@@ -1,6 +1,6 @@
 # Production release gate
 
-This is the ordered release contract for the reusable native Blood world engine, not approval to publish an incomplete version. Keep the existing pre-alpha release unchanged until the agreed production criteria are met.
+This is the ordered release contract for the reusable native Blood world engine, not approval to publish an incomplete version. Keep the existing pre-alpha release unchanged until the agreed production criteria are met. Run `python3 scripts/report-production-gate.py --require-ready` for the fail-closed audit of checked-in evidence; a report is not a substitute for actual exact-candidate tests and release artifacts.
 
 ## 1. Qualify the engine before merging
 

@@ -20,6 +20,16 @@ create=bind("vloodx_oriented_create",[F64,F64,F64,U32],U64)
 destroy=bind("vloodx_oriented_destroy",[U64],U32)
 add=bind("vloodx_oriented_add",[U64,U64,C.POINTER(F64),SZ,U32],U32)
 step=bind("vloodx_oriented_step",[U64,U32],U32)
+link=bind("vloodx_oriented_distance_add",[U64,U64,U64,U64,F64,F64],U32)
+unlink=bind("vloodx_oriented_distance_remove",[U64,U64],U32)
+pin=bind("vloodx_oriented_pin",[U64,U64,U32],U32)
+distance=bind("vloodx_oriented_distance_inspect",[U64,U64,B,SZ],U64)
+constraints=bind("vloodx_oriented_constraints",[U64,B,SZ],U64)
+checkpoint=bind("vloodx_oriented_save_checkpoint",[U64,B,SZ],U64)
+def text_packet(fn,*a):
+    n=fn(*a,None,0);assert 0<n<3000000
+    buf=(C.c_uint8*n)();assert fn(*a,buf,n)==n
+    return bytes(buf)
 sdk_frame=bind("vloodx_oriented_frame",[U64,U32,U32,U32,F64,F64,F64,F64,B,SZ],U64)
 def packet(h,turn=0):
     args=(h,320,240,turn,100.0,0.0,0.0,0.8)
@@ -93,6 +103,32 @@ try:
     assert owners(after)=={"9","10"}
     assert call("snapshot")["tick"]==20
     print(json.dumps({"native_c_mcp_exact":True,"turns":4,"tick":20,"owner_ids":after["owner_ids"],"visible_pixels":after["visible_pixels"],"packed_sha256":hashlib.sha256(after["pixels"].encode()).hexdigest(),"short_buffer_unchanged":True,"invalid_camera_unchanged":True}))
+    # Native standalone link tools exercise the same exact OBB solver as owning mode.
+    assert destroy(h);h=0
+    h=create(0,0,-9.81,1);assert h
+    call("create",gravity=9.81,floor=True)
+    for id,z,fixed in ((11,1.5,True),(12,1.0,False)):
+        values=[1,1,z,0,0,0,.05,.05,.05,1000,1,0,0,0,0,0,0,.3,0]
+        assert add(h,id,(F64*19)(*values),19,int(fixed))
+        call("add",id=id,fixed=fixed,**dict(zip(keys,values)))
+    assert link(h,21,11,12,.5,.002)
+    call("distance_add",id=21,first_id=11,second_id=12,rest_m=.5,compliance_m_per_n=.002)
+    cp=text_packet(checkpoint,h)
+    assert not link(h,22,12,11,.5,.002) and not pin(h,12,1)
+    for op,args in (("distance_add",dict(id=22,first_id=12,second_id=11,rest_m=.5,compliance_m_per_n=.002)),("pin",dict(id=12,fixed=True))):
+        assert rpc("tools/call",{"name":"vloodx_oriented","arguments":{"op":op,**args}}).get("isError")
+    assert text_packet(checkpoint,h)==cp==call("checkpoint")["text"].encode()
+    for _ in range(20):assert step(h,30)==30;call("step",steps=30)
+    q=json.loads(text_packet(distance,h,21))
+    assert q==call("distance_inspect",id=21)
+    assert abs(q["extension_m"]-.01962)<.002 and abs(q["signed_force_n"]-9.81)<1
+    assert abs(q["residual_m"])<1e-5
+    assert json.loads(text_packet(constraints,h))==call("constraints")
+    assert text_packet(checkpoint,h)==call("checkpoint")["text"].encode()
+    assert unlink(h,21)
+    call("distance_remove",id=21)
+    assert text_packet(checkpoint,h)==call("checkpoint")["text"].encode()
+    print("PASS standalone native OBB center-link C/MCP analytical weight/force, residual, rollback and checkpoint parity.")
 finally:
     assert destroy(h)
     p.stdin.close()
