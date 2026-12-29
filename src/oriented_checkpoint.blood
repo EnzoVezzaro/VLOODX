@@ -36,6 +36,9 @@ priv struct OrientedSave {
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct OrientedClosedSave {version:u64,base:OrientedSave,bounds:OrientedSaveVec}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct OrientedEnvelope {payload:str,sha256:str}
 priv fn oriented_digest(s:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))}
 priv fn osv(a:vloodx.contact3d.Vec3)->OrientedSaveVec {OrientedSaveVec{x:a.x,y:a.y,z:a.z}}
@@ -51,8 +54,9 @@ priv fn oriented_capture(w:OrientedWorld)->OrientedSave {
     }
     OrientedSave{version:1,gravity:osv(w.gravity),floor:w.floor,tick:w.tick,count:w.count,residual:w.residual,bodies:move bodies}
 }
-priv fn oriented_restore(p:OrientedSave)->Option<OrientedWorld> {
-    if p.version!=1 || p.tick>9223372036854775807 || p.count>4224 || p.bodies.len()>32 ||
+priv fn oriented_restore(p:OrientedSave)->Option<OrientedWorld> {oriented_restore_limit(p,4224)}
+priv fn oriented_restore_limit(p:OrientedSave,limit:u64)->Option<OrientedWorld> {
+    if p.version!=1 || p.tick>9223372036854775807 || p.count>limit || p.bodies.len()>32 ||
         !(p.residual>=0.0&&p.residual<1000000.0) {return .None}
     let .Some(w)=oriented_new(os_vec(p.gravity),p.floor) else {return .None}
     for a in p.bodies {
@@ -79,10 +83,22 @@ priv fn oriented_restore(p:OrientedSave)->Option<OrientedWorld> {
     w.residual=p.residual
     .Some(move w)
 }
+priv fn restore_closed(p:OrientedSave,bounds:vloodx.contact3d.Vec3)->Option<OrientedWorld> {
+    // 32 bodies x 48 wall corners + 496 pairs x 8 contact samples.
+    if !p.floor {return .None}
+    let .Some(w)=oriented_restore_limit(p,5504) else {return .None}
+    if !oriented_close_domain(mut w,bounds) {return .None}
+    .Some(move w)
+}
 pub fn oriented_save_checkpoint(w:OrientedWorld)->Option<str> {
     let p=oriented_capture(w)
-    if !oriented_restore(p).is_some() {return .None}
-    let payload=std.json.encode(p)
+    let payload=if w.bounds is .Some(bounds) {
+        if !restore_closed(p,bounds).is_some() {return .None}
+        std.json.encode(OrientedClosedSave{version:2,base:move p,bounds:osv(bounds)})
+    } else {
+        if !oriented_restore(p).is_some() {return .None}
+        std.json.encode(p)
+    }
     let text=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload})
     if std.bytes.of_str(text).len()>262144 {return .None}
     .Some(move text)
@@ -91,7 +107,11 @@ pub fn oriented_load_checkpoint(text:str)->Option<OrientedWorld> {
     if std.bytes.of_str(text).len()>262144 {return .None}
     let e=try {std.json.decode<OrientedEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
     if e.sha256!=oriented_digest(e.payload) {return .None}
-    let p=try {std.json.decode<OrientedSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    let p=try {std.json.decode<OrientedSave>(e.payload)?} catch {std.json.Bad{..}=>{
+        let closed=try {std.json.decode<OrientedClosedSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+        if closed.version!=2 {return .None}
+        return restore_closed(closed.base,os_vec(closed.bounds))
+    }}
     oriented_restore(p)
 }
 test "oriented checkpoint exact rotating stack and pin continuation" {

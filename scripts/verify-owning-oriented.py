@@ -46,11 +46,11 @@ try:
     assert resize(h,1000)==1;w('resize_blocks',edge_dmm=1000)
     assert step(h,2)==1;w('step',steps=2)
     before=packet(save,h)
-    assert migrate(h,0)==0 and packet(save,h)==before
-    w('migrate_oriented',expect=False,allow_open_sides=False)
+    assert migrate(h,2)==0 and packet(save,h)==before
+    w('migrate_oriented',expect=False,allow_open_sides=2)
     assert json.loads(w('checkpoint')['text'])==json.loads(before)
-    assert migrate(h,1)==1;w('migrate_oriented',allow_open_sides=True)
-    q=w('owned_oriented_snapshot');assert q==json.loads(packet(snap,h)) and q['origin_tick']==2 and q['state']['tick']==0
+    assert migrate(h,0)==1;w('migrate_oriented',allow_open_sides=False)
+    q=w('owned_oriented_snapshot');assert q==json.loads(packet(snap,h)) and q['origin_tick']==2 and q['state']['tick']==0 and q['open_sides']==False and q['closed_bounds'] is not None
     assert set(x['material'] for x in q['materials'])=={20,25}
     assert w('world_contract')['kind']==5 and w('clock_inspect')['native_rate_hz']==120
     assert put(h,0,0,0,1)==0;w('put',expect=False,x=0,y=0,z=0,material=1)
@@ -66,7 +66,7 @@ try:
     w('create',width=12,depth=12,height=12);w('configure_grid',edge_dmm=1000,gravity_mm=9810);w('put',x=2,y=2,z=4,material=20)
     w('clock_configure',max_steps=8);w('advance_time',elapsed_ns=1)
     cp=w('checkpoint')['text'];w('migrate_oriented',expect=False,allow_open_sides=True);assert w('checkpoint')['text']==cp
-    print('PASS owning native oriented authority: C/MCP state/material/frame parity, explicit open sides, exact checkpoint and clock credit guard')
+    print('PASS owning native oriented authority: C/MCP state/material/frame parity, six-plane walls, exact checkpoint and clock credit guard')
 finally:
     if other:assert destroy(other)==1
     if h:assert destroy(h)==1

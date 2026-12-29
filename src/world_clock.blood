@@ -48,18 +48,32 @@ pub fn advance_voxel(mut c:ExactClock,mut w:vloodx.voxel.World,elapsed_ns:u64,ca
     if c.hz!=vloodx.voxel.model_hz(w) {return .None}
     let next=c
     let .Some(plan)=advance_exact(mut next,elapsed_ns) else {return .None}
-    for _ in 0..plan.steps {vloodx.voxel.step(mut w,cached)}
-    c=next
-    .Some(plan)
+    let done:u64=0
+    for _ in 0..plan.steps {
+        let before=vloodx.voxel.world_tick(w)
+        if before==std.u64.MAX {break}
+        vloodx.voxel.step(mut w,cached)
+        if vloodx.voxel.world_tick(w)!=before+1 {break}
+        done+=1
+    }
+    c=settle_exact(next,plan.steps,done)
+    let p=exact_stats(c)
+    .Some(ExactPlan{steps:done,committed_ticks:p.committed_ticks,backlog_ticks:p.backlog_ticks,interpolation_permille:p.interpolation_permille,rate_hz:p.rate_hz})
 }
 
 pub fn advance_mixed(mut c:ExactClock,mut w:vloodx.mixed_world.World,elapsed_ns:u64)->Option<ExactPlan> {
     if c.hz!=120 {return .None}
     let next=c
     let .Some(plan)=advance_exact(mut next,elapsed_ns) else {return .None}
-    if plan.steps>0 && !vloodx.mixed_world.step(mut w,plan.steps) {return .None}
-    c=next
-    .Some(plan)
+    let done:u64=0
+    for _ in 0..plan.steps {
+        let before=vloodx.mixed_world.ticks(w)
+        if before==std.u64.MAX || !vloodx.mixed_world.step(mut w,1) || vloodx.mixed_world.ticks(w)!=before+1 {break}
+        done+=1
+    }
+    c=settle_exact(next,plan.steps,done)
+    let p=exact_stats(c)
+    .Some(ExactPlan{steps:done,committed_ticks:p.committed_ticks,backlog_ticks:p.backlog_ticks,interpolation_permille:p.interpolation_permille,rate_hz:p.rate_hz})
 }
 
 test "exact model clock preserves fractional phase and every outstanding tick" {
@@ -110,6 +124,34 @@ test "native mixed-world model clock is 120 Hz and ignores presentation cadence"
 // Preserve committed tick accounting. No pending fractional/backlogged
 // physical time may silently disappear during an authority rate change.
 pub fn rebase_exact_empty(c:ExactClock,hz:u64)->Option<ExactClock> {
-    if c.credit!=0 || hz<1 || hz>1000 {return .None}
-    .Some(ExactClock{hz,max_steps:c.max_steps,credit:0,committed:c.committed})
+    if hz<1 || hz>1000 || (c.hz!=hz && c.credit!=0) {return .None}
+    .Some(ExactClock{hz,max_steps:c.max_steps,credit:c.credit,committed:c.committed})
+}
+
+
+// Native solvers may reject a tick atomically (e.g. impossible bounded OBB
+// pose). Restore every unexecuted planned tick as outstanding credit; never
+// use wall-clock planning as a substitute for actual committed physics.
+priv fn settle_exact(c:ExactClock,planned:u64,done:u64)->ExactClock {
+    let remaining=planned-done
+    ExactClock{hz:c.hz,max_steps:c.max_steps,credit:c.credit+remaining*1000000000,committed:c.committed-remaining}
+}
+
+pub fn reconfigure_exact(c:ExactClock,hz:u64,max_steps:u64)->Option<ExactClock> {
+    if max_steps<1 || max_steps>32 {return .None}
+    let .Some(next)=rebase_exact_empty(c,hz) else {return .None}
+    next.max_steps=max_steps
+    .Some(next)
+}
+
+test "native clock settlement retains every unexecuted tick and rebase rejects fractional credit" {
+    let .Some(c)=exact_clock(30,4) else {assert false;return}
+    let .Some(p)=advance_exact(mut c,100000001) else {assert false;return}
+    assert p.steps==3
+    c=settle_exact(c,3,1)
+    let r=exact_stats(c)
+    assert r.committed_ticks==1 && r.backlog_ticks==2
+    assert rebase_exact_empty(c,120).is_none()
+    let .Some(s)=reconfigure_exact(c,30,8) else {assert false;return}
+    assert exact_stats(s).committed_ticks==1 && exact_stats(s).backlog_ticks==2
 }

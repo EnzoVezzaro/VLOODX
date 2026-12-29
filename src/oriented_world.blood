@@ -14,6 +14,7 @@ pub struct OrientedWorld {
     priv bodies:Vec<OrientedBody>
     priv gravity:vloodx.contact3d.Vec3
     priv floor:bool
+    priv bounds:Option<vloodx.contact3d.Vec3>
     priv tick:u64
     priv count:u64
     priv residual:f64
@@ -42,7 +43,7 @@ priv struct WorldContact {
 
 pub fn oriented_new(gravity:vloodx.contact3d.Vec3,floor:bool)->Option<OrientedWorld> {
     if !valid_vec(gravity)||norm(gravity)>25.0 {return .None}
-    .Some(OrientedWorld{bodies:[],gravity,floor,tick:0,count:0,residual:0.0})
+    .Some(OrientedWorld{bodies:[],gravity,floor,bounds:.None,tick:0,count:0,residual:0.0})
 }
 pub fn oriented_add(mut w:OrientedWorld,id:u64,body:RigidCuboid,fixed:bool,friction:f64,restitution:f64)->bool {
     if id==0 || w.bodies.len()>=32 || !(friction>=0.0&&friction<=2.0&&restitution>=0.0&&restitution<=1.0) {return false}
@@ -56,6 +57,7 @@ pub fn oriented_add(mut w:OrientedWorld,id:u64,body:RigidCuboid,fixed:bool,frict
     if !(norm(body.velocity)<=100.0 && norm(angular_velocity(body))<=100.0) {return false}
     if fixed && (norm(body.velocity)>0.00000001||norm(body.angular_momentum)>0.00000001) {return false}
     for b in w.bodies {if b.id==id {return false}}
+    if w.bounds is .Some(bounds) {if !domain_body_fits(body,bounds) {return false}}
     w.bodies.push(OrientedBody{id,body:copy_body(body),fixed,friction,restitution})
     true
 }
@@ -169,7 +171,10 @@ priv fn make_contact(w:OrientedWorld,a:u64,b:u64,p:vloodx.contact3d.Vec3,n:vlood
 priv fn constraints(w:OrientedWorld)->Vec<WorldContact> {
     let out:Vec<WorldContact>=[]
     for i in 0..w.bodies.len() {
-        if w.floor && !w.bodies[i].fixed {
+        if !w.bodies[i].fixed && w.bounds.is_some() {
+            let .Some(bounds)=w.bounds else {return move out}
+            append_domain_contacts(w,mut out,i,bounds)
+        } else if w.floor && !w.bodies[i].fixed {
             let b=w.bodies[i].body
             for k in 0..8 {
                 let p=add(b.position,corner_offset(b,k))
@@ -194,7 +199,10 @@ priv fn correct_positions(mut w:OrientedWorld) {
     // Deep overlap is corrected progressively; no hidden kinetic boost.
     for _ in 0..12 {
         for i in 0..w.bodies.len() {
-            if w.floor && !w.bodies[i].fixed {
+            if !w.bodies[i].fixed && w.bounds.is_some() {
+                let .Some(bounds)=w.bounds else {return}
+                correct_domain(mut w.bodies[i].body,bounds)
+            } else if w.floor && !w.bodies[i].fixed {
                 let d=minimum_plane_distance(w.bodies[i].body,v(0.0,0.0,1.0),0.0)
                 if d< -0.00000001 {w.bodies[i].body.position.z-=d}
             }
@@ -214,7 +222,8 @@ priv fn correct_positions(mut w:OrientedWorld) {
 priv fn penetration(w:OrientedWorld)->f64 {
     let residual=0.0
     for i in 0..w.bodies.len() {
-        if w.floor && !w.bodies[i].fixed {residual=std.num.max(residual,-minimum_plane_distance(w.bodies[i].body,v(0.0,0.0,1.0),0.0))}
+        if w.bounds is .Some(bounds) {residual=std.num.max(residual,domain_penetration(w.bodies[i].body,bounds))}
+        else if w.floor && !w.bodies[i].fixed {residual=std.num.max(residual,-minimum_plane_distance(w.bodies[i].body,v(0.0,0.0,1.0),0.0))}
         for j in i+1..w.bodies.len() {
             if w.bodies[i].fixed && w.bodies[j].fixed {continue}
             if overlap(w.bodies[i].body,w.bodies[j].body) is .Some(g) {residual=std.num.max(residual,g.penetration_m)}
@@ -226,7 +235,7 @@ pub fn oriented_step(mut w:OrientedWorld)->bool {
     // Work on a detached candidate, committing only complete finite native
     // state. 120Hz model clock; no rendering/host delta enters the solver.
     if w.tick>=9223372036854775807 {return false}
-    let next=OrientedWorld{bodies:[],gravity:w.gravity,floor:w.floor,tick:w.tick+1,count:0,residual:0.0}
+    let next=OrientedWorld{bodies:[],gravity:w.gravity,floor:w.floor,bounds:w.bounds,tick:w.tick+1,count:0,residual:0.0}
     for a in w.bodies {
         let b=if a.fixed {copy_body(a.body)} else {
             let .Some(body)=free_step(a.body,1.0/120.0,w.gravity,v(0.0,0.0,0.0)) else {return false}
@@ -263,7 +272,16 @@ pub fn oriented_step(mut w:OrientedWorld)->bool {
         }
     }
     correct_positions(mut next)
+    // The last pair separation can move a body into a wall. Prioritize
+    // actual wall containment with one final positional-only projection;
+    // the reported residual still includes any remaining pair overlap.
+    if next.bounds is .Some(bounds) {
+        for i in 0..next.bodies.len() {if !next.bodies[i].fixed {correct_domain(mut next.bodies[i].body,bounds)}}
+    }
     next.residual=penetration(next)
+    // If the proposed rotation or coupled contacts cannot fit in the closed
+    // domain at this bounded solver budget, keep the entire prior tick.
+    if next.bounds is .Some(bounds) {if !domain_fits(next,bounds) {return false}}
     for b in next.bodies {
         if !valid_vec(b.body.position)||!valid_vec(b.body.velocity)||!valid_vec(b.body.angular_momentum) {return false}
     }

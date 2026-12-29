@@ -433,7 +433,8 @@ assert result(408)["plan"]["backlog_ticks"]==55 and result(424)["world_tick"]==6
 assert result(424)["plan"]["committed_ticks"]==60 and result(424)["plan"]["backlog_ticks"]==0
 assert result(424)==result(427)
 assert result(432)["world_tick"]==12 and result(433)["native_rate_hz"]==120
-assert replies[436]["result"]["isError"] and result(438)["native_rate_hz"]==30 and result(438)["world_tick"]==3
+assert result(436)["world_tick"]==3 and result(436)["native_rate_hz"]==30 and result(438)["native_rate_hz"]==30 and result(438)["world_tick"]==6
+assert result(438)["plan"]["committed_ticks"]==6
 # Real external host clock partition versus explicit fixed native simulation ticks.
 extra=requests[:2]+[world(450,"restore_checkpoint",text=result(403)["text"]),
     *[world(451+i,"step",steps=5) for i in range(12)],
