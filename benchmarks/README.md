@@ -97,3 +97,20 @@ The timings include RLE encoding, which still visits the entire lattice.
 Cache payload counts one byte per address and per tile, excluding allocation
 overhead. The browser receives full snapshots. Wall-clock single samples
 are diagnostic only and should be repeated before drawing conclusions.
+
+With Playwright and Chrome installed, start a separate disposable studio
+and run `node scripts/browser-lab.cjs PORT`. This resets the local world.
+It writes real Chrome captures in build/browser and reports intervals
+between displayed tick counter updates, including transport and scheduling.
+These intervals do not establish monitor FPS. Compare coast.png with
+full-redraw.png inside the viewport for cached versus full redraw parity.
+
+[Apple M2 release sample](results/m2-tile-cache-2026-12-29.json) from
+`/usr/bin/time -l build/vloodx-landscapes` peaked at 84,246,528 bytes RSS
+for the four sequential worlds combined in one process. Chrome at 1600×1000
+on this host showed 54,277 submitted plaza faces, a 33.8 ms median and
+49.6 ms p95 across 19 tick-display intervals with 5-tick catch-up enabled.
+A sampled CPU draw took 24.8 ms and a GPU timer sample took 1.22 ms. The
+asynchronous samples need not be from the same frame. Neither is total
+frame latency. The cached and full coast screenshot crops (1230×525 at
+300,255) differed by zero pixels in this run.

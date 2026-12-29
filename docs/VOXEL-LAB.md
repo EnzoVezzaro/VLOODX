@@ -23,8 +23,8 @@ tool, not an authenticated hosted service.
 
 ## Controls
 
-- Sixteen scenarios: granular sandbox (2D), fluid barrier
-  (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase, gravity and contacts, Caribbean coastal plaza, river highlands, calibrated cube workshop, and tidal archipelago.
+- Eighteen scenarios: granular sandbox (2D), fluid barrier
+  (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase, gravity and contacts, Caribbean coastal plaza, river highlands, calibrated cube workshop, tidal archipelago, rolling and impacts, and lake spillway.
 - Play/pause, single-step, reset, 1/2/5 steps per request.
 - Dense reference solver or active-cell optimized solver.
 - WebGL2 batched visible faces or Canvas reference; the optional voxel grid
@@ -66,15 +66,15 @@ exposed faces in a batch; the solver remains native CPU. No GPU physics claim.
 
 `blood build vloodx.lab.main --release -o build/vloodx-lab`
 runs the native MCP server standalone. It exposes one tool
-`vloodx_lab` with op reset/step/erase/paint/inspect/snapshot/effect/stop_effect/throw. Reset requires
-scenario 0..15; step 1..5; erase radius 0..3; coords bounded by world; material
+`vloodx_lab` with op reset/step/erase/paint/inspect/snapshot/effect/stop_effect/throw/drop/ripple/cut_column/resistance and the micro operations in agent/mcp/README.md. Reset requires
+scenario 0..17; step 1..5; erase radius 0..3; coords bounded by world; material
 1..12. Changes affect only the ephemeral world, never project files.
 The original read-only `vloodx-mcp` server remains available for isolated
 2D scenario calls.
 
 ## Evidence
 
-`scripts/verify-lab.py` tests all six scenarios with real native MCP calls:
+`scripts/verify-lab.py` tests the six original scenarios and rigid replay with real native MCP calls:
 252 steps, dense/optimized exact raster parity, matter conservation, edit
 and new stable ID, removing support from a voxel bridge, and input rejection.
 The bridge fixture records 1,734 voxel transfers on its first unsupported
@@ -226,3 +226,21 @@ Bank erosion enables this flow and transfers at most one adjacent bonded
 turf cell per tick into a vacated channel as loose matter. It preserves the
 soil ID and does not estimate physical sediment loads. Ordinary storms and
 fictional effects remain authored movements.
+
+## Matter Lab 0.6 rendering and diagnostics
+
+Coastal plaza now includes an editable portico, tiled canopy, cypresses and
+striped quay shades. WebGL adds procedural tile, wood, glass and masonry
+patterns. Both views sample one directional light ray per surface cell
+from the received occupancy. Shadow edges are voxel approximations. Water
+color reads depth, shoreline neighbors and the native displacement gradient.
+The CPU reference checks geometry without the shader textures.
+
+The lab counts native surface cells, rebuilt 8³ tiles and submitted faces
+separately. GPU draw uses the optional WebGL2 disjoint timer extension and
+excludes upload and presentation. A dash indicates no valid sample.
+Unchanged land vertices stay resident during wave-only redraws.
+
+Actual Chrome captures from the native lab show the [market](evidence/market.png),
+[rolling workshop at tick 60](evidence/rigid-60.png) and
+[spillway at tick 100](evidence/flood-end.png).
