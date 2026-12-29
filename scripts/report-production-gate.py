@@ -143,6 +143,20 @@ except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:
     record("dense_mixed_spans_matched_repeats", "unverified", "Valid exact native dense repeat evidence.", error=str(exc))
 
 try:
+    data, ev = artifact("m2-mixed-live-bucket-refresh-2026-12-29.json")
+    b,c = data["runs"]["before"],data["runs"]["after"]
+    assert len(b)==len(c)==3 and len({r["complete_checkpoint_sha256"] for r in b+c})==1
+    assert len({r["state_sha256"] for r in b+c})==1
+    assert all(float(r["mass_residual_kg"])==0 and math.isfinite(float(r["energy_residual_j"])) for r in b+c)
+    times=[int(r["p95_ns"])/1e6 for r in c]
+    record("dense_mixed_live_bucket_matched_repeats", "failed" if any(x>BUDGET_120 for x in times) else "partial",
+           "Native 120Hz 5,120-element dense physics model; no claim from visual interpolation.",
+           **ev, exact_head_unproven=True, candidate_median_p95_ms=statistics.median(times),
+           candidate_run_p95_ms=times, sampled_60_p95_pass=all(x<=BUDGET_60 for x in times))
+except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:
+    record("dense_mixed_live_bucket_matched_repeats", "unverified", "Valid exact native dense repeat evidence.", error=str(exc))
+
+try:
     data, ev = artifact("m2-native-external-contract-d351-2026-12-29.json")
     cap = data["hardware_capture"]
     assert cap["input"] == [1920,1080] and cap["scaling"] is False and cap["duration_s"] > 0

@@ -740,12 +740,11 @@ priv struct RenderedStrip {
     pixels:Vec<u64>
     depth:Vec<f64>
 }
-priv fn body_strip_draw(s:BodyStrip)->RenderedStrip {
+priv fn body_strip_draw_into(s:BodyStrip,mut pixels:[u64])->Vec<f64> {
     let width=s.width
     let scale=s.scale
     let n=width*(s.y1-s.y0)
     let depth:Vec<f64>=Vec.filled(n,-10000.0)
-    let pixels:Vec<u64>=Vec.filled(n,0x101b28)
     let tile:u64=4
     let tiles=(width+tile-1)/tile
     let tile_rows=(s.y1-s.y0+tile-1)/tile
@@ -823,10 +822,13 @@ priv fn body_strip_draw(s:BodyStrip)->RenderedStrip {
             }
         }
     }
-    // Every sample was depth-tested above. RGB/owner transport does not
-    // expose depth, so avoid retaining or concatenating its duplicate
-    // global buffer unless a full native depth reference is requested.
-    RenderedStrip {pixels:move pixels,depth:if s.retain_depth {move depth} else {[]}}
+    move depth
+}
+// Full depth reference path keeps both buffers, used for exact parity.
+priv fn body_strip_draw(s:BodyStrip)->RenderedStrip {
+    let pixels:Vec<u64>=Vec.filled(s.width*(s.y1-s.y0),0x101b28)
+    let depth=body_strip_draw_into(s,mut pixels)
+    RenderedStrip{pixels:move pixels,depth:move depth}
 }
 priv fn independent_body_strips(w:World,v:View,retain_depth:bool)->Film needs {std.tasks.Tasks} {
     let f=camera_geometry(w,v)
@@ -875,12 +877,23 @@ priv fn independent_body_strips(w:World,v:View,retain_depth:bool)->Film needs {s
         for j in first..last+1 {strips[j].cubes.push(cube)}
     }
     f.raster_workers=std.num.min(n,std.tasks.Tasks.width())
-    let results=std.tasks.par_map_dynamic(strips,1,|s|body_strip_draw(s))
-    if retain_depth {f.depth=Vec.with_capacity(v.width*v.height)}
-    f.pixels=Vec.with_capacity(v.width*v.height)
-    for result in results {
-        if retain_depth {f.depth.append_copy(result.depth)}
-        f.pixels.append_copy(result.pixels)
+    if retain_depth {
+        let results=std.tasks.par_map_dynamic(strips,1,|s|body_strip_draw(s))
+        f.depth=Vec.with_capacity(v.width*v.height)
+        f.pixels=Vec.with_capacity(v.width*v.height)
+        for result in results {
+            f.depth.append_copy(result.depth)
+            f.pixels.append_copy(result.pixels)
+        }
+    } else {
+        // The native scheduler grants each task a disjoint mutable slice.
+        // Write the final RGB/owner buffer directly; each strip still
+        // owns its full exact local depth buffer and identical comparator.
+        // No caller pointers, shared pixels or second global copy.
+        f.pixels=Vec.filled(v.width*v.height,0x101b28)
+        std.tasks.par_for_chunks_mut(mut f.pixels,v.width*rows,|i,mut pixels| {
+            let _=body_strip_draw_into(strips[i],mut pixels)
+        })
     }
     f.cells=count
     move f
@@ -1292,6 +1305,9 @@ test "native parallel independent body strips match exact full frame and depth a
                 let ref=independent_body_reference(w,v)
                 assert actual.faces==ref.faces && actual.cells==ref.cells
                 assert actual.pixels==ref.pixels && actual.depth==ref.depth
+                let direct=independent_body_strips(w,v,false)
+                assert direct.depth.len()==0 && direct.pixels==ref.pixels
+                assert direct.faces==ref.faces && direct.cells==ref.cells
             }
         }
         // A real host uses the same path for packet/RGB/owner rendering.
