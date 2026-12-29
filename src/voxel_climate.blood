@@ -183,9 +183,10 @@ priv fn deliver(mut w:World,x:u64,y:u64,amount:u64) {
 priv fn environment_step(mut w:World) {
     heat_step(mut w)
     w.env.rain_hits=[]
+    w.env.report.rain_ticks=0
     scene_weather(mut w)
     if w.env.fronts.len()==0 { return }
-    w.env.report.rain_ticks=if w.fields[5]>0 { w.fields[5]-1 } else { 0 }
+    w.env.report.rain_ticks=std.num.max(w.env.report.rain_ticks,if w.fields[5]>0 { w.fields[5]-1 } else { 0 })
     for i in 0..w.env.fronts.len() {
         if w.env.fronts[i].ticks==0 { continue }
         vloodx.atmosphere.step(mut w.env.fronts[i].air)
@@ -310,24 +311,51 @@ pub fn breeze(mut w:World)->bool {
     true
 }
 
+// Scene-wide atmospheric controls use ten seconds of the native clock.
+// The existing precipitation ledger and surface wind coupling remain authoritative.
+pub fn start_weather(mut w:World,mode:u64)->bool {
+    if w.depth<2 || rigid_scene(w) || mode<1 || mode>3 { return false }
+    let hz=if w.physical { vloodx.microcells.rate(w.edge_dmm) } else { 60u64 }
+    w.env.report.weather_mode=mode
+    w.env.report.weather_hz=hz
+    w.env.report.weather_ticks=10*hz
+    w.env.report.rain_ticks=if mode==1 || mode==3 { 10*hz } else { 0 }
+    w.env.breeze=0
+    w.fields[5]=0
+    true
+}
+
+pub fn stop_weather(mut w:World) {
+    w.env.report.weather_ticks=0
+    w.env.report.weather_mode=0
+    w.env.report.rain_ticks=0
+    w.env.breeze=0
+    w.fields[5]=0
+    w.env.rain_hits=[]
+    w.env.wind=[]
+}
+
 priv fn scene_weather(mut w:World) {
     w.env.wind=[]
-    let rain=w.fields[5]>0
-    if !rain && w.env.breeze==0 { return }
+    let timed=w.env.report.weather_ticks>0
+    let mode=w.env.report.weather_mode
+    let rain=w.fields[5]>0 || (timed && (mode==1 || mode==3))
+    let wind=w.env.breeze>0 || (timed && (mode==2 || mode==3))
+    if !rain && !wind { return }
     let nx=std.num.min(w.width,8)
     let ny=std.num.min(w.depth,8)
     // Accelerated external precipitation, distinct from the local warm
     // rain model. Only accepted water enters the supply ledger.
     let dose=std.num.max(1,parcel_nl(w)/4)
     if rain && w.env.store.len()==0 { w.env.store=Vec.filled(w.width*w.depth,0) }
-    if rain { w.env.report.rain_ticks=w.fields[5]-1 }
+    if rain { w.env.report.rain_ticks=if timed { w.env.report.weather_ticks-1 } else { w.fields[5]-1 } }
     for k in 0..nx*ny {
         let col=sample_column(w,k,nx,ny)
         if rain && w.env.report.supply_nl<=std.u64.MAX-dose {
             w.env.report.supply_nl+=dose
             deliver(mut w,col%w.width,col/w.width,dose)
         }
-        if w.env.breeze>0 {
+        if wind {
             let z=w.height
             while z>0 && w.cells[(z-1)*w.width*w.depth+col].material==0 { z-=1 }
             w.env.wind.push(col)
@@ -339,6 +367,15 @@ priv fn scene_weather(mut w:World) {
         }
     }
     if w.env.breeze>0 { w.env.breeze-=1 }
+    if timed {
+        w.env.report.weather_ticks-=1
+        if w.env.report.weather_ticks==0 {
+            w.env.report.weather_mode=0
+            w.env.report.rain_ticks=0
+            w.env.wind=[]
+            w.env.rain_hits=[]
+        }
+    }
 }
 
 test "scene rain and breeze sample all quadrants with exact external supply" {
@@ -369,4 +406,22 @@ test "scene rain and breeze sample all quadrants with exact external supply" {
     stop_effect(mut w)
     step(mut w,true)
     assert w.env.rain_hits.len()==0 && w.env.wind.len()==0
+}
+
+
+test "timed native rainstorm uses exactly ten seconds and retains accepted water" {
+    let .Some(w)=new(16,16,8) else { assert false }
+    floor(mut w,1)
+    assert configure(mut w,250,9810)
+    assert start_weather(mut w,3)
+    assert w.env.report.weather_hz==30 && w.env.report.weather_ticks==300
+    for _ in 0..299 { step(mut w,true) }
+    assert w.env.report.weather_ticks==1 && w.env.wind.len()>0 && w.env.report.supply_nl>0
+    let supply=w.env.report.supply_nl
+    step(mut w,true)
+    assert w.env.report.weather_ticks==0 && w.env.report.weather_mode==0
+    assert w.env.wind.len()==0 && w.env.rain_hits.len()==0 && w.env.report.supply_nl>=supply
+    let final_supply=w.env.report.supply_nl
+    step(mut w,true)
+    assert w.env.report.supply_nl==final_supply
 }

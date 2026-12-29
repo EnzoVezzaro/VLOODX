@@ -29,9 +29,10 @@ tool, not an authenticated hosted service.
   (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase, gravity and contacts, Caribbean coastal plaza, river highlands, calibrated cube workshop, tidal archipelago, rolling and impacts, and lake spillway.
 - Play/pause, single-step, reset, 1/2/5 steps per request.
 - Dense reference solver or active-cell optimized solver.
+- Atmospheric selector: rain, wind and rainstorm. Each lasts ten seconds of native simulation time, then stops applying new environmental forcing; accepted water and resulting movement persist. Rain uses the existing native moisture/runoff ledger, and wind couples to the liquid surface. The models are bounded game-simulation approximations, not validated meteorological CFD.
 - The Blood CPU view has a depth-tested grid option, rotation, fit, zoom,
   pan and focus. The 1 px control targets a projected base cell one buffer
-  pixel wide; click the pixel width to edit it numerically, without resetting matter or changing the physical pitch. Camera motion and live playback use a bounded lower-resolution native raster, then restore selected full quality once paused. True 1920×1080 native frame requests are supported, but sustained 1080p60 is not yet qualified. Automatic settling pauses after native activity stops; explicit Play continues.
+  pixel wide in the previous preview; the current camera toolbar shows physical cube edge, not projected pixel size. Camera zoom does not modify the world. Independent physical resizing is a separate world-authority milestone; the displayed physical edge deliberately is not an editable camera shortcut. Camera motion and live playback use a bounded lower-resolution native raster, then restore selected full quality once paused. True 1920×1080 native frame requests are supported, but sustained 1080p60 is not yet qualified. Automatic settling pauses after native activity stops; explicit Play continues.
 - Erase exactly one cell by default, or select a bounded spherical brush.
   Paint adjacent cells of any supported material. Inspect stable identity.
 

@@ -18,3 +18,7 @@ True 1920×1080 native CPU step + frame RPC with simulated rain, same Highlands 
 4. Only after passing the full-HD gate, benchmark a true 3840×2160 frame at the same quality and pace; report memory and frame-time results. Do not enable unbounded allocation or imply 4K60 before it passes.
 
 Reproduce CPU full-HD: build native `vloodx.lab.main` and run `python3 scripts/benchmark-native-fhd.py`.
+
+## Physical cube size is not zoom
+
+Camera zoom changes projection only. The current native world stores one occupied voxel per address and derives physical spacing and extent from a single edge_dmm; independently resizing a block around a fixed world-space center is not the same operation as changing that pitch or subdividing its volume. A real size command must preserve stable identities, exact centers and material state on the resize tick, update collider dimensions independently of camera and lattice spacing, invalidate support/contact broadphase, and let native gravity and collision settle the bodies. A smaller cube must be able to fall within the former cell envelope, and multiple smaller cubes must be representable there simultaneously. An enlarging cube must resolve overlaps without teleporting or silently erasing matter. This needs the authoritative sparse/continuous cube-body storage integration; the physical edge remains read-only in Matter Lab until that support exists. No visual scale or reset is passed off as physical resizing.

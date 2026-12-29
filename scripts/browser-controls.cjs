@@ -94,7 +94,7 @@ fs.mkdirSync("build/controls",{recursive:true});
  assert.equal(await p.inputValue("#tickRate"),"60");
  await select("solver","cached");await select("batch",1);
  await click("zoomIn");const z=await read("pixelScale");await click("zoomOut");assert.notEqual(await read("pixelScale"),z);
- await click("pixel");await waitText("pixelScale","1.0 buffer");await click("fit");await click("rotate");await click("grid");
+ const cubeEdge=await read("physicalCubeSize");await click("zoomIn");await click("fit");assert.equal(await read("physicalCubeSize"),cubeEdge);await click("rotate");await click("grid");
  await waitText("viewBadge","CPU");await click("grid");await waitText("viewBadge","CPU");
  await click("focus");assert(await p.locator("body.focus-lab").count());await click("focus");
  console.log("PASS playback settings, native view controls");

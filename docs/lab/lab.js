@@ -93,7 +93,7 @@ function requestFrame(){
     f.fine_axis?metric((state.cell_mm||250)/f.fine_axis)+" mm fine · "+fmt(f.edited_blocks)+"/"+fmt(f.fine_chunks)+" edited blocks drawn · "+fmt(f.fine_grains)+" active grains":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
    canvas.dataset.lod=f.detail;canvas.dataset.tick=f.tick;canvas.dataset.renderer="native";
    canvas.dataset.cameraPreview=String(cameraMoving);canvas.dataset.livePreview=String(playing);
-   if($("pixelEditor").hidden)$("pixel").querySelector("span").textContent=projectedPixelWidth().toFixed(1)+" px";
+
    if(serial!==frameSerial)continue;
    break;
   }
@@ -161,6 +161,7 @@ function decode(s){
 }
 function updateStats(result){
  const s=result.state;
+ $("physicalCubeSize").textContent=s.physical?"Cube "+metric(s.cell_mm)+" mm":"Cube "+(s.bodies?.length?"rigid":"1 grid unit");
  const env=s.environment;
  $("environment").hidden=s.depth===1||!env;
  if(env){
@@ -184,6 +185,7 @@ function updateStats(result){
  $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=(s.orb_hit_id||s.contact_id)?fmt(s.orb_hit_id||s.contact_id):"—";
  $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.bodies?.length?" · 240 Hz":s.physical?" · "+(s.cell_mm>=10?metric(s.cell_mm/10)+" cm":s.cell_mm+" mm")+" cells / "+s.physics_hz+" Hz":"");
  const active=s.effect_running??(s.effect_kind&&s.effect_age<s.effect_duration);
+ if(env?.weather_ticks>0){$("effectState").textContent=["","RAIN","WIND","RAINSTORM"][env.weather_mode]+" · NATIVE";$("effectMoves").textContent=(env.weather_ticks/env.weather_hz).toFixed(1)+" s remaining";return}
  $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.orb_state===3?"NO CONTACT / MISSED":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
  if(s.bodies?.length){
   $("effectState").textContent=s.bodies.length+" RIGID DISKS";
@@ -220,7 +222,7 @@ function resume(auto=true){
 // Explicit Play remains continuous, and Pause sends no further step requests.
 function settled(s,steps){
  if(!autoSettling||!s)return false;
- const active=s.effect_running||s.scanned>0||s.moves>0||s.airborne_loose>0||s.assembly_state===1||s.drops?.length>0||s.environment?.rain_ticks>0;
+ const active=s.effect_running||s.scanned>0||s.moves>0||s.airborne_loose>0||s.assembly_state===1||s.drops?.length>0||s.environment?.rain_ticks>0||s.environment?.weather_ticks>0;
  quietTicks=active?0:quietTicks+steps;
  return quietTicks>=12;
 }
@@ -280,7 +282,7 @@ async function resetScene(i){
  }
  for(const id of ["effect","weather","stopFx","throw","bomb"])$(id).hidden=flat||s.assembly_state!==0;
  document.querySelector(".powers").hidden=flat||s.assembly_state!==0;
- $("weather").value=String(i===7?2:i===8?3:i===17?6:1);
+ $("weather").value="1";
  $("tickRate").value=s.physical?"30":"60";
  $("inspector").textContent="No selection";apply(result,true);
  status(rigid?"Rigid workshop · Play, step or reset":"Native engine ready · click a voxel to edit");
@@ -295,7 +297,7 @@ async function advance(steps=Number($("batch").value)){
 }
 async function loop(generation=loopToken){
  if(!playing||generation!==loopToken)return;
- const quantum=1000/Number($("tickRate").value),now=performance.now();
+ const quantum=1000/(state?.environment?.weather_ticks>0?state.environment.weather_hz:Number($("tickRate").value)),now=performance.now();
  clockDebt=Math.min(quantum*5,clockDebt+Math.max(0,now-clockLast));clockLast=now;
  const steps=Math.min(nativeView()?Math.max(2,Number($("batch").value)):Number($("batch").value),Math.floor(clockDebt/quantum));
  if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps));if(playing&&settled(state,steps)){setPlaying(false);status("World settled · paused automatically");render()}}
@@ -307,18 +309,13 @@ for(const id of ["radius","material"])$(id).addEventListener("change",()=>{
 $("play").onclick=()=>{if(playing){setPlaying(false);enqueue(()=>render())}else enqueue(()=>resume(false))};
 $("step").onclick=()=>action(()=>advance());
 $("reset").onclick=()=>load(scene);
-$("breeze").onclick=()=>action(async()=>{apply(await call({op:"breeze"}));resume()});
-$("rainAll").onclick=()=>action(async()=>{apply(await call({op:"effect",kind:5}));resume()});
-$("effect").onclick=()=>{
- const kind=Number($("weather").value);
- action(async()=>{
-  tool("hand");
-  apply(await call({op:"effect",kind}),true);status("Native effect started");resume();
- });
-};
-$("stopFx").onclick=()=>action(async()=>{
- tool("hand");apply(await call({op:"stop_effect"}));status("Effect stopped · world paused");
-});
+function startWeather(kind){
+ return action(async()=>{tool("hand");apply(await call({op:"weather_start",kind}),true);status("Atmospheric simulation · 10 s");resume()});
+}
+$("breeze").onclick=()=>startWeather(2);
+$("rainAll").onclick=()=>startWeather(1);
+$("effect").onclick=()=>startWeather(Number($("weather").value));
+$("stopFx").onclick=()=>action(async()=>{tool("hand");apply(await call({op:"weather_stop"}));status("Weather stopped · world paused")});
 $("throw").onclick=()=>{
  setPlaying(false);tool(mode==="drop"?"hand":"drop");
  status(mode==="drop"?"Choose a voxel for the arcade prism":"Aim cancelled");
@@ -581,22 +578,6 @@ canvas.addEventListener("wheel",e=>{e.preventDefault();if(drag?.hit){
 $("zoomIn").onclick=()=>{zoom=Math.min(nativeView()?16:5,zoom*1.23);cameraMotion()};
 $("zoomOut").onclick=()=>{zoom=Math.max(.02,zoom/1.23);cameraMotion()};
 $("fit").onclick=()=>{zoom=1;panX=panY=0;render()};
-function projectedPixelWidth(){return transform?transform.scale*(transform.flat?1:2)*(devicePixelRatio||1):1}
-let pixelBaseZoom=1,pixelTyping=null;
-function applyPixelWidth(){
- const n=Number($("pixelInput").value);if(!Number.isFinite(n)||n<0.1||n>128||!transform)return false;
- zoom=Math.min(16,Math.max(.02,pixelBaseZoom*n/Number($("pixelInput").dataset.basePx)));
- cameraMotion();return true;
-}
-function closePixelEditor(cancel=false){
- clearTimeout(pixelTyping);if(cancel){zoom=pixelBaseZoom;cameraMotion()}else applyPixelWidth();
- $("pixelEditor").hidden=true;$("pixel").hidden=false;
- // The next actual Blood frame supplies the final projected size.
-}
-$("pixel").onclick=()=>{if(!transform)return;const value=projectedPixelWidth();pixelBaseZoom=zoom;$("pixelInput").dataset.basePx=String(value);$("pixelInput").value=value.toFixed(1);$("pixel").hidden=true;$("pixelEditor").hidden=false;$("pixelInput").focus();$("pixelInput").select()};
-$("pixelInput").addEventListener("input",()=>{clearTimeout(pixelTyping);pixelTyping=setTimeout(applyPixelWidth,170)});
-$("pixelInput").addEventListener("keydown",e=>{if(e.key==="Enter"||e.key==="Escape"){e.preventDefault();closePixelEditor(e.key==="Escape")}});
-$("pixelInput").addEventListener("blur",()=>{if(!$("pixelEditor").hidden)closePixelEditor()});
 $("rotate").onclick=()=>{rotation=(rotation+1)%4;render()};
 $("focus").onclick=()=>{const active=document.body.classList.toggle("focus-lab");$("focus").setAttribute("aria-pressed",String(active));resize()};
 $("grid").onclick=()=>{showGrid=!showGrid;$("grid").setAttribute("aria-pressed",String(showGrid));$("grid").classList.toggle("active",showGrid);render()};
