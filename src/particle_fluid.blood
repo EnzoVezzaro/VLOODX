@@ -207,6 +207,63 @@ priv fn neighbors(f:Fluid)->NeighborGraph {
     move g
 }
 
+// Compact direct index only for locally occupied dense geometry. Distant
+// sparse domains fall back to the original exact map path.
+priv fn dense_neighbors(f:Fluid,mut g:NeighborGraph,h2:f64)->bool {
+    let count=f.positions.len()
+    let xyz:Vec<(i64,i64,i64)>=Vec.with_capacity(count)
+    let (x0,y0,z0)=bucket_at(f.positions[0],f.h)
+    let lx=x0;let ly=y0;let lz=z0
+    let hx=x0;let hy=y0;let hz=z0
+    for p in f.positions {
+        let (x,y,z)=bucket_at(p,f.h)
+        xyz.push((x,y,z))
+        lx=std.num.min(lx,x);ly=std.num.min(ly,y);lz=std.num.min(lz,z)
+        hx=std.num.max(hx,x);hy=std.num.max(hy,y);hz=std.num.max(hz,z)
+    }
+    // Pad one empty cell at every boundary, permitting direct 27-bin lookup.
+    let nx=(hx-lx+3).to_u64()
+    let ny=(hy-ly+3).to_u64()
+    let nz=(hz-lz+3).to_u64()
+    let area=nx*ny*nz
+    if area>count*8 || area>32768 {return false}
+    let head:Vec<u64>=Vec.with_capacity(area)
+    let tail:Vec<u64>=Vec.with_capacity(area)
+    let cached:Vec<u64>=Vec.with_capacity(area)
+    for _ in 0..area {head.push(count);tail.push(count);cached.push(count)}
+    let next:Vec<u64>=Vec.with_capacity(count)
+    let cells:Vec<u64>=Vec.with_capacity(count)
+    let unique:Vec<u64>=[]
+    for i in 0..count {
+        let (x,y,z)=xyz[i]
+        let a=(x-lx+1).to_u64()+nx*((y-ly+1).to_u64()+ny*(z-lz+1).to_u64())
+        cells.push(a);next.push(count)
+        if head[a]==count {head[a]=i;unique.push(a)} else {next[tail[a]]=i}
+        tail[a]=i
+    }
+    let candidates:Vec<Vec<u64>>=Vec.with_capacity(unique.len())
+    for cell in unique {
+        let ids:Vec<u64>=[]
+        let start=cell-nx*ny-nx-1
+        for dz in 0..3 {for dy in 0..3 {for dx in 0..3 {
+            let a=start+dz*nx*ny+dy*nx+dx
+            let j=head[a]
+            while j!=count {ids.push(j);j=next[j]}
+        }}}
+        ids.sort()
+        cached[cell]=candidates.len()
+        candidates.push(move ids)
+    }
+    for i in 0..count {
+        let p=f.positions[i]
+        for j in candidates[cached[cells[i]]] {
+            if j!=i && length2(minus(p,f.positions[j]))<h2 {g.indices.push(j.to_u16())}
+        }
+        g.offsets.push(g.indices.len())
+    }
+    true
+}
+
 priv fn rebuild_neighbors(f:Fluid,mut g:NeighborGraph) {
     g.offsets.clear()
     g.indices.clear()
@@ -222,6 +279,7 @@ priv fn rebuild_neighbors(f:Fluid,mut g:NeighborGraph) {
         }
         return
     }
+    if dense_neighbors(f,mut g,h2) {return}
     let buckets:Map<u64,Vec<u64>>=Map.new()
     for i in 0..count {
         let (x,y,z)=bucket_at(f.positions[i],f.h)
@@ -821,5 +879,40 @@ test "compact adjacency rebuild preserves exact rows after movement and swap rem
             if i!=j && length2(minus(f.positions[i],f.positions[j]))<f.h*f.h {expected.push(j)}
         }
         assert graph_row(g,i)==expected
+    }
+}
+
+test "compact direct fluid index preserves ordered exact rows and rejects dispersed domains" {
+    let .Some(f)=tank(8,8,8) else {assert false;return}
+    for pass in 0..3 {
+        let direct=NeighborGraph{offsets:[0],indices:[]}
+        assert dense_neighbors(f,mut direct,f.h*f.h)
+        let actual=neighbors(f)
+        for i in 0..f.positions.len() {
+            let expected:Vec<u64>=[]
+            for j in 0..f.positions.len() {
+                if i!=j && length2(minus(f.positions[i],f.positions[j]))<f.h*f.h {expected.push(j)}
+            }
+            assert graph_row(direct,i)==expected && graph_row(actual,i)==expected
+        }
+        assert step(mut f,5+pass)
+    }
+    let .Some(sparse)=new(vec(80.0,80.0,80.0),0.02) else {assert false;return}
+    for offset in [0.0f64,30.0] {
+        for y in 0..8 {for x in 0..8 {
+            let p=vec(0.12+offset+x.to_f64()*0.02,0.12+offset+y.to_f64()*0.02,0.12+offset)
+            assert add(mut sparse,p,vec(0.0,0.0,0.0))
+        }}
+    }
+    let n=NeighborGraph{offsets:[0],indices:[]}
+    assert !dense_neighbors(sparse,mut n,sparse.h*sparse.h)
+    assert n.offsets.len()==1 && n.indices.len()==0
+    let actual=neighbors(sparse)
+    for i in 0..sparse.positions.len() {
+        let expected:Vec<u64>=[]
+        for j in 0..sparse.positions.len() {
+            if i!=j && length2(minus(sparse.positions[i],sparse.positions[j]))<sparse.h*sparse.h {expected.push(j)}
+        }
+        assert graph_row(actual,i)==expected
     }
 }
