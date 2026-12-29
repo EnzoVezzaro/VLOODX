@@ -61,7 +61,7 @@ impl World{
  fn put(&mut self,x:usize,y:usize,z:usize,m:u8)->bool{
   if m==0||m>12||self.get(x,y,z).material!=0{return false}
   let id=self.next_id;if !self.write(x,y,z,Cell{id,material:m,moved_tick:0}){return false}
-  self.next_id+=1;if m==2{self.activate(x,y,z)}self.wake_neighbors(x,y,z);true
+  self.next_id+=1;if m==2{self.activate(x,y,z)}true
  }
  fn erase(&mut self,x:usize,y:usize,z:usize)->bool{
   if self.get(x,y,z).material==0{return false}
@@ -76,7 +76,7 @@ impl World{
   if source.material==2{
    if let Some(i)=self.active_slots.remove(&sk){self.active_cells[i]=dk;self.active_slots.insert(dk,i);}else{self.activate(d[0],d[1],d[2]);}
   }
-  self.wake_neighbors(s[0],s[1],s[2]);self.wake_neighbors(d[0],d[1],d[2]);true
+  self.wake_neighbors(s[0],s[1],s[2]);true
  }
  fn step(&mut self)->bool{
   if self.tick==u64::MAX{return false}self.tick+=1;self.last_moves=0;self.scanned=0;
