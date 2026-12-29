@@ -225,6 +225,9 @@ requests = [
     cuboid(475,"floor_step",index=0,steps=30),
     cuboid(476,"inspect",index=0),
     cuboid(477,"overlap",index=0,other=0),
+    mixed(480,"create",bx=2,by=2,bz=2,spacing=0.1),
+    mixed(481,"add_water",id=72,x=1.0,y=1.0,z=1.2),
+
 
 
 
@@ -384,6 +387,25 @@ assert result(474)["body"]["orientation"]!=before["orientation"]
 assert result(475)["contact_count"]>0 and result(475)["final_penetration_m"]<1e-6
 assert abs(result(476)["orientation_norm"]-1.0)<1e-8 and replies[477]["result"]["isError"]
 print("PASS: actual native anisotropic oriented cuboid rotates, falls, contacts stationary floor and reads exact OBB overlap.")
+# Freeze and melt ordinary water on the real shared native authority.
+initial=result(481)["water"][0]
+freeze=-initial["enthalpy_j"]
+thaw=334000.0001*initial["mass_kg"]
+extra=requests[:2]+[mixed(480,"create",bx=2,by=2,bz=2,spacing=0.1),
+    mixed(481,"add_water",id=72,x=1.0,y=1.0,z=1.2),
+    mixed(482,"heat",id=72,delta_j=freeze),mixed(483,"step",steps=1),
+    mixed(484,"heat",id=72,delta_j=thaw),mixed(485,"step",steps=1),
+    mixed(486,"heat",id=72,delta_j=100000000),mixed(487,"snapshot")]
+p=subprocess.run([server],input="\n".join(map(json.dumps,extra))+"\n",capture_output=True,text=True,check=True,timeout=30)
+ret={r["id"]:r["result"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in range(480,488)}
+ice=ret[483]["structuredContent"];water=ret[485]["structuredContent"]
+assert not ice["water"] and ice["solids"][0]["id"]==72 and ice["solids"][0]["ice_fraction"]==1
+assert ice["freeze_count"]==1 and ice["solids"][0]["edge_m"]>0.1
+assert not water["solids"] and water["water"][0]["id"]==72 and water["thaw_count"]==1
+assert all(abs(q["mass_residual_kg"])<1e-9 and abs(q["energy_residual_j"])<1e-6 for q in (ice,water))
+assert abs(water["total_water_mass_kg"]-initial["mass_kg"])<1e-9
+assert ret[486]["isError"] and ret[487]["structuredContent"]==water
+print("PASS: native MCP continuous water freezes into physical expanded ice and thaws retaining identity, mass and enthalpy; rejected heat leaves world unchanged.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")

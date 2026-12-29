@@ -111,3 +111,44 @@ for i, f, expected_t in zip((first,second,third),frames,(0,5,10)):
     assert decode(native)==f, (expected_t,digest(decode(native)),digest(f))
     print(f"PASS external SDK ↔ MCP: tick={expected_t}, native RGB24+owner SHA-256={digest(f)}")
 print("PASS headless native cross-adapter identity, precipitation ledger, and exact framebuffer parity.")
+
+# Separate genuine coupled native authority driven by the generated C ABI.
+# The exact snapshot is compared with a separately shaped product MCP world,
+# including the same external heat ledger and water<->ice identity transitions.
+f64=C.c_double
+mixed_create=bind("vloodx_mixed_create",u64,f64,f64,f64,f64)
+mixed_destroy=bind("vloodx_mixed_destroy",u32,u64)
+mixed_water=bind("vloodx_mixed_add_water",u32,u64,u64,f64,f64,f64,f64,f64,f64)
+mixed_heat=bind("vloodx_mixed_heat",u32,u64,u64,f64)
+mixed_step=bind("vloodx_mixed_step",u32,u64,u32)
+mixed_snapshot=bind("vloodx_mixed_snapshot",u64,u64,C.POINTER(C.c_uint8),C.c_size_t)
+assert enter()==0
+h=mixed_create(2,2,2,0.1)
+assert h
+try:
+    def sample():
+        n=mixed_snapshot(h,None,0)
+        assert n
+        a=(C.c_uint8*n)()
+        assert mixed_snapshot(h,a,n)==n
+        return json.loads(bytes(a))
+    assert mixed_water(h,72,1,1,1.2,0,0,0)==1
+    initial=sample()
+    freeze=-initial["water"][0]["enthalpy_j"]
+    thaw=334000.0001*initial["water"][0]["mass_kg"]
+    assert mixed_heat(h,72,freeze)==1 and mixed_step(h,1)==1
+    ice=sample()
+    assert mixed_heat(h,72,thaw)==1 and mixed_step(h,1)==1
+    liquid=sample()
+    assert ice["solids"][0]["id"]==72 and liquid["water"][0]["id"]==72
+    assert abs(liquid["energy_residual_j"])<1e-6 and abs(liquid["mass_residual_kg"])<1e-9
+finally:
+    assert mixed_destroy(h)==1
+    leave()
+req=requests[:2]
+for i,(op,args) in enumerate((("create",{"bx":2,"by":2,"bz":2,"spacing":0.1}),("add_water",{"id":72,"x":1,"y":1,"z":1.2}),("heat",{"id":72,"delta_j":freeze}),("step",{"steps":1}),("heat",{"id":72,"delta_j":thaw}),("step",{"steps":1})),500):
+    req.append({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"vloodx_mixed","arguments":{"op":op,**args}}})
+p=subprocess.run([root/"build/vloodx-mcp"],input="\n".join(map(json.dumps,req))+"\n",text=True,capture_output=True,check=True,timeout=30)
+ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in (501,503,505)}
+assert ret[501]==initial and ret[503]==ice and ret[505]==liquid
+print("PASS independent linked C SDK ↔ MCP full mixed thermal snapshots equal across water/ice/water native states.")

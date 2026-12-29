@@ -85,7 +85,7 @@ cc -Iinclude examples/sdk/native_consumer.c -Llib -lvloodx \
 | ABI 1 function | Contract |
 |---|---|
 | `vloodx_sdk_version()` | 1, experimental ABI revision |
-| `vloodx_sdk_capabilities()` | 127: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming; additive ABI 1 exports |
+| `vloodx_sdk_capabilities()` | 255: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority; additive ABI 1 exports |
 | `vloodx_world_create(w,d,h)` | uint64 handle or 0; bounded by native core |
 | `vloodx_world_destroy(handle)` | 1 success, 0 invalid/retired/wrong-thread |
 | `vloodx_world_put/erase(...)` | 1 success; 0 rejected; single voxel |
@@ -162,3 +162,7 @@ Sparse host page streaming: `vloodx_sparse_evict_chunk(handle,cx,cy,cz,output,le
 ### Model clock independent of display
 
 On product MCP `vloodx_world` and `vloodx_mixed`, `clock_inspect` reports native solver Hz, actual world tick, scheduled committed ticks, retained backlog and fractional interpolation. `clock_configure` explicitly starts a new host scheduling epoch at the native model rate (max_steps 1..8 voxel, 1..16 mixed); this resets clock backlog, not physical state. `advance_time` accepts up to 1 second of elapsed integer nanoseconds and executes native physics only for committed ticks; zero elapsed drains outstanding ticks. No hidden catch-up time loss. The host clock is not part of grid physical checkpoints: creating/restoring a world starts a fresh scheduling epoch, and rate-changing physical edits require explicit clock configuration. A render never steps the model. C callers can query the actual native tick rate via `vloodx_world_model_hz` and drive explicit fixed ticks. Integration checks verify 60 exact ticks on a fractional-frame/backlog schedule against explicit steps in an independent process, with byte-identical checkpoint/raster and different presentation resolutions.
+
+### Reusable mixed engine host (separate authority)
+
+`vloodx_mixed_create(bx,by,bz,spacing)` returns a distinct native continuous-world handle (meters), destroyed by `vloodx_mixed_destroy`. Add ordinary physical solid cubes or water parcels with `vloodx_mixed_add_solid/add_water` (stable IDs and SI units); `vloodx_mixed_resize` physically resizes sizes, `vloodx_mixed_heat(handle,id,delta_j)` supplies/removes bounded ordinary heat, and `vloodx_mixed_step` commits 1..60 native 120Hz ticks. `vloodx_mixed_snapshot` returns exact caller-owned JSON using the standard length-query byte-buffer contract. This native bounded solver handles genuine water-to-ice expansion/ice-to-water migration with stable identities and explicit energy/mass ledger, not vapor transport or general landscape coupling. Product MCP `vloodx_mixed heat` invokes the same operation. The external SDK/MCP parity test compares complete independent native snapshots across a water → ice → water cycle, including exact identities, geometry and conserved mass/enthalpy. No web/studio dependency.

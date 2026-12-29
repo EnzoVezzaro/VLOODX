@@ -171,10 +171,24 @@ static void check_sparse_native_host(void) {
     free(a);free(b);free(d);
     printf("Native external sparse logical trillion-cell world, stable seam IDs, halo and fresh checkpoint continuation verified.\n");
 }
+static void check_mixed_host(void) {
+    const uint64_t h=vloodx_mixed_create(2,2,2,0.1);
+    assert(h && vloodx_world_model_hz(h)==0);
+    assert(vloodx_mixed_add_water(h,72,1.0,1.0,1.2,0.0,0.0,0.0)==1);
+    assert(vloodx_mixed_add_water(h,72,1.5,1.5,1.5,0.0,0.0,0.0)==0);
+    assert(vloodx_mixed_step(h,1)==1);
+    const uint64_t n=vloodx_mixed_snapshot(h,NULL,0);
+    uint8_t *buf=malloc((size_t)n+1);
+    assert(n && buf && vloodx_mixed_snapshot(h,buf,(size_t)n)==n);
+    buf[n]=0;
+    assert(strstr((const char*)buf,"\"id\":72")!=NULL);
+    assert(vloodx_mixed_destroy(h)==1);
+    free(buf);
+}
 int main(int argc,char **argv) {
     assert(blood_thread_enter() == 0);
     assert(vloodx_sdk_version() == 1);
-    assert((vloodx_sdk_capabilities()&127)==127);
+    assert((vloodx_sdk_capabilities()&255)==255);
     uint64_t world = vloodx_world_create(8,8,8);
     assert(world != 0);
     for (int x=0; x<8; x++) for (int y=0; y<8; y++)
@@ -201,6 +215,7 @@ int main(int argc,char **argv) {
     check_native_cubes();
     check_direct_host_checkpoints();
     check_sparse_native_host();
+    check_mixed_host();
     blood_thread_leave();
     printf("Vloodx SDK ABI 1: ordinary sand voxel %" PRIu64 " landed with identity preserved; independent handles, natural weather, invalid inputs and native render verified.\n",id);
     return 0;
