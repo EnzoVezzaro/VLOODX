@@ -12,7 +12,7 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 - [x] Dense SoA continuous-motion prototype.
 - [x] Typed 24-material catalogue.
 - [ ] Stable public handles, schema versioning, safe compaction and canonical snapshots.
-- [ ] General sparse chunk storage and memory accounting.
+- [x] Standalone 16³ sparse chunk prototype with stable cell IDs, quotas, dirty versions, sleep/wake and boundary tests.\n- [ ] Integrate sparse storage into `voxel.World`, add chunk halos, memory accounting and deterministic cross-chunk updates.
 
 ## M2 — Motion and collision
 - [x] Discrete cellular motion and limited continuous free-pixel contacts.
@@ -50,7 +50,7 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 - [ ] MagicaVoxel VOX, glTF and image-slice import/export with palette/hierarchy preservation.
 
 ## M8 — Performance backends
-- [x] Scalar CPU baseline and measured workloads.
+- [x] Scalar CPU baseline and measured workloads.\n- [x] Matched Blood/Rust sparse storage benchmark harness with deterministic state-parity checks; collect repeated platform-specific evidence before conclusions.
 - [ ] Job graph with safe parallel chunk/island execution.
 - [ ] SIMD where Blood/toolchain support and profiling justify it.
 - [ ] GPU compute/render backend and scalar conformance suite.
