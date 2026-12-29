@@ -34,6 +34,8 @@ pub struct World {
     priv vaporized_count:u64
     priv condensed_count:u64
     priv ambient_heat_j:f64
+    // Detached ground predictions are disposable scratch, not another authority.
+    priv ground_scratch:Vec<vloodx.contact3d.CubeBody>
     priv solids:Vec<vloodx.contact3d.CubeBody>
     priv solid_energy:Vec<f64>
     priv materials:vloodx.materials.Catalog
@@ -112,7 +114,7 @@ priv fn pvec(p:vloodx.contact3d.Vec3)->vloodx.particle_fluid.Vec3 {
 
 pub fn new(bounds:vloodx.contact3d.Vec3,spacing:f64)->Option<World> {
     let .Some(water)=vloodx.particle_fluid.new(pvec(bounds),spacing) else {return .None}
-    .Some(World {bounds,baffle:.None,baffle_contacts:0,identity_slots:Map.new(),seed_bins:Map.new(),seed_pitch:0.0,seed_valid:false,water:move water,water_ids:[],water_energy:[],vapor:[],moisture:[],absorbed_count:0,moisture_transfers:0,drained_count:0,drain_credits:[],max_soil_edge:0.0,vaporized_count:0,condensed_count:0,ambient_heat_j:0.0,solids:[],solid_energy:[],materials:vloodx.materials.defaults(),thermal_active:false,placed_energy_j:0.0,external_heat_j:0.0,resize_energy_j:0.0,freeze_count:0,thaw_count:0,thermal_contacts:0,ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
+    .Some(World {bounds,baffle:.None,baffle_contacts:0,identity_slots:Map.new(),seed_bins:Map.new(),seed_pitch:0.0,seed_valid:false,water:move water,water_ids:[],water_energy:[],vapor:[],moisture:[],absorbed_count:0,moisture_transfers:0,drained_count:0,drain_credits:[],max_soil_edge:0.0,vaporized_count:0,condensed_count:0,ambient_heat_j:0.0,ground_scratch:[],solids:[],solid_energy:[],materials:vloodx.materials.defaults(),thermal_active:false,placed_energy_j:0.0,external_heat_j:0.0,resize_energy_j:0.0,freeze_count:0,thaw_count:0,thermal_contacts:0,ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
 }
 
 priv fn contains_id(w:World,id:u64)->bool {id==0 || w.identity_slots.contains(id)}
@@ -320,14 +322,24 @@ pub fn resize_all(mut w:World,edge:f64)->bool {
 // coupled support projection (with no advancement of either component).
 pub fn step(mut w:World,steps:u64)->bool {
     if steps<1 || steps>120 || w.ticks>std.u64.MAX-steps {return false}
-    w.seed_valid=false
     let index=vloodx.cube_broadphase.empty_index()
     for _ in 0..steps {
+        // All later optional fluid coupling results depend solely on the
+        // unchanged solid count and fluid tick. Admit before any mutation.
+        if !vloodx.particle_fluid.coupled_step_admissible(w.water,w.solids.len(),w.ticks) {return false}
+        // Ground resolution can genuinely reject an imported finite pose.
+        // Predict every body into reusable detached scratch first, then
+        // atomically exchange the authoritative array on total success.
+        w.ground_scratch.clear();w.ground_scratch.reserve(w.solids.len())
         for i in 0..w.solids.len() {
             let .Some(next)=vloodx.contact3d.cube_ground_step(w.solids[i],1.0/120.0,0.0,0.0) else {return false}
-            w.solids[i]=move next
-            constrain(mut w.solids[i],w.bounds)
+            constrain(mut next,w.bounds)
+            w.ground_scratch.push(move next)
         }
+        let old=move w.solids
+        w.solids=move w.ground_scratch
+        w.ground_scratch=move old
+        w.seed_valid=false
         support_cached(mut w,4,mut index)
         let .Some(contacts)=step_boundary_water(mut w,mut index) else {return false}
         let touched=contacts>0

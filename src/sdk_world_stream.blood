@@ -1,0 +1,147 @@
+namespace vloodx.sdk
+
+// Bounded caller-owned UTF-8 stream manifest (outer native cap 64 MiB).
+priv fn read_stream_text(input:[u8])->Option<str> {
+    if input.len()==0 || input.len()>67108864 {return .None}
+    let out=std.bytes.Bytes.with_capacity(input.len())
+    for b in input {out.push_byte(b)}
+    try {.Some(std.bytes.Bytes.into_str(move out)?)} catch {std.Malformed{..}=>.None}
+}
+priv fn stream_clock_text(c:vloodx.scheduler.ExactClock)->str {std.json.encode(vloodx.scheduler.exact_clock_state(c))}
+
+// One managed World is replaced by one managed stream handle. Reservation
+// includes conservative 4096 availability entries; never expose both handles.
+@export("vloodx_session_world_stream_open")
+pub fn session_world_stream_open(context:u64,source:u64,span_cells:u32,clock_state:[u8])->u64 {
+    let .Some(maybe)=residency_clock(clock_state) else {return 0}
+    let .Some(clock)=maybe else {return 0} // exact clock is explicit
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let handle=0u64
+    for i in 0..s.children.len() {
+        let c=s.children[i]
+        if c.kind!=1||c.handle!=source {continue}
+        // Reserve the stream table before staging any replacement. Keep the
+        // original conservative World reservation, even after occupied eviction.
+        let extra=4096u64
+        if extra>s.max_units-s.used_units {break}
+        let cp=std.hot.try_with_box<vloodx.voxel.World,str>(source,|w| {vloodx.voxel.save_world(w) ?? ""}) ?? ""
+        let .Some(w)=vloodx.voxel.load_world(cp) else {break}
+        let .Ok(stream)=vloodx.voxel.consume_mixed_stream(move w,clock,span_cells.to_u64()) else {break}
+        let .Ok(next)=std.hot.try_box_new<vloodx.voxel.StreamedMixedWorld>(move stream) else {break}
+        if !drop_child(c) {let _=std.hot.try_box_drop<vloodx.voxel.StreamedMixedWorld>(next);break}
+        s.children[i]=Child{handle:next,kind:6,units:c.units+extra};s.used_units+=extra
+        handle=next;break
+    }
+    if settle(context,move s) {handle}else{0}
+}
+@export("vloodx_stream_manifest")
+pub fn stream_manifest(handle:u64,mut output:[u8])->u64 {
+    let text=std.hot.try_with_box<vloodx.voxel.StreamedMixedWorld,str>(handle,|s| {std.json.encode(vloodx.voxel.mixed_stream_manifest(s))}) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_stream_region_prepare")
+pub fn stream_region_prepare(handle:u64,region_id:u32,available:u32,mut output:[u8])->u64 {
+    if available>1 {return 0}
+    let text=std.hot.try_with_box<vloodx.voxel.StreamedMixedWorld,str>(handle,|s| {
+        let .Some(p)=vloodx.voxel.prepare_mixed_stream_region(s,region_id.to_u64(),available==1) else {return ""}
+        std.json.encode(p)
+    }) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_stream_region_switch")
+pub fn stream_region_switch(handle:u64,region_id:u32,available:u32,token_bytes:[u8])->u32 {
+    if available>1||token_bytes.len()!=64 {return 0}
+    let .Some(token)=read_text(token_bytes) else {return 0}
+    std.hot.try_with_box_mut<vloodx.voxel.StreamedMixedWorld,u32>(handle,|mut s| {if vloodx.voxel.switch_mixed_stream_region(mut s,region_id.to_u64(),available==1,token) {1u32}else{0u32}}) ?? 0
+}
+@export("vloodx_stream_occupied_prepare")
+pub fn stream_occupied_prepare(handle:u64,region_id:u32,mut output:[u8])->u64 {
+    let text=std.hot.try_with_box<vloodx.voxel.StreamedMixedWorld,str>(handle,|s| {
+        let .Some(p)=vloodx.voxel.prepare_mixed_occupied_page(s,region_id.to_u64()) else {return ""}
+        std.json.encode(p)
+    }) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_stream_occupied_evict")
+pub fn stream_occupied_evict(handle:u64,region_id:u32,token_bytes:[u8],packet_bytes:[u8])->u32 {
+    if token_bytes.len()!=64||packet_bytes.len()>65536 {return 0}
+    let .Some(token)=read_text(token_bytes) else {return 0}
+    let .Some(packet)=read_text(packet_bytes) else {return 0}
+    std.hot.try_with_box_mut<vloodx.voxel.StreamedMixedWorld,u32>(handle,|mut s| {if vloodx.voxel.evict_mixed_occupied_page(mut s,region_id.to_u64(),token,packet) {1u32}else{0u32}}) ?? 0
+}
+@export("vloodx_stream_occupied_restore")
+pub fn stream_occupied_restore(handle:u64,packet_bytes:[u8])->u32 {
+    if packet_bytes.len()>65536 {return 0}
+    let .Some(packet)=read_text(packet_bytes) else {return 0}
+    std.hot.try_with_box_mut<vloodx.voxel.StreamedMixedWorld,u32>(handle,|mut s| {if vloodx.voxel.restore_mixed_occupied_page(mut s,packet) {1u32}else{0u32}}) ?? 0
+}
+// Fixed bounded output: no physical step before admission of result buffer.
+@export("vloodx_stream_advance")
+pub fn stream_advance(handle:u64,elapsed_ns:u64,mut output:[u8])->u64 {
+    if output.len()<512 {return 0}
+    let text=std.hot.try_with_box_mut<vloodx.voxel.StreamedMixedWorld,str>(handle,|mut s| {
+        let .Some(p)=vloodx.voxel.advance_mixed_stream(mut s,elapsed_ns) else {return ""}
+        std.json.encode(p)
+    }) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_stream_checkpoint")
+pub fn stream_checkpoint(handle:u64,mut output:[u8])->u64 {
+    let text=std.hot.try_with_box<vloodx.voxel.StreamedMixedWorld,str>(handle,|s| {vloodx.voxel.save_mixed_stream(s) ?? ""}) ?? ""
+    write_text(text,mut output)
+}
+// Explicit durable readback retirement frees the context's reservation.
+// It does not write/delete the caller's stored checkpoint or page packet.
+@export("vloodx_session_stream_retire")
+pub fn session_stream_retire(context:u64,handle:u64,checkpoint_bytes:[u8])->u32 {
+    if checkpoint_bytes.len()==0||checkpoint_bytes.len()>67108864 {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let done=false
+    for i in 0..s.children.len() {
+        let c=s.children[i]
+        if c.kind!=6||c.handle!=handle {continue}
+        let .Some(cp)=read_stream_text(checkpoint_bytes) else {break}
+        let equal=std.hot.try_with_box<vloodx.voxel.StreamedMixedWorld,bool>(handle,|w| {vloodx.voxel.save_mixed_stream(w)==.Some(cp.clone())}) ?? false
+        if !equal||!drop_child(c) {break}
+        let _=s.children.swap_remove(i) ?? c;s.used_units-=c.units;done=true;break
+    }
+    if settle(context,move s)&&done {1}else{0}
+}
+@export("vloodx_session_stream_load")
+pub fn session_stream_load(context:u64,checkpoint_bytes:[u8])->u64 {
+    if checkpoint_bytes.len()==0||checkpoint_bytes.len()>67108864 {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let units=1052672u64
+    let child=0u64
+    if admit(s,units) {
+        if read_stream_text(checkpoint_bytes) is .Some(cp) {
+            if vloodx.voxel.load_mixed_stream(cp) is .Some(w) {
+                if std.hot.try_box_new<vloodx.voxel.StreamedMixedWorld>(move w) is .Ok(h) {child=h}
+            }
+        }
+    }
+    finish_create(context,move s,6,units,child)
+}
+// Consuming exit only when all availability reservations are restored.
+// Preserve underlying World reservation, release stream metadata units and return exact clock bytes.
+@export("vloodx_session_stream_exit")
+pub fn session_stream_exit(context:u64,handle:u64,mut output:[u8],mut written:[u64])->u64 {
+    if output.len()<256||written.len()<1 {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let out_handle=0u64;let clock=""
+    for i in 0..s.children.len() {
+        let c=s.children[i]
+        if c.kind!=6||c.handle!=handle {continue}
+        let cp=std.hot.try_with_box<vloodx.voxel.StreamedMixedWorld,str>(handle,|w| {vloodx.voxel.save_mixed_stream(w) ?? ""}) ?? ""
+        let .Some(w)=vloodx.voxel.load_mixed_stream(cp) else {break}
+        let .Ok(exit)=vloodx.voxel.exit_mixed_stream(move w) else {break}
+        let text=stream_clock_text(exit.clock)
+        if std.bytes.of_str(text).len()>output.len() {break}
+        let .Ok(next)=std.hot.try_box_new<vloodx.voxel.World>(move exit.world) else {break}
+        if !drop_child(c) {let _=std.hot.try_box_drop<vloodx.voxel.World>(next);break}
+        s.children[i]=Child{handle:next,kind:1,units:c.units-4096};s.used_units-=4096;out_handle=next;clock=text;break
+    }
+    if !settle(context,move s)||out_handle==0 {return 0}
+    written[0]=write_text(clock,mut output)
+    out_handle
+}

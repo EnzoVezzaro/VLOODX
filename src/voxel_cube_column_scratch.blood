@@ -1,0 +1,140 @@
+namespace vloodx.voxel
+
+@derive(Copy)
+priv struct ColumnLocal {
+    start:f64
+    z:f64
+    velocity:f64
+    mass:f64
+    offset:f64
+}
+@derive(Copy)
+priv struct ColumnMeanContact {
+    first:u64
+    end:u64
+    mass:f64
+    weighted_q:f64
+    weighted_v:f64
+    mean_q:f64
+}
+priv fn step_cube_columns_gathered(mut w:World,layout:CubeColumnLayout) {
+    let dt=1.0/120.0
+    let edge=w.cube_edge_dmm.to_f64()/10000.0
+    let r=edge*0.5
+    let dv=w.gravity_mm.to_f64()/1000.0*dt
+    let count=w.cube_bodies.len()
+    let local:Vec<ColumnLocal>=Vec.filled(layout.tallest,ColumnLocal{start:0.0,z:0.0,velocity:0.0,mass:0.0,offset:0.0})
+    let scratch:Vec<ColumnMeanContact>=Vec.filled(layout.tallest,ColumnMeanContact{first:0,end:0,mass:0.0,weighted_q:0.0,weighted_v:0.0,mean_q:0.0})
+    let moved:u64=0
+    // Gather once, execute both exact separated-column substeps in
+    // bounded contiguous scratch, then write back only Z and Vz once.
+    for column in 0..layout.starts.len()-1 {
+        let first=layout.starts[column]
+        let n=layout.starts[column+1]-first
+        for j in 0..n {
+            let b=w.cube_bodies[layout.order[first+j]].body
+            local[j]=ColumnLocal{start:b.position.z,z:b.position.z,velocity:b.velocity.z,mass:1.0/b.inv_mass,offset:j.to_f64()*edge}
+        }
+        for _ in 0..2 {
+            let groups:u64=0
+            for j in 0..n {
+                let b=local[j]
+                let velocity=b.velocity-dv
+                let q=b.z+velocity*dt-b.offset
+                let weighted_q=q*b.mass
+                scratch[groups]=ColumnMeanContact{first:j,end:j+1,mass:b.mass,weighted_q,weighted_v:velocity*b.mass,mean_q:weighted_q/b.mass}
+                groups+=1
+                while groups>1 {
+                    let a=scratch[groups-2]
+                    let b=scratch[groups-1]
+                    if a.mean_q<=b.mean_q {break}
+                    let mass=a.mass+b.mass
+                    let weighted_q=a.weighted_q+b.weighted_q
+                    scratch[groups-2]=ColumnMeanContact{first:a.first,end:b.end,mass,weighted_q,weighted_v:a.weighted_v+b.weighted_v,mean_q:weighted_q/mass}
+                    groups-=1
+                }
+            }
+            for g in 0..groups {
+                let a=scratch[g]
+                let raw=a.mean_q
+                let q=std.num.max(r,raw)
+                let vz=a.weighted_v/a.mass
+                if raw<=r {vz=std.num.max(0.0,vz)}
+                for j in a.first..a.end {
+                    local[j].z=q+local[j].offset
+                    local[j].velocity=vz
+                }
+            }
+        }
+        for j in 0..n {
+            let i=layout.order[first+j]
+            let b=local[j]
+            w.cube_bodies[i].body.position.z=b.z
+            w.cube_bodies[i].body.velocity.z=b.velocity
+            if std.f64.abs(b.z-b.start)>0.00001 {moved+=1}
+        }
+    }
+    w.scanned=count
+    w.last_moves=moved
+}
+
+@derive(std.Json)
+priv struct ColumnBench {
+    bodies:u64
+    ticks:u64
+    edge_dmm:u64
+    reference_ns:Vec<u64>
+    candidate_ns:Vec<u64>
+    owner_equal:bool
+    final_hash:str
+}
+pub fn bench_column_scratch()->u8 needs {std.sys.Stdio} {
+    let reports:Vec<ColumnBench>=[]
+    for edge in [2500u64,1250u64,500u64] {
+        let .Some(a)=scenario(18) else {return 1}
+        let .Some(b)=scenario(18) else {return 2}
+        if !resize_blocks(mut a,edge) || !resize_blocks(mut b,edge) {return 3}
+        let .Some(la)=cube_column_layout(a) else {return 4}
+        let .Some(lb)=cube_column_layout(b) else {return 5}
+        let reference_ns:Vec<u64>=[]
+        let candidate_ns:Vec<u64>=[]
+        for pair in 0..21 {
+            let ref_ns:u64=0
+            let cand_ns:u64=0
+            a.tick+=1;b.tick+=1
+            if pair%2==0 {
+                let t=std.perf.now_ns()
+                step_cube_columns_scalar(mut a,la)
+                ref_ns=std.perf.now_ns()-t
+                let t=std.perf.now_ns()
+                step_cube_columns_gathered(mut b,lb)
+                cand_ns=std.perf.now_ns()-t
+            } else {
+                let t=std.perf.now_ns()
+                step_cube_columns_gathered(mut b,lb)
+                cand_ns=std.perf.now_ns()-t
+                let t=std.perf.now_ns()
+                step_cube_columns_scalar(mut a,la)
+                ref_ns=std.perf.now_ns()-t
+            }
+            if a.scanned!=b.scanned || a.last_moves!=b.last_moves || a.cube_bodies.len()!=b.cube_bodies.len() {return 6}
+            for i in 0..a.cube_bodies.len() {
+                let x=a.cube_bodies[i]
+                let y=b.cube_bodies[i]
+                if x.id!=y.id || x.material!=y.material || std.f64.to_bits(x.body.position.z)!=std.f64.to_bits(y.body.position.z) ||
+                   std.f64.to_bits(x.body.velocity.z)!=std.f64.to_bits(y.body.velocity.z) {return 7}
+            }
+            if pair>0 {reference_ns.push(ref_ns);candidate_ns.push(cand_ns)}
+        }
+        let .Some(ac)=save_world(a) else {return 8}
+        let .Some(bc)=save_world(b) else {return 9}
+        if ac!=bc {return 10}
+        let v=View{width:960,height:540,turn:1,detail:1,zoom:1000,pan_x:0,pan_y:0,shadows:true,grid:false}
+        let .Some(af)=raster_buffer(mut a,v) else {return 11}
+        let .Some(bf)=raster_buffer(mut b,v) else {return 12}
+        if af.pixels!=bf.pixels || af.faces!=bf.faces {return 13}
+        reports.push(ColumnBench{bodies:a.cube_bodies.len(),ticks:a.tick,edge_dmm:edge,reference_ns:move reference_ns,candidate_ns:move candidate_ns,owner_equal:true,final_hash:grid_digest(ac)})
+    }
+    std.sys.Stdio.write_out(std.json.encode(reports)) ?? ()
+    0
+}

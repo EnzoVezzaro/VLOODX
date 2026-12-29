@@ -105,3 +105,5 @@ actual sleeping contact islands, local conservative thermal coupling, phase
 and active-fluid cross-region ownership and halo updates, native region cache
 and caller APIs. Public C/MCP/CLI adapters and occupied dynamic streaming are
 not provided by this patch.
+
+For bounded managed C and local MCP usage see [NATIVE-MIXED-STREAM-HOST.md](NATIVE-MIXED-STREAM-HOST.md).

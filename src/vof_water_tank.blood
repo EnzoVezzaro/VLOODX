@@ -1,0 +1,487 @@
+namespace vloodx.vof_water_tank
+
+// Conservative first-order 3D one-fluid volume-of-fluid tank. Cell fraction
+// is actual water occupancy, not a render surface or independent particle
+// duplicate. Ambient phase is incompressible air at fixed ordinary density;
+// no thermodynamics, compressibility, shocks, or solid coupling. Advective
+// velocity discretization is first-order upwind, not a momentum-conservative
+// variable density transport scheme. Pressure projection is full 3D.
+pub struct Tank {
+    priv nx:u64
+    priv ny:u64
+    priv nz:u64
+    priv dx:f64
+    priv t:f64
+    priv a:Vec<f64>
+    priv u:Vec<f64>
+    priv v:Vec<f64>
+    priv w:Vec<f64>
+    priv p:Vec<f64>
+    priv valid:bool
+    priv pressure_fraction_time:f64
+    priv residual:f64
+    priv iterations:u64
+    priv cfl:f64
+    priv geometric:bool
+    priv roundoff_volume_m3:f64
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub nx:u64
+    pub ny:u64
+    pub nz:u64
+    pub dx_m:f64
+    pub time_s:f64
+    pub pressure_fraction_time_s:f64
+    pub pressure_valid:bool
+    pub volume_m3:f64
+    pub water_mass_kg:f64
+    pub fractions:Vec<f64>
+    pub pressure_pa:Vec<f64>
+    pub u_face_ms:Vec<f64>
+    pub v_face_ms:Vec<f64>
+    pub w_face_ms:Vec<f64>
+    pub column_depth_m:Vec<f64>
+    pub max_speed_ms:f64
+    pub divergence_rms_s1:f64
+    pub wall_normal_max_ms:f64
+    pub min_fraction:f64
+    pub max_fraction:f64
+    pub cfl:f64
+    pub residual_rms_s2:f64
+    pub pressure_iterations:u64
+    pub geometric_interface:bool
+    pub roundoff_volume_m3:f64
+    pub max_water_speed_ms:f64
+}
+priv fn g()->f64 { 9.81 }
+priv fn rw()->f64 { 1000.0 }
+priv fn ra()->f64 { 1.2 }
+priv fn abs(a:f64)->f64 { if a<0.0 { -a } else { a } }
+priv fn max(a:f64,b:f64)->f64 { if a>b { a } else { b } }
+priv fn min(a:f64,b:f64)->f64 { if a<b { a } else { b } }
+priv fn sq(a:f64)->f64 { a*a }
+priv fn finite(a:f64)->bool { std.f64.is_finite(a) }
+priv fn ci(t:Tank,x:u64,y:u64,z:u64)->u64 { (z*t.ny+y)*t.nx+x }
+priv fn ui(t:Tank,x:u64,y:u64,z:u64)->u64 { (z*t.ny+y)*(t.nx+1)+x }
+priv fn vi(t:Tank,x:u64,y:u64,z:u64)->u64 { (z*(t.ny+1)+y)*t.nx+x }
+priv fn density(a:f64)->f64 { ra()+(rw()-ra())*a }
+priv fn beta(a:f64,b:f64)->f64 { 2.0/(density(a)+density(b)) }
+
+// Width .4, depth .6, square plan; 4/8/12 cells across give 0.1/.05/.0333m.
+// Alpha is exact cell-average occupancy of the prescribed planar initial
+// column (mean .3m). Tilt is small ordinary water height variation, not force.
+pub fn new(n:u64,tilt:f64)->Option<Tank> { new_mode(n,tilt,true) }
+
+priv fn new_mode(n:u64,tilt:f64,geometric:bool)->Option<Tank> {
+    if n<4 || n>24 || n%2!=0 || !finite(tilt) || abs(tilt)>0.05 { return .None }
+    let nz=3*n/2
+    let dx=0.4/n.to_f64()
+    let a:Vec<f64>=Vec.filled(n*n*nz,0.0)
+    for z in 0..nz {
+        for y in 0..n {
+            for x in 0..n {
+                let h=0.3+tilt*((x.to_f64()+0.5)*2.0/n.to_f64()-1.0)
+                a[(z*n+y)*n+x]=max(0.0,min(1.0,h/dx-z.to_f64()))
+            }
+        }
+    }
+    .Some(Tank { nx:n,ny:n,nz,dx,t:0.0,a:move a,u:Vec.filled((n+1)*n*nz,0.0),v:Vec.filled(n*(n+1)*nz,0.0),w:Vec.filled(n*n*(nz+1),0.0),p:Vec.filled(n*n*nz,0.0),valid:false,pressure_fraction_time:0.0,residual:0.0,iterations:0,cfl:0.0,geometric,roundoff_volume_m3:0.0 })
+}
+
+priv fn div(t:Tank,u:Vec<f64>,v:Vec<f64>,w:Vec<f64>,x:u64,y:u64,z:u64)->f64 {
+    (u[ui(t,x+1,y,z)]-u[ui(t,x,y,z)]+v[vi(t,x,y+1,z)]-v[vi(t,x,y,z)]+w[ci(t,x,y,z+1)]-w[ci(t,x,y,z)])/t.dx
+}
+priv fn cx(t:Tank,x:u64,y:u64,z:u64)->f64 { 0.5*(t.u[ui(t,x,y,z)]+t.u[ui(t,x+1,y,z)]) }
+priv fn cy(t:Tank,x:u64,y:u64,z:u64)->f64 { 0.5*(t.v[vi(t,x,y,z)]+t.v[vi(t,x,y+1,z)]) }
+priv fn cz(t:Tank,x:u64,y:u64,z:u64)->f64 { 0.5*(t.w[ci(t,x,y,z)]+t.w[ci(t,x,y,z+1)]) }
+priv fn adv(a:Vec<f64>,i:u64,stride:u64,pos:u64,n:u64,speed:f64,dx:f64)->f64 {
+    if speed>0.0 && pos>0 { return speed*(a[i]-a[i-stride])/dx }
+    if speed<0.0 && pos+1<n { return speed*(a[i+stride]-a[i])/dx }
+    0.0
+}
+
+// Matrix-free density-weighted negative Laplacian; no-flow wall faces
+// omitted exactly. Nullspace is constant, RHS mean is removed for CG.
+priv fn lap(a:Vec<f64>,p:Vec<f64>,i:u64,nx:u64,ny:u64,nz:u64)->f64 {
+    let x=i%nx
+    let y=(i/nx)%ny
+    let z=i/(nx*ny)
+    let layer=nx*ny
+    let sum:f64=0.0
+    if x>0 { sum+=beta(a[i],a[i-1])*(p[i]-p[i-1]) }
+    if x+1<nx { sum+=beta(a[i],a[i+1])*(p[i]-p[i+1]) }
+    if y>0 { sum+=beta(a[i],a[i-nx])*(p[i]-p[i-nx]) }
+    if y+1<ny { sum+=beta(a[i],a[i+nx])*(p[i]-p[i+nx]) }
+    if z>0 { sum+=beta(a[i],a[i-layer])*(p[i]-p[i-layer]) }
+    if z+1<nz { sum+=beta(a[i],a[i+layer])*(p[i]-p[i+layer]) }
+    sum
+}
+priv fn diagonal(a:Vec<f64>,i:u64,nx:u64,ny:u64,nz:u64)->f64 {
+    let x=i%nx
+    let y=(i/nx)%ny
+    let z=i/(nx*ny)
+    let layer=nx*ny
+    let sum:f64=0.0
+    if x>0 { sum+=beta(a[i],a[i-1]) }
+    if x+1<nx { sum+=beta(a[i],a[i+1]) }
+    if y>0 { sum+=beta(a[i],a[i-nx]) }
+    if y+1<ny { sum+=beta(a[i],a[i+nx]) }
+    if z>0 { sum+=beta(a[i],a[i-layer]) }
+    if z+1<nz { sum+=beta(a[i],a[i+layer]) }
+    sum
+}
+
+// Transactional step: construct candidate face field, solve pressure,
+// reject failed residual/CFL, then apply the same conservative donor face
+// flux once with opposite signs to neighboring fraction cells.
+pub fn step(mut t:Tank,dt:f64)->Option<Report> {
+    if !finite(dt) || dt<=0.0 || dt>0.02 { return .None }
+    let nx=t.nx
+    let ny=t.ny
+    let nz=t.nz
+    let layer=nx*ny
+    let count=layer*nz
+    let dx=t.dx
+    let u=t.u.clone()
+    let v=t.v.clone()
+    let w=t.w.clone()
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 1..nx {
+                let i=ui(t,x,y,z)
+                let ax=t.u[i]
+                let ay=0.5*(cy(t,x,y,z)+cy(t,x-1,y,z))
+                let az=0.5*(cz(t,x,y,z)+cz(t,x-1,y,z))
+                u[i]-=dt*(adv(t.u,i,1,x,nx+1,ax,dx)+adv(t.u,i,nx+1,y,ny,ay,dx)+adv(t.u,i,(nx+1)*ny,z,nz,az,dx))
+            }
+        }
+        for y in 1..ny {
+            for x in 0..nx {
+                let i=vi(t,x,y,z)
+                let ax=0.5*(cx(t,x,y,z)+cx(t,x,y-1,z))
+                let ay=t.v[i]
+                let az=0.5*(cz(t,x,y,z)+cz(t,x,y-1,z))
+                v[i]-=dt*(adv(t.v,i,1,x,nx,ax,dx)+adv(t.v,i,nx,y,ny+1,ay,dx)+adv(t.v,i,nx*(ny+1),z,nz,az,dx))
+            }
+        }
+    }
+    for z in 1..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let i=ci(t,x,y,z)
+                let ax=0.5*(cx(t,x,y,z)+cx(t,x,y,z-1))
+                let ay=0.5*(cy(t,x,y,z)+cy(t,x,y,z-1))
+                let az=t.w[i]
+                w[i]-=dt*(g()+adv(t.w,i,1,x,nx,ax,dx)+adv(t.w,i,nx,y,ny,ay,dx)+adv(t.w,i,layer,z,nz+1,az,dx))
+            }
+        }
+    }
+    let rhs:Vec<f64>=Vec.filled(count,0.0)
+    let p:Vec<f64>=if t.valid { t.p.clone() } else { Vec.filled(count,0.0) }
+    let r:Vec<f64>=Vec.filled(count,0.0)
+    let d:Vec<f64>=Vec.filled(count,0.0)
+    let ap:Vec<f64>=Vec.filled(count,0.0)
+    let invdiag:Vec<f64>=Vec.filled(count,0.0)
+    let mean:f64=0.0
+    for i in 0..count {
+        rhs[i]=-dx*dx*div(t,u,v,w,i%nx,(i/nx)%ny,i/layer)/dt
+        mean+=rhs[i]
+        invdiag[i]=1.0/diagonal(t.a,i,nx,ny,nz)
+    }
+    mean/=count.to_f64()
+    let rr:f64=0.0
+    let rz:f64=0.0
+    for i in 0..count {
+        rhs[i]-=mean
+        r[i]=rhs[i]-lap(t.a,p,i,nx,ny,nz)
+        d[i]=r[i]*invdiag[i]
+        rr+=sq(r[i])
+        rz+=r[i]*d[i]
+    }
+    // Absolute divergence residual target, plus finite relative tolerance.
+    let target=count.to_f64()*sq(1e-9*dx*dx/dt)
+    let iter:u64=0
+    while rr>target && iter<32*(nx+ny+nz) {
+        let denom:f64=0.0
+        for i in 0..count { ap[i]=lap(t.a,d,i,nx,ny,nz)
+            denom+=d[i]*ap[i] }
+        if denom<=0.0 || !finite(denom) || rz<=0.0 { return .None }
+        let alpha=rz/denom
+        let next_rr:f64=0.0
+        let next_rz:f64=0.0
+        for i in 0..count {
+            p[i]+=alpha*d[i]
+            r[i]-=alpha*ap[i]
+            next_rr+=sq(r[i])
+            next_rz+=sq(r[i])*invdiag[i]
+        }
+        if !finite(next_rr) || !finite(next_rz) { return .None }
+        let ratio=next_rz/rz
+        for i in 0..count { d[i]=r[i]*invdiag[i]+ratio*d[i] }
+        rr=next_rr
+        rz=next_rz
+        iter+=1
+    }
+    if rr>target { return .None }
+    let gauge:f64=0.0
+    for j in 0..layer { gauge+=p[(nz-1)*layer+j] }
+    gauge/=layer.to_f64()
+    let residual:f64=0.0
+    for i in 0..count { p[i]-=gauge }
+    for i in 0..count { residual+=sq((lap(t.a,p,i,nx,ny,nz)-rhs[i])/(dx*dx)) }
+    let scale=dt/dx
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 1..nx {
+                let i=ci(t,x,y,z)
+                u[ui(t,x,y,z)]-=scale*beta(t.a[i],t.a[i-1])*(p[i]-p[i-1])
+            }
+        }
+        for y in 1..ny {
+            for x in 0..nx {
+                let i=ci(t,x,y,z)
+                v[vi(t,x,y,z)]-=scale*beta(t.a[i],t.a[i-nx])*(p[i]-p[i-nx])
+            }
+        }
+    }
+    for z in 1..nz {
+        for j in 0..layer {
+            let i=z*layer+j
+            w[i]-=scale*beta(t.a[i],t.a[i-layer])*(p[i]-p[i-layer])
+        }
+    }
+    let cfl:f64=0.0
+    let divmax:f64=0.0
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                cfl=max(cfl,scale*(max(0.0,u[ui(t,x+1,y,z)])+max(0.0,-u[ui(t,x,y,z)])+max(0.0,v[vi(t,x,y+1,z)])+max(0.0,-v[vi(t,x,y,z)])+max(0.0,w[ci(t,x,y,z+1)])+max(0.0,-w[ci(t,x,y,z)])))
+                divmax=max(divmax,abs(div(t,u,v,w,x,y,z)))
+            }
+        }
+    }
+    if cfl>0.5 || divmax>1e-6 || !finite(cfl) { return .None }
+    let next=t.a.clone()
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 1..nx {
+                let i=ci(t,x,y,z)
+                let f=u[ui(t,x,y,z)]*scale*(if u[ui(t,x,y,z)]>=0.0 { t.a[i-1] } else { t.a[i] })
+                next[i-1]-=f
+                next[i]+=f
+            }
+        }
+        for y in 1..ny {
+            for x in 0..nx {
+                let i=ci(t,x,y,z)
+                let f=v[vi(t,x,y,z)]*scale*(if v[vi(t,x,y,z)]>=0.0 { t.a[i-nx] } else { t.a[i] })
+                next[i-nx]-=f
+                next[i]+=f
+            }
+        }
+    }
+    for z in 1..nz {
+        for j in 0..layer {
+            let i=z*layer+j
+            let f=w[i]*scale*(if w[i]>=0.0 { t.a[i-layer] } else { t.a[i] })
+            next[i-layer]-=f
+            next[i]+=f
+        }
+    }
+    if t.geometric { sharpen(t,mut next,u,v,w,scale) }
+    let clipped:f64=0.0
+    for i in 0..count {
+        if !finite(next[i]) || next[i]<-1e-8 || next[i]>1.00000001 { return .None }
+        let bounded=max(0.0,min(1.0,next[i]))
+        clipped+=(bounded-next[i])*dx*dx*dx
+        next[i]=bounded
+    }
+    t.roundoff_volume_m3+=clipped
+    t.pressure_fraction_time=t.t
+    t.t+=dt
+    t.u=move u
+    t.v=move v
+    t.w=move w
+    t.a=move next
+    t.p=move p
+    t.residual=std.f64.sqrt(residual/count.to_f64())
+    t.iterations=iter
+    t.cfl=cfl
+    t.valid=true
+    .Some(snapshot(t))
+}
+
+pub fn snapshot(t:Tank)->Report {
+    let layer=t.nx*t.ny
+    let volume:f64=0.0
+    let columns:Vec<f64>=Vec.filled(layer,0.0)
+    let minimum:f64=1.0
+    let maximum:f64=0.0
+    let divergence:f64=0.0
+    let wall:f64=0.0
+    let speed:f64=0.0
+    let water_speed:f64=0.0
+    for i in 0..layer*t.nz {
+        volume+=t.a[i]*t.dx*t.dx*t.dx
+        columns[i%layer]+=t.a[i]*t.dx
+        minimum=min(minimum,t.a[i])
+        maximum=max(maximum,t.a[i])
+        let x=i%t.nx
+        let y=(i/t.nx)%t.ny
+        let z=i/layer
+        divergence+=sq(div(t,t.u,t.v,t.w,x,y,z))
+        let local=std.f64.sqrt(sq(cx(t,x,y,z))+sq(cy(t,x,y,z))+sq(cz(t,x,y,z)))
+        speed=max(speed,local)
+        if t.a[i]>=0.5 { water_speed=max(water_speed,local) }
+    }
+    for z in 0..t.nz {
+        for y in 0..t.ny { wall=max(wall,abs(t.u[ui(t,0,y,z)]))
+            wall=max(wall,abs(t.u[ui(t,t.nx,y,z)])) }
+        for x in 0..t.nx { wall=max(wall,abs(t.v[vi(t,x,0,z)]))
+            wall=max(wall,abs(t.v[vi(t,x,t.ny,z)])) }
+    }
+    for j in 0..layer { wall=max(wall,abs(t.w[j]))
+        wall=max(wall,abs(t.w[t.nz*layer+j])) }
+    .{ nx:t.nx,ny:t.ny,nz:t.nz,dx_m:t.dx,time_s:t.t,pressure_fraction_time_s:t.pressure_fraction_time,pressure_valid:t.valid,volume_m3:volume,water_mass_kg:rw()*volume,fractions:t.a.clone(),pressure_pa:t.p.clone(),u_face_ms:t.u.clone(),v_face_ms:t.v.clone(),w_face_ms:t.w.clone(),column_depth_m:move columns,max_speed_ms:speed,divergence_rms_s1:std.f64.sqrt(divergence/(layer*t.nz).to_f64()),wall_normal_max_ms:wall,min_fraction:minimum,max_fraction:maximum,cfl:t.cfl,residual_rms_s2:t.residual,pressure_iterations:t.iterations,geometric_interface:t.geometric,roundoff_volume_m3:t.roundoff_volume_m3,max_water_speed_ms:water_speed }
+}
+
+@derive(std.Json)
+pub struct TankMeasurement {
+    pub n:u64
+    pub steps:u64
+    pub tilt_m:f64
+    pub time_s:f64
+    pub initial_volume_m3:f64
+    pub max_volume_error_m3:f64
+    pub final_mass_kg:f64
+    pub max_divergence_s1:f64
+    pub max_wall_normal_ms:f64
+    pub max_residual_s2:f64
+    pub max_cfl:f64
+    pub initial_surface_rms_m:f64
+    pub final_surface_rms_m:f64
+    pub final_surface_min_m:f64
+    pub final_surface_max_m:f64
+    pub final_speed_ms:f64
+    pub peak_speed_ms:f64
+    pub static_profile_difference_rms_pa:f64
+    pub final_water_speed_ms:f64
+    pub geometric_interface:bool
+    pub roundoff_volume_m3:f64
+    pub mixed_cells:u64
+    pub water_vertical_spread_m:f64
+}
+priv fn surface_rms(s:Report)->f64 {
+    let e:f64=0.0
+    for h in s.column_depth_m { e+=sq(h-0.3) }
+    std.f64.sqrt(e/s.column_depth_m.len().to_f64())
+}
+
+pub fn measure(n:u64,tilt:f64,steps:u64,dt:f64)->Option<TankMeasurement> { measure_mode(n,tilt,steps,dt,true) }
+
+pub fn measure_mode(n:u64,tilt:f64,steps:u64,dt:f64,geometric:bool)->Option<TankMeasurement> {
+    let .Some(t)=new_mode(n,tilt,geometric) else { return .None }
+    let initial=snapshot(t)
+    let max_volume:f64=0.0
+    let max_div:f64=0.0
+    let max_wall:f64=0.0
+    let max_res:f64=0.0
+    let max_cfl:f64=0.0
+    let peak:f64=0.0
+    for _ in 0..steps {
+        let .Some(s)=step(mut t,dt) else { return .None }
+        max_volume=max(max_volume,abs(s.volume_m3-initial.volume_m3))
+        max_div=max(max_div,s.divergence_rms_s1)
+        max_wall=max(max_wall,s.wall_normal_max_ms)
+        max_res=max(max_res,s.residual_rms_s2)
+        max_cfl=max(max_cfl,s.cfl)
+        peak=max(peak,s.max_speed_ms)
+    }
+    let final=snapshot(t)
+    let p_error:f64=0.0
+    let hmin:f64=1.0
+    let hmax:f64=0.0
+    let layer=n*n
+    let mixed:u64=0
+    // Fraction-weighted absolute distance from the nominal sharp interface
+    // for split cells, normalized by number of plan cells. A diffusion
+    // diagnostic only, distinct from actual volume and column depth.
+    let spread:f64=0.0
+    for h in final.column_depth_m { hmin=min(hmin,h)
+        hmax=max(hmax,h) }
+    let ztop=(t.nz.to_f64()-0.5)*t.dx
+    for i in 0..t.a.len() {
+        let z=(i/layer).to_f64()*t.dx+0.5*t.dx
+        let expected=ra()*g()*(ztop-0.3)+(if z<0.3 { rw()*g()*(0.3-z) } else { ra()*g()*(0.3-z) })
+        p_error+=sq(t.p[i]-expected)
+        if t.a[i]>1e-6 && t.a[i]<1.0-1e-6 { mixed+=1
+            spread+=t.a[i]*(1.0-t.a[i])*t.dx/layer.to_f64() }
+    }
+    .Some(TankMeasurement { n,steps,tilt_m:tilt,time_s:t.t,initial_volume_m3:initial.volume_m3,max_volume_error_m3:max_volume,final_mass_kg:final.water_mass_kg,max_divergence_s1:max_div,max_wall_normal_ms:max_wall,max_residual_s2:max_res,max_cfl,initial_surface_rms_m:surface_rms(initial),final_surface_rms_m:surface_rms(final),final_surface_min_m:hmin,final_surface_max_m:hmax,final_speed_ms:final.max_speed_ms,peak_speed_ms:peak,static_profile_difference_rms_pa:std.f64.sqrt(p_error/t.a.len().to_f64()),final_water_speed_ms:final.max_water_speed_ms,geometric_interface:geometric,roundoff_volume_m3:t.roundoff_volume_m3,mixed_cells:mixed,water_vertical_spread_m:spread })
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    let results:Vec<TankMeasurement>=[]
+    for n in [4u64,8u64,12u64] {
+        let .Some(a)=measure(n,0.0,20,0.008333333333333333) else { std.sys.Stdio.write_out("static failed n=$n\n") ?? ()
+            return 1 }
+        results.push(move a)
+        let .Some(b)=measure(n,0.015,480,0.008333333333333333) else { std.sys.Stdio.write_out("dynamic failed n=$n\n") ?? ()
+            return 2 }
+        results.push(move b)
+        let .Some(c)=measure_mode(n,0.015,480,0.008333333333333333,false) else { return 3 }
+        results.push(move c)
+    }
+    let json=std.json.encode(results)
+    std.sys.Stdio.write_out("$json\n") ?? ()
+    0
+}
+
+test "VOF ordinary tank hydrostatic pressure volume and zero wall flux at three resolutions" {
+    for n in [4u64,8u64,12u64] {
+        let .Some(r)=measure(n,0.0,20,0.008333333333333333) else { assert false
+            return }
+        assert abs(r.initial_volume_m3-0.048)<1e-12 && abs(r.final_mass_kg-48.0)<1e-8
+        assert r.final_surface_rms_m<1e-10 && r.final_speed_ms<1e-8
+        assert r.static_profile_difference_rms_pa<1e-6
+        assert r.max_volume_error_m3<1e-10 && r.max_divergence_s1<1e-8 && r.max_wall_normal_ms==0.0
+    }
+}
+
+test "VOF ordinary nonlinear tilted tank actually transports interface conservatively" {
+    let .Some(a)=new(8,0.015) else { assert false
+        return }
+    let .Some(b)=new(8,0.015) else { assert false
+        return }
+    let initial=snapshot(a)
+    assert !initial.pressure_valid && step(mut a,-0.01).is_none()
+    let peak:f64=0.0
+    for _ in 0..60 {
+        let .Some(sa)=step(mut a,0.008333333333333333) else { assert false
+            return }
+        let .Some(sb)=step(mut b,0.008333333333333333) else { assert false
+            return }
+        assert sa.pressure_valid && sa.fractions==sb.fractions && sa.pressure_pa==sb.pressure_pa
+        assert sa.u_face_ms==sb.u_face_ms && sa.v_face_ms==sb.v_face_ms && sa.w_face_ms==sb.w_face_ms
+        assert sa.min_fraction>=0.0 && sa.max_fraction<=1.0
+        assert abs(sa.volume_m3-initial.volume_m3)<1e-10
+        assert sa.wall_normal_max_ms==0.0 && sa.divergence_rms_s1<1e-8
+        peak=max(peak,sa.max_water_speed_ms)
+    }
+    let end=snapshot(a)
+    assert peak>0.01 && end.fractions!=initial.fractions
+    assert abs(end.volume_m3-initial.volume_m3-end.roundoff_volume_m3)<1e-12
+}
+
+test "VOF limited plane flux reduces interface diffusion without an added mass source" {
+    let .Some(a)=measure_mode(8,0.015,120,0.008333333333333333,true) else { assert false
+        return }
+    let .Some(b)=measure_mode(8,0.015,120,0.008333333333333333,false) else { assert false
+        return }
+    assert a.water_vertical_spread_m<b.water_vertical_spread_m
+    assert a.mixed_cells<b.mixed_cells
+    assert a.max_volume_error_m3<1e-10 && b.max_volume_error_m3<1e-10
+    assert abs(a.final_mass_kg-48.0)<1e-7 && abs(b.final_mass_kg-48.0)<1e-7
+}

@@ -1,0 +1,151 @@
+namespace vloodx.vof_water_tank
+
+// PLIC: exact rectangular-box/plane fraction for an oriented linear plane.
+// Inclusion-exclusion of the convolution of up to three uniform intervals.
+// Local normal is reconstructed from the cell-average fraction gradient.
+// Face swept slabs supply antidiffusive fluxes; multidimensional overlap is
+// bounded by a conservative FCT limiter, not a second fraction authority.
+@derive(Copy)
+priv struct Plane {
+    x:f64
+    y:f64
+    z:f64
+    d:f64
+    sx:bool
+    sy:bool
+    sz:bool
+    active:bool
+}
+priv fn pospow(x:f64,n:u64)->f64 {
+    if x<=0.0 { return 0.0 }
+    if n==1 { return x }
+    if n==2 { return x*x }
+    x*x*x
+}
+priv fn clip_fraction(d:f64,a:f64,b:f64,c:f64)->f64 {
+    if d<=0.0 { return 0.0 }
+    if d>=a+b+c { return 1.0 }
+    let weights:Vec<f64>=[]
+    for w in [a,b,c] { if w>1e-7 { weights.push(w) } }
+    let n=weights.len()
+    if n==0 { return 1.0 }
+    let sum:f64=0.0
+    let product:f64=1.0
+    for w in weights { product*=w }
+    for subset in 0..(1u64<<n) {
+        let shift:f64=0.0
+        let odd=false
+        for j in 0..n {
+            if subset&(1u64<<j)!=0 { shift+=weights[j]
+                odd=!odd }
+        }
+        if odd { sum-=pospow(d-shift,n) } else { sum+=pospow(d-shift,n) }
+    }
+    max(0.0,min(1.0,sum/(product*(if n==3 { 6.0 } else if n==2 { 2.0 } else { 1.0 }))))
+}
+priv fn plane_for(t:Tank,i:u64)->Plane {
+    let x=i%t.nx
+    let y=(i/t.nx)%t.ny
+    let z=i/(t.nx*t.ny)
+    let alpha=t.a[i]
+    if alpha<=1e-12 || alpha>=1.0-1e-12 { return .{ x:0.0,y:0.0,z:0.0,d:0.0,sx:false,sy:false,sz:false,active:false } }
+    let gx=(t.a[ci(t,if x>0 { x-1 } else { x },y,z)]-t.a[ci(t,if x+1<t.nx { x+1 } else { x },y,z)])*(if x==0 || x+1==t.nx { 1.0 } else { 0.5 })
+    let gy=(t.a[ci(t,x,if y>0 { y-1 } else { y },z)]-t.a[ci(t,x,if y+1<t.ny { y+1 } else { y },z)])*(if y==0 || y+1==t.ny { 1.0 } else { 0.5 })
+    let gz=(t.a[ci(t,x,y,if z>0 { z-1 } else { z })]-t.a[ci(t,x,y,if z+1<t.nz { z+1 } else { z })])*(if z==0 || z+1==t.nz { 1.0 } else { 0.5 })
+    let norm=abs(gx)+abs(gy)+abs(gz)
+    if norm<1e-10 { return .{ x:0.0,y:0.0,z:0.0,d:0.0,sx:false,sy:false,sz:false,active:false } }
+    let a=if abs(gx)/norm>1e-6 { abs(gx)/norm } else { 0.0 }
+    let b=if abs(gy)/norm>1e-6 { abs(gy)/norm } else { 0.0 }
+    let c=if abs(gz)/norm>1e-6 { abs(gz)/norm } else { 0.0 }
+    let lo:f64=0.0
+    let hi=a+b+c
+    for _ in 0..36 {
+        let mid=0.5*(lo+hi)
+        if clip_fraction(mid,a,b,c)<alpha { lo=mid } else { hi=mid }
+    }
+    .{ x:a,y:b,z:c,d:0.5*(lo+hi),sx:gx>=0.0,sy:gy>=0.0,sz:gz>=0.0,active:true }
+}
+priv fn geom_flux(t:Tank,planes:Vec<Plane>,low:u64,high:u64,axis:u64,flux:f64)->f64 {
+    let donor=if flux>=0.0 { low } else { high }
+    let p=planes[donor]
+    let c=abs(flux)
+    if !p.active || c<1e-12 { return flux*t.a[donor] }
+    let high_side=flux>=0.0
+    let weight=if axis==0 { p.x } else if axis==1 { p.y } else { p.z }
+    let forward=if axis==0 { p.sx } else if axis==1 { p.sy } else { p.sz }
+    let shift=if high_side==forward { weight*(1.0-c) } else { 0.0 }
+    let frac=clip_fraction(p.d-shift,if axis==0 { p.x*c } else { p.x },if axis==1 { p.y*c } else { p.y },if axis==2 { p.z*c } else { p.z })
+    flux*frac
+}
+@derive(Copy)
+priv struct Correction {
+    low:u64
+    high:u64
+    delta:f64
+}
+priv fn add_correction(mut cs:Vec<Correction>,mut gain:Vec<f64>,mut loss:Vec<f64>,low:u64,high:u64,delta:f64) {
+    if delta>0.0 { loss[low]+=delta
+        gain[high]+=delta }
+    else { gain[low]-=delta
+        loss[high]-=delta }
+    cs.push(.{ low,high,delta })
+}
+
+priv fn sharpen(t:Tank,mut next:Vec<f64>,u:Vec<f64>,v:Vec<f64>,w:Vec<f64>,scale:f64) {
+    let count=t.a.len()
+    let planes:Vec<Plane>=[]
+    for i in 0..count { planes.push(plane_for(t,i)) }
+    let cs:Vec<Correction>=[]
+    let gain:Vec<f64>=Vec.filled(count,0.0)
+    let loss:Vec<f64>=Vec.filled(count,0.0)
+    for z in 0..t.nz {
+        for y in 0..t.ny {
+            for x in 1..t.nx {
+                let i=ci(t,x,y,z)
+                let flux=u[ui(t,x,y,z)]*scale
+                let donor=flux*(if flux>=0.0 { t.a[i-1] } else { t.a[i] })
+                let delta=geom_flux(t,planes,i-1,i,0,flux)-donor
+                add_correction(mut cs,mut gain,mut loss,i-1,i,delta)
+            }
+        }
+        for y in 1..t.ny {
+            for x in 0..t.nx {
+                let i=ci(t,x,y,z)
+                let flux=v[vi(t,x,y,z)]*scale
+                let donor=flux*(if flux>=0.0 { t.a[i-t.nx] } else { t.a[i] })
+                let delta=geom_flux(t,planes,i-t.nx,i,1,flux)-donor
+                add_correction(mut cs,mut gain,mut loss,i-t.nx,i,delta)
+            }
+        }
+    }
+    let layer=t.nx*t.ny
+    for z in 1..t.nz {
+        for j in 0..layer {
+            let i=z*layer+j
+            let flux=w[i]*scale
+            let donor=flux*(if flux>=0.0 { t.a[i-layer] } else { t.a[i] })
+            let delta=geom_flux(t,planes,i-layer,i,2,flux)-donor
+            add_correction(mut cs,mut gain,mut loss,i-layer,i,delta)
+        }
+    }
+    // Zalesak-style cell budget: no face correction may take more than
+    // donor's available fraction or receiver's empty volume. Budgets use
+    // the immutable low-order state and all corrections, not iteration order.
+    for i in 0..count {
+        gain[i]=if gain[i]>0.0 { min(1.0,max(0.0,1.0-next[i])/gain[i]) } else { 1.0 }
+        loss[i]=if loss[i]>0.0 { min(1.0,max(0.0,next[i])/loss[i]) } else { 1.0 }
+    }
+    for c in cs {
+        let f=c.delta*(if c.delta>=0.0 { min(loss[c.low],gain[c.high]) } else { min(gain[c.low],loss[c.high]) })
+        next[c.low]-=f
+        next[c.high]+=f
+    }
+}
+
+test "VOF exact planar box fractions and swept slab" {
+    assert abs(clip_fraction(0.3,0.0,0.0,1.0)-0.3)<1e-14
+    assert abs(clip_fraction(0.5,0.5,0.5,0.0)-0.5)<1e-14
+    assert abs(clip_fraction(0.5,0.25,0.25,0.5)-0.5)<1e-14
+    assert abs(clip_fraction(0.25,0.5,0.5,0.0)-0.125)<1e-14
+    assert abs(clip_fraction(0.25,0.5,0.5,0.0)+clip_fraction(0.75,0.5,0.5,0.0)-1.0)<1e-14
+}
