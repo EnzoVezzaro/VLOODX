@@ -29,8 +29,8 @@ const scenarios=[
  ["20","Mixed water & solids","2 × 2 × 2 m","A bounded native tank with sixteen wooden cubes and 200 water parcels. Inspect actual positions, resize, apply measured heat and step the 120 Hz model."],
 ];
 const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Soil / grass","Roof","Trim","Leaves","Wood"];
-names[20]="Steel";names[25]="Quartz crystal";
-const validMaterial=m=>Number.isInteger(m)&&((m>=0&&m<=12)||m===20||m===25);
+names[20]="Steel";names[25]="Quartz crystal";names[26]="Aluminum";names[27]="Copper";names[28]="Gypsum plaster";
+const validMaterial=m=>Number.isInteger(m)&&((m>=0&&m<=12)||m===20||(m>=25&&m<=28));
 let frameSerial=0,materialSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null;
 function cameraMotion(){
  if(!nativeView()){render();return}

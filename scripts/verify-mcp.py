@@ -165,7 +165,7 @@ requests = [
     thermal(315,"inspect",x=1,y=1),
     mats(320,"list"),
     mats(321,"get",id=3),
-    mats(322,"get",id=26),
+    mats(322,"get",id=29),
     message(323,"tools/call",{"name":"vloodx_capabilities","arguments":{}}),
     chunks(330,"create",width=100000,depth=100000,height=128,max_chunks=8),
     chunks(331,"put",x=15,y=2,z=2,material=4),
@@ -395,7 +395,7 @@ assert result(303)["depth_m"]!=result(302)["depth_m"] and result(304)==result(30
 assert result(314)["summary"]["energy_residual_mj"]==0
 assert result(314)["summary"]["total_water_mg"]==100000 and result(314)["summary"]["total_mass_mg"]==200000
 assert result(315)["kind"]==1 and result(315)["mass_g"]==100
-assert len(result(320)["materials"])==25 and result(321)["name"]=="water" and replies[322]["result"]["isError"]
+assert len(result(320)["materials"])==28 and result(321)["name"]=="water" and replies[322]["result"]["isError"]
 assert {c["tool"] for c in result(323)["tools"]}=={t["name"] for t in replies[2]["result"]["tools"]}
 assert result(323)["source_only"] and result(323)["not_implemented"]
 print("PASS: native bounded shallow-water flow conserves volume, thermal sample mass/energy ledger, read-only material catalogue, actual MCP capability discovery.")

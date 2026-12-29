@@ -29,6 +29,7 @@ python3 scripts/verify-render-physics-isolation.py
 python3 scripts/verify-world-contract.py
 python3 scripts/verify-medium-contact.py build/vloodx-mcp build/sdk-medium-contact-consumer
 python3 scripts/verify-material-world.py
+python3 scripts/verify-material-catalog.py
 python3 scripts/verify-region-runtime.py
 python3 scripts/verify-region-durability.py
 python3 scripts/verify-world-constraints.py
