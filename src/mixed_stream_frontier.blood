@@ -1,0 +1,84 @@
+namespace vloodx.mixed_world
+
+// Derived read-only metric envelopes. No simulation or ownership is stored
+// here. A region owns each identity by center only; extents and interaction
+// halo may overlap neighboring regions without duplicating the entity.
+@derive(Copy,std.Json)
+pub struct StreamBox {
+    pub id:u64
+    pub kind:u8 // 1 solid; 2 water; 3 vapor; 4 retained; 5 fixed boundary
+    pub center:vloodx.particle_fluid.Vec3
+    pub lo:vloodx.particle_fluid.Vec3
+    pub hi:vloodx.particle_fluid.Vec3
+}
+priv fn stream_box(id:u64,kind:u8,p:vloodx.particle_fluid.Vec3,extent:f64)->StreamBox {
+    StreamBox{id,kind,center:p,lo:vloodx.particle_fluid.Vec3{x:p.x-extent,y:p.y-extent,z:p.z-extent},hi:vloodx.particle_fluid.Vec3{x:p.x+extent,y:p.y+extent,z:p.z+extent}}
+}
+priv fn stream_baffle_box(b:vloodx.cuboid.StaticBox)->StreamBox {
+    // Conservative orientation-independent enclosing sphere of the OBB.
+    let r=(b.half.x*b.half.x+b.half.y*b.half.y+b.half.z*b.half.z).sqrt()
+    stream_box(b.id,5,vloodx.particle_fluid.Vec3{x:b.position.x,y:b.position.y,z:b.position.z},r)
+}
+pub fn stream_boxes(w:World)->Vec<StreamBox> {
+    let out:Vec<StreamBox>=[]
+    let r=nominal_edge(w)*0.35
+    for c in w.solids {out.push(stream_box(c.id,1,pvec(c.body.position),c.body.radius))}
+    for i in 0..w.water_ids.len() {
+        if vloodx.particle_fluid.position_at(w.water,i) is .Some(p) {out.push(stream_box(w.water_ids[i],2,p,r))}
+    }
+    for p in w.vapor {out.push(stream_box(p.id,3,p.position,r))}
+    for p in w.moisture {
+        if identity_slot(w,p.host_id) is .Some(slot) {
+            let c=w.solids[slot.index]
+            out.push(stream_box(p.id,4,pvec(c.body.position),c.body.radius))
+        }
+    }
+    if w.baffle is .Some(b) {out.push(stream_baffle_box(b))}
+    out
+}
+priv fn stream_overlap(a:StreamBox,b:StreamBox)->bool {
+    let eps=0.001 // includes ordinary pore contact tolerance
+    a.lo.x<=b.hi.x+eps && a.hi.x+eps>=b.lo.x &&
+    a.lo.y<=b.hi.y+eps && a.hi.y+eps>=b.lo.y &&
+    a.lo.z<=b.hi.z+eps && a.hi.z+eps>=b.lo.z
+}
+// Strict initial advancing scope: no thermally active/retained/vapor state
+// (phase/soil transport may reposition), bounded 64 isolated solid bodies and
+// 512 pressured water parcels. Pressure corrections can move each liquid by
+// at most 0.4*spacing prediction + 4*0.2*spacing projections per tick. Solid
+// motion is one gravity integration; reject all possible solid/solid,
+// solid/liquid or fixed-geometry contacts before the tick. Contacts may then
+// only occur between water parcels or with known outer-domain walls.
+// This is a conservative proof gate, not a replacement contact solver.
+pub fn stream_swept_boxes(w:World)->Option<Vec<StreamBox>> {
+    if w.thermal_active || w.vapor.len()>0 || w.moisture.len()>0 || w.solids.len()>64 || w.water_ids.len()>512 {return .None}
+    let out:Vec<StreamBox>=[]
+    let dt=1.0/120.0
+    for c in w.solids {
+        let p=pvec(c.body.position)
+        let v=c.body.velocity
+        let r=c.body.radius+0.000001
+        let x=p.x+v.x*dt
+        let y=p.y+v.y*dt
+        let z=p.z+(v.z-9.81*dt)*dt
+        if !std.f64.is_finite(x)||!std.f64.is_finite(y)||!std.f64.is_finite(z) {return .None}
+        let a=StreamBox{id:c.id,kind:1,center:p,
+            lo:vloodx.particle_fluid.Vec3{x:std.num.min(p.x,x)-r,y:std.num.min(p.y,y)-r,z:std.num.min(p.z,z)-r},
+            hi:vloodx.particle_fluid.Vec3{x:std.num.max(p.x,x)+r,y:std.num.max(p.y,y)+r,z:std.num.max(p.z,z)+r}}
+        for b in out {if stream_overlap(a,b) {return .None}}
+        out.push(a)
+    }
+    let solids=out.len()
+    for i in 0..w.water_ids.len() {
+        let .Some(p)=vloodx.particle_fluid.position_at(w.water,i) else {return .None}
+        let a=stream_box(w.water_ids[i],2,p,nominal_edge(w)*1.55+0.000001)
+        for j in 0..solids {if stream_overlap(a,out[j]) {return .None}}
+        out.push(a)
+    }
+    if w.baffle is .Some(b) {
+        let a=stream_baffle_box(b)
+        for p in out {if stream_overlap(a,p) {return .None}}
+        out.push(a)
+    }
+    .Some(move out)
+}
