@@ -226,3 +226,7 @@ Packaged installation: `vloodx-agent config` emits a client-ready configuration;
 `vloodx_materials`: list or get built-in IDs 1..24, read native name/family/phase, density, specific heat, conductivity and viscosity. Parameters are game reference values, not certified material database.
 
 `vloodx_capabilities` returns currently registered product tool scopes, physical authority, source-only modules and incomplete functions. Physical simulation does not depend on rendering resolution. No arbitrary native symbol execution and no claims of complete cross-module coupling.
+
+### Separate native sparse regions and clock
+
+`vloodx_chunks` create with logical dimensions up to 1,048,576 per axis and bounded native product, resident quota 1..256. Native put, inspect, stable-ID move/erase, wake/sleep, dirty_version, list_chunks (active/resident), halo/halo_sample (logical cx/cy/cz plus local offsets -1..16), step 1..5 for native granular motion. Configure_clock 1..240 Hz and 1..8 max catch-up ticks; advance elapsed_ns ≤1s returns actual native stepped count and dropped time. Manual step advances world independently of scheduler accumulator. Checkpoint/restore_checkpoint uses caller-owned SHA JSON and restores a separate native sparse world; host accumulator resets to 60Hz/8 after restore. The sparse granular backend is not the active dense world or coupled wet landscape solver.

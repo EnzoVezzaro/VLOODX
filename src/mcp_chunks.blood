@@ -1,0 +1,139 @@
+namespace vloodx.mcp_server
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChunkArgs {
+    pub op:str
+    pub width:u64=128
+    pub depth:u64=128
+    pub height:u64=128
+    pub max_chunks:u64=64
+    pub x:u64=0
+    pub y:u64=0
+    pub z:u64=0
+    pub tx:u64=0
+    pub ty:u64=0
+    pub tz:u64=0
+    pub material:u8=1
+    pub id:u64=0
+    pub cx:u64=0
+    pub cy:u64=0
+    pub cz:u64=0
+    pub lx:i64=0
+    pub ly:i64=0
+    pub lz:i64=0
+    pub steps:u64=1
+    pub hz:u64=60
+    pub max_steps:u64=8
+    pub elapsed_ns:u64=0
+    pub text:str=""
+}
+
+@derive(std.Json)
+pub struct SparseStats {
+    pub world:vloodx.chunks.Stats
+    pub scheduler:vloodx.scheduler.FixedStats
+}
+
+@derive(std.Json)
+pub struct ChunkList {
+    pub resident:Vec<vloodx.chunks.ChunkCoord>
+    pub active:Vec<vloodx.chunks.ChunkCoord>
+}
+@derive(std.Json)
+pub struct DirtyVersion {pub version:u64}
+@derive(std.Json)
+pub struct HaloPacket {
+    pub coordinate:vloodx.chunks.ChunkCoord
+    pub world_version:u64
+    pub samples:Vec<vloodx.chunk_halo.Sample>
+}
+@derive(std.Json)
+pub struct ScheduledSparse {
+    pub progress:vloodx.scheduler.FrameResult
+    pub state:SparseStats
+}
+
+priv fn sparse_stats(state:AgentWorld)->SparseStats {
+    SparseStats{world:vloodx.chunks.stats(state.chunks),scheduler:vloodx.scheduler.stats(state.chunk_clock)}
+}
+
+// Bounded native sparse storage and cellular-granular solver. This is a
+// separate authoritative sparse world, never a second simulation of the
+// active voxel.World. World-space addresses and keys are independent of view.
+pub fn execute_chunks(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<ChunkArgs>() else {return mcp.Tool.Result.error("invalid_chunks_arguments")}
+    match a.op {
+        "create" => {
+            if a.max_chunks>256 {return mcp.Tool.Result.error("resident chunk quota is 1..256")}
+            let .Some(w)=vloodx.chunks.new(a.width,a.depth,a.height,a.max_chunks) else {return mcp.Tool.Result.error("invalid sparse dimensions or quota")}
+            let .Some(clock)=vloodx.scheduler.new(60,8) else {return mcp.Tool.Result.error("clock_reset_failed")}
+            state.chunks=move w
+            state.chunk_clock=clock
+        },
+        "put" => {
+            if !vloodx.chunks.put(mut state.chunks,a.x,a.y,a.z,a.material) {return mcp.Tool.Result.error("sparse insert rejected")}
+        },
+        "erase" => {
+            let .Some(c)=vloodx.chunks.get(state.chunks,a.x,a.y,a.z) else {return mcp.Tool.Result.error("sparse cell unavailable")}
+            if c.id!=a.id || a.id==0 || !vloodx.chunks.erase(mut state.chunks,a.x,a.y,a.z) {return mcp.Tool.Result.error("stale or invalid sparse cell erase")}
+        },
+        "move" => {
+            let .Some(c)=vloodx.chunks.get(state.chunks,a.x,a.y,a.z) else {return mcp.Tool.Result.error("sparse cell unavailable")}
+            if c.id!=a.id || a.id==0 || !vloodx.chunks.move_cell(mut state.chunks,a.x,a.y,a.z,a.tx,a.ty,a.tz) {return mcp.Tool.Result.error("stale or blocked sparse cell move")}
+        },
+        "inspect" => {
+            let .Some(c)=vloodx.chunks.get(state.chunks,a.x,a.y,a.z) else {return mcp.Tool.Result.error("outside or unavailable sparse cell")}
+            return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("sparse_encoding_failed")
+        },
+        "wake" => {
+            if !vloodx.chunks.wake(mut state.chunks,a.x,a.y,a.z) {return mcp.Tool.Result.error("sparse wake rejected")}
+        },
+        "sleep" => {
+            if !vloodx.chunks.sleep(mut state.chunks,a.x,a.y,a.z) {return mcp.Tool.Result.error("sparse sleep rejected")}
+        },
+        "dirty_version" => {
+            let .Some(v)=vloodx.chunks.dirty_version(state.chunks,a.x,a.y,a.z) else {return mcp.Tool.Result.error("sparse version unavailable")}
+            return mcp.Tool.Result.structured(DirtyVersion{version:v}) ?? mcp.Tool.Result.error("sparse_encoding_failed")
+        },
+        "list_chunks" => {
+            return mcp.Tool.Result.structured(ChunkList{resident:vloodx.chunks.resident_chunks(state.chunks),active:vloodx.chunks.active_chunks(state.chunks)}) ?? mcp.Tool.Result.error("sparse_encoding_failed")
+        },
+        "halo" | "halo_sample" => {
+            let .Some(h)=vloodx.chunk_halo.snapshot(state.chunks,vloodx.chunks.ChunkCoord{x:a.cx,y:a.cy,z:a.cz}) else {return mcp.Tool.Result.error("halo coordinate unavailable")}
+            if a.op=="halo_sample" {
+                let .Some(c)=vloodx.chunk_halo.at(h,a.lx,a.ly,a.lz) else {return mcp.Tool.Result.error("halo local index must be -1..16")}
+                return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("sparse_encoding_failed")
+            }
+            return mcp.Tool.Result.structured(HaloPacket{coordinate:h.coordinate,world_version:h.world_version,samples:move h.samples}) ?? mcp.Tool.Result.error("sparse_encoding_failed")
+        },
+        "step" => {
+            if a.steps<1 || a.steps>5 {return mcp.Tool.Result.error("sparse steps must be 1..5")}
+            for _ in 0..a.steps {if !vloodx.chunks.step_granular(mut state.chunks) {return mcp.Tool.Result.error("sparse solver could not advance; inspect current tick")}}
+        },
+        "configure_clock" => {
+            if a.hz<1 || a.hz>240 || a.max_steps>8 {return mcp.Tool.Result.error("clock requires 1..240 Hz and 1..8 catch-up steps")}
+            let .Some(clock)=vloodx.scheduler.new(a.hz,a.max_steps) else {return mcp.Tool.Result.error("invalid fixed clock")}
+            state.chunk_clock=clock
+        },
+        "advance" => {
+            if a.elapsed_ns>1000000000 {return mcp.Tool.Result.error("elapsed wall time must not exceed 1 second per request")}
+            let .Some(p)=vloodx.scheduler.advance_granular(mut state.chunk_clock,mut state.chunks,a.elapsed_ns) else {return mcp.Tool.Result.error("native scheduler step rejected; inspect current state")}
+            return mcp.Tool.Result.structured(ScheduledSparse{progress:p,state:sparse_stats(state)}) ?? mcp.Tool.Result.error("sparse_encoding_failed")
+        },
+        "checkpoint" => {
+            let .Some(text)=vloodx.chunks.save_checkpoint(state.chunks) else {return mcp.Tool.Result.error("bounded sparse checkpoint unavailable")}
+            return mcp.Tool.Result.structured(CheckpointState{tick:vloodx.chunks.stats(state.chunks).tick,text:move text}) ?? mcp.Tool.Result.error("sparse_encoding_failed")
+        },
+        "restore_checkpoint" => {
+            let .Some(w)=vloodx.chunks.load_checkpoint(a.text) else {return mcp.Tool.Result.error("sparse checkpoint validation failed; world unchanged")}
+            if vloodx.chunks.stats(w).max_chunks>256 {return mcp.Tool.Result.error("checkpoint exceeds product sparse quota")}
+            let .Some(clock)=vloodx.scheduler.new(60,8) else {return mcp.Tool.Result.error("clock_reset_failed")}
+            state.chunks=move w
+            state.chunk_clock=clock
+        },
+        "stats" => (),
+        _ => return mcp.Tool.Result.error("unknown sparse operation")
+    }
+    mcp.Tool.Result.structured(sparse_stats(state)) ?? mcp.Tool.Result.error("sparse_encoding_failed")
+}

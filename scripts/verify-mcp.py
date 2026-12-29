@@ -28,6 +28,8 @@ def thermal(i,op,**arguments):
     return message(i,"tools/call",{"name":"vloodx_thermal","arguments":{"op":op,**arguments}})
 def mats(i,op,**arguments):
     return message(i,"tools/call",{"name":"vloodx_materials","arguments":{"op":op,**arguments}})
+def chunks(i,op,**arguments):
+    return message(i,"tools/call",{"name":"vloodx_chunks","arguments":{"op":op,**arguments}})
 
 args = {"width": 48, "height": 32, "steps": 120}
 requests = [
@@ -161,6 +163,27 @@ requests = [
     mats(321,"get",id=3),
     mats(322,"get",id=25),
     message(323,"tools/call",{"name":"vloodx_capabilities","arguments":{}}),
+    chunks(330,"create",width=100000,depth=100000,height=128,max_chunks=8),
+    chunks(331,"put",x=15,y=2,z=2,material=4),
+    chunks(332,"put",x=16,y=2,z=2,material=5),
+    chunks(333,"put",x=10000,y=10000,z=5,material=1),
+    chunks(334,"halo_sample",cx=0,cy=0,cz=0,lx=16,ly=2,lz=2),
+    chunks(335,"move",x=15,y=2,z=2,tx=17,ty=2,tz=2,id=1),
+    chunks(336,"inspect",x=17,y=2,z=2),
+    chunks(337,"move",x=17,y=2,z=2,tx=18,ty=2,tz=2,id=999),
+    chunks(338,"sleep",x=10000,y=10000,z=5),
+    chunks(339,"list_chunks"),
+    chunks(340,"wake",x=10000,y=10000,z=5),
+    chunks(341,"put",x=20,y=2,z=6,material=2),
+    chunks(342,"step",steps=5),
+    chunks(343,"inspect",x=20,y=2,z=1),
+    chunks(344,"configure_clock",hz=60,max_steps=4),
+    chunks(345,"advance",elapsed_ns=8000000),
+    chunks(346,"advance",elapsed_ns=9000000),
+    chunks(347,"checkpoint"),
+    chunks(348,"restore_checkpoint",text="not a valid save"),
+    chunks(349,"checkpoint"),
+
 
 
 
@@ -173,7 +196,7 @@ result = subprocess.run([server], input="\n".join(map(json.dumps,requests))+"\n"
 replies = {r["id"]:r for r in map(json.loads,result.stdout.splitlines()) if "id" in r}
 assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {"tools","resources","prompts"} <= replies[1]["result"]["capabilities"].keys()
-assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities"}
+assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks"}
 a,b,c = [replies[i]["result"]["structuredContent"] for i in (3,4,5)]
 assert a == b
 assert a["pixels"] != c["pixels"]
@@ -266,6 +289,19 @@ assert len(result(320)["materials"])==24 and result(321)["name"]=="water" and re
 assert {c["tool"] for c in result(323)["tools"]}=={t["name"] for t in replies[2]["result"]["tools"]}
 assert result(323)["source_only"] and result(323)["not_implemented"]
 print("PASS: native bounded shallow-water flow conserves volume, thermal sample mass/energy ledger, read-only material catalogue, actual MCP capability discovery.")
+assert result(330)["world"]["capacity"]==1_280_000_000_000 and result(333)["world"]["allocated_chunks"]==3
+assert result(334)["inside_world"] and result(334)["cell"]["id"]==2
+assert result(336)["id"]==1 and replies[337]["result"]["isError"]
+assert len(result(339)["resident"])==2 and len(result(339)["active"])==1
+assert result(343)["id"]==4 and result(343)["material"]==2
+assert result(345)["progress"]["steps"]==0 and result(346)["progress"]["steps"]==1
+assert result(346)["state"]["world"]["tick"]==6
+assert result(347)==result(349) and replies[348]["result"]["isError"]
+extra=requests[:2]+[chunks(350,"restore_checkpoint",text=result(347)["text"]),chunks(351,"checkpoint"),chunks(352,"inspect",x=20,y=2,z=0)]
+p=subprocess.run([server],input="\n".join(map(json.dumps,extra))+"\n",capture_output=True,text=True,check=True,timeout=30)
+ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in (350,351,352)}
+assert ret[351]==result(347) and ret[352]["id"]==4
+print("PASS: native sparse world allocates only used chunks in a trillion-cell logical domain, stable IDs across seam, exact halo, sleep/wake, fixed schedule and fresh-process checkpoint.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")

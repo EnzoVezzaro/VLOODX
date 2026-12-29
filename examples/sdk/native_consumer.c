@@ -95,10 +95,64 @@ static void check_native_cubes(void) {
     printf("Native ordinary cube resize, stable metric move, gravity and fixture verified.\n");
 }
 
+static void check_direct_host_checkpoints(void) {
+    uint64_t h=vloodx_world_create(8,8,8);
+    assert(h && vloodx_world_put(h,3,3,1,4)==1);
+    const uint64_t id=vloodx_world_id(h,3,3,1);
+    assert(vloodx_world_move_cell(h,3,3,1,3,3,5,id)==1);
+    assert(vloodx_world_step(h,5)==1);
+    uint64_t n=vloodx_world_save_checkpoint(h,NULL,0);
+    assert(n>0 && n<16777216);
+    uint8_t guard=42;
+    assert(vloodx_world_save_checkpoint(h,&guard,1)==n && guard==42);
+    uint8_t *a=malloc((size_t)n);
+    assert(a && vloodx_world_save_checkpoint(h,a,(size_t)n)==n);
+    uint64_t copy=vloodx_world_load_checkpoint(a,(size_t)n);
+    assert(copy && h!=copy && vloodx_world_tick(copy)==5);
+    assert(vloodx_world_step(h,5)==1 && vloodx_world_step(copy,5)==1);
+    uint64_t n2=vloodx_world_save_checkpoint(h,NULL,0);
+    assert(n2==vloodx_world_save_checkpoint(copy,NULL,0));
+    uint8_t *b=malloc((size_t)n2),*c=malloc((size_t)n2);
+    assert(b && c && vloodx_world_save_checkpoint(h,b,(size_t)n2)==n2 && vloodx_world_save_checkpoint(copy,c,(size_t)n2)==n2);
+    assert(memcmp(b,c,(size_t)n2)==0);
+    assert(vloodx_world_load_checkpoint((const uint8_t*)"bad",3)==0);
+    assert(vloodx_world_destroy(h)==1 && vloodx_world_destroy(copy)==1);
+    free(a);free(b);free(c);
+}
+
+static void check_sparse_native_host(void) {
+    uint64_t h=vloodx_sparse_create(100000,100000,128,8);
+    assert(h && vloodx_sparse_create(10,10,10,257)==0);
+    assert(vloodx_world_material(h,0,0,0)==255);
+    assert(vloodx_sparse_put(h,15,2,2,4)==1 && vloodx_sparse_put(h,16,2,2,5)==1);
+    assert(vloodx_sparse_put(h,10000,10000,5,1)==1);
+    uint64_t c[3]={0};
+    assert(vloodx_sparse_inspect(h,15,2,2,c,3)==1 && c[0]==1 && c[1]==4);
+    uint64_t world[12]={0};
+    assert(vloodx_sparse_stats(h,world,12)==12 && world[6]==UINT64_C(1280000000000) && world[3]==3);
+    uint64_t halo[4]={0};
+    assert(vloodx_sparse_halo_sample(h,0,0,0,16,2,2,halo,4)==1 && halo[0]==3 && halo[1]==2 && halo[2]==5);
+    assert(vloodx_sparse_move(h,15,2,2,17,2,2,999)==0 && vloodx_sparse_move(h,15,2,2,17,2,2,1)==1);
+    assert(vloodx_sparse_put(h,20,2,6,2)==1 && vloodx_sparse_step(h,5)==1);
+    assert(vloodx_sparse_inspect(h,20,2,1,c,3)==1 && c[0]==4);
+    uint64_t n=vloodx_sparse_save_checkpoint(h,NULL,0);
+    uint8_t *a=malloc((size_t)n);
+    assert(n>0 && a && vloodx_sparse_save_checkpoint(h,a,(size_t)n)==n);
+    uint64_t copy=vloodx_sparse_load_checkpoint(a,(size_t)n);
+    assert(copy && copy!=h && vloodx_sparse_inspect(copy,20,2,1,c,3)==1 && c[0]==4);
+    assert(vloodx_sparse_step(h,1)==1 && vloodx_sparse_step(copy,1)==1);
+    uint64_t n2=vloodx_sparse_save_checkpoint(h,NULL,0);
+    uint8_t *b=malloc((size_t)n2),*d=malloc((size_t)n2);
+    assert(n2>0 && b && d && vloodx_sparse_save_checkpoint(h,b,(size_t)n2)==n2 && vloodx_sparse_save_checkpoint(copy,d,(size_t)n2)==n2);
+    assert(memcmp(b,d,(size_t)n2)==0);
+    assert(vloodx_sparse_destroy(h)==1 && vloodx_sparse_destroy(copy)==1);
+    free(a);free(b);free(d);
+    printf("Native external sparse logical trillion-cell world, stable seam IDs, halo and fresh checkpoint continuation verified.\n");
+}
 int main(int argc,char **argv) {
     assert(blood_thread_enter() == 0);
     assert(vloodx_sdk_version() == 1);
-    assert((vloodx_sdk_capabilities()&15)==15);
+    assert((vloodx_sdk_capabilities()&63)==63);
     uint64_t world = vloodx_world_create(8,8,8);
     assert(world != 0);
     for (int x=0; x<8; x++) for (int y=0; y<8; y++)
@@ -123,6 +177,8 @@ int main(int argc,char **argv) {
     assert(vloodx_world_material(world,3,3,1)==255);
     check_live_native_frame(argc>1?argv[1]:NULL);
     check_native_cubes();
+    check_direct_host_checkpoints();
+    check_sparse_native_host();
     blood_thread_leave();
     printf("Vloodx SDK ABI 1: ordinary sand voxel %" PRIu64 " landed with identity preserved; independent handles, natural weather, invalid inputs and native render verified.\n",id);
     return 0;

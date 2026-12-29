@@ -37,7 +37,7 @@ vloodx-agent setup claude
 ```
 
 For other MCP-capable clients, use the emitted command path and the bundled `agent/skills/vloodx-integrate/SKILL.md`. The setup helper only modifies the selected agent's configuration when explicitly invoked; it preserves an existing skill. 
-The product MCP exposes ten implemented tools:
+The product MCP exposes eleven implemented tools:
 - `vloodx_simulate`: isolated deterministic 2D CPU scenario (12–128 per side, 0–600 steps).
 - `vloodx_world`: one isolated 3D scratch world per process. Create (1–64 per axis), put/erase one valid voxel, inspect, snapshot, step 1–5 ticks, configure an empty metric grid, start or stop ordinary weather, or request a bounded native framebuffer; also load ordinary scenario fixtures, move grid cells by stable ID, resize independent dry cube bodies, inspect/move their metric centers, and configure ordinary water/temperature. It calls the same native voxel core. Direct checkpoint/restore is available for supported ordinary dense grid state without prior history. No project file writes or arbitrary shell execution.
 - `vloodx_journal`: separate deterministic native GRID session with ordinary edits and steps, caller-owned save/restore JSON, and explicit publish of a reconstructed copy into the active world. It does not capture arbitrary existing scenarios/cube states.
@@ -48,6 +48,7 @@ The product MCP exposes ten implemented tools:
 - `vloodx_thermal`: separate ordinary water/dirt conductive thermal reference and actual phase/energy ledger.
 - `vloodx_materials`: read-only native built-in catalogue, ordinary names and physical metadata.
 - `vloodx_capabilities`: read-only actual supported tool scopes and remaining source-only/unimplemented gaps. It does not enable arbitrary native symbol calls.
+- `vloodx_chunks`: separate native sparse 16³ cell region authority, stable IDs, exact halo reads, wake/sleep, ordinary granular stepping, fixed host-clock planning and caller-owned sparse checkpoint.
 
 Example agent prompt: “Read the Vloodx integration skill. Discover tools with tools/list. Create an 8 × 8 × 8 scratch world, build a small stone floor, add a sand voxel, step five ticks and inspect its stable identity. Report actual state and limitations.”
 
@@ -83,7 +84,7 @@ cc -Iinclude examples/sdk/native_consumer.c -Llib -lvloodx \
 | ABI 1 function | Contract |
 |---|---|
 | `vloodx_sdk_version()` | 1, experimental ABI revision |
-| `vloodx_sdk_capabilities()` | 15: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies; additive ABI 1 exports |
+| `vloodx_sdk_capabilities()` | 63: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world; additive ABI 1 exports |
 | `vloodx_world_create(w,d,h)` | uint64 handle or 0; bounded by native core |
 | `vloodx_world_destroy(handle)` | 1 success, 0 invalid/retired/wrong-thread |
 | `vloodx_world_put/erase(...)` | 1 success; 0 rejected; single voxel |
@@ -148,3 +149,9 @@ Alternatively open [hosted Lab UI](https://enzovezzaro.github.io/vloodx/lab/) to
 ### Native world save and restore
 
 Use product MCP `vloodx_world` operations `checkpoint_supported`, `checkpoint`, and `restore_checkpoint` (caller-supplied text). Supported native dense grid state is bounded to 65,536 cells and 16 MiB checkpoint envelope; unsupported continuous body, linked fine, assembly or local atmospheric state is rejected. The host owns storage and authentication; SHA-256 detects corruption. The active world is replaced only after successful native reconstruction. This is separate from the command journal. Actual product MCP validation restores a live ordinary wet world in another process, samples a different screen resolution without advancing physics, steps the same fixed ticks, and compares byte-exact continuing checkpoints and native RGB/owner frames. Screen dimensions never define physical state, cube edge or simulated time.
+
+### Direct C host checkpoints and separate sparse authority
+
+`vloodx_world_move_cell` moves a grid cell by source/destination integer addresses and stable ID. `vloodx_world_save_checkpoint(handle,output,len)` returns byte count for a bounded direct native grid checkpoint (0 unavailable); call with NULL/0 for required byte count and retry with an owned buffer. The UTF-8 payload is exactly that many bytes, no NUL appended. `vloodx_world_load_checkpoint(input,len)` returns a new independently owned native grid handle or 0; it never overwrites the prior world. Deterministic continuation is tested by exact native checkpoint bytes in two external C handles.
+
+`vloodx_sparse_create(w,d,h,max_chunks)` creates a separate native sparse authority (1..256 resident chunks). `vloodx_sparse_destroy` owns only that handle type. `vloodx_sparse_put/inspect/move/erase/step` use physical-world integer addresses and stable IDs; inspect caller buffer contains [id, material, moved_tick]. `vloodx_sparse_stats` writes 12 uint64 fields [width, depth, height, allocated_chunks, active_chunks, occupied, capacity, dirty_version, tick, max_chunks, active_cells, last_moves]. `vloodx_sparse_halo_sample` addresses logical chunk cx/cy/cz plus local lx/ly/lz (-1..16); its four uint64 output fields are [flags, id, material, moved_tick], flag bit 0 inside logical domain and bit 1 available. `vloodx_sparse_save_checkpoint/load_checkpoint` follow the same byte-buffer ownership contract as dense checkpoints. The actual external host test creates a trillion-cell logical world with only three allocated chunks, reads shared borders and continues an exact saved state in a second handle. This sparse branch is not a full coupled wet landscape backend.
