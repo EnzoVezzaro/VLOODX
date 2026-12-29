@@ -54,3 +54,12 @@ release 1,034 and 4,499 independently moving original pixels at contact,
 respectively; no cell deletion or duplication. All 744 compared effect/assembly
 steps match exactly across dense and active solvers. The additional 16 native
 throw-marker steps exercise the contact-triggered fictional visual event.
+
+## Matter Lab 0.3 contact/support regression
+
+[Native regression results](results/m2-physics-regression-2026-12-29.json).
+Three side-contact pixels all settle with no lost material, and dense/active
+results agree. Prism: 7,982 material cells, 2,655 released, zero airborne loose
+cells at 300 ticks. Fictional city: 14,323 material cells, actual contact voxel
+ID 4315, 945 released, zero airborne loose cells after settlement. These are
+observed game-cell counts, not calibrated damage or stress predictions.

@@ -31,7 +31,7 @@ The initial `physics.blood` module defines:
 
 The bounded world core in `src/world.blood` adds cell occupancy, stable pixel identities, stone/sand/water, deterministic gravity and lateral motion, insertion/removal, raster inspection and conservation tests. The continuous-motion SoA solver above is a separate experimental backend, not wired into the cellular solver. The two representations have different numerical semantics; a shared abstraction and conformance plan are future work.
 
-The 3D voxel core adds bounded, individually editable cells, grounded connectivity, unsupported-cell gravity and a cached active-cell solver; the interactive lab uses this backend.
+The 3D voxel core adds bounded, individually editable cells, persistent reciprocal authored bonds, detached-cell fixed-point translational gravity/contact response, swept grid contact queries and a cached active-cell solver; the interactive lab uses this backend.
 
 The same native scenario API drives CLI and MCP output. See [World contract](docs/WORLD-CORE.md) and [MCP quickstart](agent/mcp/README.md#working-native-server).
 
@@ -57,7 +57,7 @@ GitHub Actions runs the same checks on pushes and pull requests. See [the toolch
 
 ## Interactive Matter Lab
 
-Run `./scripts/validate.sh` then `python3 studio/serve.py --port 4193`. Open http://127.0.0.1:4193/. Eleven live scenarios, pixel-by-pixel edits, support collapse, cinematic prism burst / tornado / fountain, throwable fictional orb, 1-device-pixel view, moving glass and ceramic micro-assemblies, camera controls and native timing. See [technical contract](docs/VOXEL-LAB.md) and [measured benchmarks](benchmarks/README.md).
+Run `./scripts/validate.sh` then `python3 studio/serve.py --port 4193`. Open http://127.0.0.1:4193/. Twelve live scenarios, pixel-by-pixel edits, support collapse, cinematic prism burst / tornado / fountain, throwable fictional orb, 1-device-pixel view, moving glass and ceramic micro-assemblies, camera controls and native timing. See [technical contract](docs/VOXEL-LAB.md), [physics engine playbook](docs/physics/ENGINE-PLAYBOOK.md), [visual target](docs/VISUAL-TARGET.md) and [measured benchmarks](benchmarks/README.md).
 
 ## Inspect a recorded simulation
 

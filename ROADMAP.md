@@ -131,3 +131,7 @@ A milestone is complete only when its exit criteria are met, tests are reproduci
 
 - [x] Live artistic native material effects, clickable fictional throw marker, two original-identity micro-pixel assembly/fragment fixtures and one-device-pixel inspection.
 - [ ] General rigid-body/fracture stress model, adaptive micro-pixel chunk storage, production atmospheric renderer and GPU simulation.
+
+- [x] Persistent authored bond graph, loose fixed-point gravity and material contact response, grid sweep/miss events, native airborne diagnostics and regression settlement.
+- [x] Source-backed ten-engine physics playbook and user-directed visual acceptance ladder.
+- [ ] Unified rotational/contact manifold and constraint solver, dirty chunks, textured physical surfaces and playable Caribbean plaza.

@@ -121,3 +121,19 @@ Tests can be repeated using `scripts/validate.sh`: 27 Blood tests,
 steps. Native cached and dense traces are identical for all compared states,
 including material conservation and object IDs. See
 [effects measurement data](../benchmarks/results/m2-effects-2026-12-29.json).
+
+## Matter Lab 0.3: physics correctness
+
+- Persistent reciprocal authored bonds, not automatic attachment by adjacency.
+- Unanchored bonded islands transition to loose rigid material cells. Stable IDs,
+  fixed-point linear velocity and subcell remainders, gravity, occupied-grid
+  sweeps, material rebound and damping. This is translational game-cell physics,
+  not a general rotational rigid-body, calibrated stress or fluid solver.
+- Point-like game marker records first observed grid contact, or a miss;
+  visual choreography consumes that event. No real-world weapon model.
+- Scene 12 is a regression fixture with three independent adjacent pixels
+  that fall from a column, while an actually bonded beam remains attached.
+- Native diagnostics report released, loose, airborne-loose and contact ID
+  separately. The browser has a fixed clock with capped catch-up.
+- See [engine research playbook](physics/ENGINE-PLAYBOOK.md) and
+  [visual target](VISUAL-TARGET.md).

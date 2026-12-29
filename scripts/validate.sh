@@ -16,3 +16,5 @@ blood build vloodx.lab.main --release -o build/vloodx-lab
 python3 scripts/verify-lab.py
 
 python3 scripts/verify-effects.py
+
+python3 scripts/verify-physics.py

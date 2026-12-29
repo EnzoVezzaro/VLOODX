@@ -1,0 +1,110 @@
+namespace vloodx.voxel
+
+// Fixed-point translational contact baseline (256 sub-cell units per voxel).
+// Unitless game time, one deterministic tick; no rotation or stress model.
+// Every displacement is traversed one cell at a time, so a solid voxel
+// cannot tunnel through another occupied voxel even when moving multiple cells.
+@derive(Copy)
+priv struct AxisResult {
+    i:u64
+    blocked:bool
+}
+
+priv fn observe_contact(mut w:World,x:i64,y:i64,z:i64) {
+    w.contacts+=1
+    w.contact_id=if at(w,x,y,z) is .Some(c) { c.id } else { 0 }
+}
+
+priv fn magnitude(n:i64)->i64 { if n<0 { -n } else { n } }
+
+priv fn axis_move(mut w:World,i:u64,delta:i64,axis:u64)->AxisResult {
+    let current=i
+    let sign:i64=if delta<0 { -1 } else { 1 }
+    for _ in 0..magnitude(delta).to_u64() {
+        let x=(current%w.width).to_i64()+(if axis==0 { sign } else { 0 })
+        let y=((current/w.width)%w.depth).to_i64()+(if axis==1 { sign } else { 0 })
+        let z=(current/(w.width*w.depth)).to_i64()+(if axis==2 { sign } else { 0 })
+        if !transfer(mut w,current,x,y,z) {
+            observe_contact(mut w,x,y,z)
+            return AxisResult { i:current,blocked:true }
+        }
+        current=ix(w,x,y,z)
+    }
+    AxisResult { i:current,blocked:false }
+}
+
+// Game material response, not calibrated to real material parameters.
+priv fn rebound(material:u8)->i64 {
+    if material==6 { 48 } else if material==10 { 32 } else { 16 }
+}
+
+priv fn integrate_loose(mut w:World,i:u64,sign:i64) {
+    let c=w.cells[i]
+    let vx=std.num.max(-768,std.num.min(768,c.vx.to_i64()))
+    let vy=std.num.max(-768,std.num.min(768,c.vy.to_i64()))
+    let vz=std.num.max(-768,std.num.min(768,c.vz.to_i64()-256))
+    let px=c.rx.to_i64()+vx
+    let py=c.ry.to_i64()+vy
+    let pz=c.rz.to_i64()+vz
+    let dx=px/256
+    let dy=py/256
+    let dz=pz/256
+    let rx=px-dx*256
+    let ry=py-dy*256
+    let rz=pz-dz*256
+    let a=axis_move(mut w,i,dx,0)
+    let b=axis_move(mut w,a.i,dy,1)
+    let d=axis_move(mut w,b.i,dz,2)
+    let j=d.i
+    let e=rebound(c.material)
+    if a.blocked { vx=-vx*e/256
+        rx=0 }
+    if b.blocked { vy=-vy*e/256
+        ry=0 }
+    if d.blocked {
+        vz=if magnitude(vz)>=512 { -vz*e/256 } else { 0 }
+        rz=0
+        if dz<0 {
+            // Friction removes tangential energy rather than sticking to a
+            // side contact. Small residual speeds are rounded to rest.
+            vx=vx*3/4
+            vy=vy*3/4
+            if magnitude(vx)<16 { vx=0
+                rx=0 }
+            if magnitude(vy)<16 { vy=0
+                ry=0 }
+            // One local downhill relaxation only when the side cell AND
+            // destination are empty. Never cut through a solid corner.
+            let cx=(j%w.width).to_i64()
+            let cy=((j/w.width)%w.depth).to_i64()
+            let cz=(j/(w.width*w.depth)).to_i64()
+            if cz>0 && vx==0 && vy==0 {
+                let slid=settle_slide(mut w,j,cx,cy,cz,sign)
+                j=slid
+            }
+        }
+    }
+    w.cells[j].vx=vx.to_i16()
+    w.cells[j].vy=vy.to_i16()
+    w.cells[j].vz=vz.to_i16()
+    w.cells[j].rx=rx.to_i16()
+    w.cells[j].ry=ry.to_i16()
+    w.cells[j].rz=rz.to_i16()
+}
+
+priv fn slide_to(mut w:World,i:u64,x:i64,y:i64,z:i64)->Option<u64> {
+    if !in_bounds(w,x,y,z) || !in_bounds(w,x,y,z-1) { return .None }
+    if w.cells[ix(w,x,y,z)].material!=0 || w.cells[ix(w,x,y,z-1)].material!=0 { return .None }
+    if !transfer(mut w,i,x,y,z) { return .None }
+    let next=ix(w,x,y,z)
+    if transfer(mut w,next,x,y,z-1) { return .Some(ix(w,x,y,z-1)) }
+    .Some(next)
+}
+
+priv fn settle_slide(mut w:World,i:u64,x:i64,y:i64,z:i64,sign:i64)->u64 {
+    if slide_to(mut w,i,x+sign,y,z) is .Some(j) { return j }
+    if slide_to(mut w,i,x-sign,y,z) is .Some(j) { return j }
+    if slide_to(mut w,i,x,y+sign,z) is .Some(j) { return j }
+    if slide_to(mut w,i,x,y-sign,z) is .Some(j) { return j }
+    i
+}

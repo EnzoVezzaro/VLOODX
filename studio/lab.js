@@ -15,6 +15,7 @@ const scenarios=[
  ["09","Living fountain","56 × 56 × 32","A recirculating water-cell fountain with luminous spray and reflections."],
  ["10","Micro glass workshop","192 × 1 × 96","A kinematic glass object made from small pixels translates intact and releases each pixel on contact."],
  ["11","Micro ceramic vase","144 × 56 × 56","A detailed hollow ceramic assembly moves as a unit until blocked, then its original voxels settle independently."],
+ ["12","Gravity & contacts","48 × 40 × 32","Three loose voxels touch an intact column but must fall; authored beam constraints remain independent of contact."],
 ];
 const baseColors=["#000000","#667787","#dfab53","#3bb9d4","#c37f59","#d8c0a0","#76b4c4","#4a5560","#647e57","#9b5044","#e2d6bd","#59875c","#8b6b4b"];
 let colors=baseColors;
@@ -66,7 +67,7 @@ function flushGPU(){
 }
 let state=null,grid=null,faces=[],lastRuns=null,scene=6,rotation=0,zoom=1,panX=0,panY=0;
 let busy=false,playing=false,mode="erase",width=0,height=0,transform=null,drag=null,renderMs=0;
-let requestCount=0,showGrid=false,effectStamp=performance.now(),breakTick=-1,orbTrail=[],loopToken=0;
+let requestCount=0,showGrid=false,effectStamp=performance.now(),breakTick=-1,orbTrail=[],loopToken=0,clockLast=0,clockDebt=0;
 const fmt=n=>Number(n).toLocaleString("en-US");
 scenarios.forEach((s,i)=>{
  const b=document.createElement("button");b.className="scene";b.dataset.scenario=i;
@@ -75,7 +76,7 @@ scenarios.forEach((s,i)=>{
  body.append(label,dimensions);b.append(num,body);b.onclick=()=>load(i);$("scenes").append(b);
 });
 function status(text){$("status").textContent=text}
-function setPlaying(value){if(playing!==value)loopToken++;playing=value;$("play").textContent=value?"Ⅱ Pause":"▶ Play";$("play").classList.toggle("primary",!value);refreshAtmosphere()}
+function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?1000/Number($("tickRate").value):0}playing=value;$("play").textContent=value?"Ⅱ Pause":"▶ Play";$("play").classList.toggle("primary",!value);refreshAtmosphere()}
 async function call(args){
  const response=await fetch("/api/lab",{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)});
  const result=await response.json();
@@ -97,9 +98,12 @@ function updateStats(result){
  $("occupied").textContent=fmt(s.occupied);$("capacity").textContent=fmt(s.width*s.depth*s.height);
  $("tick").textContent=fmt(s.tick);$("nativeMs").textContent=(s.step_ns/1e6).toFixed(3)+" ms";
  $("scanned").textContent=fmt(s.scanned);$("drawMs").textContent=renderMs.toFixed(1)+" ms";
- $("roundtrip").textContent=result.roundtrip_ms.toFixed(1)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick";
+ $("roundtrip").textContent=result.roundtrip_ms.toFixed(1)+" ms";
+ $("releasedCells").textContent=fmt(s.released_total||0);$("looseCells").textContent=fmt(s.loose_cells||0);
+ $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=s.orb_hit_id?fmt(s.orb_hit_id):"—";
+ $("contactAttempts").textContent=fmt(s.contacts||0);$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick";
  const active=s.effect_kind&&s.effect_age<s.effect_duration;
- $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
+ $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.orb_state===3?"NO CONTACT / MISSED":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
  $("effectMoves").textContent=s.assembly_state===2?fmt(s.assembly_fragments)+" original fragments":s.assembly_state===1?fmt(s.assembly_moves)+" grouped moves":fmt(s.effect_total||0)+" relocated";
 }
 function apply(result,force=false){
@@ -126,15 +130,18 @@ async function load(i){
   $("inspector").textContent="No selection";apply(result,true);status("Native engine ready · click a voxel to edit");
  }catch(e){status(e.message)}finally{busy=false}
 }
-async function advance(){
+async function advance(steps=Number($("batch").value)){
  if(busy||!state)return;busy=true;
- try{apply(await call({op:"step",steps:Number($("batch").value),cached:$("solver").value==="cached"}));status("Native simulation active")}
+ try{apply(await call({op:"step",steps,cached:$("solver").value==="cached"}));status("Native simulation active")}
  catch(e){setPlaying(false);status(e.message)}finally{busy=false}
 }
 async function loop(generation=loopToken){
  if(!playing||generation!==loopToken)return;
- await advance();
- if(playing&&generation===loopToken)setTimeout(()=>loop(generation),16);
+ const quantum=1000/Number($("tickRate").value),now=performance.now();
+ clockDebt=Math.min(quantum*5,clockDebt+Math.max(0,now-clockLast));clockLast=now;
+ const steps=Math.min(Number($("batch").value),Math.floor(clockDebt/quantum));
+ if(steps>0&&!busy){clockDebt-=steps*quantum;await advance(steps)}
+ if(playing&&generation===loopToken)setTimeout(()=>loop(generation),Math.max(2,quantum-clockDebt))
 }
 $("play").onclick=()=>{if(playing)setPlaying(false);else if(!busy){setPlaying(true);loop()}};
 $("step").onclick=()=>{setPlaying(false);advance()};
@@ -339,7 +346,7 @@ async function edit(px,py){
   if(mode==="erase")args.radius=Number($("radius").value);
   if(mode==="paint")args.material=Number($("material").value);
   const result=await call(args);
-  if(mode==="inspect")$("inspector").textContent=`(${hit.x},${hit.y},${hit.z}) · ${names[result.state.material]} · ID ${result.state.id}`;
+  if(mode==="inspect")$("inspector").textContent=`(${hit.x},${hit.y},${hit.z}) · ${names[result.state.material]} #${result.state.id} · ${["bonded","assembly","loose"][result.state.mode]||"normal"} · bonds ${result.state.bonds||0} · v(${result.state.vx||0},${result.state.vy||0},${result.state.vz||0})`;
   else{apply(result,true);$("inspector").textContent=`(${hit.x},${hit.y},${hit.z}) · ${mode}`}
   status(mode==="inspect"?"Native cell identity inspected":mode==="erase"?"Native world edited. Press Step or Play to simulate collapse.":mode==="throw"?"Fictional orb launched in the native lab.":"Voxel inserted in native world.")
  }catch(e){status(e.message)}finally{busy=false}
