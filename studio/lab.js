@@ -239,8 +239,10 @@ function requestFrame(){
    $("viewBadge").textContent="BLOOD CPU · "+f.width+" × "+f.height;
    $("gpuMs").textContent="—";$("drawMs").textContent=(f.raster_ns/1e6).toFixed(2)+" ms";
    $("pixelScale").textContent=(f.scale*(transform.flat?1:2)).toFixed(1)+" buffer px / cell · "+renderMs.toFixed(1)+" ms frame";
-   $("frameReport").textContent="Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px · "+fmt(f.fine_faces)+" detail faces · "+f.detail+"× surface LOD";
-   canvas.dataset.tick=f.tick;canvas.dataset.renderer="native";
+   const pitch=state.cell_mm?metric(state.cell_mm/f.detail)+" mm surface pitch · "+metric(state.width*state.cell_mm/1000)+" m wide":"";
+   $("frameReport").textContent=["Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px",f.detail+"× surface LOD · "+fmt(f.fine_faces)+" detail faces",pitch,f.reused?"Solid layer reused":"Fresh raster",
+    f.edited_blocks?fmt(f.edited_blocks)+" edited 4³ blocks meshed":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
+   canvas.dataset.lod=f.detail;canvas.dataset.tick=f.tick;canvas.dataset.renderer="native";
    break;
   }
  })().catch(error=>{setPlaying(false);status(error.message);nativeImage=null}).finally(()=>{
@@ -548,7 +550,7 @@ function describeSettings(){
  $("saveSettings").textContent=needsReset(p)?"Apply & reset scene":"Apply";
 }
 function fillPrefs(p){
- $("divisions").value=[25,100,1000,2500].includes(p.divisions)?String(p.divisions):"custom";
+ $("divisions").value=[4,25,100,1000,2500].includes(p.divisions)?String(p.divisions):"custom";
  $("customDivisions").value=p.divisions;
  $("cubeSize").value=[0,.1,10,50,100,125,250,500,1000].includes(p.edge)?String(p.edge):"custom";
  $("customEdge").value=metric((p.edge||10)/1000);
@@ -865,7 +867,11 @@ canvas.addEventListener("pointerdown",e=>{
 });
 canvas.addEventListener("pointermove",e=>{
  if(!drag||drag.pointer!==e.pointerId)return;
- if(drag.hit){[drag.px,drag.py]=localPoint(e);refreshAtmosphere();return}
+ if(drag.hit){
+  [drag.px,drag.py]=localPoint(e);
+  if(drag.air)status("Holding "+names[drag.hit.material]+" · depth offset "+drag.reach+" · release to drop · Esc cancels");
+  refreshAtmosphere();return
+ }
  panX=drag.panX+e.clientX-drag.x;panY=drag.panY+e.clientY-drag.y;render();
 });
 canvas.addEventListener("pointercancel",cancelDrag);
@@ -906,8 +912,8 @@ canvas.addEventListener("contextmenu",e=>e.preventDefault());
 canvas.addEventListener("wheel",e=>{e.preventDefault();if(drag?.hit){
  if(drag.air){drag.reach=Math.max(-192,Math.min(192,drag.reach-Math.sign(e.deltaY)));status("Grip depth offset · "+drag.reach+" cells")}
  return;
-}zoom=Math.min(5,Math.max(.02,zoom*Math.exp(-e.deltaY*.001)));render()},{passive:false});
-$("zoomIn").onclick=()=>{zoom=Math.min(5,zoom*1.23);render()};
+}zoom=Math.min(nativeView()?16:5,Math.max(.02,zoom*Math.exp(-e.deltaY*.001)));render()},{passive:false});
+$("zoomIn").onclick=()=>{zoom=Math.min(nativeView()?16:5,zoom*1.23);render()};
 $("zoomOut").onclick=()=>{zoom=Math.max(.02,zoom/1.23);render()};
 $("fit").onclick=()=>{zoom=1;panX=panY=0;render()};
 $("pixel").onclick=()=>{if(!transform)return;const target=1/(canvas.width/width)/(transform.flat?1:2);zoom*=target/transform.scale;panX=panY=0;render();status("Exact one-device-pixel projected cell width. Fit restores overview.")};
@@ -976,7 +982,9 @@ async function openMicroDemo(){
  await microCommand({op:"micro_demo"})
 }
 $("microClose").onclick=()=>{stopMicro();$("microDialog").close()};
-$("microDialog").addEventListener("close",stopMicro);
+$("microDialog").addEventListener("close",()=>{
+ stopMicro();if(!microIsDemo&&nativeView())microTail.then(()=>render());
+});
 $("microDemo").onclick=openMicroDemo;
 $("microDemoOpen").onclick=()=>action(openMicroDemo);
 $("microDemoStep").onclick=()=>{stopMicro();microCommand({op:"micro_demo_step",steps:12})};

@@ -1,0 +1,109 @@
+namespace vloodx.voxel
+
+// Material-scale surface geometry. Uniform blocks keep the collision
+// envelope of their parent. Only linked 4³ edits carry fine occupancy.
+priv fn detail_light(m:u8,x:u64,y:u64,z:u64,face:u64,n:u64)->u64 {
+    let noise=((x*137+y*97+z*191+x*y*17)%101)
+    if m==9 {
+        if face==1 { return if x%2==0 { 278 } else { 208+noise/3 } }
+        return if z%2==0 { 188 } else { 255 }
+    }
+    if m==12 { return if (x+y+z)%n==0 { 189 } else { 245+noise/4 } }
+    if m==11 || m==8 { return 184+noise*13/10 }
+    if m==6 { return if (x+y+z)%n==0 { 322 } else { 217+noise/2 } }
+    if m==4 || m==1 || m==10 {
+        let across=if face==2 { y } else { x }
+        let row=if face==1 { y } else { z }
+        if n==4 && (across+row/2*2)%4==0 && row%2==0 { return 192 }
+        return 223+((across/3+row/2*7)*31)%51+noise/6
+    }
+    235+noise*2/5
+}
+
+priv fn tile_x(a:u64,b:u64,t:u64,n:u64)->u64 {
+    if t==0 { a } else if t==1 { n-1-b } else if t==2 { n-1-a } else { b }
+}
+priv fn tile_y(a:u64,b:u64,t:u64,n:u64)->u64 {
+    if t==0 { b } else if t==1 { a } else if t==2 { n-1-b } else { n-1-a }
+}
+
+priv fn exposed_tiles(mut f:Film,c:Voxel,x:u64,y:u64,z:u64,u:f64,v:f64,mask:u64,owner:u64,light:u64) {
+    let n=f.view.detail
+    let q=1.0/n.to_f64()
+    let t=f.view.turn
+    let color=pigment(c)
+    let before=f.faces
+    // Build only camera-facing outer layers. Each material tile has its
+    // own projected extent and depth. Roof ridges and leaves have relief.
+    for a in 0..n {
+        for b in 0..n {
+            if (mask&1)!=0 {
+                let gx=x*n+tile_x(a,b,t,n)
+                let gy=y*n+tile_y(a,b,t,n)
+                let local=detail_light(c.material,gx,gy,z*n+n-1,1,n)
+                let raised=n==4 && ((c.material==11 && local>257) || (c.material==9 && gx%2==0) || (c.material==8 && local>301))
+                let h=if raised { q } else { 0.0 }
+                cube(mut f,u+a.to_f64()*q,v+b.to_f64()*q,(z+1).to_f64()+h,q,h,if raised { 7 } else { 1 },owner,color,light*local/256)
+            }
+            for side in [2u64,4u64] {
+                if (mask&side)==0 { continue }
+                let da=if side==2 { n-1 } else { a }
+                let db=if side==4 { n-1 } else { a }
+                let gx=x*n+tile_x(da,db,t,n)
+                let gy=y*n+tile_y(da,db,t,n)
+                let face=if t%2==0 { side } else { 6-side }
+                let local=detail_light(c.material,gx,gy,z*n+b,face,n)
+                cube(mut f,u+da.to_f64()*q,v+db.to_f64()*q,z.to_f64()+(b+1).to_f64()*q,q,q,side,owner,color,light*local/256)
+            }
+        }
+    }
+    f.fine_faces+=f.faces-before
+}
+
+// At this specific pitch an edited occupied block is meshed directly
+// from the sparse data. No synthesis of microscopic grains at other pitches.
+priv fn edited_tiles(w:World,mut f:Film,x:u64,y:u64,z:u64,u:f64,v:f64,owner:u64,light:u64) {
+    let t=f.view.turn
+    let before=f.faces
+    let materials:[u8;64]=[0;64]
+    for i in 0..64 {
+        let gx=x*4+tile_x(i%4,i/4%4,t,4)
+        let gy=y*4+tile_y(i%4,i/4%4,t,4)
+        materials[i]=vloodx.microcells.material_at(w.fine,gx,gy,z*4+i/16) ?? 0
+    }
+    for i in 0..64 {
+        if materials[i]==0 { continue }
+        let mask:u64=0
+        if i>=48 || materials[i+16]==0 { mask+=1 }
+        if i%4==3 || materials[i+1]==0 { mask+=2 }
+        if i/4%4==3 || materials[i+4]==0 { mask+=4 }
+        if mask==0 { continue }
+        let cell=empty()
+        cell.material=materials[i]
+        cube(mut f,u+(i%4).to_f64()*0.25,v+(i/4%4).to_f64()*0.25,z.to_f64()+(i/16+1).to_f64()*0.25,0.25,0.25,mask,owner,pigment(cell),light)
+    }
+    f.fine_faces+=f.faces-before
+    f.edited_blocks+=1
+}
+
+test "fourfold surface resolution preserves extent and resolves a single actual painted fine cell" {
+    let .Some(w)=new(6,6,6) else { assert false }
+    assert put(mut w,3,3,1,4)
+    let id=w.cells[ix(w,3,3,1)].id
+    let v=View {width:400,height:360,turn:0,zoom:1500,pan_x:0,pan_y:0,grid:false,shadows:true,detail:1}
+    let .Some(base)=raster(mut w,v) else { assert false }
+    v.detail=4
+    let .Some(detail)=raster(mut w,v) else { assert false }
+    assert base.scale==detail.scale && detail.visible_pixels==base.visible_pixels
+    assert detail.fine_faces==48 && base.faces==3 && detail.pixels!=base.pixels
+    assert refine_at(mut w,4)
+    assert vloodx.microcells.set_cell(mut w.fine,13,13,7,6)
+    let .Some(glass)=raster(mut w,v) else { assert false }
+    assert glass.edited_blocks==1 && !glass.reused
+    assert vloodx.microcells.set_cell(mut w.fine,13,13,7,11)
+    let .Some(leaf)=raster(mut w,v) else { assert false }
+    assert leaf.pixels!=glass.pixels && leaf.visible_pixels==glass.visible_pixels
+    assert w.cells[ix(w,3,3,1)].id==id && w.live==1 && vloodx.microcells.stats(w.fine).occupied==64
+    v.detail=3
+    assert raster(mut w,v).is_none()
+}

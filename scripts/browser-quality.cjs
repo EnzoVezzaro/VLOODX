@@ -23,6 +23,7 @@ fs.mkdirSync("build/quality",{recursive:true});
  await p.goto(origin);await p.waitForSelector(".scene.active");
  const headers={Origin:origin,"X-Vloodx-Token":await p.locator('meta[name="vloodx-token"]').getAttribute("content")};
  const inspect=async({x,y,z})=>(await(await p.request.post(origin+"/api/lab",{headers,data:{op:"inspect",x,y,z}})).json()).state;
+ await ready();assert.equal(await p.inputValue("#renderer"),"native");
  await click("settings");if(await p.isChecked("#autoPlay"))await click("autoPlay");await click("saveSettings");
  const work=await scene(14);await click("fit");await ready();
  const box=await p.locator("#view").boundingBox();
@@ -79,6 +80,7 @@ fs.mkdirSync("build/quality",{recursive:true});
  const {unpackFrame}=await import("../studio/native-frame.mjs");
  await click("settings");if(await p.isChecked("#shadows"))await click("shadows");await click("saveSettings");
  await ready();
+ await p.selectOption("#detail","1");await ready();
  const f0=reply("frame");
  const fixture=await scene(14);
  for(let t=0;t<4;t++){
@@ -94,6 +96,53 @@ fs.mkdirSync("build/quality",{recursive:true});
   assert.equal(hash,displayed);
  }
  console.log("PASS exact RGBA canvas match in four rotations");
+ await scene(12);await ready();
+ for(let k=0;k<4;k++){await click("zoomIn");await ready()}
+ await shot("base");
+ const fine=await run("frame",()=>p.selectOption("#detail","4"));await ready();
+ assert.equal(fine.detail,4);assert(fine.fine_faces>100000);
+ await shot("fine");
+ const flat=await run("frame",()=>click("fit"));await ready();
+ assert.equal(flat.detail,4);
+ await shot("fine-fit");
+ await click("settings");await p.selectOption("#divisions","4");await run("reset",()=>click("saveSettings"));await ready();
+ await scene(14);await ready();
+ await p.click('[data-mode="micro_open"]');
+ const block=await run("micro_open",()=>p.mouse.click(x,y));
+ assert.equal(block.stats.cells_per_axis,4);
+ await p.selectOption("#microMaterial","4");
+ const slice=await run("micro_set",()=>p.locator("#microView").click());
+ assert.equal(slice.stats.overrides,1);
+ const edited=await run("frame",()=>click("microClose"));await ready();
+ assert.equal(edited.edited_blocks,1);
+ console.log("PASS detail faces, zoom, fixed scene and linked 4³ edit",fine.fine_faces,flat.fine_faces);
+ await p.selectOption("#detail","0");await ready();
+ for(let n=0;n<18;n++){
+  const s=await scene(n);
+  if(n===16){
+   assert.equal(await p.inputValue("#renderer"),"canvas");
+   assert((await p.textContent("#viewBadge")).includes("LEGACY"));
+  }else{
+   await ready();
+   assert.equal(await p.inputValue("#renderer"),"native");
+   assert.equal(await p.getAttribute("#view","data-tick"),String(s.tick));
+  }
+ }
+ const coast=await scene(12);await ready();
+ await p.selectOption("#renderer","canvas");await p.waitForFunction(()=>document.querySelector("#viewBadge").textContent.includes("LEGACY"));
+ await p.selectOption("#renderer","gpu");await p.waitForFunction(()=>document.querySelector("#viewBadge").textContent.includes("WEBGL2"));
+ await p.selectOption("#renderer","native");await ready();
+ const timings=[];
+ for(let k=0;k<12;k++){
+  const start=Date.now(),packet=reply("frame");
+  const result=await run("step",()=>click("step"));
+  const frame=(await(await packet).json()).state;
+  await ready();
+  assert.equal(result.tick,frame.tick);
+  assert.equal(frame.cells>0,true);assert.equal(result.occupied,coast.occupied);
+  if(k>=2){assert(frame.reused);timings.push(Date.now()-start)}
+ }
+ console.log("PASS 18 scenes, legacy switch, live native ticks, median step-click to displayed frame ms",timings.sort((a,b)=>a-b)[5]);
  assert.deepEqual(errors,[]);
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

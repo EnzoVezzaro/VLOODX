@@ -27,14 +27,19 @@ pub struct Frame {
     pub cells:u64
     pub faces:u64
     pub detail:u64
+    pub edited_blocks:u64
     pub fine_faces:u64
     pub visible_pixels:u64
     pub raster_ns:u64
+    pub reused:bool
     pub pack_ns:u64
     pub pixels:str
 }
 
 priv struct Film {
+    water:Vec<u64>
+    reused:bool
+    requested:u64
     view:View
     scale:f64
     ox:f64
@@ -43,6 +48,8 @@ priv struct Film {
     pixels:Vec<u64>
     cells:u64
     faces:u64
+    edited_blocks:u64
+    linked_detail:bool
     fine_faces:u64
 }
 
@@ -58,7 +65,11 @@ priv fn camera(w:World,v:View)->Film {
     let s=std.num.min((width-50.0)/span,(height-60.0)/rise)*v.zoom.to_f64()/1000.0
     let ox=width*0.5+v.pan_x.to_f64()+(if flat { -u } else { d-u })*s*0.5
     let oy=height*0.5+v.pan_y.to_f64()+(if flat { -h } else { h*0.94-(u+d)*0.49 })*s*0.5
-    Film { view:v,scale:s,ox,oy,depth:Vec.filled(v.width*v.height,-10000.0),
+    let view=v
+    if flat { view.detail=1 }
+    else if view.detail==0 { view.detail=if s>=3.6 { 4 } else if s>=1.6 { 2 } else { 1 } }
+    let linked_detail=w.linked && view.detail==4 && vloodx.microcells.stats(w.fine).cells_per_axis==4 && vloodx.microcells.stats(w.fine).edited_chunks>0
+    Film { water:[],requested:v.detail,reused:false,view,linked_detail,edited_blocks:0,scale:s,ox,oy,depth:Vec.filled(v.width*v.height,-10000.0),
         pixels:Vec.filled(v.width*v.height,0x101b28),cells:0,faces:0,fine_faces:0 }
 }
 
@@ -174,17 +185,26 @@ priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
     let u=screen_u(w,x,y,t)
     let v=screen_v(w,x,y,t)
     let top=(z+1).to_f64()
+    let center=f.ox+(u-v)*f.scale
+    let edge=f.oy+((u+v)*0.49-top*0.94)*f.scale
+    if center+f.scale<0.0 || center-f.scale>=f.view.width.to_f64() || edge+2.0*f.scale<0.0 || edge-f.scale>=f.view.height.to_f64() { return }
     let light=262+(x*17+y*31+z*47)%29
     if f.view.shadows && occluded(w,x,y,z) { light=light*68/100 }
+    if f.linked_detail && vloodx.microcells.edited_block(w.fine,i) {
+        edited_tiles(w,mut f,x,y,z,u,v,owner,light)
+        return
+    }
     if liquid_cell(c) && (mask&1)!=0 {
         wave_top(w,mut f,x,y,z,u,v,owner,light)
         if mask>1 { cube(mut f,u,v,top,1.0,1.0,mask-1,owner,color,light) }
         return
     }
-    cube(mut f,u,v,top,1.0,top-z.to_f64(),mask,owner,color,light)
+    if f.view.detail>1 && !liquid_cell(c) {
+        exposed_tiles(mut f,c,x,y,z,u,v,mask,owner,light)
+    } else { cube(mut f,u,v,top,1.0,1.0,mask,owner,color,light) }
 }
 
-priv fn draw_world(w:World,mut f:Film) {
+priv fn draw_world(w:World,mut f:Film,defer_water:bool) {
     let t=f.view.turn
     let ub=[2u64,8u64,4u64,16u64]
     let vb=[8u64,4u64,16u64,2u64]
@@ -194,6 +214,10 @@ priv fn draw_world(w:World,mut f:Film) {
         let mask=(raw&1)+(if (raw&ub[t])!=0 { 2 } else { 0 })+(if (raw&vb[t])!=0 { 4 } else { 0 })
         if mask==0 { continue }
         f.cells+=1
+        if defer_water && liquid_cell(w.cells[i]) {
+            f.water.push(i*8+mask)
+            continue
+        }
         draw_cell(w,mut f,i,mask)
     }
 }
@@ -232,17 +256,21 @@ priv fn pack_film(f:Film,start:u64)->Frame {
         i=j
     }
     let pixels=std.bytes.Bytes.into_str(move out) ?? ""
-    Frame { width:f.view.width,height:f.view.height,turn:f.view.turn,tick:0,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,
-        detail:1,fine_faces:f.fine_faces,visible_pixels:visible,raster_ns:now-start,pack_ns:std.perf.now_ns()-now,pixels:move pixels }
+    Frame { reused:f.reused,width:f.view.width,height:f.view.height,turn:f.view.turn,tick:0,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,
+        detail:f.view.detail,edited_blocks:f.edited_blocks,fine_faces:f.fine_faces,visible_pixels:visible,raster_ns:now-start,pack_ns:std.perf.now_ns()-now,pixels:move pixels }
 }
 
 pub fn raster(mut w:World,v:View)->Option<Frame> {
+    if v.detail!=0 && v.detail!=1 && v.detail!=2 && v.detail!=4 { return .None }
     if v.width<96 || v.height<96 || v.width>1920 || v.height>1280 || v.width*v.height>1200000 || v.turn>3 ||
         v.zoom<1 || v.zoom>16000 || v.pan_x< -100000 || v.pan_x>100000 || v.pan_y< -100000 || v.pan_y>100000 || rigid_scene(w) { return .None }
     let start=std.perf.now_ns()
     let _=rebuild(mut w)
-    let f=camera(w,v)
-    draw_world(w,mut f)
+    let f=base_layer(mut w,v)
+    for k in 0..f.water.len() {
+        let tag=f.water[k]
+        draw_cell(w,mut f,tag/8,tag%8)
+    }
     for k in 0..w.env.rain_hits.len()/3 { streak(w,mut f,w.env.rain_hits[k*3],w.env.rain_hits[k*3+1],true) }
     for k in 0..w.env.wind.len()/2 { streak(w,mut f,w.env.wind[k*2],w.env.wind[k*2+1],false) }
     let result=pack_film(f,start)
@@ -324,4 +352,56 @@ test "native depth, clipping and camera turns retain closest owner" {
         let .Some(blank)=raster(mut w,bad) else { assert false }
         assert blank.visible_pixels==0
     }
+}
+
+// Keep at most one native color/depth layer per world. Its invalidation
+// follows structural, material, moisture and phase changes. Liquid is
+// depth-tested against the retained solid image on every frame.
+priv fn same_camera(f:Film,v:View)->bool {
+    let a=f.view
+    a.width==v.width && a.height==v.height && a.turn==v.turn && a.zoom==v.zoom &&
+        a.pan_x==v.pan_x && a.pan_y==v.pan_y && a.grid==v.grid && a.shadows==v.shadows && f.requested==v.detail
+}
+
+priv fn clone_layer(f:Film,reused:bool)->Film {
+    Film { view:f.view,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,
+        edited_blocks:f.edited_blocks,linked_detail:f.linked_detail,requested:f.requested,reused,
+        water:f.water.clone(),depth:f.depth.clone(),pixels:f.pixels.clone() }
+}
+
+priv fn base_layer(mut w:World,v:View)->Film {
+    let retain=w.depth>1 && !w.linked && (w.resting || w.dynamic==0)
+    if retain {
+        if w.mesh.layer is .Some(saved) {
+            if same_camera(saved,v) { return clone_layer(saved,true) }
+        }
+    }
+    w.mesh.layer=.None
+    let f=camera(w,v)
+    draw_world(w,mut f,retain)
+    if retain { w.mesh.layer=.Some(clone_layer(f,false)) }
+    move f
+}
+
+test "unchanged terrain reuses depth but fresh water and camera edits invalidate correctly" {
+    let .Some(w)=new(16,14,10) else { assert false }
+    floor(mut w,1)
+    box_fill(mut w,0,0,1,10,14,1,3)
+    box_fill(mut w,11,4,1,4,4,5,9)
+    let v=View {width:512,height:360,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:4}
+    step(mut w,true)
+    let .Some(one)=raster(mut w,v) else { assert false }
+    assert !one.reused && one.fine_faces>0
+    assert water_ripple(mut w,5,5)
+    let .Some(two)=raster(mut w,v) else { assert false }
+    assert two.reused && two.pixels!=one.pixels
+    w.mesh.layer=.None
+    let .Some(fresh)=raster(mut w,v) else { assert false }
+    assert two.pixels==fresh.pixels
+    v.turn=1
+    let .Some(rot)=raster(mut w,v) else { assert false }
+    assert !rot.reused && rot.pixels!=fresh.pixels
+    assert erase(mut w,12,5,5)
+    let .Some(cut)=raster(mut w,v) else { assert false }
+    assert !cut.reused && cut.pixels!=rot.pixels
 }

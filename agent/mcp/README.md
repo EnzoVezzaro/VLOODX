@@ -159,3 +159,11 @@ First digit is run length minus one, next four encode RGB24 least significant
 digit first, final four encode a face tag in the same order. Zero is the
 background. For voxel index i the tag is 4 × (i+1) plus 0 for top, 1 for
 the positive camera U face or 2 for the positive camera V face.
+
+frame detail accepts 0 (auto), 1 (default), 2 or 4. Auto selects 2× from
+1.6 and 4× from 3.6 projected half-width pixels. detail in the response
+is the chosen multiplier. fine_faces counts submitted solid detail faces
+before depth rejection and is included in faces. edited_blocks counts
+visible candidate blocks meshed from linked 4³ material exceptions. Other
+pitches retain a separate microscope. reused indicates a retained native
+solid color/depth layer. The liquid surface is still drawn at every tick.
