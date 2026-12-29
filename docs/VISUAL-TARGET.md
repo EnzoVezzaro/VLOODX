@@ -52,3 +52,24 @@ voxel lab already matches the image.
 
 The supplied reference is visual direction. Its image data is not committed
 to this public repository.
+
+## Surface and arcade references
+
+- [Soil Studio](https://github.com/achrefelouafi/GrassSystemThreeJS) demonstrates
+  layered procedural surface detail. In the Matter Lab shader, world-space
+  variation breaks up grass coverage and reveals earth on the sides of turf
+  voxels. This shading does not create a new soil material or alter collision.
+- [Three.js Water](https://threejs.org/docs/pages/Water.html) illustrates
+  normal-based distortion and sunlight. The WebGL lab derives normals from
+  the native wave vertices and shades against a sky gradient. Nearby buildings
+  are not reflected. The CPU reference displays the same geometry without
+  the fragment shader.
+- [Andrew Khassapov's Three.js explosion](https://gist.github.com/AndrewKhassapov/eb87dab5af2a3eea246359efed06380c)
+  provides a reference for a spinning ring. Faceted highlights follow the
+  native prism event center and phase. They add no matter, collision or
+  independent simulation. Blood owns every voxel transfer.
+
+For review, rotate River Highlands to inspect soil on the slopes, disturb
+water in Tidal Archipelago, and drop a prism in the coastal plaza. Compare
+a paused frame with an unchanged redraw. A camera change must not change
+the tick, occupied count or native water balance.

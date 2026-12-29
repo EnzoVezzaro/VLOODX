@@ -1,5 +1,5 @@
 "use strict";
-import {projectIso,extentFor,nearestFace,rasterFace} from "./depth.mjs";
+import {ISO_Y,ISO_Z,projectIso,extentFor,nearestFace,rasterFace} from "./depth.mjs";
 const $=id=>document.getElementById(id);
 const canvas=$("view"), ctx=canvas.getContext("2d",{alpha:true});
 const gpuCanvas=$("gpu"),fxCanvas=$("fx"),fx=fxCanvas.getContext("2d");
@@ -57,6 +57,7 @@ function setPalette(id){
  rgb=new Map(swatches.map(h=>[h,[1,3,5].map(i=>parseInt(h.substring(i,i+2),16)/255)]));
 }
 setPalette(6);
+const lighting={};
 let gl=null,gpuProgram=null,gpuBuffer=null,gpuResolution=null,gpuVertices=new Float32Array(0),gpuCount=0,useGPU=false,gpuName="Canvas 2D";
 function initGPU(){
  try{
@@ -64,15 +65,49 @@ function initGPU(){
   if(!gl||gl.getParameter(gl.DEPTH_BITS)<16)throw Error("WebGL2 depth buffer unavailable");
   function shader(type,src){let s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s}
   let vs=shader(gl.VERTEX_SHADER,`#version 300 es
-  in vec3 a_pos;in vec3 a_color;in vec3 a_tile;out vec3 tile;out vec3 v_color;uniform vec2 u_resolution;
-  void main(){vec2 p=a_pos.xy/u_resolution*2.0-1.0;gl_Position=vec4(p.x,-p.y,a_pos.z,1.0);v_color=a_color;tile=a_tile;}`);
+  in vec3 a_pos;in vec3 a_color;in vec3 a_tile;uniform vec4 camera;uniform vec3 lattice;uniform vec2 iso;out vec3 world;out vec3 tile;out vec3 v_color;uniform vec2 u_resolution;
+  void main(){vec2 p=a_pos.xy/u_resolution*2.0-1.0;gl_Position=vec4(p.x,-p.y,a_pos.z,1.0);v_color=a_color;tile=a_tile;
+    // Invert projectIso so material coordinates survive camera movement.
+    vec2 screen=(a_pos.xy-camera.xy)/camera.z;
+    float depth=(1.-a_pos.z)*.5*camera.w-1.;
+    float slope=2.*iso.x/iso.y;
+    float z=(depth*iso.x-screen.y)/(iso.y+slope*iso.x);
+    float sum=depth-slope*z;
+    vec2 uv=.5*vec2(sum+screen.x,sum-screen.x);
+    if(lattice.z==1.)uv=vec2(lattice.x-uv.y,uv.x);
+    else if(lattice.z==2.)uv=lattice.xy-uv;
+    else if(lattice.z==3.)uv=vec2(uv.y,lattice.y-uv.x);
+    world=vec3(uv,z);}`);
   let fs=shader(gl.FRAGMENT_SHADER,`#version 300 es
-  precision highp float;in vec3 tile;in vec3 v_color;out vec4 frag;
+  precision highp float;uniform vec3 eye;in vec3 tile;in vec3 world;in vec3 v_color;out vec4 frag;
+  float grain(vec2 p){
+    vec3 q=fract(p.xyx*vec3(.1031,.11369,.13787));
+    q+=dot(q,q.yzx+19.19);
+    return fract((q.x+q.y)*q.z);
+  }
+  float patchNoise(vec2 p){
+    vec2 i=floor(p),a=smoothstep(vec2(0.),vec2(1.),fract(p));
+    return mix(mix(grain(i),grain(i+vec2(1,0)),a.x),
+      mix(grain(i+vec2(0,1)),grain(i+1.),a.x),a.y);
+  }
   void main(){
     vec2 uv=tile.xy;
     int m=int(tile.z+.5);
     float f=1.;
     float detail=1.-smoothstep(.09,.32,max(fwidth(uv.x),fwidth(uv.y)));
+    vec3 n=normalize(cross(dFdx(world),dFdy(world)));
+    if(m==8){
+      // A turf cap and a granular cut face, anchored to world coordinates.
+      vec2 ground=world.xy+world.z*vec2(.31,.27);
+      float clump=patchNoise(ground*.43);
+      float grit=grain(floor(ground*4.));
+      float cap=abs(n.z)>.6?1.:smoothstep(.65,.86,uv.y+.16*(grit-.5));
+      float cover=cap*smoothstep(.04,.39,clump+.12*(grit-.5));
+      vec3 earth=vec3(.60,.37,.20)*(.68+.52*clump+.24*(grit-.5));
+      float light=clamp(v_color.g*1.95,.35,1.15);
+      frag=vec4(mix(earth*light,v_color*(.77+.36*clump+.21*grit),cover),1.);
+      return;
+    }
     if(m==9){ // paired barrel tiles
       f=.92+.12*sin(uv.x*12.566)+.09*step(.86,uv.y);
     }else if(m==1||m==4||m==7||m==10){
@@ -83,7 +118,23 @@ function initGPU(){
     }else if(m==6){
       f=.9+.3*step(.76,fract(uv.x+.65*uv.y));
     }else if(m==3){
-      f=1.+.26*step(.91,uv.x)*step(.52,uv.y);
+      // Native wave vertices supply the slope. Static fine-scale variation
+      // only affects reflected sky color, never height or wave timing.
+      if(abs(n.z)>.45){
+        n*=sign(n.z);
+        vec2 p=world.xy;
+        float band=patchNoise(p*vec2(.23,.51));
+        float fine=patchNoise(p*vec2(.69,1.64));
+        vec3 normal=normalize(vec3(n.xy*1.85+vec2(band-.5,fine-.5)*.28,1.));
+
+        vec3 sky=reflect(-normalize(eye),normal);
+        float fresnel=.055+.55*pow(1.-clamp(dot(normal,normalize(eye)),0.,1.),3.);
+        float sun=pow(max(dot(sky,normalize(vec3(-.76,-.84,1.))),0.),92.);
+        vec3 body=v_color*(.79+.27*band+.11*fine);
+        vec3 reflection=mix(vec3(.91,.95,1.),vec3(.18,.48,.74),clamp(sky.z,0.,1.));
+        frag=vec4(mix(body,reflection,fresnel)+vec3(.66,.85,.83)*sun*.21,1.);
+        return;
+      }
     }
     frag=vec4(v_color*mix(1.,f,detail),1.);
   }`);
@@ -95,10 +146,12 @@ function initGPU(){
   gl.enableVertexAttribArray(b);gl.vertexAttribPointer(b,3,gl.FLOAT,false,36,12);
   const tile=gl.getAttribLocation(gpuProgram,"a_tile");
   gl.enableVertexAttribArray(tile);gl.vertexAttribPointer(tile,3,gl.FLOAT,false,36,24);
+  for(const key of ["camera","lattice","eye","iso"])lighting[key]=gl.getUniformLocation(gpuProgram,key);
+  gl.uniform2f(lighting.iso,ISO_Y,ISO_Z);
   timerExt=gl.getExtension("EXT_disjoint_timer_query_webgl2");
   gpuResolution=gl.getUniformLocation(gpuProgram,"u_resolution");
   gpuName="WebGL2";return true
- }catch(e){gl=null;$("renderer").value="canvas";$("renderer").options[0].disabled=true;return false}
+ }catch(e){console.warn("WebGL unavailable",e.message);gl=null;$("renderer").value="canvas";$("renderer").options[0].disabled=true;return false}
 }
 let timerExt=null,pendingGPU=null;
 initGPU();
@@ -117,6 +170,10 @@ function readGPU(){
 function flushGPU(reuse){
  gl.viewport(0,0,gpuCanvas.width,gpuCanvas.height);gl.clearColor(0,0,0,0);gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LESS);gl.depthMask(true);gl.clearDepth(1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
  gl.useProgram(gpuProgram);gl.uniform2f(gpuResolution,width,height);
+ gl.uniform4f(lighting.camera,transform.ox,transform.oy,transform.scale,transform.depthExtent);
+ gl.uniform3f(lighting.lattice,state.width,state.depth,rotation);
+ const [u,v]=axes();
+ gl.uniform3f(lighting.eye,u[0]+v[0],u[1]+v[1],2*ISO_Y/ISO_Z);
  gl.bindBuffer(gl.ARRAY_BUFFER,gpuBuffer);if(!reuse)gl.bufferData(gl.ARRAY_BUFFER,gpuVertices.byteLength,gl.DYNAMIC_DRAW);
  const start=reuse?staticFloats:0;
  gl.bufferSubData(gl.ARRAY_BUFFER,start*4,gpuVertices.subarray(start,gpuCount));
@@ -542,6 +599,18 @@ function prismAtmosphere(progress,age){
  glow(px,py,s*(4+progress*12),"#6fe2ff",alpha*.54);
  glow(px,py,s*(2+progress*5),"#ffe2a4",alpha*.38);
  for(let i=0;i<3;i++)ring(x,y,z+i*.4,2+progress*23+i*2.2,age*.1,["#a4f9ff","#ffdd9e","#6da9ed"][i],alpha*(.95-i*.2),Math.max(.8,s*.16));
+ // Faceted light around the native event. No independent debris state.
+ for(let i=0;i<26;i++){
+  const angle=i*Math.PI/13+progress*.34;
+  const radius=3+progress*22;
+  const q=worldPoint(x+Math.cos(angle)*radius,y+Math.sin(angle)*radius,z+2);
+  const size=Math.max(2,s*1.45)*Math.sqrt(alpha);
+  fx.save();fx.translate(...q);fx.rotate(angle+progress*4);
+  fx.globalAlpha=alpha*.92;
+  fx.fillStyle=i%3?"#87f7ff":"#ffcc78";
+  fx.beginPath();fx.moveTo(0,-size);fx.lineTo(size*.58,0);fx.lineTo(0,size);fx.lineTo(-size*.58,0);fx.closePath();fx.fill();
+  fx.strokeStyle="#fff6cf";fx.lineWidth=.8;fx.stroke();fx.restore();
+ }
  for(let i=0;i<90;i++){
   const a=rand(i+1)*Math.PI*2,r=(2+rand(i+3)*4)+progress*(7+rand(i+11)*18);
   const zoff=3+Math.sin(progress*Math.PI)*(rand(i+27)*13);
