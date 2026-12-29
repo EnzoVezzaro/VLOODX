@@ -136,6 +136,91 @@ priv fn diagonal(a:Vec<f64>,i:u64,nx:u64,ny:u64,nz:u64)->f64 {
 // Transactional step: construct candidate face field, solve pressure,
 // reject failed residual/CFL, then apply the same conservative donor face
 // flux once with opposite signs to neighboring fraction cells.
+priv struct Projected { u:Vec<f64>,v:Vec<f64>,w:Vec<f64>,p:Vec<f64>,residual:f64,iterations:u64 }
+priv fn project(t:Tank,a:Vec<f64>,move u:Vec<f64>,move v:Vec<f64>,move w:Vec<f64>,dt:f64)->Option<Projected> {
+    let nx=t.nx
+    let ny=t.ny
+    let nz=t.nz
+    let layer=nx*ny
+    let count=layer*nz
+    let dx=t.dx
+    let rhs:Vec<f64>=Vec.filled(count,0.0)
+    let p:Vec<f64>=if t.valid { t.p.clone() } else { Vec.filled(count,0.0) }
+    let r:Vec<f64>=Vec.filled(count,0.0)
+    let d:Vec<f64>=Vec.filled(count,0.0)
+    let ap:Vec<f64>=Vec.filled(count,0.0)
+    let invdiag:Vec<f64>=Vec.filled(count,0.0)
+    let mean:f64=0.0
+    for i in 0..count {
+        rhs[i]=-dx*dx*div(t,u,v,w,i%nx,(i/nx)%ny,i/layer)/dt
+        mean+=rhs[i]
+        invdiag[i]=1.0/diagonal(a,i,nx,ny,nz)
+    }
+    mean/=count.to_f64()
+    let rr:f64=0.0
+    let rz:f64=0.0
+    for i in 0..count {
+        rhs[i]-=mean
+        r[i]=rhs[i]-lap(a,p,i,nx,ny,nz)
+        d[i]=r[i]*invdiag[i]
+        rr+=sq(r[i])
+        rz+=r[i]*d[i]
+    }
+    // Absolute divergence residual target, plus finite relative tolerance.
+    let target=count.to_f64()*sq(1e-9*dx*dx/dt)
+    let iter:u64=0
+    while rr>target && iter<32*(nx+ny+nz) {
+        let denom:f64=0.0
+        for i in 0..count { ap[i]=lap(a,d,i,nx,ny,nz)
+            denom+=d[i]*ap[i] }
+        if denom<=0.0 || !finite(denom) || rz<=0.0 { return .None }
+        let alpha=rz/denom
+        let next_rr:f64=0.0
+        let next_rz:f64=0.0
+        for i in 0..count {
+            p[i]+=alpha*d[i]
+            r[i]-=alpha*ap[i]
+            next_rr+=sq(r[i])
+            next_rz+=sq(r[i])*invdiag[i]
+        }
+        if !finite(next_rr) || !finite(next_rz) { return .None }
+        let ratio=next_rz/rz
+        for i in 0..count { d[i]=r[i]*invdiag[i]+ratio*d[i] }
+        rr=next_rr
+        rz=next_rz
+        iter+=1
+    }
+    if rr>target { return .None }
+    let gauge:f64=0.0
+    for j in 0..layer { gauge+=p[(nz-1)*layer+j] }
+    gauge/=layer.to_f64()
+    let residual:f64=0.0
+    for i in 0..count { p[i]-=gauge }
+    for i in 0..count { residual+=sq((lap(a,p,i,nx,ny,nz)-rhs[i])/(dx*dx)) }
+    let scale=dt/dx
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 1..nx {
+                let i=ci(t,x,y,z)
+                u[ui(t,x,y,z)]-=scale*beta(a[i],a[i-1])*(p[i]-p[i-1])
+            }
+        }
+        for y in 1..ny {
+            for x in 0..nx {
+                let i=ci(t,x,y,z)
+                v[vi(t,x,y,z)]-=scale*beta(a[i],a[i-nx])*(p[i]-p[i-nx])
+            }
+        }
+    }
+    for z in 1..nz {
+        for j in 0..layer {
+            let i=z*layer+j
+            w[i]-=scale*beta(a[i],a[i-layer])*(p[i]-p[i-layer])
+        }
+    }
+    .Some(Projected { u:move u,v:move v,w:move w,p:move p,residual:std.f64.sqrt(residual/count.to_f64()),iterations:iter })
+}
+
 pub fn step(mut t:Tank,dt:f64)->Option<Report> {
     if !finite(dt) || dt<=0.0 || dt>0.02 { return .None }
     let nx=t.nx
@@ -178,80 +263,12 @@ pub fn step(mut t:Tank,dt:f64)->Option<Report> {
             }
         }
     }
-    let rhs:Vec<f64>=Vec.filled(count,0.0)
-    let p:Vec<f64>=if t.valid { t.p.clone() } else { Vec.filled(count,0.0) }
-    let r:Vec<f64>=Vec.filled(count,0.0)
-    let d:Vec<f64>=Vec.filled(count,0.0)
-    let ap:Vec<f64>=Vec.filled(count,0.0)
-    let invdiag:Vec<f64>=Vec.filled(count,0.0)
-    let mean:f64=0.0
-    for i in 0..count {
-        rhs[i]=-dx*dx*div(t,u,v,w,i%nx,(i/nx)%ny,i/layer)/dt
-        mean+=rhs[i]
-        invdiag[i]=1.0/diagonal(t.a,i,nx,ny,nz)
-    }
-    mean/=count.to_f64()
-    let rr:f64=0.0
-    let rz:f64=0.0
-    for i in 0..count {
-        rhs[i]-=mean
-        r[i]=rhs[i]-lap(t.a,p,i,nx,ny,nz)
-        d[i]=r[i]*invdiag[i]
-        rr+=sq(r[i])
-        rz+=r[i]*d[i]
-    }
-    // Absolute divergence residual target, plus finite relative tolerance.
-    let target=count.to_f64()*sq(1e-9*dx*dx/dt)
-    let iter:u64=0
-    while rr>target && iter<32*(nx+ny+nz) {
-        let denom:f64=0.0
-        for i in 0..count { ap[i]=lap(t.a,d,i,nx,ny,nz)
-            denom+=d[i]*ap[i] }
-        if denom<=0.0 || !finite(denom) || rz<=0.0 { return .None }
-        let alpha=rz/denom
-        let next_rr:f64=0.0
-        let next_rz:f64=0.0
-        for i in 0..count {
-            p[i]+=alpha*d[i]
-            r[i]-=alpha*ap[i]
-            next_rr+=sq(r[i])
-            next_rz+=sq(r[i])*invdiag[i]
-        }
-        if !finite(next_rr) || !finite(next_rz) { return .None }
-        let ratio=next_rz/rz
-        for i in 0..count { d[i]=r[i]*invdiag[i]+ratio*d[i] }
-        rr=next_rr
-        rz=next_rz
-        iter+=1
-    }
-    if rr>target { return .None }
-    let gauge:f64=0.0
-    for j in 0..layer { gauge+=p[(nz-1)*layer+j] }
-    gauge/=layer.to_f64()
-    let residual:f64=0.0
-    for i in 0..count { p[i]-=gauge }
-    for i in 0..count { residual+=sq((lap(t.a,p,i,nx,ny,nz)-rhs[i])/(dx*dx)) }
+    let .Some(pr)=project(t,t.a,move u,move v,move w,dt) else { return .None }
+    let u=move pr.u
+    let v=move pr.v
+    let w=move pr.w
+    let p=move pr.p
     let scale=dt/dx
-    for z in 0..nz {
-        for y in 0..ny {
-            for x in 1..nx {
-                let i=ci(t,x,y,z)
-                u[ui(t,x,y,z)]-=scale*beta(t.a[i],t.a[i-1])*(p[i]-p[i-1])
-            }
-        }
-        for y in 1..ny {
-            for x in 0..nx {
-                let i=ci(t,x,y,z)
-                v[vi(t,x,y,z)]-=scale*beta(t.a[i],t.a[i-nx])*(p[i]-p[i-nx])
-            }
-        }
-    }
-    for z in 1..nz {
-        for j in 0..layer {
-            let i=z*layer+j
-            w[i]-=scale*beta(t.a[i],t.a[i-layer])*(p[i]-p[i-layer])
-        }
-    }
     let cfl:f64=0.0
     let divmax:f64=0.0
     for z in 0..nz {
@@ -290,7 +307,7 @@ pub fn step(mut t:Tank,dt:f64)->Option<Report> {
             next[i]+=f
         }
     }
-    if t.geometric { sharpen(t,mut next,u,v,w,scale) }
+    if t.geometric { let _used=sharpen(t,mut next,u,v,w,scale) }
     let clipped:f64=0.0
     for i in 0..count {
         if !finite(next[i]) || next[i]<-1e-8 || next[i]>1.00000001 { return .None }
@@ -306,8 +323,8 @@ pub fn step(mut t:Tank,dt:f64)->Option<Report> {
     t.w=move w
     t.a=move next
     t.p=move p
-    t.residual=std.f64.sqrt(residual/count.to_f64())
-    t.iterations=iter
+    t.residual=pr.residual
+    t.iterations=pr.iterations
     t.cfl=cfl
     t.valid=true
     .Some(snapshot(t))

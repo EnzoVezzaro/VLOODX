@@ -1,0 +1,136 @@
+namespace vloodx.vof_water_tank
+
+// Ordinary near-room-temperature Newtonian dynamic viscosity in Pa s.
+// Water 1.002 mPa s, air 18.1 µPa s. Cell mixture is volume weighted;
+// shear edges use average of 4 cell viscosities. Free-slip closed walls.
+priv fn mu(a:f64)->f64 { 0.0000181+(0.001002-0.0000181)*a }
+priv fn edge_mu(a:f64,b:f64,c:f64,d:f64)->f64 { 0.25*(mu(a)+mu(b)+mu(c)+mu(d)) }
+priv fn xy(t:Tank,x:u64,y:u64,z:u64)->u64 { (z*(t.ny+1)+y)*(t.nx+1)+x }
+priv fn xz(t:Tank,x:u64,y:u64,z:u64)->u64 { (z*t.ny+y)*(t.nx+1)+x }
+priv fn yz(t:Tank,x:u64,y:u64,z:u64)->u64 { (z*(t.ny+1)+y)*t.nx+x }
+
+// Full symmetric Newtonian stress at staggered cells/edges. Internal
+// traction differences cancel; tangential wall shear stress exactly zero.
+priv fn viscous_step(t:Tank,a:Vec<f64>,mut u:Vec<f64>,mut v:Vec<f64>,mut w:Vec<f64>,dt:f64)->bool {
+    let dx=t.dx
+    let inv=1.0/dx
+    if dt*max(mu(0.0)/ra(),mu(1.0)/rw())*inv*inv>1.0/12.0 { return false }
+    let xx:Vec<f64>=Vec.filled(a.len(),0.0)
+    let yy:Vec<f64>=Vec.filled(a.len(),0.0)
+    let zz:Vec<f64>=Vec.filled(a.len(),0.0)
+    let sxy:Vec<f64>=Vec.filled((t.nx+1)*(t.ny+1)*t.nz,0.0)
+    let sxz:Vec<f64>=Vec.filled((t.nx+1)*t.ny*(t.nz+1),0.0)
+    let syz:Vec<f64>=Vec.filled(t.nx*(t.ny+1)*(t.nz+1),0.0)
+    for z in 0..t.nz {
+        for y in 0..t.ny {
+            for x in 0..t.nx {
+                let i=ci(t,x,y,z)
+                let scale=2.0*mu(a[i])*inv
+                xx[i]=scale*(u[ui(t,x+1,y,z)]-u[ui(t,x,y,z)])
+                yy[i]=scale*(v[vi(t,x,y+1,z)]-v[vi(t,x,y,z)])
+                zz[i]=scale*(w[ci(t,x,y,z+1)]-w[i])
+            }
+        }
+        for y in 1..t.ny {
+            for x in 1..t.nx {
+                let i=ci(t,x,y,z)
+                let m=edge_mu(a[i],a[i-1],a[i-t.nx],a[i-t.nx-1])
+                sxy[xy(t,x,y,z)]=m*inv*(u[ui(t,x,y,z)]-u[ui(t,x,y-1,z)]+v[vi(t,x,y,z)]-v[vi(t,x-1,y,z)])
+            }
+        }
+    }
+    let layer=t.nx*t.ny
+    for z in 1..t.nz {
+        for y in 0..t.ny {
+            for x in 1..t.nx {
+                let i=ci(t,x,y,z)
+                let m=edge_mu(a[i],a[i-1],a[i-layer],a[i-layer-1])
+                sxz[xz(t,x,y,z)]=m*inv*(u[ui(t,x,y,z)]-u[ui(t,x,y,z-1)]+w[i]-w[i-1])
+            }
+        }
+        for y in 1..t.ny {
+            for x in 0..t.nx {
+                let i=ci(t,x,y,z)
+                let m=edge_mu(a[i],a[i-t.nx],a[i-layer],a[i-layer-t.nx])
+                syz[yz(t,x,y,z)]=m*inv*(v[vi(t,x,y,z)]-v[vi(t,x,y,z-1)]+w[i]-w[i-t.nx])
+            }
+        }
+    }
+    for z in 0..t.nz {
+        for y in 0..t.ny {
+            for x in 1..t.nx {
+                let i=ci(t,x,y,z)
+                u[ui(t,x,y,z)]+=dt*inv*(xx[i]-xx[i-1]+sxy[xy(t,x,y+1,z)]-sxy[xy(t,x,y,z)]+sxz[xz(t,x,y,z+1)]-sxz[xz(t,x,y,z)])/massface(a,i,i-1)
+            }
+        }
+        for y in 1..t.ny {
+            for x in 0..t.nx {
+                let i=ci(t,x,y,z)
+                v[vi(t,x,y,z)]+=dt*inv*(yy[i]-yy[i-t.nx]+sxy[xy(t,x+1,y,z)]-sxy[xy(t,x,y,z)]+syz[yz(t,x,y,z+1)]-syz[yz(t,x,y,z)])/massface(a,i,i-t.nx)
+            }
+        }
+    }
+    for z in 1..t.nz {
+        for y in 0..t.ny {
+            for x in 0..t.nx {
+                let i=ci(t,x,y,z)
+                w[i]+=dt*inv*(zz[i]-zz[i-layer]+sxz[xz(t,x+1,y,z)]-sxz[xz(t,x,y,z)]+syz[yz(t,x,y+1,z)]-syz[yz(t,x,y,z)])/massface(a,i,i-layer)
+            }
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+pub struct ViscousMeasure {
+    pub n:u64
+    pub time_s:f64
+    pub analytical_amplitude:f64
+    pub discrete_amplitude:f64
+    pub measured_amplitude:f64
+    pub continuum_error:f64
+    pub discrete_error:f64
+}
+
+// Homogeneous water, divergence-free Taylor-Green spatial mode restricted
+// to the free-slip square, with z-invariance. Tests this actual physical
+// symmetric viscous operator alone, not nonlinear transport accuracy.
+pub fn viscosity_measure(n:u64,steps:u64,dt:f64)->Option<ViscousMeasure> {
+    let .Some(t)=new(n,0.0) else { return .None }
+    let theta=3.141592653589793/n.to_f64()
+    let u=t.u.clone()
+    let v=t.v.clone()
+    let w=t.w.clone()
+    let a:Vec<f64>=Vec.filled(t.a.len(),1.0)
+    for z in 0..t.nz {
+        for y in 0..n {
+            for x in 1..n { u[ui(t,x,y,z)]=0.1*std.f64.sin(theta*x.to_f64())*std.f64.cos(theta*(y.to_f64()+0.5)) }
+        }
+        for y in 1..n {
+            for x in 0..n { v[vi(t,x,y,z)]=-0.1*std.f64.cos(theta*(x.to_f64()+0.5))*std.f64.sin(theta*y.to_f64()) }
+        }
+    }
+    let j=ui(t,n/2,0,0)
+    let initial=u[j]
+    let factor=1.0-dt*mu(1.0)/rw()*8.0*sq(std.f64.sin(theta*0.5))/sq(t.dx)
+    let expected_discrete=0.0
+    expected_discrete=initial
+    for _ in 0..steps {
+        if !viscous_step(t,a,mut u,mut v,mut w,dt) { return .None }
+        expected_discrete*=factor
+    }
+    let analytical=initial*std.f64.exp(-2.0*mu(1.0)/rw()*sq(3.141592653589793/0.4)*dt*steps.to_f64())
+    .Some(ViscousMeasure { n,time_s:dt*steps.to_f64(),analytical_amplitude:analytical,discrete_amplitude:expected_discrete,measured_amplitude:u[j],continuum_error:abs(u[j]-analytical),discrete_error:abs(u[j]-expected_discrete) })
+}
+
+test "VOF physical viscous stress matches discrete and continuum shear decay" {
+    let .Some(a)=viscosity_measure(4,100,0.02) else { assert false
+        return }
+    let .Some(b)=viscosity_measure(8,100,0.02) else { assert false
+        return }
+    let .Some(c)=viscosity_measure(12,100,0.02) else { assert false
+        return }
+    assert a.discrete_error<1e-12 && b.discrete_error<1e-12 && c.discrete_error<1e-12
+    assert b.continuum_error<a.continuum_error && c.continuum_error<b.continuum_error
+    assert c.measured_amplitude<c.analytical_amplitude+0.000001
+}
