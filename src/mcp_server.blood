@@ -44,6 +44,8 @@ pub struct WorldArgs {
 pub struct AgentWorld {
     pub world:vloodx.voxel.World
     pub journal:vloodx.replay.Session
+    pub micro:vloodx.microcells.MicroWorld
+    pub rigid:vloodx.rigid.Scene
 }
 
 // One bounded scratch world per MCP session. Explicit operation names;
@@ -217,11 +219,15 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         let world_tool=mcp.Tool.new("vloodx_world","Create, inspect and edit one isolated 3D voxel scratch world; step real Blood physics, load ordinary native fixtures, edit grid/cube bodies in engine coordinates, configure a metric grid, edit water and temperature, apply natural weather or sample a bounded native frame. No persistent project writes.",move world_schema)
         let journal_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","put","erase","move","step","temperature","weather_start","weather_stop","inspect","snapshot","save","restore","publish"]},"width":{"type":"integer","minimum":1,"maximum":192},"depth":{"type":"integer","minimum":1,"maximum":128},"height":{"type":"integer","minimum":1,"maximum":96},"edge_dmm":{"type":"integer","minimum":1,"maximum":10000},"gravity_mm":{"type":"integer","minimum":1000,"maximum":25000},"x":{"type":"integer","minimum":0,"maximum":191},"y":{"type":"integer","minimum":0,"maximum":127},"z":{"type":"integer","minimum":0,"maximum":95},"tx":{"type":"integer","minimum":0,"maximum":191},"ty":{"type":"integer","minimum":0,"maximum":127},"tz":{"type":"integer","minimum":0,"maximum":95},"id":{"type":"integer","minimum":0,"maximum":9007199254740991},"value":{"type":"integer","minimum":0,"maximum":12},"text":{"type":"string","maxLength":2097152}},"required":["op"]}"#)?
         let journal_tool=mcp.Tool.new("vloodx_journal","Bounded deterministic native grid journal. Create, record ordinary world edits/steps, save or restore caller-owned JSON, or explicitly publish a reconstructed copy into vloodx_world. No filesystem access or arbitrary code.",move journal_schema)
+        let micro_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","link","stats","set_block","set_cell","inspect","activate","step","configure","regrid","slice","vertical_slice"]},"target":{"type":"string","enum":["scratch","world"]},"width":{"type":"integer","minimum":1,"maximum":16},"depth":{"type":"integer","minimum":1,"maximum":16},"height":{"type":"integer","minimum":1,"maximum":16},"x":{"type":"integer","minimum":0,"maximum":192000},"y":{"type":"integer","minimum":0,"maximum":128000},"z":{"type":"integer","minimum":0,"maximum":96000},"material":{"type":"integer","minimum":0,"maximum":12},"divisions":{"type":"integer","minimum":1,"maximum":1000},"edge_dmm":{"type":"integer","minimum":1,"maximum":10000},"gravity_mm":{"type":"integer","minimum":1000,"maximum":25000},"steps":{"type":"integer","minimum":1,"maximum":120},"sw":{"type":"integer","minimum":1,"maximum":100},"sh":{"type":"integer","minimum":1,"maximum":100}},"required":["op"]}"#)?
+        let micro_tool=mcp.Tool.new("vloodx_microcells","Bounded native fine microcell storage, material queries, slices and local grain gravity. Explicit scratch or linked active world target; linked physics steps through vloodx_world.",move micro_schema)
+        let rigid_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","workshop","disk","plane","step","snapshot"]},"x":{"type":"number","minimum":-100,"maximum":100},"y":{"type":"number","minimum":-100,"maximum":100},"radius":{"type":"number","minimum":0.01,"maximum":5},"mass":{"type":"number","minimum":0.001,"maximum":100},"friction":{"type":"number","minimum":0,"maximum":2},"bounce":{"type":"number","minimum":0,"maximum":1},"nx":{"type":"number","minimum":-1,"maximum":1},"ny":{"type":"number","minimum":-1,"maximum":1},"offset":{"type":"number","minimum":-100,"maximum":100},"gravity":{"type":"number","minimum":0,"maximum":25},"steps":{"type":"integer","minimum":1,"maximum":60}},"required":["op"]}"#)?
+        let rigid_tool=mcp.Tool.new("vloodx_rigid","Independent native planar rigid disk scratch solver. Create ordinary disks and unit planes; inspect positions, rotations and fixed-step gravity. Not a coupled voxel world.",move rigid_schema)
         let catalog = mcp.Catalog.new(
             tools: [tool.with_annotations(mcp.Tool.Annotations {
                 read_only_hint: .Some(true), destructive_hint: .Some(false),
                 idempotent_hint: .Some(true), open_world_hint: .Some(false)
-            }),world_tool.with_annotations(mcp.Tool.Annotations {read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),journal_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)})],
+            }),world_tool.with_annotations(mcp.Tool.Annotations {read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),journal_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),micro_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),rigid_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)})],
             resources: .Static([mcp.Resource {
                 uri: "vloodx://engine/contracts",
                 name: "Scalar world contracts",
@@ -235,12 +241,13 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         let session = mcp.Session.new(mcp.Session.Config.new("vloodx", "0.7.4"), move catalog)?
         let .Some(initial)=vloodx.voxel.new(8,8,8) else { return 1 }
         let .Some(journal)=vloodx.replay.new(vloodx.replay.Config{width:8,depth:8,height:8,edge_dmm:2500,gravity_mm:9810}) else {return 1}
-        let state=AgentWorld { world:move initial,journal:move journal }
+        let .Some(micro)=vloodx.microcells.new(2,2,2,8,65536) else {return 1}
+        let state=AgentWorld { world:move initial,journal:move journal,micro:move micro,rigid:vloodx.rigid.new() }
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
             match move event {
                 .CallTool(call) => {
-                    let result = if call.name=="vloodx_world" { execute_world(mut state,call) } else if call.name=="vloodx_journal" {execute_journal(mut state,call)} else { execute(call) }
+                    let result = if call.name=="vloodx_world" { execute_world(mut state,call) } else if call.name=="vloodx_journal" {execute_journal(mut state,call)} else if call.name=="vloodx_microcells" {execute_micro(mut state,call)} else if call.name=="vloodx_rigid" {execute_rigid(mut state,call)} else { execute(call) }
                     let _ = session.reply_tool(call.id, move result)
                 },
                 .ReadResource(request) => {

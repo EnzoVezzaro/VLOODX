@@ -16,6 +16,10 @@ def world(i, op, **arguments):
     return message(i, "tools/call", {"name":"vloodx_world","arguments":{"op":op,**arguments}})
 def journal(i,op,**arguments):
     return message(i,"tools/call",{"name":"vloodx_journal","arguments":{"op":op,**arguments}})
+def micro(i,op,**arguments):
+    return message(i,"tools/call",{"name":"vloodx_microcells","arguments":{"op":op,**arguments}})
+def rigid(i,op,**arguments):
+    return message(i,"tools/call",{"name":"vloodx_rigid","arguments":{"op":op,**arguments}})
 
 args = {"width": 48, "height": 32, "steps": 120}
 requests = [
@@ -84,6 +88,31 @@ requests = [
     journal(77,"save"),
     journal(78,"publish"),
     world(79,"snapshot"),
+    micro(90,"create",width=1,depth=1,height=2,divisions=10),
+    micro(91,"set_block",z=0,material=1),
+    micro(92,"set_cell",x=2,y=2,z=15,material=2),
+    micro(93,"activate",x=2,y=2,z=15),
+    micro(94,"inspect",x=2,y=2,z=15),
+    micro(95,"step",steps=120),
+    micro(96,"inspect",x=2,y=2,z=10),
+    micro(97,"slice",x=0,y=0,z=10,sw=10,sh=10),
+    micro(98,"step",steps=121),
+    world(100,"create",width=2,depth=2,height=2),
+    world(101,"put",x=0,y=0,z=0,material=1),
+    micro(102,"link",target="world",divisions=10),
+    micro(103,"set_cell",target="world",x=2,y=2,z=15,material=2),
+    micro(104,"activate",target="world",x=2,y=2,z=15),
+    micro(105,"step",target="world",steps=10),
+    world(106,"step",steps=5),
+    world(107,"step",steps=5),
+    micro(108,"inspect",target="world",x=2,y=2,z=10),
+    rigid(110,"create"),
+    rigid(111,"plane",nx=0,ny=1,offset=0),
+    rigid(112,"disk",x=0,y=2,radius=0.25,mass=1),
+    rigid(113,"step",steps=60),
+    rigid(114,"snapshot"),
+    rigid(115,"plane",nx=0.5,ny=0.5,offset=0),
+
 
 
 ]
@@ -92,7 +121,7 @@ result = subprocess.run([server], input="\n".join(map(json.dumps,requests))+"\n"
 replies = {r["id"]:r for r in map(json.loads,result.stdout.splitlines()) if "id" in r}
 assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {"tools","resources","prompts"} <= replies[1]["result"]["capabilities"].keys()
-assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal"}
+assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid"}
 a,b,c = [replies[i]["result"]["structuredContent"] for i in (3,4,5)]
 assert a == b
 assert a["pixels"] != c["pixels"]
@@ -147,6 +176,15 @@ p=subprocess.run([server],input="\n".join(map(json.dumps,extra))+"\n",capture_ou
 ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in (80,81,82,83)}
 assert ret[81]==result(75) and ret[82]["tick"]==5 and ret[83]["runs"]==result(79)["runs"]
 print("PASS: native physical cube ID and metric movement, stale grid guard, ordinary fixture and water tools, persisted journal restored across independent MCP processes.")
+assert result(90)["cells_per_axis"]==10 and result(93)["active_particles"]==1
+assert result(94)["grain_id"]>0 and result(96)["grain_id"]==result(94)["grain_id"]
+assert result(96)["material"]==2 and result(97)["width"]==10
+assert replies[98]["result"]["isError"]
+assert result(102)["cells_per_axis"]==10 and result(104)["active_particles"]==1
+assert replies[105]["result"]["isError"] and result(108)["grain_id"]>0
+assert result(113)["ticks"]==60 and result(113)["bodies"][0]["y"]<2
+assert result(114)==result(113) and replies[115]["result"]["isError"]
+print("PASS: actual native microcell grain settles with stable ID in independent and linked authority; bounded native rigid disk steps under gravity.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")

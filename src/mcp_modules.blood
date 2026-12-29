@@ -1,0 +1,140 @@
+namespace vloodx.mcp_server
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MicroArgs {
+    pub op:str
+    pub target:str="scratch"
+    pub width:u64=2
+    pub depth:u64=2
+    pub height:u64=2
+    pub x:u64=0
+    pub y:u64=0
+    pub z:u64=0
+    pub material:u8=1
+    pub divisions:u64=100
+    pub edge_dmm:u64=2500
+    pub gravity_mm:u64=9810
+    pub steps:u64=1
+    pub sw:u64=16
+    pub sh:u64=16
+}
+
+@derive(std.Json)
+pub struct MicroCell {
+    pub material:u8
+    pub grain_id:u64
+}
+
+priv fn micro_op(mut world:vloodx.microcells.MicroWorld,a:MicroArgs,linked:bool)->mcp.Tool.Result {
+    match a.op {
+        "stats" => (),
+        "set_block" => {
+            if linked || !vloodx.microcells.set_block(mut world,a.x,a.y,a.z,a.material) {return mcp.Tool.Result.error("block edit rejected; linked world uses coarse world edits")}
+        },
+        "set_cell" => {
+            if !vloodx.microcells.set_cell(mut world,a.x,a.y,a.z,a.material) {return mcp.Tool.Result.error("fine cell edit rejected")}
+        },
+        "inspect" => {
+            let .Some(m)=vloodx.microcells.material_at(world,a.x,a.y,a.z) else {return mcp.Tool.Result.error("outside micro world")}
+            return mcp.Tool.Result.structured(MicroCell{material:m,grain_id:vloodx.microcells.grain_id(world,a.x,a.y,a.z)}) ?? mcp.Tool.Result.error("micro_encoding_failed")
+        },
+        "activate" => {
+            if !vloodx.microcells.activate(mut world,a.x,a.y,a.z) {return mcp.Tool.Result.error("grain activation rejected")}
+        },
+        "step" => {
+            if linked || a.steps>120 || !vloodx.microcells.step_gravity(mut world,a.steps) {return mcp.Tool.Result.error("scratch grain step requires 1..120 ticks; use active world step for linked grains")}
+        },
+        "configure" => {
+            if linked || !vloodx.microcells.configure_edge(mut world,a.edge_dmm,a.gravity_mm) {return mcp.Tool.Result.error("scratch metric profile rejected")}
+        },
+        "regrid" => {
+            if linked || a.divisions>1000 || !vloodx.microcells.regrid(mut world,a.divisions) {return mcp.Tool.Result.error("scratch subdivisions rejected")}
+        },
+        "slice" | "vertical_slice" => {
+            let slice=if a.op=="slice" { vloodx.microcells.slice(world,a.x,a.y,a.z,a.sw,a.sh) } else { vloodx.microcells.vertical_slice(world,a.x,a.z,a.y,a.sw,a.sh) }
+            let .Some(out)=move slice else {return mcp.Tool.Result.error("invalid fine slice")}
+            return mcp.Tool.Result.structured(out) ?? mcp.Tool.Result.error("micro_encoding_failed")
+        },
+        _ => return mcp.Tool.Result.error("unknown microcell operation")
+    }
+    mcp.Tool.Result.structured(vloodx.microcells.stats(world)) ?? mcp.Tool.Result.error("micro_encoding_failed")
+}
+
+pub fn execute_micro(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<MicroArgs>() else {return mcp.Tool.Result.error("invalid_micro_arguments")}
+    if a.target=="scratch" {
+        if a.op=="create" {
+            if a.width>16 || a.depth>16 || a.height>16 || a.width*a.depth*a.height>1024 || a.divisions<1 || a.divisions>1000 {return mcp.Tool.Result.error("scratch microcell limits exceeded")}
+            let .Some(w)=vloodx.microcells.new(a.width,a.depth,a.height,1024,65536) else {return mcp.Tool.Result.error("invalid micro dimensions")}
+            if !vloodx.microcells.configure_edge(mut w,a.edge_dmm,a.gravity_mm) || !vloodx.microcells.regrid(mut w,a.divisions) {return mcp.Tool.Result.error("invalid micro configuration")}
+            state.micro=move w
+            return mcp.Tool.Result.structured(vloodx.microcells.stats(state.micro)) ?? mcp.Tool.Result.error("micro_encoding_failed")
+        }
+        micro_op(mut state.micro,a,false)
+    } else if a.target=="world" {
+        if !vloodx.voxel.host_grid_active(state.world) {return mcp.Tool.Result.error("active world is not a grid")}
+        if a.op=="link" || a.op=="regrid" {
+            if a.divisions>1000 || a.divisions<1 || !vloodx.voxel.resize_fine(mut state.world,a.divisions) {return mcp.Tool.Result.error("active fine refinement rejected")}
+            return mcp.Tool.Result.structured(vloodx.microcells.stats(state.world.fine)) ?? mcp.Tool.Result.error("micro_encoding_failed")
+        }
+        if !vloodx.voxel.host_fine_linked(state.world) {return mcp.Tool.Result.error("link active world fine storage explicitly before accessing")}
+        micro_op(mut state.world.fine,a,true)
+    } else {
+        mcp.Tool.Result.error("unknown micro target")
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RigidArgs {
+    pub op:str
+    pub x:f64=0.0
+    pub y:f64=1.0
+    pub radius:f64=0.1
+    pub mass:f64=1.0
+    pub friction:f64=0.5
+    pub bounce:f64=0.0
+    pub nx:f64=0.0
+    pub ny:f64=1.0
+    pub offset:f64=0.0
+    pub gravity:f64=9.81
+    pub steps:u64=1
+}
+
+@derive(std.Json)
+pub struct RigidState {
+    pub ticks:u64
+    pub bodies:Vec<vloodx.rigid.Body>
+    pub planes:Vec<vloodx.rigid.Plane>
+}
+priv fn rigid_report(s:vloodx.rigid.Scene)->RigidState {
+    let bodies:Vec<vloodx.rigid.Body>=[]
+    for b in s.bodies {bodies.push(vloodx.rigid.copy_body(b))}
+    RigidState{ticks:s.ticks,bodies:move bodies,planes:s.planes.clone()}
+}
+
+pub fn execute_rigid(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<RigidArgs>() else {return mcp.Tool.Result.error("invalid_rigid_arguments")}
+    match a.op {
+        "create" => {state.rigid=vloodx.rigid.new()},
+        "workshop" => {state.rigid=vloodx.rigid.workshop()},
+        "disk" => {
+            if !(a.x>= -100.0 && a.x<=100.0 && a.y>= -100.0 && a.y<=100.0 && a.radius>=0.01 && a.radius<=5.0 && a.mass>=0.001 && a.mass<=100.0)
+                || !vloodx.rigid.disk(mut state.rigid,a.x,a.y,a.radius,a.mass,a.friction,a.bounce) {return mcp.Tool.Result.error("ordinary disk out of bounds")}
+        },
+        "plane" => {
+            if state.rigid.planes.len()>=16 || !(a.offset>= -100.0 && a.offset<=100.0) {return mcp.Tool.Result.error("plane quota or bounds exceeded")}
+            let norm=std.f64.sqrt(a.nx*a.nx+a.ny*a.ny)
+            if !(norm>=0.999999 && norm<=1.000001) {return mcp.Tool.Result.error("plane requires unit normal")}
+            state.rigid.planes.push(vloodx.rigid.Plane{nx:a.nx/norm,ny:a.ny/norm,offset:a.offset})
+        },
+        "step" => {
+            if a.steps<1 || a.steps>60 || !(a.gravity>=0.0 && a.gravity<=25.0) {return mcp.Tool.Result.error("rigid step limit 1..60; gravity 0..25 m/s²")}
+            for _ in 0..a.steps {if !vloodx.rigid.step(mut state.rigid,a.gravity) {return mcp.Tool.Result.error("rigid native step limit reached; inspect current ticks")}}
+        },
+        "snapshot" => (),
+        _ => return mcp.Tool.Result.error("unknown rigid operation")
+    }
+    mcp.Tool.Result.structured(rigid_report(state.rigid)) ?? mcp.Tool.Result.error("rigid_encoding_failed")
+}
