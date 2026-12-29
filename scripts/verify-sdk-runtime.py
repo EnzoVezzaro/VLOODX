@@ -34,7 +34,7 @@ width, height = 320, 240
 n = width * height
 cells = [(x,y,0,1) for x in range(8) for y in range(8)] + [(4,4,5,2)]
 
-def decode(frame):
+def decode(frame, expected_pixels=n):
     pixels = frame["pixels"]
     assert not frame["delta"] and len(pixels)%9==0
     def word(i):
@@ -44,7 +44,7 @@ def decode(frame):
         run = ord(pixels[i])-47
         assert 1<=run<=64
         out.extend([(word(i+5)<<24)|word(i+1)]*run)
-    assert len(out)==n
+    assert len(out)==expected_pixels
     return out
 
 def digest(pixels):
@@ -230,3 +230,37 @@ p=subprocess.run([root/"build/vloodx-mcp"],input="\n".join(map(json.dumps,req))+
 ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id")==711}
 assert ret[711]==mixed_state
 print("PASS same-handle native voxel migration SDK ↔ MCP physical state parity; native geometry query read-only and stale authority rejected.")
+
+
+# Production MCP full-packet renderer uses native strip scheduling when eligible.
+# Compare every packed colour and owner to the scalar, same-thread C ABI.
+create_scenario=bind("vloodx_world_create_scenario",u64,u32)
+assert enter()==0
+h=create_scenario(18)
+assert h
+W,H=1024,768
+try:
+    assert world_resize(h,1000)==1 and step(h,2)==1
+    pixels=(u64*(W*H))()
+    assert render(h,W,H,1,1,1000,0,0,1,pixels,W*H)==W*H
+    assert tick(h)==2
+    reference=list(pixels)
+finally:
+    assert destroy(h)==1
+    leave()
+request=requests[:2]+[
+    {"jsonrpc":"2.0","id":901,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"scenario","scenario":18,"compact":True}}},
+    {"jsonrpc":"2.0","id":902,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"resize_blocks","edge_dmm":1000,"compact":True}}},
+    {"jsonrpc":"2.0","id":903,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"step","steps":2,"compact":True}}},
+    {"jsonrpc":"2.0","id":904,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"frame_full","fw":W,"fh":H,"turn":1,"detail":1}}},
+]
+p=subprocess.run([root/"build/vloodx-mcp"],input="\n".join(map(json.dumps,request))+"\n",text=True,capture_output=True,check=True,timeout=60)
+replies={r["id"]:r for r in map(json.loads,p.stdout.splitlines()) if "id" in r}
+for i in (901,902,903,904):
+    assert not replies[i]["result"].get("isError"),replies[i]
+native=replies[904]["result"]["structuredContent"]
+assert native["tick"]==2 and native["width"]==W and native["height"]==H
+actual=decode(native,W*H)
+assert actual==reference,(digest(actual),digest(reference))
+assert native["raster_workers"]>=1
+print(f"PASS full native MCP strip packet: {W}x{H}, workers={native['raster_workers']}, raster_ns={native['raster_ns']}, exact scalar ABI RGB24+owner SHA-256={digest(actual)}")

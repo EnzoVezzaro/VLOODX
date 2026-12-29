@@ -75,7 +75,7 @@ read/write paths.
 | Actual tool | Parameters | Result |
 | --- | --- | --- |
 | `vloodx_simulate` | integer width, height (12..128), steps (0..600) | Structured snapshot, raster and counts |
-| `vloodx_world` | `op`: create, put, erase, step, inspect, snapshot, configure_grid, scenario, move, resize_blocks, cube_inspect, cube_move, temperature, water_ripple, water_resistance, water_focus, weather_start, weather_stop, frame; dimensions 1..64, steps 1..5 | Real native 3D state; one isolated scratch world per process |
+| `vloodx_world` | `op`: create, put, erase, step, inspect, snapshot, configure_grid, scenario, move, resize_blocks, cube_inspect, cube_move, temperature, water_ripple, water_resistance, water_focus, weather_start, weather_stop, frame, frame_full; dimensions 1..64, steps 1..5 | Real native 3D state; one isolated scratch world per process |
 | Resource `vloodx://engine/contracts` | none | Verified world semantics |
 | Prompt `verify-world` | none | Determinism/conservation verification workflow |
 
@@ -195,7 +195,7 @@ Packaged installation: `vloodx-agent config` emits a client-ready configuration;
 
 ### Product MCP engine access (no Matter Lab)
 
-`vloodx_world` delegates `configure_grid` (edge_dmm 1–10000, gravity_mm 1000–25000) to an empty unstepped world, `weather_start` (mode 1 rain, 2 wind, 3 rainstorm) and `weather_stop` to the current native environment, and `frame` to the native CPU raster without stepping. Frame dimensions are `fw` 96–320, `fh` 96–240, turn 0–3, detail 1/2/4; it returns a self-contained native frame using the run format described above. No larger raster or unsupported weather operation is accepted. The host C ABI supports wider native buffers without MCP transport. The SDK/MCP parity gate compares byte-exact RGB and owner values on identical ordinary worlds.
+`vloodx_world` delegates `configure_grid` (edge_dmm 1–10000, gravity_mm 1000–25000) to an empty unstepped world, `weather_start` (mode 1 rain, 2 wind, 3 rainstorm) and `weather_stop` to the current native environment, and `frame` to the native CPU raster without stepping. Frame dimensions are `fw` 96–320, `fh` 96–240, turn 0–3, detail 1/2/4; it returns a self-contained native frame using the run format described above. For explicit high-resolution sampling, `frame_full` accepts 96–1920 × 96–1080 with the same self-contained packet and no tick advancement. Both dispatch to the official native Blood task-host renderer; eligible independent-body scenes use parallel strips and report actual `raster_workers`, while smaller or unsupported native scenes fall back to the exact scalar renderer. The host C ABI remains the same-thread scalar buffer entrypoint without MCP transport. High-resolution MCP readback/JSON is for inspection, not a 120 FPS streaming guarantee. The SDK/MCP parity gate compares byte-exact RGB and owner values on identical ordinary worlds.
 
 ### Native fixture, independent body and journal tools
 
