@@ -718,9 +718,9 @@ priv struct StripCube {
     cy:f64
     base:f64
     size:f64
-    roof:u64
-    a:u64
-    b:u64
+    // Five low bits carry the validated grid material index. The other
+    // bits retain the original one-based body index exactly.
+    owner_material:u64
 }
 priv struct BodyStrip {
     width:u64
@@ -730,6 +730,10 @@ priv struct BodyStrip {
     scale:f64
     grid:bool
     dense:bool
+    retain_depth:bool
+    roof:[u64;26]
+    a:[u64;26]
+    b:[u64;26]
     cubes:Vec<StripCube>
 }
 priv struct RenderedStrip {
@@ -789,6 +793,11 @@ priv fn body_strip_draw(s:BodyStrip)->RenderedStrip {
                 if hidden {continue}
             }
         }
+        let material=c.owner_material%32
+        let paint=((c.owner_material/32)*4)<<24
+        let roof=paint+s.roof[material]
+        let a=paint+(1u64<<24)+s.a[material]
+        let b=paint+(2u64<<24)+s.b[material]
         for x in left..right {
             let q=(x.to_f64()+0.5-c.cx)/span
             let r=if q<0.0 {-q} else {q}
@@ -801,35 +810,34 @@ priv fn body_strip_draw(s:BodyStrip)->RenderedStrip {
             let y1=std.num.min(s.y1,(end-0.5).ceil().to_u64())
             let far=c.base+(2.0-r)*size
             let bound=far+0.00000001
-            let side=if q>=0.0 {c.a} else {c.b}
+            let side=if q>=0.0 {a} else {b}
             for y in y0..y1 {
                 let k=(y-s.y0)*width+x
                 if depth[k]>bound {continue}
                 let py=y.to_f64()+0.5
                 if py<start || py>=end {continue}
                 let d=if py<seam {c.base+(py-c.cy)/(0.49*scale)} else {far-(py-seam)*0.98/(0.94*0.94*scale)}
-                let pixel=if py<seam {c.roof} else {side}
+                let pixel=if py<seam {roof} else {side}
                 if grid && (py-start<0.85 || (py>=seam && py-seam<0.85)) {pixel=(pixel>>24<<24)+0x243446}
                 if d>depth[k] || (d==depth[k] && pixel>pixels[k]) {depth[k]=d;pixels[k]=pixel}
             }
         }
     }
-    RenderedStrip {pixels:move pixels,depth:move depth}
+    // Every sample was depth-tested above. RGB/owner transport does not
+    // expose depth, so avoid retaining or concatenating its duplicate
+    // global buffer unless a full native depth reference is requested.
+    RenderedStrip {pixels:move pixels,depth:if s.retain_depth {move depth} else {[]}}
 }
-priv fn independent_body_strips(w:World,v:View)->Film needs {std.tasks.Tasks} {
+priv fn independent_body_strips(w:World,v:View,retain_depth:bool)->Film needs {std.tasks.Tasks} {
     let f=camera_geometry(w,v)
     let count=w.cube_bodies.len()
     let strips:Vec<BodyStrip>=[]
     let rows=(v.height+15)/16
     let n=(v.height+rows-1)/rows
-    for i in 0..n {
-        strips.push(BodyStrip {width:v.width,height:v.height,y0:i*rows,y1:std.num.min(v.height,(i+1)*rows),
-            scale:f.scale,grid:v.grid,dense:w.cube_edge_dmm==w.edge_dmm,cubes:Vec.with_capacity(count/n*2)})
-    }
     let pitch=w.edge_dmm.to_f64()/10000.0
-    let roof:Vec<u64>=Vec.filled(26,0)
-    let a:Vec<u64>=Vec.filled(26,0)
-    let b:Vec<u64>=Vec.filled(26,0)
+    let roof:[u64;26]=[0;26]
+    let a:[u64;26]=[0;26]
+    let b:[u64;26]=[0;26]
     for m in 0..26 {
         if m!=0 && !vloodx.materials.grid_supported(m.to_u32()) {continue}
         let c=empty()
@@ -838,6 +846,10 @@ priv fn independent_body_strips(w:World,v:View)->Film needs {std.tasks.Tasks} {
         roof[m]=tint(color,270)
         a[m]=tint(color,270*64/100)
         b[m]=tint(color,270*83/100)
+    }
+    for i in 0..n {
+        strips.push(BodyStrip {width:v.width,height:v.height,y0:i*rows,y1:std.num.min(v.height,(i+1)*rows),
+            scale:f.scale,grid:v.grid,dense:w.cube_edge_dmm==w.edge_dmm,retain_depth,roof,a,b,cubes:Vec.with_capacity(count/n*2)})
     }
     for rank in 0..count {
         let k=count-1-rank
@@ -859,16 +871,15 @@ priv fn independent_body_strips(w:World,v:View)->Film needs {std.tasks.Tasks} {
         if end==0 {continue}
         let last=(end-1)/rows
         let base=u+vv+top*0.98/0.94
-        let paint=((k+1)*4)<<24
-        let cube=StripCube {cx,cy,base,size,roof:paint+roof[m],a:paint+(1u64<<24)+a[m],b:paint+(2u64<<24)+b[m]}
+        let cube=StripCube {cx,cy,base,size,owner_material:(k+1)*32+m}
         for j in first..last+1 {strips[j].cubes.push(cube)}
     }
     f.raster_workers=std.num.min(n,std.tasks.Tasks.width())
     let results=std.tasks.par_map_dynamic(strips,1,|s|body_strip_draw(s))
-    f.depth=Vec.with_capacity(v.width*v.height)
+    if retain_depth {f.depth=Vec.with_capacity(v.width*v.height)}
     f.pixels=Vec.with_capacity(v.width*v.height)
     for result in results {
-        f.depth.append_copy(result.depth)
+        if retain_depth {f.depth.append_copy(result.depth)}
         f.pixels.append_copy(result.pixels)
     }
     f.cells=count
@@ -1045,7 +1056,7 @@ pub fn raster_buffer_parallel(mut w:World,v:View)->Option<NativeRaster> needs {s
     if !view_valid(v) {return .None}
     if !body_parallel_supported(w,v) && !grid_parallel_supported(w,v) {return raster_buffer(mut w,v)}
     let start=std.perf.now_ns()
-    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v)} else {grid_parallel_film(mut w,v)}
+    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v,false)} else {grid_parallel_film(mut w,v)}
     .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:move f.mixed_owner_ids,pixels:move f.pixels})
 }
 pub fn raster_buffer(mut w:World,v:View)->Option<NativeRaster> {
@@ -1079,7 +1090,7 @@ pub fn next_frame_parallel(mut w:World,v:View,mut history:FrameHistory,base:u64)
     if !view_valid(v) {return .None}
     if !body_parallel_supported(w,v) && !grid_parallel_supported(w,v) {return next_frame(mut w,v,mut history,base)}
     let start=std.perf.now_ns()
-    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v)} else {grid_parallel_film(mut w,v)}
+    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v,false)} else {grid_parallel_film(mut w,v)}
     .Some(finish_native_frame(w,move f,mut history,base,start))
 }
 test "direct native framebuffer equals the transported native framebuffer" {
@@ -1277,7 +1288,7 @@ test "native parallel independent body strips match exact full frame and depth a
             for turn in 0..4 {
                 let v=View {width:1920,height:1080,turn,zoom:if turn%2==0 {1000} else {1370},
                     pan_x:if turn%2==0 {0} else {-17},pan_y:5,grid:turn%2==1,shadows:true,detail:8}
-                let actual=independent_body_strips(w,v)
+                let actual=independent_body_strips(w,v,true)
                 let ref=independent_body_reference(w,v)
                 assert actual.faces==ref.faces && actual.cells==ref.cells
                 assert actual.pixels==ref.pixels && actual.depth==ref.depth
@@ -1290,6 +1301,11 @@ test "native parallel independent body strips match exact full frame and depth a
         let .Some(frame)=next_frame_parallel(mut w,v,mut h,0) else {assert false;return}
         assert raw.tick==frame.tick && raw.pixels==h.previous
         assert raw.raster_workers==frame.raster_workers
+        let with_depth=independent_body_strips(w,v,true)
+        let without_depth=independent_body_strips(w,v,false)
+        assert without_depth.depth.len()==0 && with_depth.depth.len()==v.width*v.height
+        assert without_depth.pixels==with_depth.pixels && without_depth.faces==with_depth.faces
+        assert raw.pixels==with_depth.pixels
     }
 }
 

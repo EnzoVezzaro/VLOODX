@@ -71,3 +71,17 @@ Native source 1920×1080, actual LOD8 in each scene, camera fixed, ordinary natu
 These are actual CPU native transactions, not displayed FPS. The dry body raster remains the main render bottleneck. External hardware output at 60 FPS is already verified independently. The final native suite passed 201/201, and the bounded scientific off-grid-stack gate passed; full mixed landscape and large arbitrary-direction contacts remain outstanding.
 
 The final exact independent-body raster specialization additionally passed 24 full depth/RGB/owner/face/cell comparisons across workshop and dry Highlands, three physical edges and four view turns. The dry FHD native median raster improved from 30.93 to 18.92 ms and the combined p95 from 37.22 to 25.42 ms, with identical occupied pixel aggregate and minimum coverage. The repeated final matrix passed five of six combined gates (fountain 6.26, coast 13.87, Highlands 13.48, archipelago 15.21, spillway 8.59 ms p95); only dry Highlands failed at 25.42 ms. Every standalone physical solver remained below 7 ms p95. Native tests now pass 202/202. No physical state or visual detail was sacrificed.
+
+## Compact native strip descriptors and product RGB/owner output
+
+Native per-body strip descriptors shrink from 56 to 40 bytes, retaining every actual strip depth comparison. Only the unused final global depth copy is omitted when the consumer requests RGB and ownership without depth. The retained depth-enabled path and product RGB/owner output agree exactly. 120 paired Cloud frames at fixed native FHD and 20 complete depth/RGB/owner parity frames matched; target M2 measurements below use an isolated three-pair sequence.
+
+| 215,448-body edge | Before combined p95 | After combined p95 |
+|---:|---:|---:|
+| 250 mm | 13.059 ms | 11.709 ms |
+| 125 mm | 9.857 ms | 9.027 ms |
+| 50 mm | 7.237 ms | 6.626 ms |
+| 2.5 mm | 5.781 ms | 5.128 ms |
+| 1 mm | 6.055 ms | 5.040 ms |
+
+All 900 candidate transactions in the five-edge matrix passed 16.67 ms. All 1080 candidate transactions across six landscape scenes passed 16.67 ms; baseline archipelago missed in one run. Native rendered RGB aggregate checksums were identical in all six scenes; strict individual pixel/depth/owner comparison is separately tested. The 250 mm raster p95 fell 9.943→8.575 ms, and native combined p95 still misses the 8.33 ms stretch target. Lower visible coverage at small sizes is not proof of equivalent 120 FPS. [Raw per-run measurements](../benchmarks/results/m2-native-raster-compact-2026-12-29.json).
