@@ -52,7 +52,10 @@ manifest={"schema":1,"product":"vloodx","version":version,"target":target,"abi_v
 (root/"manifest.json").write_text(json.dumps(manifest,sort_keys=True,indent=2)+"\n")
 PYMANIFEST
 archive="dist/$base-$target.tar.gz"
-tar -czf "$archive" -C "$stage" "$base"
+# BSD tar on macOS otherwise writes AppleDouble xattr entries outside the
+# declared archive root. The package format deliberately contains only
+# regular files/directories, so suppress host metadata at creation.
+COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" "$base"
 python3 - "$archive" <<'PYSUM'
 import hashlib,pathlib,sys
 archive=pathlib.Path(sys.argv[1])
