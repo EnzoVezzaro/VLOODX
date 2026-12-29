@@ -15,6 +15,9 @@ pub struct OrientedWorld {
     priv gravity:vloodx.contact3d.Vec3
     priv floor:bool
     priv bounds:Option<vloodx.contact3d.Vec3>
+    priv links:Vec<CenterLink>
+    priv link_work_j:f64
+    priv link_iterations:u64
     priv tick:u64
     priv count:u64
     priv residual:f64
@@ -43,7 +46,7 @@ priv struct WorldContact {
 
 pub fn oriented_new(gravity:vloodx.contact3d.Vec3,floor:bool)->Option<OrientedWorld> {
     if !valid_vec(gravity)||norm(gravity)>25.0 {return .None}
-    .Some(OrientedWorld{bodies:[],gravity,floor,bounds:.None,tick:0,count:0,residual:0.0})
+    .Some(OrientedWorld{bodies:[],gravity,floor,bounds:.None,links:[],link_work_j:0.0,link_iterations:0,tick:0,count:0,residual:0.0})
 }
 pub fn oriented_add(mut w:OrientedWorld,id:u64,body:RigidCuboid,fixed:bool,friction:f64,restitution:f64)->bool {
     if id==0 || w.bodies.len()>=32 || !(friction>=0.0&&friction<=2.0&&restitution>=0.0&&restitution<=1.0) {return false}
@@ -197,25 +200,26 @@ priv fn constraints(w:OrientedWorld)->Vec<WorldContact> {
 priv fn correct_positions(mut w:OrientedWorld) {
     // Separate bounded positional projection, not a velocity impulse.
     // Deep overlap is corrected progressively; no hidden kinetic boost.
-    for _ in 0..12 {
-        for i in 0..w.bodies.len() {
-            if !w.bodies[i].fixed && w.bounds.is_some() {
-                let .Some(bounds)=w.bounds else {return}
-                correct_domain(mut w.bodies[i].body,bounds)
-            } else if w.floor && !w.bodies[i].fixed {
-                let d=minimum_plane_distance(w.bodies[i].body,v(0.0,0.0,1.0),0.0)
-                if d< -0.00000001 {w.bodies[i].body.position.z-=d}
-            }
-            for j in i+1..w.bodies.len() {
-                let ia=inv_mass(w.bodies[i])
-                let ib=inv_mass(w.bodies[j])
-                if ia+ib==0.0 {continue}
-                let .Some(g)=overlap(w.bodies[i].body,w.bodies[j].body) else {continue}
-                let depth=std.num.max(0.0,g.penetration_m-0.000001)*0.8
-                let d=mul(g.normal,depth/(ia+ib))
-                w.bodies[i].body.position=sub(w.bodies[i].body.position,mul(d,ia))
-                w.bodies[j].body.position=add(w.bodies[j].body.position,mul(d,ib))
-            }
+    for _ in 0..12 {correct_positions_pass(mut w)}
+}
+priv fn correct_positions_pass(mut w:OrientedWorld) {
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].fixed && w.bounds.is_some() {
+            let .Some(bounds)=w.bounds else {return}
+            correct_domain(mut w.bodies[i].body,bounds)
+        } else if w.floor && !w.bodies[i].fixed {
+            let d=minimum_plane_distance(w.bodies[i].body,v(0.0,0.0,1.0),0.0)
+            if d< -0.00000001 {w.bodies[i].body.position.z-=d}
+        }
+        for j in i+1..w.bodies.len() {
+            let ia=inv_mass(w.bodies[i])
+            let ib=inv_mass(w.bodies[j])
+            if ia+ib==0.0 {continue}
+            let .Some(g)=overlap(w.bodies[i].body,w.bodies[j].body) else {continue}
+            let depth=std.num.max(0.0,g.penetration_m-0.000001)*0.8
+            let d=mul(g.normal,depth/(ia+ib))
+            w.bodies[i].body.position=sub(w.bodies[i].body.position,mul(d,ia))
+            w.bodies[j].body.position=add(w.bodies[j].body.position,mul(d,ib))
         }
     }
 }
@@ -235,7 +239,7 @@ pub fn oriented_step(mut w:OrientedWorld)->bool {
     // Work on a detached candidate, committing only complete finite native
     // state. 120Hz model clock; no rendering/host delta enters the solver.
     if w.tick>=9223372036854775807 {return false}
-    let next=OrientedWorld{bodies:[],gravity:w.gravity,floor:w.floor,bounds:w.bounds,tick:w.tick+1,count:0,residual:0.0}
+    let next=OrientedWorld{bodies:[],gravity:w.gravity,floor:w.floor,bounds:w.bounds,links:w.links.clone(),link_work_j:0.0,link_iterations:0,tick:w.tick+1,count:0,residual:0.0}
     for a in w.bodies {
         let b=if a.fixed {copy_body(a.body)} else {
             let .Some(body)=free_step(a.body,1.0/120.0,w.gravity,v(0.0,0.0,0.0)) else {return false}
@@ -243,6 +247,7 @@ pub fn oriented_step(mut w:OrientedWorld)->bool {
         }
         next.bodies.push(OrientedBody{id:a.id,body:move b,fixed:a.fixed,friction:a.friction,restitution:a.restitution})
     }
+    if !project_oriented_links(mut next) {return false}
     let contacts=constraints(next)
     next.count=contacts.len()
     for _ in 0..32 {
@@ -285,6 +290,7 @@ pub fn oriented_step(mut w:OrientedWorld)->bool {
     for b in next.bodies {
         if !valid_vec(b.body.position)||!valid_vec(b.body.velocity)||!valid_vec(b.body.angular_momentum) {return false}
     }
+    if !oriented_links_valid(next) {return false}
     w=move next
     true
 }
@@ -377,11 +383,13 @@ test "oriented World rotating placement settles on genuine fixed cuboid support"
 pub fn oriented_pin(mut w:OrientedWorld,id:u64,pinned:bool)->bool {
     for i in 0..w.bodies.len() {
         if w.bodies[i].id!=id {continue}
+        if pinned && !linked_pin_allowed(w,i) {return false}
         if pinned {
             w.bodies[i].body.velocity=v(0.0,0.0,0.0)
             w.bodies[i].body.angular_momentum=v(0.0,0.0,0.0)
         }
         w.bodies[i].fixed=pinned
+        reset_oriented_links(mut w)
         return true
     }
     false

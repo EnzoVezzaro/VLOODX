@@ -19,6 +19,11 @@ snap=bind('vloodx_world_owned_oriented_snapshot',u64,u64,buf,C.c_size_t)
 frame=bind('vloodx_world_owned_oriented_frame',u64,u64,u32,u32,u32,f64,f64,f64,f64,buf,C.c_size_t)
 save=bind('vloodx_world_save_checkpoint',u64,u64,buf,C.c_size_t)
 load=bind('vloodx_world_load_checkpoint',u64,buf,C.c_size_t)
+pin=bind('vloodx_world_owned_oriented_pin',u32,u64,u64,u32)
+link=bind('vloodx_world_owned_oriented_distance_add',u32,u64,u64,u64,u64,f64,f64)
+unlink=bind('vloodx_world_owned_oriented_distance_remove',u32,u64,u64)
+inspect=bind('vloodx_world_owned_oriented_distance_inspect',u64,u64,u64,buf,C.c_size_t)
+report=bind('vloodx_world_owned_oriented_constraints',u64,u64,buf,C.c_size_t)
 def packet(fn,*a):
     n=fn(*a,None,0);assert 0<n<16777216
     out=(C.c_uint8*n)();assert fn(*a,out,n)==n
@@ -66,6 +71,34 @@ try:
     w('create',width=12,depth=12,height=12);w('configure_grid',edge_dmm=1000,gravity_mm=9810);w('put',x=2,y=2,z=4,material=20)
     w('clock_configure',max_steps=8);w('advance_time',elapsed_ns=1)
     cp=w('checkpoint')['text'];w('migrate_oriented',expect=False,allow_open_sides=True);assert w('checkpoint')['text']==cp
+    # Same actual owning oriented contact world, now with persistent elastic links.
+    assert destroy(other)==1;other=0
+    assert destroy(h)==1;h=0
+    h=create(16,16,16);assert h and cfg(h,1000,9810)==1
+    w('create',width=16,depth=16,height=16);w('configure_grid',edge_dmm=1000,gravity_mm=9810)
+    for z in (10,6):
+        assert put(h,5,5,z,4)==1;w('put',x=5,y=5,z=z,material=4)
+    assert migrate(h,0)==1;w('migrate_oriented',allow_open_sides=False)
+    assert pin(h,1,1)==1;w('owned_oriented_pin',id=1,pinned=True)
+    assert link(h,9,1,2,.4,0)==1
+    w('owned_oriented_distance_add',id=9,first_id=1,second_id=2,rest_m=.4,compliance_m_per_n=0)
+    cp=packet(save,h)
+    assert link(h,9,1,2,.4,0)==0 and pin(h,2,1)==0 and unlink(h,99)==0
+    w('owned_oriented_distance_add',expect=False,id=9,first_id=1,second_id=2,rest_m=.4,compliance_m_per_n=0)
+    w('owned_oriented_pin',expect=False,id=2,pinned=True)
+    w('owned_oriented_distance_remove',expect=False,id=99)
+    assert packet(save,h)==cp==w('checkpoint')['text'].encode()
+    for _ in range(12):assert step(h,5)==1;w('step',steps=5,compact=True)
+    q=json.loads(packet(report,h));assert q==w('owned_oriented_constraints')
+    assert q['pins']==1 and len(q['links'])==1 and q['maximum_xpbd_residual_m']<1e-5
+    assert json.loads(packet(inspect,h,9))==w('owned_oriented_distance_inspect',id=9)
+    cp=packet(save,h);b=(C.c_uint8*len(cp)).from_buffer_copy(cp);other=load(b,len(cp));assert other
+    for _ in range(12):assert step(h,5)==1 and step(other,5)==1;w('step',steps=5,compact=True)
+    assert packet(save,h)==packet(save,other)==w('checkpoint')['text'].encode()
+    assert unlink(h,9)==1;w('owned_oriented_distance_remove',id=9)
+    assert pin(h,1,0)==1;w('owned_oriented_pin',id=1,pinned=False)
+    assert packet(save,h)==w('checkpoint')['text'].encode()
+    print('PASS native owning oriented XPBD C/MCP link, pin, residual, rollback and exact continuation')
     print('PASS owning native oriented authority: C/MCP state/material/frame parity, six-plane walls, exact checkpoint and clock credit guard')
 finally:
     if other:assert destroy(other)==1

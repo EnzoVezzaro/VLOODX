@@ -1,0 +1,272 @@
+namespace vloodx.cuboid
+
+// Center-to-center distance constraints only. The native cuboid poses and
+// inverse masses remain authoritative; these links have no shadow geometry.
+@derive(Copy)
+priv struct CenterLink {
+    id:u64
+    first:u64
+    second:u64
+    rest_m:f64
+    compliance_m_per_n:f64
+    lambda:f64
+}
+@derive(std.Json)
+pub struct OrientedDistanceState {
+    pub id:u64
+    pub first_id:u64
+    pub second_id:u64
+    pub rest_m:f64
+    pub compliance_m_per_n:f64
+    pub length_m:f64
+    pub extension_m:f64
+    pub residual_m:f64
+    pub signed_force_n:f64
+    pub elastic_energy_j:f64
+}
+@derive(std.Json)
+pub struct OrientedConstraintReport {
+    pub links:Vec<OrientedDistanceState>
+    pub pins:u64
+    pub iterations:u64
+    pub maximum_extension_m:f64
+    pub maximum_xpbd_residual_m:f64
+    pub elastic_energy_j:f64
+    pub last_projection_kinetic_work_j:f64
+}
+priv const LINK_DT:f64=1.0/120.0
+priv const LINK_ITERATIONS:u64=32
+
+priv fn oriented_index(w:OrientedWorld,id:u64)->Option<u64> {
+    if id==0 {return .None}
+    for i in 0..w.bodies.len() {if w.bodies[i].id==id {return .Some(i)}}
+    .None
+}
+priv fn min_half(body:RigidCuboid)->f64 {std.num.min(body.half.x,std.num.min(body.half.y,body.half.z))}
+priv fn link_parameters(w:OrientedWorld,id:u64,first_id:u64,second_id:u64,rest:f64,compliance:f64)->Option<CenterLink> {
+    if id==0 || first_id==second_id || w.links.len()>=64 || !(rest>=0.02 && rest<=100.0) ||
+        !((compliance==0.0 || compliance>=0.000000001) && compliance<=1.0) {return .None}
+    let .Some(a)=oriented_index(w,first_id) else {return .None}
+    let .Some(b)=oriented_index(w,second_id) else {return .None}
+    if w.bodies[a].fixed && w.bodies[b].fixed {return .None}
+    // Each body contains its central inscribed sphere. A shorter target
+    // would mandate physical interpenetration in every orientation.
+    if rest<min_half(w.bodies[a].body)+min_half(w.bodies[b].body) {return .None}
+    if w.bounds is .Some(bounds) {if rest>norm(bounds) {return .None}}
+    for l in w.links {
+        if l.id==id || (l.first==a && l.second==b) || (l.first==b && l.second==a) {return .None}
+    }
+    let length=norm(sub(w.bodies[b].body.position,w.bodies[a].body.position))
+    if !(length>0.000000001 && length<=1000000.0) {return .None}
+    .Some(CenterLink{id,first:a,second:b,rest_m:rest,compliance_m_per_n:compliance,lambda:0.0})
+}
+
+priv fn reset_oriented_links(mut w:OrientedWorld) {
+    for i in 0..w.links.len() {w.links[i].lambda=0.0}
+    w.link_iterations=0;w.link_work_j=0.0
+}
+
+pub fn oriented_distance_add(mut w:OrientedWorld,id:u64,first_id:u64,second_id:u64,rest_m:f64,compliance_m_per_n:f64)->bool {
+    let .Some(l)=link_parameters(w,id,first_id,second_id,rest_m,compliance_m_per_n) else {return false}
+    if std.f64.abs(norm(sub(w.bodies[l.second].body.position,w.bodies[l.first].body.position))-rest_m)>
+        std.num.max(0.05,rest_m*0.25) {return false}
+    w.links.push(l)
+    reset_oriented_links(mut w)
+    true
+}
+
+pub fn oriented_distance_remove(mut w:OrientedWorld,id:u64)->bool {
+    let index:Option<u64>=.None
+    for i in 0..w.links.len() {if w.links[i].id==id {index=.Some(i);break}}
+    let .Some(k)=index else {return false}
+    let remaining:Vec<CenterLink>=[]
+    for i in 0..w.links.len() {if i!=k {remaining.push(w.links[i])}}
+    w.links=move remaining
+    reset_oriented_links(mut w)
+    true
+}
+
+priv fn linked_pin_allowed(w:OrientedWorld,index:u64)->bool {
+    for l in w.links {
+        if (l.first==index && w.bodies[l.second].fixed) || (l.second==index && w.bodies[l.first].fixed) {return false}
+    }
+    true
+}
+
+// Compliance is in m/N. XPBD lambda has dimensions kg*m; its signed
+// force over this tick is -lambda/dt² (positive tension, negative compression).
+priv fn link_alpha(l:CenterLink)->f64 {l.compliance_m_per_n/(LINK_DT*LINK_DT)}
+priv fn link_state(w:OrientedWorld,l:CenterLink)->OrientedDistanceState {
+    let length=norm(sub(w.bodies[l.second].body.position,w.bodies[l.first].body.position))
+    let extension=length-l.rest_m
+    OrientedDistanceState{id:l.id,first_id:w.bodies[l.first].id,second_id:w.bodies[l.second].id,
+        rest_m:l.rest_m,compliance_m_per_n:l.compliance_m_per_n,length_m:length,extension_m:extension,
+        residual_m:extension+link_alpha(l)*l.lambda,signed_force_n: -l.lambda/(LINK_DT*LINK_DT),
+        elastic_energy_j:if l.compliance_m_per_n>0.0 {extension*extension/(2.0*l.compliance_m_per_n)} else {0.0}}
+}
+pub fn oriented_distance(w:OrientedWorld,id:u64)->Option<OrientedDistanceState> {
+    for l in w.links {if l.id==id {return .Some(link_state(w,l))}}
+    .None
+}
+pub fn oriented_constraint_report(w:OrientedWorld)->OrientedConstraintReport {
+    let rows:Vec<OrientedDistanceState>=[]
+    let pins:u64=0
+    let extension=0.0
+    let residual=0.0
+    let energy=0.0
+    for b in w.bodies {if b.fixed {pins+=1}}
+    for l in w.links {
+        let state=link_state(w,l)
+        extension=std.num.max(extension,std.f64.abs(state.extension_m))
+        residual=std.num.max(residual,std.f64.abs(state.residual_m))
+        energy+=state.elastic_energy_j
+        rows.push(move state)
+    }
+    OrientedConstraintReport{links:move rows,pins,iterations:w.link_iterations,maximum_extension_m:extension,
+        maximum_xpbd_residual_m:residual,elastic_energy_j:energy,last_projection_kinetic_work_j:w.link_work_j}
+}
+
+// Operates on the same detached candidate as the OBB solver. The only new
+// velocity contribution is accumulated mass-weighted link displacement.
+// Geometric OBB/contact projection is kept separate as in the legacy solver.
+priv fn project_oriented_links(mut w:OrientedWorld)->bool {
+    if w.links.len()==0 {return true}
+    reset_oriented_links(mut w)
+    let displacement:Vec<vloodx.contact3d.Vec3>=Vec.filled(w.bodies.len(),v(0.0,0.0,0.0))
+    for _ in 0..LINK_ITERATIONS {
+        for i in 0..w.links.len() {
+            let l=w.links[i]
+            let delta=sub(w.bodies[l.second].body.position,w.bodies[l.first].body.position)
+            let length=norm(delta)
+            let ia=inv_mass(w.bodies[l.first]);let ib=inv_mass(w.bodies[l.second])
+            let alpha=link_alpha(l)
+            if !(length>0.000000001 && ia+ib>0.0) {return false}
+            let n=mul(delta,1.0/length)
+            let dl=-(length-l.rest_m+alpha*l.lambda)/(ia+ib+alpha)
+            if !std.f64.is_finite(dl) || std.f64.abs(l.lambda+dl)>1000000000.0 {return false}
+            let da=mul(n,-ia*dl);let db=mul(n,ib*dl)
+            w.bodies[l.first].body.position=add(w.bodies[l.first].body.position,da)
+            w.bodies[l.second].body.position=add(w.bodies[l.second].body.position,db)
+            displacement[l.first]=add(displacement[l.first],da)
+            displacement[l.second]=add(displacement[l.second],db)
+            w.links[i].lambda+=dl
+        }
+        correct_positions_pass(mut w)
+    }
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].fixed {continue}
+        let before=kinetic_energy(w.bodies[i].body)
+        w.bodies[i].body.velocity=add(w.bodies[i].body.velocity,mul(displacement[i],1.0/LINK_DT))
+        if !(norm(w.bodies[i].body.velocity)<=100.0) {return false}
+        w.link_work_j+=kinetic_energy(w.bodies[i].body)-before
+    }
+    w.link_iterations=LINK_ITERATIONS
+    std.f64.is_finite(w.link_work_j)
+}
+
+// Hard incompatible topology cannot silently persist after the bounded
+// joint/contact iterations. Soft residuals remain explicit diagnostics;
+// no claim of universal convergence or energy conservation.
+priv fn oriented_links_valid(w:OrientedWorld)->bool {
+    for l in w.links {
+        let s=link_state(w,l)
+        if !std.f64.is_finite(s.elastic_energy_j) || !std.f64.is_finite(s.residual_m) || !std.f64.is_finite(s.signed_force_n) {return false}
+        if l.compliance_m_per_n==0.0 && std.f64.abs(s.extension_m)>std.num.max(0.00001,l.rest_m*0.0001) {return false}
+    }
+    true
+}
+
+test "native oriented center XPBD elastic hanging body matches static extension and resumes exactly" {
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    assert oriented_close_domain(mut w,v(2.0,2.0,2.0))
+    let zero=v(0.0,0.0,0.0)
+    let half=v(0.05,0.05,0.05)
+    let .Some(a)=create(v(1.0,1.0,1.5),zero,half,1000.0,identity(),zero) else {assert false;return}
+    let .Some(b)=create(v(1.0,1.0,1.0),zero,half,1000.0,identity(),zero) else {assert false;return}
+    assert oriented_add(mut w,11,a,true,0.3,0.0) && oriented_add(mut w,12,b,false,0.3,0.0)
+    assert oriented_distance_add(mut w,21,11,12,0.5,0.002)
+    assert !oriented_distance_add(mut w,22,12,11,0.5,0.002) && !oriented_pin(mut w,12,true)
+    for _ in 0..600 {assert oriented_step(mut w)}
+    let .Some(s)=oriented_distance(w,21) else {assert false;return}
+    let expected=b.mass*9.81*0.002
+    assert std.f64.abs(s.extension_m-expected)<0.002
+    assert std.f64.abs(s.signed_force_n-b.mass*9.81)<1.0
+    assert std.f64.abs(s.residual_m)<0.00001
+    assert std.f64.abs(s.elastic_energy_j-s.extension_m*s.extension_m/0.004)<0.000000001
+    let .Some(anchor)=oriented_body(w,11) else {assert false;return}
+    assert anchor.body.position.z==1.5 && anchor.fixed
+    let r=oriented_constraint_report(w)
+    assert r.pins==1 && r.iterations==32 && r.links.len()==1 && r.elastic_energy_j>0.0
+    let .Some(saved)=oriented_save_checkpoint(w) else {assert false;return}
+    let .Some(restored)=oriented_load_checkpoint(saved) else {assert false;return}
+    assert oriented_save_checkpoint(restored)==.Some(saved.clone())
+    for _ in 0..120 {assert oriented_step(mut w) && oriented_step(mut restored);assert oriented_save_checkpoint(w)==oriented_save_checkpoint(restored)}
+    let env=try {std.json.decode<OrientedEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let data=try {std.json.decode<OrientedLinkedSave>(env.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    data.links[0].second_id=999
+    let payload=std.json.encode(data)
+    let corrupt=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload})
+    assert oriented_load_checkpoint(corrupt).is_none()
+    assert oriented_distance_remove(mut w,21) && oriented_constraint_report(w).links.len()==0
+    let .Some(no_links)=oriented_save_checkpoint(w) else {assert false;return}
+    let env2=try {std.json.decode<OrientedEnvelope>(no_links)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let base=try {std.json.decode<OrientedClosedSave>(env2.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    assert base.version==2
+}
+
+test "native oriented center XPBD hard mass weighting conserves translation and rejects incompatible topology" {
+    let z=v(0.0,0.0,0.0)
+    let h=v(0.05,0.05,0.05)
+    let .Some(w)=oriented_new(z,false) else {assert false;return}
+    let .Some(a)=create(v(0.5,0.5,0.5),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(b)=create(v(1.0,0.5,0.5),z,h,3000.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut w,1,a,false,0.1,0.0) && oriented_add(mut w,2,b,false,0.1,0.0)
+    assert oriented_distance_add(mut w,3,1,2,0.4,0.0)
+    assert oriented_step(mut w)
+    let .Some(aa)=oriented_body(w,1) else {assert false;return}
+    let .Some(bb)=oriented_body(w,2) else {assert false;return}
+    assert std.f64.abs(aa.body.position.x-0.575)<0.000000001
+    assert std.f64.abs(bb.body.position.x-0.975)<0.000000001
+    assert norm(oriented_report(w).linear_momentum)<0.000000001
+    let .Some(l)=oriented_distance(w,3) else {assert false;return}
+    assert std.f64.abs(l.residual_m)<0.000000001 && l.elastic_energy_j==0.0
+    assert !oriented_distance_add(mut w,4,1,2,0.01,0.0)
+    assert !oriented_distance_remove(mut w,999)
+
+    let .Some(impossible)=oriented_new(z,false) else {assert false;return}
+    let .Some(c)=create(v(0.4,0.5,0.5),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(d)=create(v(0.9,0.5,0.5),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(e)=create(v(1.4,0.5,0.5),z,h,1000.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut impossible,1,c,true,0.1,0.0)
+    assert oriented_add(mut impossible,2,d,false,0.1,0.0)
+    assert oriented_add(mut impossible,3,e,true,0.1,0.0)
+    assert oriented_distance_add(mut impossible,11,1,2,0.45,0.0)
+    assert oriented_distance_add(mut impossible,12,2,3,0.45,0.0)
+    let .Some(before)=oriented_save_checkpoint(impossible) else {assert false;return}
+    assert !oriented_step(mut impossible) && oriented_save_checkpoint(impossible)==.Some(before)
+    assert oriented_report(impossible).tick==0
+}
+
+test "native oriented center XPBD linked stack still uses actual OBB floor and pair contacts" {
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    assert oriented_close_domain(mut w,v(2.0,2.0,2.0))
+    let z=v(0.0,0.0,0.0)
+    let h=v(0.05,0.05,0.05)
+    let .Some(a)=create(v(1.0,1.0,0.05),z,h,1900.0,identity(),z) else {assert false;return}
+    let .Some(b)=create(v(1.0,1.0,0.15),z,h,7850.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut w,8,a,false,0.4,0.0) && oriented_add(mut w,9,b,false,0.4,0.0)
+    assert oriented_distance_add(mut w,1,8,9,0.1,0.0001)
+    let contacts:u64=0
+    let pair_contacts:u64=0
+    for _ in 0..120 {
+        assert oriented_step(mut w);contacts+=oriented_report(w).contacts
+        for c in constraints(w) {if c.b<w.bodies.len() {pair_contacts+=1}}
+    }
+    let .Some(l)=oriented_distance(w,1) else {assert false;return}
+    let .Some(bottom)=oriented_body(w,8) else {assert false;return}
+    let .Some(top)=oriented_body(w,9) else {assert false;return}
+    assert contacts>0 && pair_contacts>0 && oriented_report(w).maximum_penetration_m<0.00001
+    assert std.f64.abs(l.extension_m)<0.005
+    assert std.f64.abs(bottom.body.position.z-0.05)<0.005
+    assert std.f64.abs(top.body.position.z-0.15)<0.01
+}

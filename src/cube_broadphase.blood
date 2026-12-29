@@ -9,6 +9,12 @@ namespace vloodx.cube_broadphase
 // never a second body store.
 // Dense cells are a transient index of the same original cube indices.
 // Two empty cells of padding cover a query one cell outside the body range.
+@derive(Copy)
+pub struct CandidateSpan { pub start:u64
+    pub end:u64
+}
+priv fn empty_span()->CandidateSpan {CandidateSpan{start:0,end:0}}
+priv fn missing_span()->CandidateSpan {CandidateSpan{start:std.u64.MAX,end:std.u64.MAX}}
 priv struct DenseIndex {
     priv lx:i64
     priv ly:i64
@@ -18,15 +24,16 @@ priv struct DenseIndex {
     priv nz:u64
     priv head:Vec<u64>
     priv next:Vec<u64>
-    priv cache:Vec<u64>
-    priv rows:Vec<Vec<u64>>
+    priv cache:Vec<CandidateSpan>
+    priv bits:Vec<u64>
 }
-priv fn dense_empty()->DenseIndex {DenseIndex{lx:0,ly:0,lz:0,nx:0,ny:0,nz:0,head:[],next:[],cache:[],rows:[]}}
+priv fn dense_empty()->DenseIndex {DenseIndex{lx:0,ly:0,lz:0,nx:0,ny:0,nz:0,head:[],next:[],cache:[],bits:[]}}
 
 pub struct Index {
     priv pitch:f64
     priv bins:Map<(i64,i64,i64),Vec<u64>>
-    priv cache:Map<(i64,i64,i64),Vec<u64>>
+    priv cache:Map<(i64,i64,i64),CandidateSpan>
+    priv indices:Vec<u64>
     priv dense:DenseIndex
     priv low:vloodx.contact3d.Vec3
     priv high:vloodx.contact3d.Vec3
@@ -62,7 +69,7 @@ priv fn dense_build(cubes:Vec<vloodx.contact3d.CubeBody>,pitch:f64,low:vloodx.co
         if head[a]==n {head[a]=i} else {next[tail[a]]=i}
         tail[a]=i
     }
-    DenseIndex{lx:lx-2,ly:ly-2,lz:lz-2,nx,ny,nz,head:move head,next:move next,cache:Vec.filled(area,area),rows:[]}
+    DenseIndex{lx:lx-2,ly:ly-2,lz:lz-2,nx,ny,nz,head:move head,next:move next,cache:Vec.filled(area,missing_span()),bits:Vec.filled((n+63)/64,0)}
 }
 
 pub fn build(cubes:Vec<vloodx.contact3d.CubeBody>,query_radius:f64,tolerance:f64)->Index {
@@ -86,49 +93,66 @@ pub fn build(cubes:Vec<vloodx.contact3d.CubeBody>,query_radius:f64,tolerance:f64
             bins.insert(k,move ids)
         }
     }
-    Index {pitch,bins:move bins,cache:Map.new(),dense:move dense,low,high,count:cubes.len()}
+    Index {pitch,bins:move bins,cache:Map.new(),indices:Vec.with_capacity(cubes.len()*27),dense:move dense,low,high,count:cubes.len()}
 }
-priv fn dense_candidates(mut d:DenseIndex,k0:(i64,i64,i64),count:u64)->Vec<u64> {
-    let out:Vec<u64>=[]
+priv fn dense_span(mut index:Index,k0:(i64,i64,i64))->CandidateSpan {
     let (x,y,z)=k0
-    let nx=d.nx;let ny=d.ny
-    let xx=x-d.lx;let yy=y-d.ly;let zz=z-d.lz
-    if xx<=0 || yy<=0 || zz<=0 || xx>=nx.to_i64()-1 || yy>=ny.to_i64()-1 || zz>=d.nz.to_i64()-1 {return move out}
+    let nx=index.dense.nx;let ny=index.dense.ny
+    let xx=x-index.dense.lx;let yy=y-index.dense.ly;let zz=z-index.dense.lz
+    if xx<=0 || yy<=0 || zz<=0 || xx>=nx.to_i64()-1 || yy>=ny.to_i64()-1 || zz>=index.dense.nz.to_i64()-1 {return empty_span()}
     let cell=xx.to_u64()+nx*(yy.to_u64()+ny*zz.to_u64())
-    let area=d.head.len()
-    if d.cache[cell]!=area {return d.rows[d.cache[cell]].clone()}
+    let prior=index.dense.cache[cell]
+    if prior.start!=std.u64.MAX {return CandidateSpan{start:prior.start,end:prior.end}}
     let start=cell-nx*ny-nx-1
     for dz in 0..3 {for dy in 0..3 {for dx in 0..3 {
         let a=start+dz*nx*ny+dy*nx+dx
-        let j=d.head[a]
-        while j!=count {out.push(j);j=d.next[j]}
+        let j=index.dense.head[a]
+        while j!=index.count {index.dense.bits[j/64]=index.dense.bits[j/64]|(1u64<<(j%64));j=index.dense.next[j]}
     }}}
-    out.sort()
-    d.cache[cell]=d.rows.len()
-    d.rows.push(out.clone())
-    move out
+    let first=index.indices.len()
+    // Emit the exact same sorted order without sorting or a temporary vector.
+    for word in 0..index.dense.bits.len() {
+        let mask=index.dense.bits[word]
+        while mask!=0 {
+            index.indices.push(word*64+mask.trailing_zeros())
+            mask=mask&(mask-1)
+        }
+        index.dense.bits[word]=0
+    }
+    let span=CandidateSpan{start:first,end:index.indices.len()}
+    index.dense.cache[cell]=span
+    span
 }
 
-pub fn candidates(mut index:Index,center:vloodx.contact3d.Vec3)->Vec<u64> {
-    let out:Vec<u64>=[]
+// Cached spans retain stable integer offsets into one append-only candidate
+// array for this pass. Querying does not copy a candidate vector, and each
+// span remains valid after later queries append more candidate cells.
+pub fn candidate_span(mut index:Index,center:vloodx.contact3d.Vec3)->CandidateSpan {
     let pitch=index.pitch
     if index.count==0 || center.x<index.low.x-pitch || center.x>index.high.x+pitch ||
-        center.y<index.low.y-pitch || center.y>index.high.y+pitch || center.z<index.low.z-pitch || center.z>index.high.z+pitch {return move out}
+        center.y<index.low.y-pitch || center.y>index.high.y+pitch || center.z<index.low.z-pitch || center.z>index.high.z+pitch {return empty_span()}
     let k0=key(center,pitch)
-    if index.dense.head.len()>0 {return dense_candidates(mut index.dense,k0,index.count)}
-    if index.cache.get_view(k0) is .Some(prior) {return prior.to_owned()}
+    if index.dense.head.len()>0 {return dense_span(mut index,k0)}
+    if index.cache.get_view(k0) is .Some(prior) {return CandidateSpan{start:prior.start,end:prior.end}}
+    let out:Vec<u64>=[]
     let (x,y,z)=k0
-    for dz in 0..3 {
-        for dy in 0..3 {
-            for dx in 0..3 {
-                let k=(x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)
-                let .Some(ids)=index.bins.get_view(k) else {continue}
-                for i in ids {out.push(i)}
-            }
-        }
-    }
+    for dz in 0..3 {for dy in 0..3 {for dx in 0..3 {
+        let k=(x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)
+        let .Some(ids)=index.bins.get_view(k) else {continue}
+        for i in ids {out.push(i)}
+    }}}
     out.sort()
-    index.cache.insert(k0,out.clone())
+    let first=index.indices.len()
+    for j in out {index.indices.push(j)}
+    let span=CandidateSpan{start:first,end:index.indices.len()}
+    index.cache.insert(k0,span)
+    span
+}
+pub fn candidate_index(index:Index,k:u64)->u64 {index.indices[k]}
+pub fn candidates(mut index:Index,center:vloodx.contact3d.Vec3)->Vec<u64> {
+    let span=candidate_span(mut index,center)
+    let out:Vec<u64>=Vec.with_capacity(span.end-span.start)
+    for k in span.start..span.end {out.push(candidate_index(index,k))}
     move out
 }
 
@@ -227,5 +251,37 @@ test "compact cube contact index preserves exact ordered sparse candidates acros
             let b=reference_candidates(cubes,index,query_hi)
             assert candidates(mut index,query_lo)==a && candidates(mut index,query_hi)==b
         }
+    }
+}
+
+test "native cube candidate spans retain exact order after cache grows in compact and sparse worlds" {
+    for dispersed in [false,true] {
+        let cubes:Vec<vloodx.contact3d.CubeBody>=[]
+        let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+        for i in 0..131 {
+            let k=(i*37)%131
+            let shift=if dispersed && k>65 {30.0} else {0.0}
+            let p=vloodx.contact3d.v(0.2+(k%7).to_f64()*0.08+shift,0.2+(k/7%7).to_f64()*0.08+shift,0.3+(k/49).to_f64()*0.08+shift)
+            let .Some(c)=vloodx.contact3d.cube_body(i+1,4,p,zero,0.08,1600.0) else {assert false;return}
+            cubes.push(move c)
+        }
+        let index=build(cubes,0.032,0.0005)
+        assert (index.dense.head.len()==0)==dispersed
+        let p=cubes[0].body.position
+        let first=candidate_span(mut index,p)
+        let expected=reference_candidates(cubes,index,p)
+        for k in first.start..first.end {assert candidate_index(index,k)==expected[k-first.start]}
+        for i in 0..cubes.len() {
+            let pos=cubes[i].body.position
+            let row=candidate_span(mut index,pos)
+            let ref=reference_candidates(cubes,index,pos)
+            assert row.end-row.start==ref.len()
+            for k in row.start..row.end {assert candidate_index(index,k)==ref[k-row.start]}
+        }
+        // Appending further cells must never invalidate prior offset spans.
+        let cached=candidate_span(mut index,p)
+        assert cached.start==first.start && cached.end==first.end
+        assert first.end-first.start==expected.len()
+        for k in first.start..first.end {assert candidate_index(index,k)==expected[k-first.start]}
     }
 }
