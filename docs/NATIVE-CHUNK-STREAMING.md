@@ -44,7 +44,7 @@ previously settled grain can fall through a newly available destination.
 Unloaded material does not simulate; this is deterministic closed-boundary
 streaming, not hidden cross-boundary evolution.
 
-A page packet is caller-owned JSON (schema 1, maximum 1 MiB) protected by a
+A page packet is caller-owned JSON (schema 2, maximum 1 MiB; compatible schema-1 pages supported) protected by a
 SHA-256 digest. The world reserves the packet digest only after serialization
 succeeds. Each eviction and restoration advances the world dirty version.
 A restored block gets a new dirty version, preventing stale mesh/cache reuse.
@@ -52,9 +52,9 @@ The host must persist the packet before discarding its returned bytes; a
 missing packet is intentionally not silently replaced with empty space.
 There is no filesystem permission or implicit IO in this engine API.
 
-The existing sparse checkpoint advances to schema 2 and stores outstanding page
+The existing sparse checkpoint advances to schema 3 and stores thermal/moisture ledgers and outstanding page
 reservations along with resident state. Previous schema-1 checkpoints (without
-reservations) still load, and their next save uses schema 2. To persist a
+reservations) and schema-2 checkpoints still load, and their next save uses schema 3. To persist a
 partly unloaded world, store the checkpoint **and all outstanding page
 packets**. The checkpoint alone is not a full copy of unloaded material.
 SHA-256 detects accidental corruption and binds a page to its saved
