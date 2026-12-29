@@ -28,7 +28,7 @@ const scenarios=[
  ["19","Dry Highlands · cube physics","144 × 96 × 72","Large solid-only native terrain from the Highlands generator. Edit every physical cube edge and settle vertically at 60 Hz; liquid coupling uses separate wet landscapes."],
 ];
 const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Grass","Roof","Trim","Leaves","Wood"];
-let frameSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null;
+let frameSerial=0,materialSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null;
 function cameraMotion(){
  if(!nativeView()){render();return}
  cameraMoving=true;clearTimeout(cameraTimer);render();
@@ -44,16 +44,22 @@ function frameRequest(){
    pan_x:Math.round(panX*factor),pan_y:Math.round(panY*factor),turn:rotation,
    zoom:1000,grid:showGrid,shadows:prefs.shadows,detail:Number($("detail").value)};
 }
-function requestFrame(){
+function requestFrame(advanceSteps=0){
  frameSerial++;
  canvas.setAttribute("aria-busy","true");
- if(frameTask)return;
+ if(frameTask)return frameTask;
  frameTask=(async()=>{
   while(nativeView()){
    const serial=frameSerial,started=performance.now(),request=frameRequest();
    const key=JSON.stringify(request);
    if(nativeImage?.key===key)request.base=nativeImage.serial;
-   const {state:f}=await call(request);
+   const steps=advanceSteps;advanceSteps=0;
+   let f;
+   if(steps){
+    const result=await call({...request,op:"step_frame",steps,compact:true,material_base:materialSerial,cached:$("solver").value==="cached"});
+    f=result.state.frame;
+    applyPlayback(result);
+   }else{({state:f}=await call(request))}
    if(!nativeView())break;
    if(serial!==frameSerial&&!cameraMoving)continue;
    if(f.tick!==state.tick)throw Error("Frame tick changed · refresh the scene");
@@ -88,9 +94,10 @@ function requestFrame(){
    if(serial!==frameSerial)continue;
    break;
   }
- })().catch(error=>{setPlaying(false);status(error.message);nativeImage=null}).finally(()=>{
+ })().catch(error=>{setPlaying(false);status(error.message);nativeImage=null;materialSerial=0}).finally(()=>{
   frameTask=null;canvas.setAttribute("aria-busy","false");
  });
+ return frameTask;
 }
 
 let state=null,grid=null,nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,panX=0,panY=0;
@@ -129,7 +136,7 @@ $("sceneFilter").onclick=e=>{
 };
 filterScenes("nature");
 function status(text){$("status").textContent=text}
-function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?1000/Number($("tickRate").value):0}playing=value;$("play").querySelector("span").textContent=value?"Pause":"Play";
+function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?1000/Number($("tickRate").value):0}playing=value;canvas.dataset.livePreview=String(value);$("play").querySelector("span").textContent=value?"Pause":"Play";
  $("play").title=value?"Pause simulation":"Play simulation";
  $("play").classList.toggle("playing",value);}
 async function call(args){
@@ -196,13 +203,31 @@ function updateStats(result){
  }
  $("effectMoves").textContent=s.assembly_state===2?fmt(s.assembly_fragments)+" original fragments":s.assembly_state===1?fmt(s.assembly_moves)+" grouped moves":fmt(s.effect_total||0)+" force inputs";
 }
-function apply(result,force=false){
+function applyPlayback(result){
+ const packet=result.state,s=packet.snapshot;
+ if(packet.material_delta){
+  if(!state||state.cube_mode||s.cube_mode||packet.material_base!==materialSerial||grid.length!==s.width*s.depth*s.height)throw Error("Missing native material baseline");
+  const patch=packet.material_patch;
+  if(!Array.isArray(patch)||patch.length%2)throw Error("Invalid native material patch");
+  let last=-1;
+  for(let i=0;i<patch.length;i+=2){
+   const k=patch[i],m=patch[i+1];
+   if(!Number.isInteger(k)||k<=last||k>=grid.length||!Number.isInteger(m)||m<0||m>12)throw Error("Invalid native material patch");
+   last=k;
+  }
+  for(let i=0;i<patch.length;i+=2)grid[patch[i]]=patch[i+1];
+  state=s;lastRuns=null;updateStats({state:s,roundtrip_ms:result.roundtrip_ms});
+ }else{apply({state:s,roundtrip_ms:result.roundtrip_ms},true,false)}
+ materialSerial=packet.material_serial;
+}
+function apply(result,force=false,draw=true){
+ materialSerial=0;
  const s=result.state;
  const changed=force||!state||state.width!==s.width||state.depth!==s.depth||state.height!==s.height||!lastRuns||lastRuns.length!==s.runs.length||s.runs.some((v,i)=>v!==lastRuns[i]);
  state=s;
- if(s.cube_mode){grid=new Uint8Array(1);lastRuns=[];updateStats(result);render();return}
+ if(s.cube_mode){grid=new Uint8Array(1);lastRuns=[];updateStats(result);if(draw)render();return}
  if(changed){grid=decode(s);lastRuns=s.runs}
- updateStats(result);render();
+ updateStats(result);if(draw)render();
 }
 // Serialize user actions behind any current native tick. Only automatic
 // playback may skip a request. Never let an old response start another loop.
@@ -290,7 +315,11 @@ async function resetScene(i){
  status(rigid?"Rigid workshop · Play, step or reset":"Native engine ready · click a voxel to edit");
 }
 async function advance(steps=Number($("batch").value)){
- apply(await call({op:"step",steps,cached:$("solver").value==="cached",compact:nativeView()}));
+ // Wait for any camera-only native response so the advance owns a single
+ // state+frame transaction. A gesture during this request redraws only;
+ // it must never cause a second physical step.
+ if(frameTask)await frameTask;
+ await requestFrame(steps);
  if(state.orb_state===1)status(state.drops.length+" falling · "+state.impacts+" contacts");
  else if(state.orb_state===2)status("Prism contact #"+state.orb_hit_id+" · "+fmt(state.effect_total)+" force inputs");
  else if(state.orb_state===3)status("Miss · no material on that path");

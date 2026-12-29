@@ -376,19 +376,55 @@ pub fn snapshot(w:World)->Snapshot { pack_snapshot(w,false,false) }
 // The native raster owns surface generation; clients only need material runs and diagnostics.
 pub fn raster_snapshot(w:World)->Snapshot { pack_snapshot(w,true,true) }
 
+// A playback packet is presentation-only. All scalar world diagnostics
+// and material occupancy remain authoritative; inspectors can still request
+// the unabridged snapshot. The material baseline is a native byte vector.
+@derive(std.Json)
+pub struct PlaybackSnapshot {
+    pub state:Snapshot
+    pub material_patch:Vec<u64>
+    pub material_delta:bool
+}
+pub fn playback_snapshot(w:World,mut prior:Vec<u8>,delta:bool)->PlaybackSnapshot {
+    let incremental=delta && !w.cube_mode && prior.len()==w.cells.len()
+    if !incremental {
+        prior=if w.cube_mode { [] } else { Vec.filled(w.cells.len(),0) }
+    }
+    let patch:Vec<u64>=[]
+    let state=pack_snapshot_core(w,true,true,true,mut prior,mut patch,incremental)
+    // Dense edits use the existing full RLE, never an unbounded delta.
+    let use_delta=incremental && patch.len()<=262144
+    if incremental && !use_delta {
+        patch=[]
+        let runs:Vec<u64>=[]
+        let material=prior[0]
+        let count:u64=0
+        for m in prior {
+            if m==material {count+=1} else {runs.push(count);runs.push(material.to_u64());material=m;count=1}
+        }
+        runs.push(count);runs.push(material.to_u64())
+        state.runs=move runs
+    }
+    PlaybackSnapshot {state:move state,material_patch:move patch,material_delta:use_delta}
+}
 priv fn pack_snapshot(w:World,cached:bool,compact:bool)->Snapshot {
+    let prior:Vec<u8>=[]
+    let patch:Vec<u64>=[]
+    pack_snapshot_core(w,cached,compact,false,mut prior,mut patch,false)
+}
+priv fn pack_snapshot_core(w:World,cached:bool,compact:bool,playback:bool,mut prior:Vec<u8>,mut patch:Vec<u64>,delta:bool)->Snapshot {
     let runs: Vec<u64> = []
     let material: u8 = w.cells[0].material
     let n: u64 = 0
     let drops:Vec<Drop>=[]
     for d in w.drops { drops.push(d) }
     let hits:Vec<u64>=[]
-    for hit in w.env.rain_hits { hits.push(hit) }
+    if !playback {for hit in w.env.rain_hits { hits.push(hit) }}
     let marks:Vec<u64>=[]
     let loose_cells:u64=0
     let airborne_loose:u64=0
     let plane=w.width*w.depth
-    let reuse=cached && w.mesh.reusable
+    let reuse=cached && w.mesh.reusable && !playback
     if w.cube_mode {
         // Independent body poses, not this old lattice, are authoritative.
         loose_cells=w.cube_bodies.len()
@@ -400,7 +436,11 @@ priv fn pack_snapshot(w:World,cached:bool,compact:bool)->Snapshot {
     } else {
         for i in 0..w.cells.len() {
             let c=w.cells[i]
-            if c.mode==3 || c.mode==4 || c.moisture>0 {
+            if playback {
+                if delta && prior[i]!=c.material && patch.len()<=262144 {patch.push(i);patch.push(c.material.to_u64())}
+                prior[i]=c.material
+            }
+            if !playback && (c.mode==3 || c.mode==4 || c.moisture>0) {
                 marks.push(i)
                 marks.push(if c.moisture>0 { 5 } else { c.mode.to_u64() })
             }
@@ -408,15 +448,16 @@ priv fn pack_snapshot(w:World,cached:bool,compact:bool)->Snapshot {
                 loose_cells+=1
                 if i>=plane && w.cells[i-plane].material==0 { airborne_loose+=1 }
             }
-            if c.material == material { n += 1 } else {
-                runs.push(n)
-                runs.push(material.to_u64())
-                material = c.material
-                n = 1
+            if !delta {
+                if c.material == material { n += 1 } else {
+                    runs.push(n)
+                    runs.push(material.to_u64())
+                    material = c.material
+                    n = 1
+                }
             }
         }
-        runs.push(n)
-        runs.push(material.to_u64())
+        if !delta {runs.push(n);runs.push(material.to_u64())}
     }
     let mesh_begin=std.perf.now_ns()
     let mesh:Vec<u64>=if compact || w.cube_mode { [] } else if reuse { w.mesh.surfaces.clone() } else { encode_mesh(w,cached) }
@@ -426,7 +467,7 @@ priv fn pack_snapshot(w:World,cached:bool,compact:bool)->Snapshot {
     for body in w.rigid.bodies { bodies.push(vloodx.rigid.copy_body(body)) }
     for p in w.rigid.planes { planes.push(p) }
     Snapshot {
-        impacts:w.impacts,drops:move drops,flow_samples:flow_samples(w),wind:w.env.wind.clone(),rain_hits:move hits,
+        impacts:w.impacts,drops:move drops,flow_samples:if playback {[]} else {flow_samples(w)},wind:w.env.wind.clone(),rain_hits:move hits,
         environment:report_environment(w.env.report),phase_marks:move marks,water_transfers:w.water.transfers,water_resistance:w.water.resistance,
         bodies:move bodies,planes:move planes,rigid_ticks:w.rigid.ticks,cube_mode:w.cube_mode,cube_size_mm:if w.cube_mode {w.cube_edge_dmm.to_f64()/10.0} else {w.edge_dmm.to_f64()/10.0},cube_resize_supported:can_resize_blocks(w),cube_count:w.cube_bodies.len(),
         physical:w.physical||w.cube_mode,gravity_mm:if w.physical||w.cube_mode { w.gravity_mm } else { 0 },cell_mm:if w.physical||w.cube_mode { w.edge_dmm.to_f64()/10.0 } else { 0.0 },physics_hz:if w.cube_mode { 60 } else if w.physical { vloodx.microcells.rate(w.edge_dmm) } else { 0 },
@@ -437,7 +478,7 @@ priv fn pack_snapshot(w:World,cached:bool,compact:bool)->Snapshot {
         effect_z: w.effect_z, effect_moves: w.effect_moves, effect_total: w.effect_total,
         assembly_state: w.assembly_state, assembly_fragments: w.assembly_fragments, assembly_moves: w.assembly_moves, fracture_tick: w.fracture_tick,
         orb_state: w.orb_state, orb_age: w.orb_age, orb_x: w.orb_x, orb_y: w.orb_y, orb_z: w.orb_z,orb_hit_id:w.orb_hit_id,
-        mesh_tiles:0,runs: move runs,surface_runs:move mesh,surface_ns,water_runs:water_runs(w),water_balance_q:water_balance(w),water_amplitude_q:water_amplitude(w)
+        mesh_tiles:0,runs: move runs,surface_runs:move mesh,surface_ns,water_runs:if playback {[]} else {water_runs(w)},water_balance_q:water_balance(w),water_amplitude_q:water_amplitude(w)
     }
 }
 
