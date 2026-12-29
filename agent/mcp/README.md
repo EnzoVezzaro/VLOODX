@@ -212,3 +212,7 @@ Packaged installation: `vloodx-agent config` emits a client-ready configuration;
 ### Coupled native continuous world
 
 `vloodx_mixed` owns another native reusable world independent of the voxel lattice. create (bx/by/bz in meters, ≤5, each ≥3× spacing; spacing 0.02..0.4 m), add_solid (id, material other than water, x/y/z meters, vx/vy/vz m/s, edge 0.02..0.4 m, density kg/m³), add_water (id and physical position/velocity), resize_all (shared physical edge/nominal parcel size in meters), step (1..60 native 120 Hz ticks), snapshot (actual IDs, centers/velocities, contact counts and mass ledger). Native quotas 128 solids and 512 water parcels; no byte-copy visual effect, no full landscape scale or cross-world coupling.
+
+### Direct authoritative grid checkpoint
+
+`vloodx_world checkpoint_supported` reports the native scope hint. `checkpoint` returns actual tick and caller-owned SHA-protected text, `restore_checkpoint` accepts text and replaces the active world only after native validation. Supported ordinary dense grid only, ≤65,536 cells and ≤16 MiB envelope, no arbitrary continuous/linked fine/assembly checkpoint. No filesystem or screen-state dependency. Rendering at any supported dimension is read-only with respect to physical checkpoint state; actual fixed-step continuation parity is verified across two independent MCP processes.

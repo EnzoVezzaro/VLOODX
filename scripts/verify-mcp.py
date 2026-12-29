@@ -122,6 +122,24 @@ requests = [
     mixed(125,"step",steps=60),
     mixed(126,"step",steps=60),
     mixed(127,"snapshot"),
+    world(130,"create",width=8,depth=8,height=8),
+    world(131,"configure_grid",edge_dmm=2500,gravity_mm=9810),
+    *[world(200+x*8+y,"put",x=x,y=y,z=0,material=1) for x in range(8) for y in range(8)],
+    world(132,"put",x=3,y=3,z=1,material=3),
+    world(133,"put",x=4,y=4,z=5,material=2),
+    world(134,"weather_start",mode=1),
+    world(135,"step",steps=5),
+    world(136,"checkpoint_supported"),
+    world(137,"checkpoint"),
+    world(138,"frame",fw=320,fh=240),
+    world(139,"restore_checkpoint",text="bad checkpoint"),
+    world(140,"checkpoint"),
+    world(141,"frame",fw=96,fh=96),
+    world(142,"checkpoint"),
+    world(143,"step",steps=5),
+    world(144,"checkpoint"),
+    world(145,"frame",fw=320,fh=240),
+
 
 
 
@@ -205,6 +223,17 @@ assert result(127)["solids"][0]["id"]==11 and result(127)["water"][0]["id"]==21
 assert abs(result(127)["mass_residual_kg"])<1e-9
 assert result(127)["solid_mass_kg"]==result(123)["solid_mass_kg"] and result(127)["water_mass_kg"]==result(123)["water_mass_kg"]
 print("PASS: coupled native water/solid scale, mass ledger and stable IDs through separate product MCP runtime.")
+assert result(136)["supported"] and result(137)["tick"]==5
+assert replies[139]["result"]["isError"] and result(137)==result(140)==result(142)
+# Resume another actual native process from the current physical state only,
+# with no command history or presentation state. Change frame resolution
+# without stepping, then advance the same native number of fixed ticks.
+extra=requests[:2]+[world(150,"restore_checkpoint",text=result(137)["text"]),world(151,"frame",fw=96,fh=96),world(152,"checkpoint"),world(153,"step",steps=5),world(154,"checkpoint"),world(155,"frame",fw=320,fh=240)]
+p=subprocess.run([server],input="\n".join(map(json.dumps,extra))+"\n",capture_output=True,text=True,check=True,timeout=30)
+ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in (150,151,152,153,154,155)}
+assert ret[152]==result(137) and ret[154]==result(144)
+assert ret[155]["pixels"]==result(145)["pixels"]
+print("PASS: direct authoritative checkpoint restores exact continuing native state and framebuffer across processes; resolution changes do not change physics or checkpoint.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")
