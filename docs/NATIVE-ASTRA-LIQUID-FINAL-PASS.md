@@ -1,0 +1,5 @@
+# Exact native liquid final-pass fusion
+
+Astra identified two final native neighbor traversals (compression diagnostic and XSPH viscosity) sharing distance and Poly6 kernel results. The fused loop retains accumulation order, independent accumulators, four Jacobi iterations, timestep and force laws. A 512-parcel two-tick VM fixture removes 20,850 redundant neighbor evaluations. Native release selectors liquid 18/18 and particle 22/22 pass.
+
+Six interleaved actual 600-tick target M2 runs have p95 baseline 19.723/21.496/18.825 and candidate 19.644/18.097/18.872 ms; median p95 19.723→18.872ms. Median p50 approximately flat. Four separately instrumented runs show late 300-tick liquid phase p50 baseline 7.669/7.718 vs candidate 7.389/7.581 ms (~2.7% lower in median); whole-step p95 and liquid p95 remain variable. Ten exact final checkpoints/state hashes and mass, energy, contact ledgers match. This is a small measured phase saving, not a robust whole-engine speedup or a full hydrostatic qualification. [Raw unprofiled and phase traces](../benchmarks/results/m2-native-astra-liquid-final-pass-600.json).

@@ -380,7 +380,7 @@ priv fn fragment_dirty(entry:CellFragments,dirty:Vec<u8>,cols:u64)->bool {
     }
     false
 }
-priv fn draw_cached_world(mut w:World,mut f:Film)->bool {
+priv fn draw_cached_world(mut w:World,mut f:Film,cache_depth_only:bool)->bool {
     let width=f.view.width
     let height=f.view.height
     let cols=(width+15)/16
@@ -485,25 +485,29 @@ priv fn draw_cached_world(mut w:World,mut f:Film)->bool {
             }
         }
     }
-    w.mesh.fragment_depth=f.depth.clone()
+    if cache_depth_only {w.mesh.fragment_depth=move f.depth;f.depth=[]}
+    else {w.mesh.fragment_depth=f.depth.clone()}
     w.mesh.fragment_pixels=f.pixels.clone()
     true
 }
-priv fn streak(w:World,mut f:Film,col:u64,z:u64,rain:bool) {
+priv fn streak_rows(w:World,view:View,scale:f64,ox:f64,oy:f64,y0:u64,y1:u64,depth:[f64],mut pixels:[u64],col:u64,z:u64,rain:bool) {
     let x=col%w.width
     let y=col/w.width
-    let u=screen_u(w,x,y,f.view.turn)
-    let v=screen_v(w,x,y,f.view.turn)
-    let px=(f.ox+(u-v)*f.scale).to_i64()
-    let py=(f.oy+((u+v+1.0)*0.49-z.to_f64()*0.94)*f.scale).to_i64()
+    let u=screen_u(w,x,y,view.turn)
+    let v=screen_v(w,x,y,view.turn)
+    let px=(ox+(u-v)*scale).to_i64()
+    let py=(oy+((u+v+1.0)*0.49-z.to_f64()*0.94)*scale).to_i64()
     for j in 0..14 {
         let a=px+(if rain { 0 } else { j.to_i64() })
         let b=py-(if rain { j.to_i64() } else { j.to_i64()/3 })
-        if a<0 || b<0 || a>=f.view.width.to_i64() || b>=f.view.height.to_i64() { continue }
-        let i=b.to_u64()*f.view.width+a.to_u64()
-        if f.depth[i]>u+v+2.0+z.to_f64()*0.98/0.94+j.to_f64()/f.scale { continue }
-        f.pixels[i]=(f.pixels[i]>>24<<24)+(if rain { 0x94d8fa } else { 0xb7eadc })
+        if a<0 || b<y0.to_i64() || a>=view.width.to_i64() || b>=y1.to_i64() { continue }
+        let i=(b.to_u64()-y0)*view.width+a.to_u64()
+        if depth[i]>u+v+2.0+z.to_f64()*0.98/0.94+j.to_f64()/scale { continue }
+        pixels[i]=(pixels[i]>>24<<24)+(if rain { 0x94d8fa } else { 0xb7eadc })
     }
+}
+priv fn streak(w:World,mut f:Film,col:u64,z:u64,rain:bool) {
+    streak_rows(w,f.view,f.scale,f.ox,f.oy,0,f.view.height,f.depth,mut f.pixels,col,z,rain)
 }
 
 // A small native presentation-only glyph for transient game objects.
@@ -1043,10 +1047,179 @@ priv fn grid_parallel_supported(w:World,v:View)->bool needs {std.tasks.Tasks} {
     !w.cube_mode && !w.mixed_mode && !rigid_scene(w) && w.depth>1 && !w.linked &&
         v.width*v.height>=262144 && std.tasks.Tasks.width()>1
 }
-priv fn grid_parallel_film(mut w:World,v:View)->Film needs {std.tasks.Tasks} {
+// A center-sampled water surface contributes its original affine top
+// and at most two original side primitives. Each immutable descriptor
+// retains exact projection, color and all owner bits.
+@derive(Copy)
+priv struct WetCube {
+    cx:f64
+    cy:f64
+    base:f64
+    high:f64
+    mask:u64
+    roof:u64
+    a:u64
+    b:u64
+}
+priv fn empty_wet_cube()->WetCube {WetCube{cx:0.0,cy:0.0,base:0.0,high:0.0,mask:0,roof:0,a:0,b:0}}
+priv fn wet_cube(f:Film,u:f64,v:f64,top:f64,high:f64,mask:u64,owner:u64,color:u64,light:u64)->WetCube {
+    let scale=f.scale
+    let cx=f.ox+(u-v)*scale
+    let cy=f.oy+((u+v)*0.49-top*0.94)*scale
+    if cx+scale<0.0 || cx-scale>=f.view.width.to_f64() || cy>=f.view.height.to_f64() || cy+scale+high*scale<0.0 {return empty_wet_cube()}
+    let base=u+v+top*0.98/0.94
+    let paint=owner<<24
+    WetCube{cx,cy,base,high,mask,roof:paint+tint(color,light),a:paint+(1u64<<24)+tint(color,light*64/100),b:paint+(2u64<<24)+tint(color,light*83/100)}
+}
+priv fn wet_primitives(w:World,tag:u64,f:Film)->[WetCube;3] {
+    let none=empty_wet_cube()
+    let cubes=[none,none,none]
+    let i=tag/8
+    let mask=tag%8
+    let x=i%w.width
+    let y=i/w.width%w.depth
+    let z=i/(w.width*w.depth)
+    let c=w.cells[i]
+    let owner=(i+1)*4
+    let t=f.view.turn
+    let u=screen_u(w,x,y,t)
+    let v=screen_v(w,x,y,t)
+    let top=(z+1).to_f64()
+    let center=f.ox+(u-v)*f.scale
+    let edge=f.oy+((u+v)*0.49-top*0.94)*f.scale
+    if center+f.scale<0.0 || center-f.scale>=f.view.width.to_f64() || edge+2.0*f.scale<0.0 || edge-f.scale>=f.view.height.to_f64() {return cubes}
+    let light=262+(x*17+y*31+z*47)%29
+    if f.view.shadows && occluded(w,x,y,z) {light=light*68/100}
+    if (mask&1)==0 {
+        cubes[0]=wet_cube(f,u,v,top,1.0,mask,owner,surface_rgb(f,c,pigment(c),1,x,y,z,1),light)
+        return cubes
+    }
+    let shade:u64=if light<240 {168} else {256}
+    let col=y*w.width+x
+    let h=head_at(w,col,z)
+    let water=water_light(w,x,y,z,h,t,shade,0.5,0.5)
+    cubes[0]=wet_cube(f,u,v,h,0.0,1,owner,water,256)
+    for side in 0..2 {
+        let dir=(t+side)%4
+        let bit=if side==0 {2u64} else {4u64}
+        let j=adjacent(w,col,dir)
+        let floor=z.to_f64()
+        let side_light:u64=256
+        if j!=col && w.water.surface[j]>0 && w.water.surface[col]==z+1 && wave_connected(w.water,col,j) {
+            floor=elevation_q(w.water,j).to_f64()/256.0
+            side_light=if side==0 {400} else {309}
+        } else if (mask&bit)==0 {continue}
+        if h>floor {cubes[side+1]=wet_cube(f,u,v,h,h-floor,bit,owner,water,side_light)}
+    }
+    cubes
+}
+priv struct WetStrip {
+    y0:u64
+    y1:u64
+    cubes:Vec<WetCube>
+}
+// Identical affine sample coordinates and depth comparator as cube().
+// The worker owns one screen-row range. No shared mutable depth/owner.
+priv fn wet_strip_draw(w:World,s:WetStrip,view:View,scale:f64,ox:f64,oy:f64,base_depth:[f64],mut pixels:[u64])->Vec<f64> {
+    let width=view.width
+    let depth=std.slice.to_vec(base_depth[s.y0*width..s.y1*width])
+    let grid=view.grid && scale>4.0
+    for c in s.cubes {
+        let left=std.num.max(0,(c.cx-scale).to_i64()).to_u64()
+        let right=std.num.min(width,(c.cx+scale+1.0).to_u64())
+        for x in left..right {
+            let q=(x.to_f64()+0.5-c.cx)/scale
+            let r=if q<0.0 {-q} else {q}
+            if r>=1.0 {continue}
+            let start=c.cy+r*0.49*scale
+            let seam=c.cy+(2.0-r)*0.49*scale
+            let end=seam+c.high*0.94*scale
+            let side=if q>=0.0 {2u64} else {4u64}
+            let low=if (c.mask&1)!=0 {start} else {seam}
+            let limit=if (c.mask&side)!=0 {end} else {seam}
+            if limit<=s.y0.to_f64() || low>=s.y1.to_f64() {continue}
+            let y0=std.num.max(s.y0.to_i64(),low.to_i64()).to_u64()
+            let y1=std.num.min(s.y1,(limit+1.0).to_u64())
+            for y in y0..y1 {
+                let py=y.to_f64()+0.5
+                if py<low || py>=limit {continue}
+                let d=if py<seam {c.base+(py-c.cy)/(0.49*scale)}
+                    else {c.base+(2.0-r)-(py-seam)*0.98/(0.94*0.94*scale)}
+                let pixel=if py<seam {c.roof} else if q>=0.0 {c.a} else {c.b}
+                if grid && (py-start<0.85 || (py>=seam && py-seam<0.85)) {pixel=(pixel>>24<<24)+0x243446}
+                let k=(y-s.y0)*width+x
+                if d>depth[k] || (d==depth[k] && pixel>pixels[k]) {depth[k]=d;pixels[k]=pixel}
+            }
+        }
+    }
+    // The same natural overlay kernel uses precisely this strip's final
+    // depths; it preserves all corresponding owner bits.
+    for k in 0..w.env.rain_hits.len()/3 {streak_rows(w,view,scale,ox,oy,s.y0,s.y1,depth,mut pixels,w.env.rain_hits[k*3],w.env.rain_hits[k*3+1],true)}
+    for k in 0..w.env.wind.len()/2 {streak_rows(w,view,scale,ox,oy,s.y0,s.y1,depth,mut pixels,w.env.wind[k*2],w.env.wind[k*2+1],false)}
+    move depth
+}
+priv fn wet_strip_result(w:World,s:WetStrip,view:View,scale:f64,ox:f64,oy:f64,base_depth:[f64],base_pixels:[u64])->RenderedStrip {
+    let pixels=std.slice.to_vec(base_pixels[s.y0*view.width..s.y1*view.width])
+    let depth=wet_strip_draw(w,s,view,scale,ox,oy,base_depth,mut pixels)
+    RenderedStrip{pixels:move pixels,depth:move depth}
+}
+priv fn wet_strip_compose(w:World,mut f:Film,base_depth:[f64],retain_depth:bool) needs {std.tasks.Tasks} {
+    let view=f.view
+    let scale=f.scale
+    let ox=f.ox
+    let oy=f.oy
+    let target=std.num.min(16u64,std.tasks.Tasks.width()*2)
+    let rows=(view.height+target-1)/target
+    let n=(view.height+rows-1)/rows
+    let strips:Vec<WetStrip>=[]
+    for i in 0..n {
+        strips.push(WetStrip{y0:i*rows,y1:std.num.min(view.height,(i+1)*rows),cubes:[]})
+    }
+    let patches=std.tasks.par_map_dynamic(f.water.clone(),256,|tag|wet_primitives(w,tag,f))
+    for patch in patches {
+        for c in patch {
+            if c.mask==0 {continue}
+            f.faces+=(c.mask&1)+(c.mask>>1&1)+(c.mask>>2&1)
+            let first=std.num.max(0,c.cy.to_i64()).to_u64()/rows
+            let end=std.num.min(view.height,(c.cy+scale+c.high*scale+1.0).to_u64())
+            if end==0 {continue}
+            let last=(end-1)/rows
+            for j in first..last+1 {strips[j].cubes.push(c)}
+        }
+    }
+    f.raster_workers=std.num.min(n,std.tasks.Tasks.width())
+    if retain_depth {
+        let results=std.tasks.par_map_dynamic(strips,1,|s|wet_strip_result(w,s,view,scale,ox,oy,base_depth,f.pixels))
+        f.depth=Vec.with_capacity(view.width*view.height)
+        f.pixels=Vec.with_capacity(view.width*view.height)
+        for result in results {f.depth.append_copy(result.depth);f.pixels.append_copy(result.pixels)}
+    } else {
+        std.tasks.par_for_chunks_mut(mut f.pixels,view.width*rows,|i,mut pixels| {
+            let _= wet_strip_draw(w,strips[i],view,scale,ox,oy,base_depth,mut pixels)
+        })
+    }
+}
+priv fn grid_parallel_film_mode(mut w:World,v:View,retain_depth:bool)->Film needs {std.tasks.Tasks} {
     let _=rebuild(mut w)
     let _=water_refresh(mut w)
-    let f=base_layer(mut w,v)
+    let geom=camera_geometry(w,v)
+    // Admit the exact center-sample parallel path only for a substantial
+    // wet, high-resolution workload. Small views, other overlays and
+    // supersampling retain the existing full native path.
+    let fast=w.water.wet_count>=2048 && v.width*v.height>=1048576 && w.env.heat_hits.len()==0 && w.drops.len()==0 &&
+        (geom.scale<6.0 || geom.view.detail<=1 || geom.view.grid)
+    let f=base_layer_mode(mut w,v,fast && !retain_depth)
+    if fast && f.water.len()>=2048 {
+        if f.depth.len()==0 {
+            wet_strip_compose(w,mut f,w.mesh.fragment_depth,retain_depth)
+        } else {
+            let depth=move f.depth
+            f.depth=[]
+            wet_strip_compose(w,mut f,depth,retain_depth)
+        }
+        return move f
+    }
+    if f.depth.len()==0 {f.depth=w.mesh.fragment_depth.clone()}
     // The parallel path is only for exactly one center optical sample
     // per water surface. Supersampled views retain the original path.
     if f.water.len()>=512 && (f.scale<6.0 || f.view.detail<=1 || f.view.grid) {
@@ -1066,6 +1239,7 @@ priv fn grid_parallel_film(mut w:World,v:View)->Film needs {std.tasks.Tasks} {
     draw_world_overlay(w,mut f)
     move f
 }
+priv fn grid_parallel_film(mut w:World,v:View)->Film needs {std.tasks.Tasks} {grid_parallel_film_mode(mut w,v,true)}
 
 // Optional native task-host raster. Scalar renderer remains the exact
 // fallback for hosts without a scheduler and for small/unrelated worlds.
@@ -1078,7 +1252,7 @@ pub fn raster_buffer_parallel(mut w:World,v:View)->Option<NativeRaster> needs {s
     if !view_valid(v) {return .None}
     if !body_parallel_supported(w,v) && !grid_parallel_supported(w,v) {return raster_buffer(mut w,v)}
     let start=std.perf.now_ns()
-    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v,false)} else {grid_parallel_film(mut w,v)}
+    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v,false)} else {grid_parallel_film_mode(mut w,v,false)}
     .Some(NativeRaster {width:v.width,height:v.height,tick:w.tick,detail:f.view.detail,faces:f.faces,raster_ns:std.perf.now_ns()-start,raster_workers:f.raster_workers,mixed_mode:f.mixed_mode,mixed_owner_ids:move f.mixed_owner_ids,pixels:move f.pixels})
 }
 pub fn raster_buffer(mut w:World,v:View)->Option<NativeRaster> {
@@ -1112,7 +1286,7 @@ pub fn next_frame_parallel(mut w:World,v:View,mut history:FrameHistory,base:u64)
     if !view_valid(v) {return .None}
     if !body_parallel_supported(w,v) && !grid_parallel_supported(w,v) {return next_frame(mut w,v,mut history,base)}
     let start=std.perf.now_ns()
-    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v,false)} else {grid_parallel_film(mut w,v)}
+    let f=if body_parallel_supported(w,v) {independent_body_strips(w,v,false)} else {grid_parallel_film_mode(mut w,v,false)}
     .Some(finish_native_frame(w,move f,mut history,base,start))
 }
 test "direct native framebuffer equals the transported native framebuffer" {
@@ -1169,7 +1343,7 @@ priv fn clone_layer(f:Film,reused:bool)->Film {
         water:f.water.clone(),depth:f.depth.clone(),pixels:f.pixels.clone(),surface_edge_dmm:f.surface_edge_dmm }
 }
 
-priv fn base_layer(mut w:World,v:View)->Film {
+priv fn base_layer_mode(mut w:World,v:View,cache_depth_only:bool)->Film {
     let retain=w.depth>1 && (w.resting || w.dynamic==0) && (!w.linked || vloodx.microcells.stats(w.fine).active_particles==0)
     if retain {
         if w.mesh.layer is .Some(saved) {
@@ -1179,7 +1353,7 @@ priv fn base_layer(mut w:World,v:View)->Film {
     w.mesh.layer=.None
     let f=camera_geometry(w,v)
     if w.depth>1 && !f.linked_detail && f.scale<=16.0 {
-        if draw_cached_world(mut w,mut f) {
+        if draw_cached_world(mut w,mut f,cache_depth_only && !retain) {
             if retain {w.mesh.layer=.Some(clone_layer(f,false))}
             return move f
         }
@@ -1190,6 +1364,7 @@ priv fn base_layer(mut w:World,v:View)->Film {
     if retain { w.mesh.layer=.Some(clone_layer(f,false)) }
     move f
 }
+priv fn base_layer(mut w:World,v:View)->Film {base_layer_mode(mut w,v,false)}
 
 test "unchanged terrain reuses depth but fresh water and camera edits invalidate correctly" {
     let .Some(w)=new(16,14,10) else { assert false }
@@ -1492,5 +1667,28 @@ test "native shadow diagonal stride preserves every bounded sample" {
             if c.material!=0 && !liquid_cell(c) {expected=true;break}
         }
         assert occluded(w,x,y,z)==expected
+    }
+}
+
+test "native wet strips write exact direct full-HD RGB and owner with retained solid depth" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=scenario(15) else {assert false;return}
+        assert start_weather(mut w,3)
+        for detail_mode in [false,true] {
+            for t in 0..4 {
+                let v=View{width:1920,height:1080,turn:t,zoom:1000,pan_x:if t==2 {-160} else {0},pan_y:if t==2 {80} else {0},grid:t==3,shadows:t!=1,surface_materials:detail_mode,detail:8}
+                for k in 0..2 {
+                    step(mut w,true)
+                    let .Some(reference)=draw_native_film(mut w,v) else {assert false;return}
+                    let full=grid_parallel_film(mut w,v)
+                    assert full.pixels==reference.pixels && full.depth==reference.depth && full.faces==reference.faces
+                    let direct=grid_parallel_film_mode(mut w,v,false)
+                    assert direct.pixels==reference.pixels && direct.faces==reference.faces && direct.cells==reference.cells
+                    if full.scale<6.0 || v.grid {assert direct.depth.len()==0}
+                    let .Some(raw)=raster_buffer_parallel(mut w,v) else {assert false;return}
+                    assert raw.pixels==reference.pixels && raw.faces==reference.faces && raw.detail==reference.view.detail
+                }
+            }
+        }
     }
 }

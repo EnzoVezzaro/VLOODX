@@ -1,0 +1,353 @@
+namespace vloodx.vof_cube_cutcell
+
+// Exact Cartesian intersection of one axis-aligned, fully interior rigid
+// cube with uniform cells. Surface patches belong to their fluid-side cell
+// on exact grid seams. Geometry/adjoint primitive only: no active pressure
+// solve, fluid migration, body integration, collision or separate buoyancy.
+@derive(Copy,std.Json)
+pub struct Vec3 { pub x:f64, pub y:f64, pub z:f64 }
+@derive(Copy,std.Json)
+pub struct Cube { pub center:Vec3,pub edge_m:f64 }
+@derive(Copy,std.Json)
+pub struct FacePatch {
+    pub center_m:Vec3
+    pub normal_out_of_solid:Vec3
+    pub area_m2:f64
+}
+@derive(Copy,std.Json)
+pub struct FaceAreas {
+    pub xm:f64
+    pub xp:f64
+    pub ym:f64
+    pub yp:f64
+    pub zm:f64
+    pub zp:f64
+}
+@derive(std.Json)
+pub struct CellCut {
+    pub index:u64
+    pub x:u64
+    pub y:u64
+    pub z:u64
+    pub excluded_m3:f64
+    pub available_m3:f64
+    pub closed_area_m2:FaceAreas
+    pub open_area_m2:FaceAreas
+    pub patches:Vec<FacePatch>
+}
+@derive(std.Json)
+pub struct Geometry {
+    pub nx:u64
+    pub ny:u64
+    pub nz:u64
+    pub dx_m:f64
+    pub cube:Cube
+    pub cells:Vec<CellCut>
+    pub excluded_m3:f64
+    pub surface_area_m2:f64
+}
+@derive(Copy,std.Json)
+pub struct Generalized {
+    pub translation:Vec3
+    pub rotation:Vec3
+}
+@derive(std.Json)
+pub struct Reaction {
+    pub force_n:Vec3
+    pub torque_nm:Vec3
+    pub pressure_work_w:f64
+    pub generalized_work_w:f64
+    pub adjoint_residual_w:f64
+    pub fluid_volume_rate_m3_s:Vec<f64>
+    pub total_fluid_volume_rate_m3_s:f64
+}
+
+priv fn v(x:f64,y:f64,z:f64)->Vec3 { .{ x,y,z } }
+priv fn add(a:Vec3,b:Vec3)->Vec3 { v(a.x+b.x,a.y+b.y,a.z+b.z) }
+priv fn sub(a:Vec3,b:Vec3)->Vec3 { v(a.x-b.x,a.y-b.y,a.z-b.z) }
+priv fn scale(a:Vec3,s:f64)->Vec3 { v(a.x*s,a.y*s,a.z*s) }
+priv fn dot(a:Vec3,b:Vec3)->f64 { a.x*b.x+a.y*b.y+a.z*b.z }
+priv fn cross(a:Vec3,b:Vec3)->Vec3 { v(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x) }
+priv fn finite(a:f64)->bool { std.f64.is_finite(a) }
+priv fn valid(a:Vec3)->bool { finite(a.x) && finite(a.y) && finite(a.z) }
+priv fn min(a:f64,b:f64)->f64 { if a<b { a } else { b } }
+priv fn max(a:f64,b:f64)->f64 { if a>b { a } else { b } }
+priv fn abs(a:f64)->f64 { if a<0.0 { -a } else { a } }
+priv fn overlap(a:f64,b:f64,c:f64,d:f64)->f64 { max(0.0,min(b,d)-max(a,c)) }
+priv fn closed_at(x:f64,l:f64,h:f64,area:f64)->f64 { if x>=l && x<=h { area } else { 0.0 } }
+priv fn owns_minus(x:f64,l:f64,h:f64)->bool { x>l && x<=h }
+priv fn owns_plus(x:f64,l:f64,h:f64)->bool { x>=l && x<h }
+
+pub fn build(nx:u64,ny:u64,nz:u64,dx:f64,cube:Cube)->Option<Geometry> {
+    if nx<2 || nx>128 || ny<2 || ny>128 || nz<2 || nz>128 || nx*ny*nz>262144 || !finite(dx) || dx<0.0001 || dx>10.0 || !valid(cube.center) || !finite(cube.edge_m) || cube.edge_m<=0.0 { return .None }
+    let half=0.5*cube.edge_m
+    let a=sub(cube.center,v(half,half,half))
+    let b=add(cube.center,v(half,half,half))
+    // Keep cube strictly interior. Wall intersection/contact and rotation
+    // of the actual shape itself are separate future topology gates.
+    if a.x<=0.0 || a.y<=0.0 || a.z<=0.0 || b.x>=nx.to_f64()*dx || b.y>=ny.to_f64()*dx || b.z>=nz.to_f64()*dx { return .None }
+    if b.x<=a.x || b.y<=a.y || b.z<=a.z { return .None }
+    let area=dx*dx
+    let volume=area*dx
+    let cuts:Vec<CellCut>=[]
+    let excluded:f64=0.0
+    let boundary:f64=0.0
+    for z in 0..nz {
+        let zl=z.to_f64()*dx
+        let zh=(z+1).to_f64()*dx
+        let oz=overlap(zl,zh,a.z,b.z)
+        if zh<a.z || zl>b.z { continue }
+        for y in 0..ny {
+            let yl=y.to_f64()*dx
+            let yh=(y+1).to_f64()*dx
+            let oy=overlap(yl,yh,a.y,b.y)
+            if yh<a.y || yl>b.y { continue }
+            for x in 0..nx {
+                let xl=x.to_f64()*dx
+                let xh=(x+1).to_f64()*dx
+                let ox=overlap(xl,xh,a.x,b.x)
+                if xh<a.x || xl>b.x { continue }
+                let av=ox*oy*oz
+                let ax=min(area,oy*oz)
+                let ay=min(area,ox*oz)
+                let az=min(area,ox*oy)
+                let closed=FaceAreas { xm:closed_at(xl,a.x,b.x,ax),xp:closed_at(xh,a.x,b.x,ax),ym:closed_at(yl,a.y,b.y,ay),yp:closed_at(yh,a.y,b.y,ay),zm:closed_at(zl,a.z,b.z,az),zp:closed_at(zh,a.z,b.z,az) }
+                let patches:Vec<FacePatch>=[]
+                let cx=0.5*(max(xl,a.x)+min(xh,b.x))
+                let cy=0.5*(max(yl,a.y)+min(yh,b.y))
+                let cz=0.5*(max(zl,a.z)+min(zh,b.z))
+                if ax>0.0 {
+                    if owns_minus(a.x,xl,xh) { patches.push(.{ center_m:v(a.x,cy,cz),normal_out_of_solid:v(-1.0,0.0,0.0),area_m2:ax }) }
+                    if owns_plus(b.x,xl,xh) { patches.push(.{ center_m:v(b.x,cy,cz),normal_out_of_solid:v(1.0,0.0,0.0),area_m2:ax }) }
+                }
+                if ay>0.0 {
+                    if owns_minus(a.y,yl,yh) { patches.push(.{ center_m:v(cx,a.y,cz),normal_out_of_solid:v(0.0,-1.0,0.0),area_m2:ay }) }
+                    if owns_plus(b.y,yl,yh) { patches.push(.{ center_m:v(cx,b.y,cz),normal_out_of_solid:v(0.0,1.0,0.0),area_m2:ay }) }
+                }
+                if az>0.0 {
+                    if owns_minus(a.z,zl,zh) { patches.push(.{ center_m:v(cx,cy,a.z),normal_out_of_solid:v(0.0,0.0,-1.0),area_m2:az }) }
+                    if owns_plus(b.z,zl,zh) { patches.push(.{ center_m:v(cx,cy,b.z),normal_out_of_solid:v(0.0,0.0,1.0),area_m2:az }) }
+                }
+                if av==0.0 && patches.len()==0 && closed.xm+closed.xp+closed.ym+closed.yp+closed.zm+closed.zp==0.0 { continue }
+                // Grid floating coordinates can differ by a few ulps; clamp
+                // available volume/open aperture to nonnegative physical bounds.
+                let occupied=min(volume,av)
+                excluded+=occupied
+                for p in patches { boundary+=p.area_m2 }
+                let open=FaceAreas { xm:max(0.0,area-closed.xm),xp:max(0.0,area-closed.xp),ym:max(0.0,area-closed.ym),yp:max(0.0,area-closed.yp),zm:max(0.0,area-closed.zm),zp:max(0.0,area-closed.zp) }
+                cuts.push(CellCut { index:(z*ny+y)*nx+x,x,y,z,excluded_m3:occupied,available_m3:volume-occupied,closed_area_m2:closed,open_area_m2:open,patches:move patches })
+            }
+        }
+    }
+    .Some(Geometry { nx,ny,nz,dx_m:dx,cube,cells:move cuts,excluded_m3:excluded,surface_area_m2:boundary })
+}
+
+// One and the same cell-boundary incidence, Jq = -∑A n·(v+ω×r), the
+// instantaneous fluid volume rate. J^T p gives pressure reaction on the
+// body, and q·J^T p == p·Jq. Inputs are caller pressure DOFs in Pa, no
+// hydrostatic formula or imposed force. Rotational incidence describes
+// instantaneous face motion; finite rotated cube clipping is not implemented.
+pub fn reaction(g:Geometry,p:Vec<f64>,q:Generalized)->Option<Reaction> {
+    if g.nx<2 || g.nx>128 || g.ny<2 || g.ny>128 || g.nz<2 || g.nz>128 || !valid(g.cube.center) { return .None }
+    let count=g.nx*g.ny*g.nz
+    if count>262144 || p.len()!=count || !valid(q.translation) || !valid(q.rotation) { return .None }
+    for pressure in p { if !finite(pressure) { return .None } }
+    let f=v(0.0,0.0,0.0)
+    let tau=v(0.0,0.0,0.0)
+    let rates:Vec<f64>=Vec.filled(count,0.0)
+    let work:f64=0.0
+    let total:f64=0.0
+    let prev:u64=0
+    let seen=false
+    for c in g.cells {
+        if c.index>=count || (seen && c.index<=prev) { return .None }
+        prev=c.index
+        seen=true
+        let jt=v(0.0,0.0,0.0)
+        let jr=v(0.0,0.0,0.0)
+        for patch in c.patches {
+            if !valid(patch.center_m) || !valid(patch.normal_out_of_solid) || !finite(patch.area_m2) || patch.area_m2<=0.0 { return .None }
+            let n=scale(patch.normal_out_of_solid,-patch.area_m2)
+            jt=add(jt,n)
+            jr=add(jr,cross(sub(patch.center_m,g.cube.center),n))
+        }
+        let rate=dot(jt,q.translation)+dot(jr,q.rotation)
+        let pressure=p[c.index]
+        if !finite(rate) { return .None }
+        rates[c.index]=rate
+        work+=pressure*rate
+        total+=rate
+        f=add(f,scale(jt,pressure))
+        tau=add(tau,scale(jr,pressure))
+    }
+    let generalized=dot(f,q.translation)+dot(tau,q.rotation)
+    if !valid(f) || !valid(tau) || !finite(total) || !finite(work) || !finite(generalized) { return .None }
+    .Some(Reaction { force_n:f,torque_nm:tau,pressure_work_w:work,generalized_work_w:generalized,adjoint_residual_w:abs(work-generalized),fluid_volume_rate_m3_s:move rates,total_fluid_volume_rate_m3_s:total })
+}
+
+// Exact analytic displaced volume under a horizontal free-surface plane,
+// for geometry qualification only. This does not compute/apply buoyancy.
+pub fn displaced_below(cube:Cube,height:f64)->Option<f64> {
+    if !valid(cube.center) || !finite(cube.edge_m) || cube.edge_m<=0.0 || !finite(height) { return .None }
+    let depth=max(0.0,min(cube.edge_m,height-(cube.center.z-0.5*cube.edge_m)))
+    let volume=cube.edge_m*cube.edge_m*depth
+    if !finite(volume) { return .None }
+    .Some(volume)
+}
+
+priv fn volume_field(g:Geometry)->Vec<f64> {
+    let out:Vec<f64>=Vec.filled(g.nx*g.ny*g.nz,0.0)
+    for c in g.cells { out[c.index]=c.excluded_m3 }
+    move out
+}
+priv fn face_field(g:Geometry)->Vec<FaceAreas> {
+    let out:Vec<FaceAreas>=Vec.filled(g.nx*g.ny*g.nz,.{ xm:0.0,xp:0.0,ym:0.0,yp:0.0,zm:0.0,zp:0.0 })
+    for c in g.cells { out[c.index]=c.closed_area_m2 }
+    move out
+}
+priv fn max_shared_error(g:Geometry)->f64 {
+    let f=face_field(g)
+    let e:f64=0.0
+    for z in 0..g.nz {
+        for y in 0..g.ny {
+            for x in 0..g.nx {
+                let i=(z*g.ny+y)*g.nx+x
+                if x+1<g.nx { e=max(e,abs(f[i].xp-f[i+1].xm)) }
+                if y+1<g.ny { e=max(e,abs(f[i].yp-f[i+g.nx].ym)) }
+                if z+1<g.nz { e=max(e,abs(f[i].zp-f[i+g.nx*g.ny].zm)) }
+            }
+        }
+    }
+    e
+}
+
+test "cube cut-cell exact isolated subcell geometry and input rejection" {
+    let cube=Cube { center:v(0.15,0.15,0.15),edge_m:0.02 }
+    let .Some(g)=build(4,4,4,0.1,cube) else { assert false
+        return }
+    assert g.cells.len()==1
+    assert g.cells[0].patches.len()==6
+    assert abs(g.excluded_m3-0.000008)<1e-15
+    assert abs(g.surface_area_m2-0.0024)<1e-14
+    assert abs(g.cells[0].available_m3-(0.001-0.000008))<1e-14
+    assert max_shared_error(g)==0.0
+    assert build(4,4,4,0.1,Cube { center:v(0.01,0.15,0.15),edge_m:0.02 }).is_none()
+    assert reaction(g,[],Generalized { translation:v(0.0,0.0,0.0),rotation:v(0.0,0.0,0.0) }).is_none()
+}
+
+test "cube cut-cell exact corner seam patches on fluid side and shared apertures" {
+    let cube=Cube { center:v(0.1875,0.1875,0.1875),edge_m:0.125 }
+    let .Some(g)=build(8,8,8,0.0625,cube) else { assert false
+        return }
+    let cells:u64=0
+    let patches:u64=0
+    let inv=0.0625*0.0625
+    for c in g.cells {
+        if c.excluded_m3>0.0 { cells+=1
+            assert c.excluded_m3==0.0625*inv && c.available_m3==0.0
+            assert c.patches.len()==0 }
+        else { assert c.available_m3==0.0625*inv }
+        for p in c.patches {
+            patches+=1
+            assert c.excluded_m3==0.0 && p.area_m2==inv
+        }
+        assert c.open_area_m2.xm+c.closed_area_m2.xm==inv
+        assert c.open_area_m2.xp+c.closed_area_m2.xp==inv
+    }
+    assert cells==8 && patches==24
+    assert g.excluded_m3==0.125*0.125*0.125 && g.surface_area_m2==6.0*0.125*0.125
+    assert max_shared_error(g)==0.0
+    let eps=0.000001
+    let .Some(plus)=build(8,8,8,0.0625,Cube { center:add(cube.center,v(eps,0.0,0.0)),edge_m:cube.edge_m }) else { assert false
+        return }
+    let old=volume_field(g)
+    let new=volume_field(plus)
+    let advanced:f64=0.0
+    let vacated:f64=0.0
+    for i in 0..old.len() { advanced+=max(0.0,new[i]-old[i])
+        vacated+=max(0.0,old[i]-new[i]) }
+    assert abs(advanced-cube.edge_m*cube.edge_m*eps)<1e-15
+    assert abs(vacated-advanced)<1e-15
+    assert abs(plus.excluded_m3-g.excluded_m3)<1e-15
+}
+
+@derive(std.Json)
+pub struct GeometryMeasure {
+    pub resolution:u64
+    pub dx_m:f64
+    pub excluded_volume_error_m3:f64
+    pub surface_area_error_m2:f64
+    pub shared_face_error_m2:f64
+    pub local_volume_rate_error_m3_s:f64
+    pub global_volume_rate_m3_s:f64
+    pub adjoint_work_error_w:f64
+    pub nonuniform_pressure_force_n:f64
+    pub nonuniform_pressure_torque_nm:f64
+    pub constant_pressure_force_n:f64
+    pub constant_pressure_torque_nm:f64
+    pub hydrostatic_pressure_reaction_z_n:f64
+    pub analytical_pressure_integral_z_n:f64
+    pub hydrostatic_pressure_force_error_n:f64
+    pub pressure_force_discretization_bound_n:f64
+    pub displaced_water_volume_m3:f64
+}
+priv fn length(a:Vec3)->f64 { std.f64.sqrt(dot(a,a)) }
+
+pub fn measure(n:u64)->Option<GeometryMeasure> {
+    if n<4 || n>48 || n%2!=0 { return .None }
+    let dx=0.4/n.to_f64()
+    let nz=3*n/2
+    let cube=Cube { center:v(0.197,0.183,0.311),edge_m:0.1 }
+    let .Some(g)=build(n,n,nz,dx,cube) else { return .None }
+    let count=n*n*nz
+    let p:Vec<f64>=Vec.filled(count,0.0)
+    let hydro:Vec<f64>=Vec.filled(count,0.0)
+    for i in 0..count {
+        let x=(i%n).to_f64()*dx+0.5*dx
+        let y=((i/n)%n).to_f64()*dx+0.5*dx
+        let z=(i/(n*n)).to_f64()*dx+0.5*dx
+        p[i]=200.0+30.0*x-50.0*y+60.0*z+300.0*x*y+500.0*y*z
+        hydro[i]=if z<=0.3 { 1000.0*9.81*(0.3-z) } else { 1.2*9.81*(0.3-z) }
+    }
+    let q=Generalized { translation:v(0.11,-0.07,0.13),rotation:v(0.15,-0.31,0.23) }
+    let .Some(r)=reaction(g,p,q) else { return .None }
+    let .Some(c)=reaction(g,Vec.filled(count,250.0),q) else { return .None }
+    let .Some(h)=reaction(g,hydro,q) else { return .None }
+    let .Some(displaced)=displaced_below(cube,0.3) else { return .None }
+    let analytic=9.81*(1000.0*displaced+1.2*(cube.edge_m*cube.edge_m*cube.edge_m-displaced))
+    let velocity=Generalized { translation:q.translation,rotation:v(0.0,0.0,0.0) }
+    let .Some(rtrans)=reaction(g,Vec.filled(count,0.0),velocity) else { return .None }
+    let eps=0.000001
+    let .Some(plus)=build(n,n,nz,dx,Cube { center:add(cube.center,scale(q.translation,eps)),edge_m:cube.edge_m }) else { return .None }
+    let .Some(minus)=build(n,n,nz,dx,Cube { center:sub(cube.center,scale(q.translation,eps)),edge_m:cube.edge_m }) else { return .None }
+    let vp=volume_field(plus)
+    let vm=volume_field(minus)
+    let local:f64=0.0
+    for i in 0..count { local=max(local,abs((vm[i]-vp[i])/(2.0*eps)-rtrans.fluid_volume_rate_m3_s[i])) }
+    .Some(GeometryMeasure { resolution:n,dx_m:dx,excluded_volume_error_m3:abs(g.excluded_m3-cube.edge_m*cube.edge_m*cube.edge_m),surface_area_error_m2:abs(g.surface_area_m2-6.0*cube.edge_m*cube.edge_m),shared_face_error_m2:max_shared_error(g),local_volume_rate_error_m3_s:local,global_volume_rate_m3_s:r.total_fluid_volume_rate_m3_s,adjoint_work_error_w:r.adjoint_residual_w,nonuniform_pressure_force_n:length(r.force_n),nonuniform_pressure_torque_nm:length(r.torque_nm),constant_pressure_force_n:length(c.force_n),constant_pressure_torque_nm:length(c.torque_nm),hydrostatic_pressure_reaction_z_n:h.force_n.z,analytical_pressure_integral_z_n:analytic,hydrostatic_pressure_force_error_n:abs(h.force_n.z-analytic),pressure_force_discretization_bound_n:1000.0*9.81*cube.edge_m*cube.edge_m*dx,displaced_water_volume_m3:displaced })
+}
+
+test "cube cut-cell pressure incidence and transpose analytic volume and reciprocal work" {
+    for n in [4u64,8u64,12u64,24u64,48u64] {
+        let .Some(r)=measure(n) else { assert false
+            return }
+        assert r.excluded_volume_error_m3<1e-14 && r.surface_area_error_m2<1e-13
+        assert r.shared_face_error_m2==0.0
+        assert r.local_volume_rate_error_m3_s<1e-10 && abs(r.global_volume_rate_m3_s)<1e-13
+        assert r.nonuniform_pressure_force_n>0.01 && r.nonuniform_pressure_torque_nm>1e-6
+        assert r.adjoint_work_error_w<1e-12 && r.constant_pressure_force_n<1e-12 && r.constant_pressure_torque_nm<1e-12
+        assert r.hydrostatic_pressure_force_error_n<=r.pressure_force_discretization_bound_n+1e-12
+        assert abs(r.displaced_water_volume_m3-0.00039)<1e-14
+    }
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    let out:Vec<GeometryMeasure>=[]
+    for n in [4u64,8u64,12u64,24u64,48u64] {
+        let .Some(r)=measure(n) else { return 1 }
+        out.push(move r)
+    }
+    let json=std.json.encode(out)
+    std.sys.Stdio.write_out("$json\n") ?? ()
+    0
+}
