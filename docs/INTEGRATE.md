@@ -37,12 +37,13 @@ vloodx-agent setup claude
 ```
 
 For other MCP-capable clients, use the emitted command path and the bundled `agent/skills/vloodx-integrate/SKILL.md`. The setup helper only modifies the selected agent's configuration when explicitly invoked; it preserves an existing skill. 
-The product MCP exposes five implemented tools:
+The product MCP exposes six implemented tools:
 - `vloodx_simulate`: isolated deterministic 2D CPU scenario (12–128 per side, 0–600 steps).
 - `vloodx_world`: one isolated 3D scratch world per process. Create (1–64 per axis), put/erase one valid voxel, inspect, snapshot, step 1–5 ticks, configure an empty metric grid, start or stop ordinary weather, or request a bounded native framebuffer; also load ordinary scenario fixtures, move grid cells by stable ID, resize independent dry cube bodies, inspect/move their metric centers, and configure ordinary water/temperature. It calls the same native voxel core. No project file writes or arbitrary shell execution.
 - `vloodx_journal`: separate deterministic native GRID session with ordinary edits and steps, caller-owned save/restore JSON, and explicit publish of a reconstructed copy into the active world. It does not capture arbitrary existing scenarios/cube states.
 - `vloodx_microcells`: ordinary sparse fine-cell storage, reads, slices, grain activation and gravity. Choose separate scratch or explicitly linked active world; linked grains advance only through the active world step.
 - `vloodx_rigid`: separate native planar ordinary disks, unit planes, fixed-step gravity, pose/spin snapshots; not coupled to the voxel world.
+- `vloodx_mixed`: independent native bounded continuous solid/water world, shared 120 Hz scheduler with fluid/solid contact, stable identities, real physical resize and explicit mass ledger. Not yet the large landscape backend; no renderer or arbitrary checkpoint.
 
 Example agent prompt: “Read the Vloodx integration skill. Discover tools with tools/list. Create an 8 × 8 × 8 scratch world, build a small stone floor, add a sand voxel, step five ticks and inspect its stable identity. Report actual state and limitations.”
 

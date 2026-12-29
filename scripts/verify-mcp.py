@@ -20,6 +20,8 @@ def micro(i,op,**arguments):
     return message(i,"tools/call",{"name":"vloodx_microcells","arguments":{"op":op,**arguments}})
 def rigid(i,op,**arguments):
     return message(i,"tools/call",{"name":"vloodx_rigid","arguments":{"op":op,**arguments}})
+def mixed(i,op,**arguments):
+    return message(i,"tools/call",{"name":"vloodx_mixed","arguments":{"op":op,**arguments}})
 
 args = {"width": 48, "height": 32, "steps": 120}
 requests = [
@@ -112,6 +114,15 @@ requests = [
     rigid(113,"step",steps=60),
     rigid(114,"snapshot"),
     rigid(115,"plane",nx=0.5,ny=0.5,offset=0),
+    mixed(120,"create",bx=2,by=2,bz=2,spacing=0.2),
+    mixed(121,"add_solid",id=11,material=4,x=0.5,y=0.5,z=1.0,edge=0.2,density=1600),
+    mixed(122,"add_water",id=21,x=1.2,y=1.2,z=1.2),
+    mixed(123,"resize_all",edge=0.1),
+    mixed(124,"add_water",id=11,x=1,y=1,z=1),
+    mixed(125,"step",steps=60),
+    mixed(126,"step",steps=60),
+    mixed(127,"snapshot"),
+
 
 
 
@@ -121,7 +132,7 @@ result = subprocess.run([server], input="\n".join(map(json.dumps,requests))+"\n"
 replies = {r["id"]:r for r in map(json.loads,result.stdout.splitlines()) if "id" in r}
 assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {"tools","resources","prompts"} <= replies[1]["result"]["capabilities"].keys()
-assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid"}
+assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed"}
 a,b,c = [replies[i]["result"]["structuredContent"] for i in (3,4,5)]
 assert a == b
 assert a["pixels"] != c["pixels"]
@@ -185,6 +196,15 @@ assert replies[105]["result"]["isError"] and result(108)["grain_id"]>0
 assert result(113)["ticks"]==60 and result(113)["bodies"][0]["y"]<2
 assert result(114)==result(113) and replies[115]["result"]["isError"]
 print("PASS: actual native microcell grain settles with stable ID in independent and linked authority; bounded native rigid disk steps under gravity.")
+assert result(123)["ticks"]==0 and result(123)["solids"][0]["edge_m"]==0.1
+assert result(123)["water"][0]["nominal_edge_m"]==0.1
+assert result(123)["solids"][0]["position"]==result(122)["solids"][0]["position"]
+assert result(123)["water"][0]["position"]==result(122)["water"][0]["position"]
+assert replies[124]["result"]["isError"] and result(127)["ticks"]==120
+assert result(127)["solids"][0]["id"]==11 and result(127)["water"][0]["id"]==21
+assert abs(result(127)["mass_residual_kg"])<1e-9
+assert result(127)["solid_mass_kg"]==result(123)["solid_mass_kg"] and result(127)["water_mass_kg"]==result(123)["water_mass_kg"]
+print("PASS: coupled native water/solid scale, mass ledger and stable IDs through separate product MCP runtime.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")
