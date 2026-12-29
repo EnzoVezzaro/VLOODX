@@ -64,3 +64,17 @@ Five fresh runs use the same 215,448 dry independent cubes, 60 Hz model clock, f
 | 1 mm | 4.54 ms | 3.30 ms | 7.62 ms |
 
 The physical solver p95 spread is 14.46%, within the provisional 25% variance gate. Native raster time is not yet constant (5.11× ratio): actual projected coverage and contacts/occlusion differ markedly as cubes shrink. The 250 mm dense aligned case is the key remaining performance target; do not claim 120 FPS from the lowest-coverage cases or infer a matched comparison with Minecraft. All six ordinary landscape benchmark scenes passed the combined 60 Hz native budget in the latest fixed-size matrix; the separate 120 Hz target remains qualified only for the stated sparse-coverage cases, not for equivalent game workloads or the native display. See [raw resize results](../benchmarks/results/m2-native-resize-2026-12-29.json) and [parallel landscape results](../benchmarks/results/m2-native-parallel-landscapes-2026-12-29.json).
+
+### Final dense-cube follow-up on the same M2
+
+Exact 16-strip dynamic scheduling and conservative depth-occlusion pruning preserve full framebuffer color, depth, owner tags, camera, actual geometry and detail. Twenty matched native FHD comparisons passed. The repeated same-machine 215,448-body matrix produced:
+
+| Edge | Solver p95 | Raster p95 | Combined p95 |
+|---:|---:|---:|---:|
+| 250 mm | 4.97 ms | 11.51 ms | 16.30 ms |
+| 125 mm | 4.66 ms | 7.41 ms | 11.74 ms |
+| 50 mm | 4.54 ms | 4.90 ms | 9.10 ms |
+| 2.5 mm | 4.59 ms | 3.36 ms | 7.78 ms |
+| 1 mm | 4.81 ms | 3.41 ms | 7.97 ms |
+
+The measured solver spread narrowed to **9.57%** (ratio 1.096), with identical cube counts and unchanged camera. All five sizes satisfy the p95 combined 60 Hz budget in this final run (250 mm 59/60 individual frames; other sizes 60/60). The dense 250 mm raster p95 improved from 16.88 to 11.51 ms and combined p95 from 21.44 to 16.30 ms. Raster time still differs with actual coverage; the 120 Hz budget does not pass at every size. All six natural landscape combined core gates also passed, with the dry 125 mm scene at 11.59 ms p95. See [raw resize results](../benchmarks/results/m2-native-resize-dense-optimized-2026-12-29.json) and [raw landscape results](../benchmarks/results/m2-native-parallel-landscapes-dense-optimized-2026-12-29.json). This is native model step + CPU raster, not unique displayed 120 FPS.
