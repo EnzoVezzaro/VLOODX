@@ -601,8 +601,8 @@ pub struct NativeRaster {
     pub raster_ns:u64
     pub pixels:Vec<u64>
 }
-// Independent body poses use the same native depth-tested cube raster.
-priv fn independent_body_film(w:World,v:View)->Film {
+// Original independent-body raster retained only as a parity-test oracle.
+priv fn independent_body_reference(w:World,v:View)->Film {
     let f=camera(w,v)
     let pitch=w.edge_dmm.to_f64()/10000.0
     for k in 0..w.cube_bodies.len() {
@@ -616,6 +616,83 @@ priv fn independent_body_film(w:World,v:View)->Film {
         let c=empty()
         c.material=b.material
         cube(mut f,u,vv,top,size,size,7,(k+1)*4,pigment(c),270)
+        f.cells+=1
+    }
+    move f
+}
+
+// Exact specialized raster for independent cubes: material colors and
+// all-face flags are invariant. Depth ties retain the original owner rule.
+priv fn independent_cube(mut f:Film,u:f64,v:f64,top:f64,size:f64,owner:u64,roof_rgb:u64,a_rgb:u64,b_rgb:u64) {
+    let scale=f.scale
+    let s=scale*size
+    let cx=f.ox+(u-v)*scale
+    let cy=f.oy+((u+v)*0.49-top*0.94)*scale
+    let width=f.view.width
+    let height=f.view.height
+    if cx+s<0.0 || cx-s>=width.to_f64() || cy>=height.to_f64() || cy+s+size*scale<0.0 {return}
+    let left=std.num.max(0,(cx-s).to_i64()).to_u64()
+    let right=std.num.min(width,(cx+s+1.0).to_u64())
+    let base=u+v+top*0.98/0.94
+    let paint=owner<<24
+    let roof=paint+roof_rgb
+    let a=paint+(1u64<<24)+a_rgb
+    let b=paint+(2u64<<24)+b_rgb
+    f.faces+=3
+    for x in left..right {
+        let q=(x.to_f64()+0.5-cx)/s
+        let r=if q<0.0 {-q} else {q}
+        if r>=1.0 {continue}
+        let start=cy+r*0.49*s
+        let seam=cy+(2.0-r)*0.49*s
+        let end=seam+size*0.94*scale
+        if end<=0.0 || start>=height.to_f64() {continue}
+        let y0=std.num.max(0,(start-0.5).ceil().to_i64()).to_u64()
+        let y1=std.num.min(height,(end-0.5).ceil().to_u64())
+        let far=base+(2.0-r)*size
+        // For all three actual faces the depth at this column is at most
+        // far; a conservative epsilon retains identical floating ties.
+        let bound=far+0.00000001
+        let side=if q>=0.0 {a} else {b}
+        for y in y0..y1 {
+            let k=y*width+x
+            if f.depth[k]>bound {continue}
+            let py=y.to_f64()+0.5
+            if py<start || py>=end {continue}
+            let d=if py<seam {base+(py-cy)/(0.49*scale)} else {far-(py-seam)*0.98/(0.94*0.94*scale)}
+            let pixel=if py<seam {roof} else {side}
+            if f.view.grid && s>4.0 && (py-start<0.85 || (py>=seam && py-seam<0.85)) {pixel=(pixel>>24<<24)+0x243446}
+            if d>f.depth[k] || (d==f.depth[k] && pixel>f.pixels[k]) {f.depth[k]=d;f.pixels[k]=pixel}
+        }
+    }
+}
+priv fn independent_body_film(w:World,v:View)->Film {
+    let f=camera(w,v)
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let roof:Vec<u64>=Vec.filled(13,0)
+    let a:Vec<u64>=Vec.filled(13,0)
+    let b:Vec<u64>=Vec.filled(13,0)
+    for m in 0..13 {
+        let c=empty()
+        c.material=m.to_u8()
+        let color=pigment(c)
+        roof[m]=tint(color,270)
+        a[m]=tint(color,270*64/100)
+        b[m]=tint(color,270*83/100)
+    }
+    // Later/top bodies commonly cover the deeper layers. The strict depth
+    // and owner comparison makes this traversal order exact, not a sort hack.
+    for rank in 0..w.cube_bodies.len() {
+        let k=w.cube_bodies.len()-1-rank
+        let c=w.cube_bodies[k]
+        let size=vloodx.contact3d.cube_edge(c)/pitch
+        let x=c.body.position.x/pitch-size*0.5
+        let y=c.body.position.y/pitch-size*0.5
+        let top=c.body.position.z/pitch+size*0.5
+        let u=if v.turn==0 {x} else if v.turn==1 {y} else if v.turn==2 {w.width.to_f64()-x-size} else {w.depth.to_f64()-y-size}
+        let vv=if v.turn==0 {y} else if v.turn==1 {w.width.to_f64()-x-size} else if v.turn==2 {w.depth.to_f64()-y-size} else {x}
+        let m=c.material.to_u64()
+        independent_cube(mut f,u,vv,top,size,(k+1)*4,roof[m],a[m],b[m])
         f.cells+=1
     }
     move f
@@ -842,6 +919,25 @@ test "native dirty raster tiles preserve exact full depth and owner after natura
             for k in 0..w.env.wind.len()/2 {streak(w,mut reference,w.env.wind[k*2],w.env.wind[k*2+1],false)}
             assert actual.pixels==reference.pixels && actual.depth==reference.depth
             assert actual.faces==reference.faces && actual.fine_faces==reference.fine_faces
+        }
+    }
+}
+
+test "independent cube fast raster exactly preserves natural terrain pixels depth and body owners" {
+    for scene in [14u64,18u64] {
+        let .Some(w)=scenario(scene) else {assert false;return}
+        for edge in [1000u64,1250u64,1750u64] {
+            assert resize_blocks(mut w,edge)
+            for _ in 0..2 {step(mut w,true)}
+            for turn in 0..4 {
+                let v=View {width:if scene==18 {1920} else {640},height:if scene==18 {1080} else {360},
+                    turn,zoom:if turn%2==0 {1000} else {1370},pan_x:if turn%2==0 {0} else {-17},pan_y:5,
+                    grid:turn%2==1,shadows:true,detail:8}
+                let actual=independent_body_film(w,v)
+                let reference=independent_body_reference(w,v)
+                assert actual.faces==reference.faces && actual.cells==reference.cells
+                assert actual.pixels==reference.pixels && actual.depth==reference.depth
+            }
         }
     }
 }
