@@ -1,0 +1,606 @@
+namespace vloodx.voxel
+
+// GPU-resident world contract (WebGPU slice 1).
+//
+// Blood owns the world layout, the camera, the palette, the dispatch plan and
+// every validated edit. The WGSL kernels in studio/gpu/ execute that plan on
+// the same two buffers that the renderer reads, so no frame or cell is copied
+// back to the CPU between ticks. A host binding only moves these bytes into
+// GPU buffers and records the dispatches Blood lists; it computes nothing.
+//
+// Cell words, one u32 each, linear index (z*depth+y)*width+x:
+//   state: bits 0..7 material, 8..10 mode, 11 wet, 12..15 bonds, 16 moved
+//   slot:  identity handle. 0 is empty. An uploaded cell keeps index+1, so a
+//          readback maps every GPU cell back to its full native Voxel record.
+//   body:  composite object membership. 0 is free matter; otherwise bits
+//          0..15 are the global part handle and 16..31 the object id. A
+//          part keeps its shape: its voxels move only together, as one rigid
+//          group, once the part is detached. Breaking one voxel off clears
+//          its body and makes it loose matter (state bit 17).
+
+pub const GPU_PLAN_BLOCK:u64 = 256
+pub const GPU_PLAN_WANT:u64 = 0
+pub const GPU_PLAN_CLAIM:u64 = 1
+pub const GPU_PLAN_APPLY:u64 = 2
+pub const GPU_PLAN_CLEAR:u64 = 3
+pub const GPU_PLAN_RIGID_RESET:u64 = 4
+pub const GPU_PLAN_RIGID_CHECK:u64 = 5
+pub const GPU_PLAN_RIGID_MOVE:u64 = 6
+pub const GPU_PLAN_BRICKS:u64 = 7
+pub const GPU_PLAN_BRICKS_ZERO:u64 = 8
+pub const GPU_PLAN_FILL:u64 = 9
+pub const GPU_PLAN_EDIT:u64 = 10
+pub const GPU_ROUNDS:u64 = 2
+pub const GPU_GROUP:u64 = 8
+pub const GPU_BRICK:u64 = 8
+pub const GPU_EDIT_BYTES:u64 = 32
+pub const GPU_EDIT_PUT:u64 = 1
+pub const GPU_EDIT_ERASE:u64 = 2
+pub const GPU_EDIT_BREAK:u64 = 3
+pub const GPU_EDIT_DETACH:u64 = 4
+pub const GPU_EDIT_RELEASE:u64 = 5
+pub const GPU_PART_SLOTS:u64 = 8
+pub const GPU_MAX_PARTS:u64 = 65536
+
+@derive(std.Json)
+pub struct GpuLayout {
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+    pub cells:u64
+    pub live:u64
+    pub tick:u64
+    pub world_bytes:u64
+    pub bricks:u64
+    pub brick:u64
+    pub supported:bool
+    pub unsupported:Vec<str>
+    pub cpu_only:Vec<str>
+    pub palette:Vec<u64>
+}
+
+@derive(std.Json)
+pub struct GpuEdit {
+    pub accepted:bool
+    pub reason:str
+    pub index:u64
+    pub state:u64
+    pub slot:u64
+}
+
+priv fn gpu_dims_valid(width:u64,depth:u64,height:u64)->bool {
+    width>=1 && depth>=1 && height>=1 && width<=2048 && depth<=2048 && height<=512 && width*depth*height<=268435456
+}
+
+pub fn gpu_state(c:Voxel)->u64 {
+    if c.material==0 {return 0}
+    let wet:u64=if c.moisture>0 {1} else {0}
+    c.material.to_u64()+(c.mode.to_u64()%8<<8)+(wet<<11)+(c.bonds.to_u64()%16<<12)
+}
+
+// Features whose native law has no GPU kernel yet. The GPU lab refuses such a
+// world loudly instead of silently running a different physics.
+pub fn gpu_unsupported(w:World)->Vec<str> {
+    let out:Vec<str>=[]
+    if w.oriented_mode {out.push("oriented rigid bodies")}
+    if w.mixed_mode {out.push("mixed water and cube bodies")}
+    if w.cube_mode {out.push("independent cube bodies")}
+    if w.rigid.bodies.len()>0 {out.push("rigid workshop bodies")}
+    if w.linked {out.push("fine microcell detail")}
+    if w.water.resistance>0 {out.push("hydraulic flow resistance")}
+    if w.env.report.weather_mode!=0 {out.push("running weather")}
+    if w.effect_running {out.push("running effect")}
+    if w.unsupported>0 {out.push("structure waiting to collapse")}
+    if w.assembly_state!=0 {out.push("welded assemblies")}
+    if w.drops.len()>0 {out.push("falling drops")}
+    if w.orb_state!=0 {out.push("orb impact")}
+    let loose=false
+    for i in w.dynamic_ix {
+        if w.cells[i].mode==2 || w.cells[i].mode==5 {loose=true}
+    }
+    if loose {out.push("released loose bodies")}
+    out
+}
+
+// Laws the GPU tick does not run in this slice. Matter transport is exact to
+// the lattice rules; these continue to need their own kernels.
+pub fn gpu_cpu_only()->Vec<str> {
+    let out:Vec<str>=[]
+    out.push("thermal exchange")
+    out.push("water surface waves and optics")
+    out.push("weather and runoff")
+    out.push("structural support release")
+    out
+}
+
+pub fn gpu_palette()->Vec<u64> {
+    let out:Vec<u64>=[]
+    for m in 0..256u64 {
+        if m==0 || !vloodx.materials.grid_supported(m.to_u32()) {out.push(0); continue}
+        out.push(pigment(Voxel { heat:0,moisture:0,owner:0,id:0,material:m.to_u8(),moved:0,mode:0,bonds:0,vx:0,vy:0,vz:0,rx:0,ry:0,rz:0 }))
+    }
+    out
+}
+
+pub fn gpu_layout(w:World)->GpuLayout {
+    let bad=gpu_unsupported(w)
+    if w.cells.len()==0 {bad.push("no dense lattice")}
+    if w.depth==1 {bad.push("flat 2D world")}
+    let cells=w.width*w.depth*w.height
+    let b=GPU_BRICK
+    GpuLayout { width:w.width,depth:w.depth,height:w.height,cells,live:w.live,tick:w.tick,world_bytes:cells*12,
+        bricks:((w.width+b-1)/b)*((w.depth+b-1)/b)*((w.height+b-1)/b),brick:b,
+        supported:bad.len()==0,unsupported:bad,cpu_only:gpu_cpu_only(),palette:gpu_palette() }
+}
+
+priv fn put_u32(mut out:[u8],at:u64,v:u64) {
+    out[at]=(v&255).to_u8()
+    out[at+1]=(v>>8&255).to_u8()
+    out[at+2]=(v>>16&255).to_u8()
+    out[at+3]=(v>>24&255).to_u8()
+}
+priv fn get_u32(b:[u8],at:u64)->u64 {
+    b[at].to_u64()+(b[at+1].to_u64()<<8)+(b[at+2].to_u64()<<16)+(b[at+3].to_u64()<<24)
+}
+
+// Writes state words, slot words, then body words (all free matter for a
+// native lattice). Returns the byte count, 0 if out is too small or the world
+// has no dense lattice.
+pub fn gpu_pack(w:World,mut out:[u8])->u64 {
+    let n=w.cells.len()
+    if n==0 || out.len()<n*12 {return 0}
+    for i in 0..n {
+        let c=w.cells[i]
+        put_u32(mut out,i*4,gpu_state(c))
+        put_u32(mut out,(n+i)*4,if c.material==0 {0} else {i+1})
+        put_u32(mut out,(2*n+i)*4,0)
+    }
+    n*12
+}
+
+// Brings a GPU world back into the native authority after `ticks` GPU ticks.
+// Every slot must name one original record exactly once and keep its
+// material, so identity, heat, moisture and velocity follow each moved cell.
+pub fn gpu_apply(mut w:World,words:[u8],ticks:u64)->bool {
+    let n=w.cells.len()
+    if n==0 || words.len()!=n*12 || w.tick>std.u64.MAX-ticks {return false}
+    let seen=Vec.filled(n,0u8)
+    let next:Vec<Voxel>=Vec.with_capacity(n)
+    let moves:u64=0
+    for j in 0..n {
+        let state=get_u32(words,j*4)
+        let slot=get_u32(words,(n+j)*4)
+        // Objects built on the GPU have no native record yet.
+        if get_u32(words,(2*n+j)*4)!=0 {return false}
+        if slot==0 {
+            if state&255!=0 {return false}
+            next.push(empty())
+            continue
+        }
+        if slot>n || seen[slot-1]!=0 {return false}
+        seen[slot-1]=1
+        let c=w.cells[slot-1]
+        if c.material.to_u64()!=state&255 || c.mode.to_u64()!=(state>>8&7) || (state>>17&1)!=0 {return false}
+        if slot-1!=j {
+            c.moved=w.tick+ticks
+            moves+=1
+        }
+        next.push(c)
+    }
+    for i in 0..n {
+        if seen[i]==0 && w.cells[i].material!=0 {return false}
+    }
+    w.cells=move next
+    w.tick+=ticks
+    w.last_moves=moves
+    w.dynamic_ix=[]
+    w.dynamic=0
+    for i in 0..n {w.dynamic_slots[i]=0}
+    for i in 0..n {
+        let c=w.cells[i]
+        if c.material!=0 && !structural(c) {
+            w.dynamic_ix.push(i)
+            w.dynamic+=1
+            w.dynamic_slots[i]=w.dynamic
+        }
+    }
+    if moves>0 {
+        for i in 0..n {invalidate(mut w,i)}
+    }
+    true
+}
+
+// Native camera for the GPU raster, from the same camera_geometry the CPU
+// raster uses. 64 bytes: px width, px height, W, D, H, turn, shadows,
+// scale/ox/oy in signed 16.16 fixed point, brick, background, detail flags.
+pub fn gpu_view(w:World,v:View,mut out:[u8])->bool {
+    if out.len()<64 || !view_valid(v) {return false}
+    let f=camera_fit(w.width,w.depth,w.height,v)
+    gpu_camera_words(mut out,v.width,v.height,w.width,w.depth,w.height,v.turn%4,v.shadows,f.scale,f.ox,f.oy)
+}
+
+pub fn gpu_camera_words(mut out:[u8],pw:u64,ph:u64,width:u64,depth:u64,height:u64,turn:u64,shadows:bool,scale:f64,ox:f64,oy:f64)->bool {
+    if out.len()<64 || scale<=0.0 || scale>30000.0 || ox<-30000.0 || ox>30000.0 || oy<-30000.0 || oy>30000.0 {return false}
+    put_u32(mut out,0,pw)
+    put_u32(mut out,4,ph)
+    put_u32(mut out,8,width)
+    put_u32(mut out,12,depth)
+    put_u32(mut out,16,height)
+    put_u32(mut out,20,turn)
+    put_u32(mut out,24,if shadows {1} else {0})
+    put_u32(mut out,28,fixed(scale))
+    put_u32(mut out,32,fixed(ox))
+    put_u32(mut out,36,fixed(oy))
+    put_u32(mut out,40,GPU_BRICK)
+    put_u32(mut out,44,0x101b28)
+    put_u32(mut out,48,(width+GPU_BRICK-1)/GPU_BRICK)
+    put_u32(mut out,52,(depth+GPU_BRICK-1)/GPU_BRICK)
+    put_u32(mut out,56,(height+GPU_BRICK-1)/GPU_BRICK)
+    put_u32(mut out,60,0)
+    true
+}
+
+// Two's complement 16.16 in the low 32 bits.
+priv fn fixed(x:f64)->u64 {
+    let q=(x*65536.0).to_i64()
+    if q>=0 {q.to_u64()} else {(4294967296+q).to_u64()}
+}
+
+// Dispatch plan for `ticks` matter ticks starting after native tick `tick`.
+// Each 256-byte block: kind, groups x/y/z, W, D, H, layer z, sign (0 or 1
+// for -1/+1), round, parts. Detached parts fall first as rigid groups, then
+// loose matter moves. Layers run bottom-up as in the native scan, so a moved
+// cell is visible to the layer above in the same tick.
+pub fn gpu_plan_blocks(height:u64,ticks:u64,parts:u64)->u64 {
+    let rigid=if parts>0 {2+height} else {0}
+    ticks*(1+rigid+height*GPU_ROUNDS*3)
+}
+pub fn gpu_plan_bytes(height:u64,ticks:u64,parts:u64)->u64 {
+    gpu_plan_blocks(height,ticks,parts)*GPU_PLAN_BLOCK
+}
+
+pub fn gpu_plan(width:u64,depth:u64,height:u64,tick:u64,ticks:u64,parts:u64,mut out:[u8])->u64 {
+    if !gpu_dims_valid(width,depth,height) || ticks==0 || ticks>64 || parts>GPU_MAX_PARTS {return 0}
+    let need=gpu_plan_bytes(height,ticks,parts)
+    if out.len()<need {return 0}
+    for i in 0..need {out[i]=0}
+    let gx=(width+GPU_GROUP-1)/GPU_GROUP
+    let gy=(depth+GPU_GROUP-1)/GPU_GROUP
+    let gp=(parts+63)/64
+    let at:u64=0
+    for t in 0..ticks {
+        let native=tick+t+1
+        let sign:u64=if native%2==0 {0} else {1}
+        plan_block(mut out,at,GPU_PLAN_CLEAR,gx,gy,height,width,depth,height,0,sign,0,parts)
+        at+=GPU_PLAN_BLOCK
+        if parts>0 {
+            plan_block(mut out,at,GPU_PLAN_RIGID_RESET,gp,1,1,width,depth,height,0,sign,0,parts)
+            at+=GPU_PLAN_BLOCK
+            plan_block(mut out,at,GPU_PLAN_RIGID_CHECK,gx,gy,height,width,depth,height,0,sign,0,parts)
+            at+=GPU_PLAN_BLOCK
+            for z in 0..height {
+                plan_block(mut out,at,GPU_PLAN_RIGID_MOVE,gx,gy,1,width,depth,height,z,sign,0,parts)
+                at+=GPU_PLAN_BLOCK
+            }
+        }
+        for z in 0..height {
+            for round in 0..GPU_ROUNDS {
+                plan_block(mut out,at,GPU_PLAN_WANT,gx,gy,1,width,depth,height,z,sign,round,parts)
+                at+=GPU_PLAN_BLOCK
+                // Claims cover the three layers a layer-z source can reach.
+                plan_block(mut out,at,GPU_PLAN_CLAIM,gx,gy,3,width,depth,height,z,sign,round,parts)
+                at+=GPU_PLAN_BLOCK
+                plan_block(mut out,at,GPU_PLAN_APPLY,gx,gy,1,width,depth,height,z,sign,round,parts)
+                at+=GPU_PLAN_BLOCK
+            }
+        }
+    }
+    at
+}
+
+// One whole-world or batch dispatch: brick recount, terrain fill, or an edit
+// batch of `count` records (one invocation applies them in order).
+pub fn gpu_pass(kind:u64,width:u64,depth:u64,height:u64,count:u64,mut out:[u8])->u64 {
+    if !gpu_dims_valid(width,depth,height) || out.len()<GPU_PLAN_BLOCK {return 0}
+    for i in 0..GPU_PLAN_BLOCK {out[i]=0}
+    let gx=(width+GPU_GROUP-1)/GPU_GROUP
+    let gy=(depth+GPU_GROUP-1)/GPU_GROUP
+    if kind==GPU_PLAN_BRICKS || kind==GPU_PLAN_FILL {
+        plan_block(mut out,0,kind,gx,gy,height,width,depth,height,0,0,0,count)
+    } else if kind==GPU_PLAN_BRICKS_ZERO {
+        if count==0 {return 0}
+        plan_block(mut out,0,kind,(count+63)/64,1,1,width,depth,height,0,0,0,count)
+    } else if kind==GPU_PLAN_EDIT {
+        if count==0 {return 0}
+        plan_block(mut out,0,kind,1,1,1,width,depth,height,0,0,0,count)
+    } else {return 0}
+    GPU_PLAN_BLOCK
+}
+
+priv fn plan_block(mut out:[u8],at:u64,kind:u64,gx:u64,gy:u64,gz:u64,width:u64,depth:u64,height:u64,z:u64,sign:u64,round:u64,parts:u64) {
+    put_u32(mut out,at,kind)
+    put_u32(mut out,at+4,gx)
+    put_u32(mut out,at+8,gy)
+    put_u32(mut out,at+12,gz)
+    put_u32(mut out,at+16,width)
+    put_u32(mut out,at+20,depth)
+    put_u32(mut out,at+24,height)
+    put_u32(mut out,at+28,z)
+    put_u32(mut out,at+32,sign)
+    put_u32(mut out,at+36,round)
+    put_u32(mut out,at+40,parts)
+}
+
+// One validated per-voxel edit for the GPU world. 32 bytes: index, op,
+// state, slot, body, then three zero words (the kernel writes its verdict to
+// word 5). Put needs an empty cell and a grid material; erase clears a cell;
+// break turns one object voxel into loose matter; detach frees a whole part
+// (index is then the part handle) to move as a rigid group. Occupancy is
+// checked by the kernel, on the GPU, where the authoritative world lives.
+pub fn gpu_edit(width:u64,depth:u64,height:u64,op:u64,x:i64,y:i64,z:i64,material:u64,slot:u64,body:u64,mut out:[u8])->GpuEdit {
+    let refuse=GpuEdit {accepted:false,reason:"",index:0,state:0,slot:0}
+    if out.len()<GPU_EDIT_BYTES || !gpu_dims_valid(width,depth,height) {refuse.reason="invalid world"; return refuse}
+    for i in 0..GPU_EDIT_BYTES {out[i]=0}
+    if op==GPU_EDIT_DETACH {
+        let part=body&65535
+        if body==0 || part>=GPU_MAX_PARTS {refuse.reason="no such part"; return refuse}
+        put_u32(mut out,0,part)
+        put_u32(mut out,4,op)
+        return GpuEdit {accepted:true,reason:"",index:part,state:0,slot:0}
+    }
+    if op==GPU_EDIT_RELEASE {
+        let object=body>>16
+        if object==0 || object*GPU_PART_SLOTS>GPU_MAX_PARTS {refuse.reason="no such object"; return refuse}
+        put_u32(mut out,0,object)
+        put_u32(mut out,4,op)
+        return GpuEdit {accepted:true,reason:"",index:object,state:0,slot:0}
+    }
+    if op<GPU_EDIT_PUT || op>GPU_EDIT_BREAK {refuse.reason="unknown edit"; return refuse}
+    if x<0 || y<0 || z<0 || x.to_u64()>=width || y.to_u64()>=depth || z.to_u64()>=height {refuse.reason="outside world"; return refuse}
+    if op==GPU_EDIT_PUT && (material==0 || material>255 || !vloodx.materials.grid_supported(material.to_u32())) {refuse.reason="unsupported material"; return refuse}
+    if op==GPU_EDIT_PUT && (slot==0 || slot>4294967295) {refuse.reason="no identity left"; return refuse}
+    if op==GPU_EDIT_PUT && body!=0 && ((body&65535)>=GPU_MAX_PARTS || body>4294967295) {refuse.reason="invalid part"; return refuse}
+    let index=(z.to_u64()*depth+y.to_u64())*width+x.to_u64()
+    let s=if op==GPU_EDIT_PUT {material} else {0u64}
+    let id=if op==GPU_EDIT_PUT {slot} else {0u64}
+    let b=if op==GPU_EDIT_PUT {body} else {0u64}
+    put_u32(mut out,0,index)
+    put_u32(mut out,4,op)
+    put_u32(mut out,8,s)
+    put_u32(mut out,12,id)
+    put_u32(mut out,16,b)
+    GpuEdit {accepted:true,reason:"",index,state:s,slot:id}
+}
+
+// A composite voxel vehicle: chassis and cabin (part 1, steel), four tyres
+// (parts 2..5, asphalt standing in for rubber, steel hubs), and windows
+// (part 6, glass). Each part is its own rigid group inside object `object`;
+// destroying voxels breaks them off one by one while every part keeps its
+// shape, and detaching a part drops it as a whole. Writes 32-byte put edits
+// with distinct cells. Returns the edit count, 0 if it does not fit.
+pub fn gpu_vehicle(width:u64,depth:u64,height:u64,x0:u64,y0:u64,z0:u64,object:u64,first_slot:u64,mut out:[u8])->u64 {
+    if object==0 || object>8191 || first_slot==0 {return 0}
+    if x0+20>width || y0+10>depth || z0+9>height {return 0}
+    let base=(object-1)*GPU_PART_SLOTS
+    let n:u64=0
+    let record=Vec.filled(GPU_EDIT_BYTES,0u8)
+    // cells: x 0..20 length, y 0..10 width, z 0..9
+    for z in 0..9u64 {
+        for y in 0..10u64 {
+            for x in 0..20u64 {
+                let part=vehicle_part(x,y,z)
+                if part==0 {continue}
+                if (n+1)*GPU_EDIT_BYTES>out.len() {return 0}
+                let material:u64=if part==6 {6} else if part>=2 && part<=5 {if vehicle_hub(x,y,z) {20} else {7}} else {20}
+                let body=(object<<16)+base+part
+                let e=gpu_edit(width,depth,height,GPU_EDIT_PUT,(x0+x).to_i64(),(y0+y).to_i64(),(z0+z).to_i64(),material,first_slot+n,body,mut record)
+                if !e.accepted {return 0}
+                for k in 0..GPU_EDIT_BYTES {out[n*GPU_EDIT_BYTES+k]=record[k]}
+                n+=1
+            }
+        }
+    }
+    n
+}
+
+// Wheel centres at x 4 and 15, z 2, radius 2.5, on the outer rows y 0..1
+// and 8..9. Chassis z 2..4 inside y 1..8; cabin z 5..8 over x 6..14 with
+// glass on its outer shell.
+priv fn vehicle_part(x:u64,y:u64,z:u64)->u64 {
+    let wheel_y=y<=1 || y>=8
+    if wheel_y {
+        for k in 0..2u64 {
+            let cx:i64=if k==0 {4} else {15}
+            let dx=x.to_i64()-cx
+            let dz=z.to_i64()-2
+            if dx*dx+dz*dz<=6 && z<=4 {
+                let side:u64=if y<=1 {0} else {1}
+                return 2+k*2+side
+            }
+        }
+        return 0
+    }
+    if z>=2 && z<=4 && x<=19 {return 1}
+    if z>=5 && z<=8 && x>=6 && x<=14 && y>=2 && y<=7 {
+        let shell=x==6 || x==14 || y==2 || y==7
+        if z==8 {return 1}
+        if shell && z>=6 {return 6}
+        return 1
+    }
+    0
+}
+priv fn vehicle_hub(x:u64,y:u64,z:u64)->bool {
+    (x==4 || x==15) && z==2 && (y==0 || y==9)
+}
+
+// Synthetic terrain parameters for GPU worlds larger than the native lattice
+// cap. The fill kernel evaluates this exact integer law per cell on the GPU.
+// 32 bytes: W, D, H, seed, sea level, mountain height, sand band, flags.
+pub fn gpu_terrain(width:u64,depth:u64,height:u64,seed:u64,mut out:[u8])->bool {
+    if out.len()<32 || !gpu_dims_valid(width,depth,height) || height<8 {return false}
+    put_u32(mut out,0,width)
+    put_u32(mut out,4,depth)
+    put_u32(mut out,8,height)
+    put_u32(mut out,12,seed&4294967295)
+    put_u32(mut out,16,height*3/10)
+    put_u32(mut out,20,height*6/10)
+    put_u32(mut out,24,2)
+    put_u32(mut out,28,0)
+    true
+}
+
+test "gpu pack and apply round-trip a settled world exactly" {
+    let .Some(w)=new(12,10,8) else {assert false}
+    floor(mut w,1)
+    let _=put(mut w,3,3,4,2)
+    let _=put(mut w,5,5,1,3)
+    let bytes=Vec.filled(w.cells.len()*12,0u8)
+    assert gpu_pack(w,mut bytes)==w.cells.len()*12
+    let before=w.cells.clone()
+    let tick=w.tick
+    assert gpu_apply(mut w,bytes,1)
+    assert w.tick==tick+1 && w.last_moves==0
+    for i in 0..before.len() {
+        assert before[i].id==w.cells[i].id && before[i].material==w.cells[i].material
+    }
+}
+
+test "gpu apply moves full records with their identity" {
+    let .Some(w)=new(4,4,4) else {assert false}
+    let _=put(mut w,1,1,2,2)
+    let i=ix(w,1,1,2)
+    let j=ix(w,1,1,0)
+    let id=w.cells[i].id
+    let bytes=Vec.filled(w.cells.len()*12,0u8)
+    let _=gpu_pack(w,mut bytes)
+    let n=w.cells.len()
+    // The GPU moved the sand grain two cells down.
+    put_u32(mut bytes,i*4,0)
+    put_u32(mut bytes,(n+i)*4,0)
+    put_u32(mut bytes,j*4,2)
+    put_u32(mut bytes,(n+j)*4,i+1)
+    assert gpu_apply(mut w,bytes,2)
+    assert w.cells[j].id==id && w.cells[j].material==2 && w.cells[i].material==0
+    assert w.last_moves==1 && w.dynamic==1 && w.dynamic_ix[0]==j
+}
+
+test "gpu apply refuses duplicated or lost identities" {
+    let .Some(w)=new(4,4,4) else {assert false}
+    let _=put(mut w,1,1,2,2)
+    let i=ix(w,1,1,2)
+    let n=w.cells.len()
+    let bytes=Vec.filled(n*12,0u8)
+    let _=gpu_pack(w,mut bytes)
+    put_u32(mut bytes,0,2)
+    put_u32(mut bytes,n*4,i+1)
+    assert !gpu_apply(mut w,bytes,1)
+    let lost=Vec.filled(n*12,0u8)
+    assert !gpu_apply(mut w,lost,1)
+    assert w.cells[i].material==2
+}
+
+test "gpu plan schedules every layer bottom-up with alternating scan sign" {
+    let bytes=Vec.filled(gpu_plan_bytes(4,2,0),0u8)
+    assert gpu_plan(16,8,4,6,2,0,mut bytes)==bytes.len()
+    // tick 7 is odd: sign +1; first block clears moved marks.
+    assert get_u32(bytes,0)==GPU_PLAN_CLEAR && get_u32(bytes,32)==1
+    assert get_u32(bytes,256)==GPU_PLAN_WANT && get_u32(bytes,256+28)==0
+    let second=(1+4*GPU_ROUNDS*3)*256
+    assert get_u32(bytes,second)==GPU_PLAN_CLEAR && get_u32(bytes,second+32)==0
+    let last=second+(4*GPU_ROUNDS*3)*256
+    assert get_u32(bytes,last)==GPU_PLAN_APPLY && get_u32(bytes,last+28)==3
+}
+
+test "gpu edits validate bounds, material, identity and parts" {
+    let out=Vec.filled(32,0u8)
+    assert gpu_edit(8,8,8,GPU_EDIT_PUT,1,2,3,2,99,0,mut out).accepted
+    assert get_u32(out,0)==(3*8+2)*8+1 && get_u32(out,4)==1 && get_u32(out,8)==2 && get_u32(out,12)==99
+    assert gpu_edit(8,8,8,GPU_EDIT_ERASE,1,2,3,0,0,0,mut out).accepted && get_u32(out,4)==2
+    assert gpu_edit(8,8,8,GPU_EDIT_DETACH,0,0,0,0,0,(3<<16)+17,mut out).accepted && get_u32(out,0)==17
+    assert !gpu_edit(8,8,8,GPU_EDIT_PUT,8,0,0,2,1,0,mut out).accepted
+    assert !gpu_edit(8,8,8,GPU_EDIT_PUT,0,0,0,200,1,0,mut out).accepted
+    assert !gpu_edit(8,8,8,GPU_EDIT_PUT,0,0,0,2,0,0,mut out).accepted
+    assert !gpu_edit(8,8,8,9,0,0,0,2,1,0,mut out).accepted
+}
+
+test "gpu passes size whole-world and batch dispatches" {
+    let out=Vec.filled(256,0u8)
+    assert gpu_pass(GPU_PLAN_FILL,20,9,5,0,mut out)==256
+    assert get_u32(out,0)==GPU_PLAN_FILL && get_u32(out,4)==3 && get_u32(out,8)==2 && get_u32(out,12)==5
+    assert gpu_pass(GPU_PLAN_BRICKS_ZERO,20,9,5,130,mut out)==256 && get_u32(out,4)==3 && get_u32(out,40)==130
+    assert gpu_pass(GPU_PLAN_EDIT,20,9,5,0,mut out)==0
+    assert gpu_pass(GPU_PLAN_WANT,20,9,5,1,mut out)==0
+    assert gpu_edit(20,9,5,GPU_EDIT_RELEASE,0,0,0,0,0,3<<16,mut out).accepted && get_u32(out,0)==3 && get_u32(out,4)==5
+}
+
+test "gpu vehicle is built from distinct voxels in six rigid parts" {
+    let out=Vec.filled(2000*32,0u8)
+    let n=gpu_vehicle(64,32,24,4,4,1,2,1000,mut out)
+    assert n>300
+    let seen=Set.new<u64>()
+    let parts=Set.new<u64>()
+    for k in 0..n {
+        assert seen.insert(get_u32(out,k*32))
+        let body=get_u32(out,k*32+16)
+        assert body>>16==2
+        parts.insert(body&65535)
+        assert get_u32(out,k*32+12)==1000+k
+    }
+    assert parts.len()==6
+    assert gpu_vehicle(16,32,24,4,4,1,2,1000,mut out)==0
+}
+
+test "gpu layout names lab features without kernels" {
+    let .Some(w)=scenario(0) else {assert false}
+    let l=gpu_layout(w)
+    assert l.palette.len()==256 && l.palette[2]==0xe8be81 && l.cells==w.width*w.depth*w.height
+}
+
+pub fn tick_of(w:World)->u64 {w.tick}
+
+@derive(std.Json)
+pub struct GpuPick {
+    pub hit:bool
+    pub index:u64
+    pub x:u64
+    pub y:u64
+    pub z:u64
+    pub face:u64
+    // The empty neighbour across the picked face, where a put lands.
+    pub nx:i64
+    pub ny:i64
+    pub nz:i64
+}
+
+// Decodes a raster owner word ((cell+1)*4+face) into the picked cell and the
+// cell across its visible face for the current turn.
+pub fn gpu_pick(width:u64,depth:u64,height:u64,turn:u64,owner:u64)->GpuPick {
+    let none=GpuPick {hit:false,index:0,x:0,y:0,z:0,face:0,nx:0,ny:0,nz:0}
+    if owner<4 || !gpu_dims_valid(width,depth,height) {return none}
+    let i=owner/4-1
+    let face=owner%4
+    if i>=width*depth*height || face>2 {return none}
+    let x=i%width
+    let y=i/width%depth
+    let z=i/(width*depth)
+    // +u and +v screen sides in world x/y for each turn.
+    let t=turn%4
+    let ux:i64=if t==0 {1} else if t==2 {-1} else {0}
+    let uy:i64=if t==1 {1} else if t==3 {-1} else {0}
+    let vx:i64=if t==1 {-1} else if t==3 {1} else {0}
+    let vy:i64=if t==0 {1} else if t==2 {-1} else {0}
+    let dx=if face==1 {ux} else if face==2 {vx} else {0}
+    let dy=if face==1 {uy} else if face==2 {vy} else {0}
+    let dz:i64=if face==0 {1} else {0}
+    GpuPick {hit:true,index:i,x,y,z,face,nx:x.to_i64()+dx,ny:y.to_i64()+dy,nz:z.to_i64()+dz}
+}
+
+test "gpu pick decodes owners and face neighbours for every turn" {
+    let p=gpu_pick(10,8,6,0,((2*8+3)*10+4+1)*4)
+    assert p.hit && p.x==4 && p.y==3 && p.z==2 && p.face==0 && p.nz==3 && p.nx==4
+    let q=gpu_pick(10,8,6,2,((2*8+3)*10+4+1)*4+1)
+    assert q.face==1 && q.nx==3 && q.ny==3 && q.nz==2
+    let r=gpu_pick(10,8,6,1,((2*8+3)*10+4+1)*4+2)
+    assert r.nx==3 && r.ny==3
+    assert !gpu_pick(10,8,6,0,3).hit && !gpu_pick(10,8,6,0,(480+1)*4).hit
+}

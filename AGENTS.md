@@ -8,6 +8,8 @@ Vloodx is a reusable physical-pixel and voxel simulation engine. It is not a gam
 
 All simulation, authoritative storage, contact/constraint solvers, thermal/material laws, native rasterization, public engine bindings, and local stdio MCP operations must be implemented in Blood. External adapters may forward requests, present or capture native pixels, and exercise public contracts, but must not compute an alternate simulation or modify physical state outside the native API. The physical clock and geometry are independent of framebuffer resolution and external recording cadence.
 
+GPU world exception ([GPU-WORLD.md](docs/GPU-WORLD.md)): for worlds Blood accepts for the GPU, matter transport, rigid parts and the raster run as WGSL kernels in `studio/gpu/`, executing a dispatch plan, camera and edits that Blood writes. The host binding only moves Blood's bytes and records its dispatches. Blood remains the reference: every GPU kernel needs a parity measurement against the native engine, and a world law without a kernel must be refused by name, never approximated silently.
+
 ## Non-negotiable engineering rules
 
 1. Do not claim a feature, backend, platform, benchmark or toolchain works without executable evidence.
