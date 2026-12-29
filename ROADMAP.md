@@ -24,7 +24,7 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 - [x] Basic world inspection and pixel count.
 - [ ] Chunk addressing and sparse allocation.
 - [x] Per-world material registry with validated density and restitution.
-- [ ] Compact material identifiers and material schema/version policy.
+- [x] Shared typed material catalogue with stable IDs and validated physical-property metadata.\n- [ ] Compact material identifiers and material schema/version policy.
 - [ ] Safe removal, compaction, and documented ID lifetime semantics.
 - [ ] Snapshot/restore and deterministic command application.
 - [ ] Structured diagnostics and memory accounting.
@@ -64,7 +64,7 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 - [ ] Constraint-based deformation prototype.
 - [ ] Breakable constraints and stable failure semantics.
 - [ ] Heat transfer and thermal state.
-- [ ] Burning, melting, freezing, and reaction framework.
+- [ ] Declarative mass/energy-conserving reaction registry.\n- [ ] Burning, melting, freezing, cooking, drying, decomposition and reaction execution.
 - [ ] Conservation and stability tests.
 
 ## M5 — Fluids and large-world scheduling

@@ -33,7 +33,7 @@ The bounded world core in `src/world.blood` adds cell occupancy, stable pixel id
 
 The 3D voxel core adds bounded, individually editable cells, persistent reciprocal authored bonds, detached-cell fixed-point translational gravity/contact response, swept grid contact queries and a cached active-cell solver; the interactive lab uses this backend.
 
-The same native scenario API drives CLI and MCP output. See [World contract](docs/WORLD-CORE.md) and [MCP quickstart](agent/mcp/README.md#working-native-server).
+The shared material catalogue in `src/materials.blood` defines stable IDs and typed mechanical, thermal, fluid, moisture and combustion metadata for 24 starter materials. It is not yet wired into every solver; see the [material contract](docs/physics/MATERIAL-CONTRACT.md) and [open-source port plan](docs/physics/PORTING-PLAN.md).\n\nThe same native scenario API drives CLI and MCP output. See [World contract](docs/WORLD-CORE.md) and [MCP quickstart](agent/mcp/README.md#working-native-server).
 
 ## Target capabilities
 
