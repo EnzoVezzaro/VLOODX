@@ -6,7 +6,7 @@ It treats pixels as physical matter: independently addressable elements that can
 
 Vloodx is an engine, not a game and not a falling-sand toy. It is infrastructure for developers building games, interactive worlds, and physical simulations.
 
-> Project status: early implementation. Vloodx now has a Blood-based scalar physics kernel and an append-only structure-of-arrays world prototype. It is not yet a complete world simulation: chunking, collision, materials registry, structural solvers, fluids, rendering, SDK, and MCP are still missing.
+> Project status: early implementation. Vloodx has a Blood-based scalar physics kernel, append-only structure-of-arrays world storage, and a first pairwise collision reference solver. It is not yet a complete world simulation: chunking, spatial broadphase, boundaries, material registry, structural solvers, fluids, rendering, SDK, and MCP are still missing.
 
 ## Principles
 
@@ -22,13 +22,16 @@ Vloodx is an engine, not a game and not a falling-sand toy. It is infrastructure
 The initial Blood package includes:
 
 - Vec2 arithmetic and a physical-pixel state record with stable ID, material ID, position, velocity, and simulation mode.
-- A dense structure-of-arrays storage prototype for pixel IDs, material IDs, positions, velocities, and modes.
+- Dense structure-of-arrays storage for pixel IDs, material IDs, positions, velocities, and modes.
 - Monotonic pixel ID allocation and lookup by stable ID.
 - Semi-implicit Euler integration for free pixels under uniform acceleration.
-- A scalar world-step operation that advances free pixels and leaves other modes untouched.
-- Deterministic tests for vector arithmetic, integration, zero timestep, mode gating, world storage, stable IDs, and stepping.
+- A scalar world-step operation that advances free pixels and then resolves free/free contacts.
+- A first axis-aligned unit-square collision reference pass for equal-mass pixels, including overlap separation and elastic normal-velocity exchange for closing pairs.
+- Deterministic tests for vector math, integration, storage, ID lookup, mode gating, collision separation, and non-closing contacts.
 
-This is a correctness-first reference implementation. It has no deletion/compaction, chunk addressing, spatial index, collision detection, material registry, connectivity solver, deformation, or conservation handling. The dense store is a prototype, not a final world-layout commitment.
+The pairwise collision scan is O(n²) and is only a correctness baseline. It is not suitable for large worlds; a spatial broadphase is required. Collision currently handles free/free equal-mass unit squares only. It does not implement boundaries, static/connected obstacles, material-dependent mass or restitution, friction, rotation, or continuous collision detection.
+
+The dense store is also a prototype: there is no deletion/compaction, chunk addressing, spatial index, or material registry. These are not final layout commitments.
 
 ## Target capabilities
 
@@ -49,7 +52,7 @@ GitHub Actions runs the same checks on pushes and pull requests. See the toolcha
 
 ## Architecture direction
 
-The long-term world model remains chunked and data-oriented. The current dense SoA store is an initial benchmarkable baseline, not proof that one global dense allocation is the right final layout. Compact material tables, dirty-region tracking, sleeping chunks, and sparse allocation remain to be validated. CPU scalar execution is the correctness baseline. SIMD and GPU backends will be introduced only where profiling demonstrates a benefit and the target toolchain supports them.
+The long-term world model remains chunked and data-oriented. The current dense SoA store and pairwise collision solver are scalar correctness baselines, not evidence that one global dense allocation or O(n²) broadphase is the right final design. Compact material tables, sparse chunk allocation, dirty-region tracking, sleeping chunks, and spatial broadphase remain to be validated. SIMD and GPU backends will be introduced only where profiling demonstrates a benefit and the target toolchain supports them.
 
 See ARCHITECTURE.md, ROADMAP.md, and AGENTS.md.
 
@@ -62,7 +65,7 @@ See ARCHITECTURE.md, ROADMAP.md, and AGENTS.md.
 
 ## Repository map
 
-- physics.blood — pixel state, dense SoA world storage, and scalar free-pixel integration.
+- physics.blood — pixel state, dense SoA world storage, scalar integration, and initial collision solver.
 - physics_tests.blood — deterministic unit scenarios for the physics and world prototype.
 - agent/ — MCP architecture, skills, and workflows; the MCP server is not implemented yet.
 - docs/ — architecture, decisions, API references, and developer guides.
