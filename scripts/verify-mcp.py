@@ -70,7 +70,7 @@ requests = [
     world(43,"weather_start",mode=1),
     world(44,"step",steps=5),
     world(45,"weather_stop"),
-    world(46,"weather_start",mode=4),
+    world(46,"weather_start",mode=99),
     world(47,"create",width=8,depth=8,height=8),
     world(48,"configure_grid",edge_dmm=2500,gravity_mm=9810),
     world(49,"put",material=1,x=2,y=2,z=0),
