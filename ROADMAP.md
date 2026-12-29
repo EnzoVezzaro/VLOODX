@@ -12,7 +12,7 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 - [x] Dense SoA continuous-motion prototype.
 - [x] Typed 24-material catalogue.
 - [ ] Stable public handles, schema versioning, safe compaction and canonical snapshots.
-- [x] Standalone 16³ sparse chunk prototype with stable cell IDs, quotas, dirty versions, sleep/wake and boundary tests.\n- [ ] Integrate sparse storage into `voxel.World`, add chunk halos, memory accounting and deterministic cross-chunk updates.
+- [x] Standalone 16³ sparse chunk prototype with stable cell IDs, quotas, dirty versions, sleep/wake and boundary tests.\n- [x] Deterministic active-chunk worklist with O(1) sleep/wake membership updates.\n- [ ] Integrate sparse storage into `voxel.World`, add chunk halos, memory accounting and deterministic cross-chunk updates.
 
 ## M2 — Motion and collision
 - [x] Discrete cellular motion and limited continuous free-pixel contacts.
@@ -38,7 +38,7 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 
 ## M6 — Sparse worlds, scheduling and persistence
 - [ ] Benchmark-selected sparse chunks, halo exchange and chunk lifecycle.
-- [ ] Fixed-step scheduler, active sets, dirty regions and sleep/wake.
+- [x] Fixed-step integer-nanosecond accumulator with bounded catch-up, interpolation remainder and dropped-time accounting (utility, not yet wired into every solver).\n- [ ] Integrate scheduler with solver stepping, active sets, dirty regions and wake propagation.
 - [ ] Versioned save/load, snapshots, deltas, migration and deterministic replay.
 - [ ] Seeded world generation and world streaming.
 
