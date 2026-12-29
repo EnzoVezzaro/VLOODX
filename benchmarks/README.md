@@ -1,4 +1,6 @@
-# Scalar CPU reference benchmark
+# Scalar CPU and cross-language benchmarks
+
+## Existing Vloodx benchmarks
 
 Run `blood build vloodx.benchmark.main --release -o build/vloodx-bench`
 then `build/vloodx-bench`. Output is native JSON; construction and serialization
@@ -16,6 +18,44 @@ Observed on Apple M2, 16 GiB, macOS 26.6.2 arm64, Blood 0.0.26, release build:
 
 [Raw samples](results/m2-scalar-2026-12-29.json).
 This is one local run, not a comparative or GPU benchmark. No live FPS claim.
+
+## Matched Blood vs Rust sparse storage kernel
+
+The first cross-language benchmark is deliberately narrower than a full-engine
+shootout. It compares the same 16³ sparse-chunk storage design and the same
+deterministic operation sequence in native Blood and standalone Rust:
+
+- 128×128×64 logical voxel world, 16³ chunks, bounded at 512 allocated chunks.
+- Deterministic 18% material fill with stable monotonically assigned cell IDs.
+- 500,000 deterministic random reads.
+- 50,000 deterministic insert/erase attempts.
+- Full logical-volume checksum after edits.
+- Five independent fresh-world repetitions per implementation.
+- Separate construction, query, edit and checksum timings.
+
+Run locally:
+
+```sh
+blood test --show-output
+blood build vloodx.chunks_benchmark.main --release -o build/vloodx-chunks-bench
+./build/vloodx-chunks-bench > build/blood-sparse.json
+rustc --edition=2021 -C opt-level=3 benchmarks/reference/rust_sparse_voxels.rs -o build/rust-sparse-voxels
+./build/rust-sparse-voxels > build/rust-sparse.json
+python3 scripts/compare_sparse_benchmarks.py build/blood-sparse.json build/rust-sparse.json
+```
+
+CI runs this comparison on the same Ubuntu runner and uploads raw JSON plus
+the parity/timing summary as an artifact. The script fails if final occupied
+counts, allocated/active chunks, query checksums or full-world checksums differ.
+
+**Interpretation limits:** this isolates a storage/query/edit workload, not
+whole-engine game performance. It does not compare the existing dense Vloodx
+voxel solver, GPU rendering, physics fidelity, multithreaded execution, memory
+RSS, compile times or developer productivity. Blood and Rust use distinct
+runtime/allocator implementations; the measured ratio is a host-specific
+observation, not a universal language ranking. The Rust implementation is a
+small matched reference kernel, not a full substitute game engine. Add
+simulation workloads and peak-memory measurements before selecting a platform.
 
 ## Interactive voxel lab
 
