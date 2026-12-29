@@ -54,3 +54,18 @@ python3 scripts/verify-performance-gate.py
 ```
 
 The recorded output is independent of the simulation clock. The strict native-render budget and the separate browser playback/recording gates remain visible, even when external hardware playback succeeds.
+
+### Final local sprint stress matrix (60 measured ticks per scene)
+
+Native source 1920×1080, actual LOD8 in each scene, camera fixed, ordinary natural weather (dry body scene uses physical resizing). The solver-only p95 meets 16.67 ms in all six; the stricter combined solver + CPU raster budget passes four, and fails two. The clock remains physical, not display-driven.
+
+| Scene | Occupied bodies/cells | Solver p95 (ms) | Raster p95 (ms) | Combined p95 (ms) |
+|---|---:|---:|---:|---:|
+| Fountain | 5,324 | 0.24 | 5.95 | 6.18 |
+| Coast | 146,354 | 5.50 | 8.54 | 13.70 |
+| Highlands | 216,709 | 7.34 | 7.79 | 14.62 |
+| Archipelago | 182,390 | 6.55 | 10.36 | 16.676 (fail) |
+| Spillway | 17,574 | 0.79 | 7.97 | 8.64 |
+| Dry Highlands | 215,448 | 5.35 | 32.04 | 37.22 (fail) |
+
+These are actual CPU native transactions, not displayed FPS. The dry body raster remains the main render bottleneck. External hardware output at 60 FPS is already verified independently. The final native suite passed 201/201, and the bounded scientific off-grid-stack gate passed; full mixed landscape and large arbitrary-direction contacts remain outstanding.
