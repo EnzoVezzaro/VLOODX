@@ -37,9 +37,10 @@ vloodx-agent setup claude
 ```
 
 For other MCP-capable clients, use the emitted command path and the bundled `agent/skills/vloodx-integrate/SKILL.md`. The setup helper only modifies the selected agent's configuration when explicitly invoked; it preserves an existing skill. 
-The product MCP exposes two implemented tools:
+The product MCP exposes three implemented tools:
 - `vloodx_simulate`: isolated deterministic 2D CPU scenario (12–128 per side, 0–600 steps).
-- `vloodx_world`: one isolated 3D scratch world per process. Create (1–64 per axis), put/erase one valid voxel, inspect, snapshot, step 1–5 ticks, configure an empty metric grid, start or stop ordinary weather, or request a bounded native framebuffer. It calls the same native voxel core. No project file writes, arbitrary shell execution, or persistent state.
+- `vloodx_world`: one isolated 3D scratch world per process. Create (1–64 per axis), put/erase one valid voxel, inspect, snapshot, step 1–5 ticks, configure an empty metric grid, start or stop ordinary weather, or request a bounded native framebuffer; also load ordinary scenario fixtures, move grid cells by stable ID, resize independent dry cube bodies, inspect/move their metric centers, and configure ordinary water/temperature. It calls the same native voxel core. No project file writes or arbitrary shell execution.
+- `vloodx_journal`: separate deterministic native GRID session with ordinary edits and steps, caller-owned save/restore JSON, and explicit publish of a reconstructed copy into the active world. It does not capture arbitrary existing scenarios/cube states.
 
 Example agent prompt: “Read the Vloodx integration skill. Discover tools with tools/list. Create an 8 × 8 × 8 scratch world, build a small stone floor, add a sand voxel, step five ticks and inspect its stable identity. Report actual state and limitations.”
 
@@ -75,7 +76,7 @@ cc -Iinclude examples/sdk/native_consumer.c -Llib -lvloodx \
 | ABI 1 function | Contract |
 |---|---|
 | `vloodx_sdk_version()` | 1, experimental ABI revision |
-| `vloodx_sdk_capabilities()` | 7: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather; additive ABI 1 exports |
+| `vloodx_sdk_capabilities()` | 15: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies; additive ABI 1 exports |
 | `vloodx_world_create(w,d,h)` | uint64 handle or 0; bounded by native core |
 | `vloodx_world_destroy(handle)` | 1 success, 0 invalid/retired/wrong-thread |
 | `vloodx_world_put/erase(...)` | 1 success; 0 rejected; single voxel |
@@ -92,13 +93,21 @@ cc -Iinclude examples/sdk/native_consumer.c -Llib -lvloodx \
 | `vloodx_world_precipitation_supplied(handle)` | Actual cumulative precipitation supply, nanoliters; UINT64_MAX invalid |
 | `vloodx_world_render_pixels(handle,w,h,turn,detail,zoom,pan_x,pan_y,flags,output,len)` | Required/written number of uint64 pixel elements; no output written for a short buffer; 0 invalid handle or request |
 
+| `vloodx_world_create_scenario(id)` | Owned ordinary fixture handle or 0 |
+| `vloodx_world_resize_blocks(handle,edge_dmm)` | 1 if native dry body resize accepted; 0 rejected without mutation, edge 1–1000 mm; large dry worlds cannot exceed original grid pitch |
+| `vloodx_world_cube_count(handle)` | Independent body count; zero for unavailable |
+| `vloodx_world_cube_inspect(handle,index,metadata,meta_len,coordinates,coord_len)` | 1 success; writes two uint64 values ID/material and four doubles x,y,z,edge in mm; 0 failure leaves output unchanged |
+| `vloodx_world_cube_move(handle,index,id,x_mm,y_mm,z_mm)` | 1 valid metric center relocation by stable ID; 0 stale, blocked, out-of-bounds or unsupported; large worlds permit only vertical edits |
+
+Grid address edits and queries are rejected in independent or rigid body worlds, preventing access to obsolete lattice storage.
+
 ### Native framebuffer
 
 The last call renders the **same native CPU Blood framebuffer** as the web showcase into caller-owned memory. Width 96–1920, height 96–1280, product ≤2,073,600. Turn 0–3; detail 0 (auto), 1, 2, 4, 8, 16; zoom factor in thousandths 1–16000; pan signed framebuffer pixels ±100000; flags bit 0 shadows, bit 1 grid. Unsupported parameters are rejected. Native LOD selection may cap requested detail based on projected voxel size, not on simulation playback. No tick advances during rendering.
 
 Each row-major uint64 pixel is `(face_owner << 24) | rgb24`, with RGB channels in bits 16–23, 8–15 and 0–7. For grid worlds, face_owner is a frame-local geometric tag `4*(x-fastest cell index+1)+side`, zero for background; it is not the stable material ID. Query the native world by cell coordinates for the stable ID. The host owns presentation, frame timing and game logic. No window system or Matter Lab is required. For example, a host can query required length with NULL/0, allocate its own buffer, then copy exact native pixels on the same registered thread.
 
-The C host can optionally export a real native frame with `./example world.ppm`. From source, after building the SDK and MCP, run `python3 scripts/verify-sdk-runtime.py` to compare exact RGB plus ownership of all pixels at three ticks across independent SDK and MCP worlds. The gate also compares ordinary material identity and actual rainfall supply. This is not an FPS, full scientific simulation, or general independent-body ABI claim.
+The C host can optionally export a real native frame with `./example world.ppm`. From source, after building the SDK and MCP, run `python3 scripts/verify-sdk-runtime.py` to compare exact RGB plus ownership of all pixels at three ticks across independent SDK and MCP worlds. The gate also compares ordinary material identity and actual rainfall supply. This is not an FPS, full scientific simulation, or general rigid-body or fully coupled ABI claim.
 
 World storage is owned by Vloodx; handles are same-thread and cannot be reused after destroy. Caller-owned buffers are not retained by the library. The ABI is experimental; complete coupled physics, arbitrary-body SDK access, renderer performance, persistence and multithreaded API remain evolving. The header is generated by Blood, not handwritten. Bindings for Python, Rust, JavaScript and other ecosystems may build on this C ABI, but no unverified npm/Cargo/other registry package is claimed.
 

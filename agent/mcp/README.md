@@ -75,7 +75,7 @@ read/write paths.
 | Actual tool | Parameters | Result |
 | --- | --- | --- |
 | `vloodx_simulate` | integer width, height (12..128), steps (0..600) | Structured snapshot, raster and counts |
-| `vloodx_world` | `op`: create, put, erase, step, inspect, snapshot, configure_grid, weather_start, weather_stop, frame; dimensions 1..64, steps 1..5 | Real native 3D state; one isolated scratch world per process |
+| `vloodx_world` | `op`: create, put, erase, step, inspect, snapshot, configure_grid, scenario, move, resize_blocks, cube_inspect, cube_move, temperature, water_ripple, water_resistance, water_focus, weather_start, weather_stop, frame; dimensions 1..64, steps 1..5 | Real native 3D state; one isolated scratch world per process |
 | Resource `vloodx://engine/contracts` | none | Verified world semantics |
 | Prompt `verify-world` | none | Determinism/conservation verification workflow |
 
@@ -89,8 +89,7 @@ For Codex, from the checkout: `codex mcp add vloodx -- "$(pwd)/build/vloodx-mcp"
 For Claude Code, use the same native executable in its MCP configuration.
 The transport handshake and tools are tested over real stdio using
 `python3 scripts/verify-mcp.py`. No live client installation is automatic.
-Project mutation, persisted worlds, custom materials and profiling tools remain
-future work. The server bounds each scenario but does not implement interruptible
+Project-file mutation, arbitrary active-world persistence, custom materials and profiling tools remain future work. A bounded deterministic grid journal supports caller-managed saves. The server bounds each scenario but does not implement interruptible
 mid-step cancellation or concurrent session scheduling yet.
 
 In the ephemeral lab, reset accepts divisions (1–10000, default 100) per
@@ -197,3 +196,9 @@ Packaged installation: `vloodx-agent config` emits a client-ready configuration;
 ### Product MCP engine access (no Matter Lab)
 
 `vloodx_world` delegates `configure_grid` (edge_dmm 1–10000, gravity_mm 1000–25000) to an empty unstepped world, `weather_start` (mode 1 rain, 2 wind, 3 rainstorm) and `weather_stop` to the current native environment, and `frame` to the native CPU raster without stepping. Frame dimensions are `fw` 96–320, `fh` 96–240, turn 0–3, detail 1/2/4; it returns a self-contained native frame using the run format described above. No larger raster or unsupported weather operation is accepted. The host C ABI supports wider native buffers without MCP transport. The SDK/MCP parity gate compares byte-exact RGB and owner values on identical ordinary worlds.
+
+### Native fixture, independent body and journal tools
+
+`vloodx_world scenario` accepts ordinary fixtures 0,1,2,3,4,5,8,9,10,11,12,13,14,15,16,17,18. Their native dimensions may exceed the custom 64³ create limit; large fixtures use compact material snapshots (no redundant surface mesh). `move` requires source/destination cell coordinates plus stable ID. `resize_blocks` changes physical cube edges (edge_dmm 10..10000, tenths of mm); only supported dry solids, large bodies no wider than original pitch. `cube_inspect` uses index; `cube_move` requires index and stable ID with x_mm/y_mm/z_mm target center. The exact native collision-free metric move is independent of camera; >4096 body worlds permit vertical moves only. Grid edits/inspection reject independent or rigid body mode. Ordinary water options: `water_ripple` at x/y; `water_resistance` value 64..1024; `water_focus` at x/y and detailed boolean; temperature mode 1..4 (freeze, thaw, vaporize, condense) at compatible soil/water cell.
+
+`vloodx_journal` owns a separate bounded deterministic grid session, not the currently active scenario. Create metric grid; record put/erase/move/step/temperature/weather_start/weather_stop (use value for material, step batch 1..5, or mode); inspect/snapshot; save returns SHA-protected caller-owned text; restore accepts that text without filesystem access; publish explicitly reconstructs a copy as the active `vloodx_world`. The native journal enforces 65,536 cells, 4,096 commands, 20 million cell-ticks and 2 MiB save envelope. No arbitrary scenario, independent-body or coupled-module checkpoint is implied.

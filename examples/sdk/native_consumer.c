@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 static uint64_t hash_pixels(const uint64_t *pixels, size_t n) {
     uint64_t h=UINT64_C(14695981039346656037);
@@ -73,10 +74,31 @@ static void check_live_native_frame(const char *frame_path) {
     free(before); free(after);
 }
 
+static void check_native_cubes(void) {
+    const uint64_t h=vloodx_world_create(8,8,8);
+    assert(h && vloodx_world_put(h,3,3,1,4)==1);
+    const uint64_t stable_id=vloodx_world_id(h,3,3,1);
+    assert(vloodx_world_resize_blocks(h,1250)==1 && vloodx_world_cube_count(h)==1);
+    uint64_t metadata[2]={0,0};
+    double center[4]={0,0,0,0};
+    assert(vloodx_world_cube_inspect(h,0,metadata,2,center,4)==1);
+    assert(metadata[0]==stable_id && metadata[1]==4 && center[3]==125);
+    assert(vloodx_world_cube_move(h,0,stable_id+1,875,875,875)==0);
+    assert(vloodx_world_cube_move(h,0,stable_id,NAN,875,875)==0);
+    assert(vloodx_world_cube_move(h,0,stable_id,875,875,875)==1);
+    assert(vloodx_world_put(h,0,0,0,1)==0 && vloodx_world_material(h,3,3,1)==255);
+    assert(vloodx_world_step(h,5)==1 && vloodx_world_cube_inspect(h,0,metadata,2,center,4)==1);
+    assert(center[2]<875 && metadata[0]==stable_id);
+    assert(vloodx_world_destroy(h)==1);
+    uint64_t scene=vloodx_world_create_scenario(17);
+    assert(scene && vloodx_world_create_scenario(6)==0 && vloodx_world_destroy(scene)==1);
+    printf("Native ordinary cube resize, stable metric move, gravity and fixture verified.\n");
+}
+
 int main(int argc,char **argv) {
     assert(blood_thread_enter() == 0);
     assert(vloodx_sdk_version() == 1);
-    assert((vloodx_sdk_capabilities()&7)==7);
+    assert((vloodx_sdk_capabilities()&15)==15);
     uint64_t world = vloodx_world_create(8,8,8);
     assert(world != 0);
     for (int x=0; x<8; x++) for (int y=0; y<8; y++)
@@ -100,6 +122,7 @@ int main(int argc,char **argv) {
     assert(vloodx_world_destroy(world)==0);
     assert(vloodx_world_material(world,3,3,1)==255);
     check_live_native_frame(argc>1?argv[1]:NULL);
+    check_native_cubes();
     blood_thread_leave();
     printf("Vloodx SDK ABI 1: ordinary sand voxel %" PRIu64 " landed with identity preserved; independent handles, natural weather, invalid inputs and native render verified.\n",id);
     return 0;

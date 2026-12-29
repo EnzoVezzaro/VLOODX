@@ -14,6 +14,8 @@ def tool(i, arguments):
     return message(i, "tools/call", {"name": "vloodx_simulate", "arguments": arguments})
 def world(i, op, **arguments):
     return message(i, "tools/call", {"name":"vloodx_world","arguments":{"op":op,**arguments}})
+def journal(i,op,**arguments):
+    return message(i,"tools/call",{"name":"vloodx_journal","arguments":{"op":op,**arguments}})
 
 args = {"width": 48, "height": 32, "steps": 120}
 requests = [
@@ -55,6 +57,34 @@ requests = [
     world(48,"configure_grid",edge_dmm=2500,gravity_mm=9810),
     world(49,"put",material=1,x=2,y=2,z=0),
     world(50,"configure_grid",edge_dmm=1250,gravity_mm=9810),
+    world(51,"create",width=8,depth=8,height=8),
+    world(52,"put",material=4,x=3,y=3,z=1),
+    world(53,"inspect",x=3,y=3,z=1),
+    world(54,"resize_blocks",edge_dmm=1250),
+    world(55,"cube_inspect",index=0),
+    world(56,"cube_move",index=0,id=999,x_mm=875,y_mm=875,z_mm=875),
+    world(57,"cube_move",index=0,id=1,x_mm=875,y_mm=875,z_mm=875),
+    world(58,"inspect",x=3,y=3,z=1),
+    world(59,"put",x=0,y=0,z=0,material=1),
+    world(60,"step",steps=5),
+    world(61,"cube_inspect",index=0),
+    world(62,"scenario",scenario=17,compact=True),
+    world(63,"frame",fw=320,fh=240),
+    world(64,"water_resistance",value=256,compact=True),
+    world(65,"water_focus",x=5,y=5,detailed=False,compact=True),
+    world(66,"scenario",scenario=6),
+    world(67,"snapshot",compact=True),
+    journal(70,"create",width=8,depth=8,height=8),
+    journal(71,"put",x=3,y=3,z=1,value=4),
+    journal(72,"inspect",x=3,y=3,z=1),
+    journal(73,"move",x=3,y=3,z=1,tx=3,ty=3,tz=5,id=1),
+    journal(74,"step",value=5),
+    journal(75,"save"),
+    journal(76,"restore",text="invalid"),
+    journal(77,"save"),
+    journal(78,"publish"),
+    world(79,"snapshot"),
+
 
 ]
 result = subprocess.run([server], input="\n".join(map(json.dumps,requests))+"\n",
@@ -62,7 +92,7 @@ result = subprocess.run([server], input="\n".join(map(json.dumps,requests))+"\n"
 replies = {r["id"]:r for r in map(json.loads,result.stdout.splitlines()) if "id" in r}
 assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {"tools","resources","prompts"} <= replies[1]["result"]["capabilities"].keys()
-assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world"}
+assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal"}
 a,b,c = [replies[i]["result"]["structuredContent"] for i in (3,4,5)]
 assert a == b
 assert a["pixels"] != c["pixels"]
@@ -98,6 +128,25 @@ assert replies[46]["result"]["isError"]
 assert result(48)["physical"] and result(48)["cell_mm"]==250
 assert result(49)["tick"]==0 and replies[50]["result"]["isError"]
 print("PASS: native MCP frame parity, bounded frame and weather inputs, actual rainfall and fresh metric grid.")
+assert result(54)["cube_mode"] and result(54)["cube_count"]==1
+assert result(55)["id"]==result(53)["id"] and result(55)["edge_mm"]==125
+assert replies[56]["result"]["isError"] and result(57)["id"]==result(55)["id"]
+assert result(57)["z_mm"]==875 and replies[58]["result"]["isError"] and replies[59]["result"]["isError"]
+assert result(61)["z_mm"]<875 and result(61)["id"]==result(55)["id"]
+assert result(62)["width"]==72 and result(63)["visible_pixels"]>0
+assert result(64)["water_resistance"]==256 and result(65)["environment"]["flow"]
+assert replies[66]["result"]["isError"] and result(67)["width"]==72
+assert result(72)["id"]==1 and result(74)["tick"]==5
+assert result(75)==result(77) and replies[76]["result"]["isError"]
+assert result(78)["tick"]==result(79)["tick"]==5
+assert result(78)["runs"]==result(79)["runs"]
+# Fresh MCP process, restore the actual previously generated caller-owned save.
+save=result(75)["text"]
+extra=requests[:2]+[journal(80,"restore",text=save),journal(81,"save"),journal(82,"publish"),world(83,"snapshot")]
+p=subprocess.run([server],input="\n".join(map(json.dumps,extra))+"\n",capture_output=True,text=True,check=True,timeout=30)
+ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in (80,81,82,83)}
+assert ret[81]==result(75) and ret[82]["tick"]==5 and ret[83]["runs"]==result(79)["runs"]
+print("PASS: native physical cube ID and metric movement, stale grid guard, ordinary fixture and water tools, persisted journal restored across independent MCP processes.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")

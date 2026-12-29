@@ -27,15 +27,65 @@ pub struct WorldArgs {
     pub fh:u64=240
     pub turn:u64=0
     pub detail:u64=1
+    pub scenario:u64=0
+    pub index:u64=0
+    pub id:u64=0
+    pub tx:i64=0
+    pub ty:i64=0
+    pub tz:i64=0
+    pub x_mm:f64=0.0
+    pub y_mm:f64=0.0
+    pub z_mm:f64=0.0
+    pub value:u64=128
+    pub detailed:bool=false
+    pub compact:bool=false
 }
 
-pub struct AgentWorld { pub world:vloodx.voxel.World }
+pub struct AgentWorld {
+    pub world:vloodx.voxel.World
+    pub journal:vloodx.replay.Session
+}
 
 // One bounded scratch world per MCP session. Explicit operation names;
 // unknown fields and file paths are rejected before reaching the core.
 priv fn execute_world(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
     let .Ok(a)=try call.decode<WorldArgs>() else { return mcp.Tool.Result.error("invalid_world_arguments") }
+    let universal=a.op=="create" || a.op=="scenario" || a.op=="step" || a.op=="snapshot" || a.op=="frame"
+    let cube_operation=a.op=="resize_blocks" || a.op=="cube_inspect" || a.op=="cube_move"
+    if !universal && !cube_operation && !vloodx.voxel.host_grid_active(state.world) {
+        return mcp.Tool.Result.error("grid operation unavailable in current body representation")
+    }
     match a.op {
+        "scenario" => {
+            let .Some(w)=vloodx.voxel.host_scenario(a.scenario) else {return mcp.Tool.Result.error("unsupported ordinary native fixture")}
+            state.world=move w
+        },
+        "resize_blocks" => {
+            if !vloodx.voxel.resize_blocks(mut state.world,a.edge_dmm) {return mcp.Tool.Result.error("physical resize rejected; dry solid world and valid dimensions required")}
+        },
+        "cube_inspect" => {
+            let .Some(c)=vloodx.voxel.inspect_cube(state.world,a.index) else {return mcp.Tool.Result.error("cube index unavailable")}
+            return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("cube_encoding_failed")
+        },
+        "cube_move" => {
+            let .Some(c)=vloodx.voxel.move_cube_center(mut state.world,a.index,a.id,a.x_mm,a.y_mm,a.z_mm) else {return mcp.Tool.Result.error("invalid, blocked or unsupported cube center")}
+            return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("cube_encoding_failed")
+        },
+        "move" => {
+            if !vloodx.voxel.carry(mut state.world,a.x,a.y,a.z,a.tx,a.ty,a.tz,a.id) {return mcp.Tool.Result.error("invalid or blocked grid move")}
+        },
+        "temperature" => {
+            if !vloodx.voxel.climate_brush(mut state.world,a.x,a.y,a.z,a.mode) {return mcp.Tool.Result.error("temperature edit requires compatible soil or water and mode 1..4")}
+        },
+        "water_ripple" => {
+            if !vloodx.voxel.water_ripple(mut state.world,a.x,a.y) {return mcp.Tool.Result.error("water ripple requires wet column")}
+        },
+        "water_resistance" => {
+            if !vloodx.voxel.resistance(mut state.world,a.value) {return mcp.Tool.Result.error("water resistance requires 64..1024")}
+        },
+        "water_focus" => {
+            if a.x<0 || a.y<0 || !vloodx.voxel.focus_flow(mut state.world,a.x.to_u64(),a.y.to_u64(),a.detailed) {return mcp.Tool.Result.error("water focus requires valid 8x8 world patch")}
+        },
         "create" => {
             if a.width>64 || a.depth>64 || a.height>64 { return mcp.Tool.Result.error("session world limit: 1..64 per axis") }
             let .Some(w)=vloodx.voxel.new(a.width,a.depth,a.height) else { return mcp.Tool.Result.error("invalid_world_dimensions") }
@@ -71,7 +121,76 @@ priv fn execute_world(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result 
         "snapshot" => (),
         _ => return mcp.Tool.Result.error("unknown_world_operation")
     }
-    mcp.Tool.Result.structured(vloodx.voxel.snapshot(state.world)) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
+    if a.compact || vloodx.voxel.host_large_world(state.world) {
+        mcp.Tool.Result.structured(vloodx.voxel.raster_snapshot(state.world)) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
+    } else {
+        mcp.Tool.Result.structured(vloodx.voxel.snapshot(state.world)) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct JournalArgs {
+    pub op:str
+    pub width:u64=8
+    pub depth:u64=8
+    pub height:u64=8
+    pub edge_dmm:u64=2500
+    pub gravity_mm:u64=9810
+    pub x:i64=0
+    pub y:i64=0
+    pub z:i64=0
+    pub tx:i64=0
+    pub ty:i64=0
+    pub tz:i64=0
+    pub id:u64=0
+    pub value:u32=1
+    pub text:str=""
+}
+
+@derive(std.Json)
+pub struct JournalState {
+    pub length:u64
+    pub text:str
+}
+
+// The journal owns its own authoritative world until explicitly published.
+// No paths accepted. Saves are caller-owned strings with native SHA integrity.
+priv fn execute_journal(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<JournalArgs>() else {return mcp.Tool.Result.error("invalid_journal_arguments")}
+    match a.op {
+        "create" => {
+            let config=vloodx.replay.Config{width:a.width,depth:a.depth,height:a.height,edge_dmm:a.edge_dmm,gravity_mm:a.gravity_mm}
+            let .Some(s)=vloodx.replay.new(config) else {return mcp.Tool.Result.error("invalid_or_oversized_journal_world")}
+            state.journal=move s
+        },
+        "restore" => {
+            let .Some(s)=vloodx.replay.restore(a.text) else {return mcp.Tool.Result.error("journal validation or replay failed; session unchanged")}
+            state.journal=move s
+        },
+        "save" => {
+            return mcp.Tool.Result.structured(JournalState{length:vloodx.replay.length(state.journal),text:vloodx.replay.save(state.journal)}) ?? mcp.Tool.Result.error("journal_encoding_failed")
+        },
+        "publish" => {
+            // Replay a verified copy rather than detach the journal from its world.
+            let save=vloodx.replay.save(state.journal)
+            let .Some(s)=vloodx.replay.restore(save) else {return mcp.Tool.Result.error("journal publication failed; session unchanged")}
+            state.world=vloodx.replay.into_world(move s)
+            return mcp.Tool.Result.structured(vloodx.voxel.raster_snapshot(state.world)) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
+        },
+        "inspect" => {
+            let .Some(c)=vloodx.replay.at(state.journal,a.x,a.y,a.z) else {return mcp.Tool.Result.error("outside_journal_world")}
+            return mcp.Tool.Result.structured(c) ?? mcp.Tool.Result.error("cell_encoding_failed")
+        },
+        "snapshot" => (),
+        _ => {
+            let op:u8=match a.op {"put"=>1,"erase"=>2,"move"=>3,"step"=>4,"temperature"=>5,"weather_start"=>6,"weather_stop"=>7,_=>0}
+            if op==0 || (op==4 && a.value>5) {return mcp.Tool.Result.error("unsupported journal operation or step limit")}
+            let cmd=vloodx.replay.Command{op,x:a.x,y:a.y,z:a.z,tx:a.tx,ty:a.ty,tz:a.tz,id:a.id,value:a.value}
+            if !vloodx.replay.record(mut state.journal,cmd) {return mcp.Tool.Result.error("journal command rejected; not recorded")}
+        }
+    }
+    mcp.Tool.Result.structured(vloodx.replay.snapshot(state.journal)) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
 }
 
 priv fn execute(call: mcp.Tool.Call) -> mcp.Tool.Result {
@@ -94,13 +213,15 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     try {
         let schema = mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"width":{"type":"integer","minimum":12,"maximum":128},"height":{"type":"integer","minimum":12,"maximum":128},"steps":{"type":"integer","minimum":0,"maximum":600}},"required":["width","height","steps"]}"#)?
         let tool = mcp.Tool.new("vloodx_simulate", "Run an isolated deterministic scalar CPU scene; return actual cell raster and material counts.", move schema)
-        let world_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","put","erase","step","inspect","snapshot","configure_grid","weather_start","weather_stop","frame"]},"width":{"type":"integer","minimum":1,"maximum":64},"depth":{"type":"integer","minimum":1,"maximum":64},"height":{"type":"integer","minimum":1,"maximum":64},"x":{"type":"integer","minimum":0,"maximum":63},"y":{"type":"integer","minimum":0,"maximum":63},"z":{"type":"integer","minimum":0,"maximum":63},"material":{"type":"integer","minimum":1,"maximum":12},"steps":{"type":"integer","minimum":1,"maximum":5},"edge_dmm":{"type":"integer","minimum":1,"maximum":10000},"gravity_mm":{"type":"integer","minimum":1000,"maximum":25000},"mode":{"type":"integer","minimum":1,"maximum":3},"fw":{"type":"integer","minimum":96,"maximum":320},"fh":{"type":"integer","minimum":96,"maximum":240},"turn":{"type":"integer","minimum":0,"maximum":3},"detail":{"type":"integer","enum":[1,2,4]}},"required":["op"]}"#)?
-        let world_tool=mcp.Tool.new("vloodx_world","Create, inspect and edit one isolated 3D voxel scratch world; step real Blood physics, configure an empty metric grid, apply ordinary weather or sample a bounded native frame. No persistent project writes.",move world_schema)
+        let world_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","scenario","put","erase","move","step","inspect","snapshot","configure_grid","resize_blocks","cube_inspect","cube_move","weather_start","weather_stop","temperature","water_ripple","water_resistance","water_focus","frame"]},"width":{"type":"integer","minimum":1,"maximum":64},"depth":{"type":"integer","minimum":1,"maximum":64},"height":{"type":"integer","minimum":1,"maximum":64},"x":{"type":"integer","minimum":0,"maximum":191},"y":{"type":"integer","minimum":0,"maximum":127},"z":{"type":"integer","minimum":0,"maximum":95},"tx":{"type":"integer","minimum":0,"maximum":191},"ty":{"type":"integer","minimum":0,"maximum":127},"tz":{"type":"integer","minimum":0,"maximum":95},"material":{"type":"integer","minimum":1,"maximum":12},"steps":{"type":"integer","minimum":1,"maximum":5},"edge_dmm":{"type":"integer","minimum":1,"maximum":10000},"gravity_mm":{"type":"integer","minimum":1000,"maximum":25000},"mode":{"type":"integer","minimum":1,"maximum":4},"fw":{"type":"integer","minimum":96,"maximum":320},"fh":{"type":"integer","minimum":96,"maximum":240},"turn":{"type":"integer","minimum":0,"maximum":3},"scenario":{"type":"integer","enum":[0,1,2,3,4,5,8,9,10,11,12,13,14,15,16,17,18]},"index":{"type":"integer","minimum":0,"maximum":1048575},"id":{"type":"integer","minimum":0,"maximum":9007199254740991},"value":{"type":"integer","minimum":64,"maximum":1024},"detail":{"type":"integer","enum":[1,2,4]},"x_mm":{"type":"number","minimum":0,"maximum":192000},"y_mm":{"type":"number","minimum":0,"maximum":192000},"z_mm":{"type":"number","minimum":0,"maximum":192000},"detailed":{"type":"boolean"},"compact":{"type":"boolean"}},"required":["op"]}"#)?
+        let world_tool=mcp.Tool.new("vloodx_world","Create, inspect and edit one isolated 3D voxel scratch world; step real Blood physics, load ordinary native fixtures, edit grid/cube bodies in engine coordinates, configure a metric grid, edit water and temperature, apply natural weather or sample a bounded native frame. No persistent project writes.",move world_schema)
+        let journal_schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["create","put","erase","move","step","temperature","weather_start","weather_stop","inspect","snapshot","save","restore","publish"]},"width":{"type":"integer","minimum":1,"maximum":192},"depth":{"type":"integer","minimum":1,"maximum":128},"height":{"type":"integer","minimum":1,"maximum":96},"edge_dmm":{"type":"integer","minimum":1,"maximum":10000},"gravity_mm":{"type":"integer","minimum":1000,"maximum":25000},"x":{"type":"integer","minimum":0,"maximum":191},"y":{"type":"integer","minimum":0,"maximum":127},"z":{"type":"integer","minimum":0,"maximum":95},"tx":{"type":"integer","minimum":0,"maximum":191},"ty":{"type":"integer","minimum":0,"maximum":127},"tz":{"type":"integer","minimum":0,"maximum":95},"id":{"type":"integer","minimum":0,"maximum":9007199254740991},"value":{"type":"integer","minimum":0,"maximum":12},"text":{"type":"string","maxLength":2097152}},"required":["op"]}"#)?
+        let journal_tool=mcp.Tool.new("vloodx_journal","Bounded deterministic native grid journal. Create, record ordinary world edits/steps, save or restore caller-owned JSON, or explicitly publish a reconstructed copy into vloodx_world. No filesystem access or arbitrary code.",move journal_schema)
         let catalog = mcp.Catalog.new(
             tools: [tool.with_annotations(mcp.Tool.Annotations {
                 read_only_hint: .Some(true), destructive_hint: .Some(false),
                 idempotent_hint: .Some(true), open_world_hint: .Some(false)
-            }),world_tool.with_annotations(mcp.Tool.Annotations {read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)})],
+            }),world_tool.with_annotations(mcp.Tool.Annotations {read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)}),journal_tool.with_annotations(mcp.Tool.Annotations{read_only_hint:.Some(false),destructive_hint:.Some(true),idempotent_hint:.Some(false),open_world_hint:.Some(false)})],
             resources: .Static([mcp.Resource {
                 uri: "vloodx://engine/contracts",
                 name: "Scalar world contracts",
@@ -113,12 +234,13 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         )?
         let session = mcp.Session.new(mcp.Session.Config.new("vloodx", "0.7.4"), move catalog)?
         let .Some(initial)=vloodx.voxel.new(8,8,8) else { return 1 }
-        let state=AgentWorld { world:move initial }
+        let .Some(journal)=vloodx.replay.new(vloodx.replay.Config{width:8,depth:8,height:8,edge_dmm:2500,gravity_mm:9810}) else {return 1}
+        let state=AgentWorld { world:move initial,journal:move journal }
         let runner = mcp.stdio.Runner.new()
         while runner.next(mut session)? is .Some(event) {
             match move event {
                 .CallTool(call) => {
-                    let result = if call.name=="vloodx_world" { execute_world(mut state,call) } else { execute(call) }
+                    let result = if call.name=="vloodx_world" { execute_world(mut state,call) } else if call.name=="vloodx_journal" {execute_journal(mut state,call)} else { execute(call) }
                     let _ = session.reply_tool(call.id, move result)
                 },
                 .ReadResource(request) => {
@@ -128,7 +250,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
                     }
                     let _ = session.reply_resource_contents(request.id, [.Text {
                         uri: "vloodx://engine/contracts", mime_type: .Some("text/plain"),
-                        text: "Grid cells are authoritative. 0 empty, 1 stone, 2 sand, 3 water. Bottom-up deterministic scan, alternating horizontal direction, at most one cell transfer per tick. vloodx_world also edits a bounded scratch 3D world (one per MCP process), without filesystem writes. Configure a metric grid only before editing or stepping; sample frame output from the native raster; ordinary weather runs through the same world. This is a CPU reference, not Navier-Stokes."
+                        text: "Grid cells are authoritative. 0 empty, 1 stone, 2 sand, 3 water. Bottom-up deterministic scan, alternating horizontal direction, at most one cell transfer per tick. vloodx_world also edits a bounded scratch 3D world (one per MCP process), without filesystem writes. Configure a metric grid only before editing or stepping; load ordinary fixtures, sample native frames, edit independent cubes by stable ID in physical millimeters, and apply ordinary weather. vloodx_journal stores bounded deterministic grid command histories in caller-owned JSON, and publish reconstructs a native world copy. No implicit persistence. This is a CPU reference, not Navier-Stokes."
                     }])
                 },
                 .GetPrompt(request) => {
