@@ -43,6 +43,8 @@ pub struct World {
     priv chunks_y:u64
     priv chunks_z:u64
     priv chunks:Map<u64,Chunk>
+    priv active_keys:Vec<u64>
+    priv active_slots:Map<u64,u64>
     priv max_chunks:u64
     priv occupied:u64
     priv active_chunks:u64
@@ -61,7 +63,7 @@ pub fn new(width:u64,depth:u64,height:u64,max_chunks:u64)->Option<World> {
     let cz=(height+15)/16
     if cx*cy*cz>281474976710656 { return .None }
     .Some(World { width,depth,height,chunks_x:cx,chunks_y:cy,chunks_z:cz,chunks:Map.new(),
-        max_chunks,occupied:0,active_chunks:0,dirty_version:0,tick:0,next_id:1 })
+        active_keys:[],active_slots:Map.new(),max_chunks,occupied:0,active_chunks:0,dirty_version:0,tick:0,next_id:1 })
 }
 
 priv fn in_bounds(w:World,x:u64,y:u64,z:u64)->bool {
@@ -74,6 +76,23 @@ priv fn chunk_key(w:World,x:u64,y:u64,z:u64)->u64 {
 
 priv fn local_index(x:u64,y:u64,z:u64)->u64 {
     ((z%16)*16+(y%16))*16+(x%16)
+}
+
+priv fn add_active(mut w:World,key:u64) {
+    if w.active_slots.contains(key) { return }
+    w.active_keys.push(key)
+    w.active_slots.insert(key,w.active_keys.len())
+}
+
+priv fn remove_active(mut w:World,key:u64) {
+    let slot=w.active_slots.lookup(key) ?? 0
+    if slot==0 { return }
+    let index=slot-1
+    let last=w.active_keys[w.active_keys.len()-1]
+    w.active_keys[index]=last
+    let _=w.active_keys.pop() ?? 0
+    let _=w.active_slots.remove(key)
+    if last!=key { w.active_slots.insert(last,index+1) }
 }
 
 priv fn empty_chunk()->Chunk {
@@ -98,6 +117,7 @@ priv fn write_cell(mut w:World,x:u64,y:u64,z:u64,cell:Cell)->bool {
         if w.chunks.len()>=w.max_chunks { return false }
         w.chunks.insert(key,empty_chunk())
         w.active_chunks+=1
+        add_active(mut w,key)
     }
     let chunk=w.chunks.remove(key) ?? empty_chunk()
     let index=local_index(x,y,z)
@@ -118,7 +138,7 @@ priv fn write_cell(mut w:World,x:u64,y:u64,z:u64,cell:Cell)->bool {
     chunk.dirty_version=w.dirty_version
     chunk.cells[index]=cell
     if chunk.occupied==0 {
-        if chunk.state==1 { w.active_chunks-=1 }
+        if chunk.state==1 { w.active_chunks-=1; remove_active(mut w,key) }
         // Empty chunks are reclaimed immediately; dirty_version remains a
         // world-level monotonic sequence for change detection.
     } else {
@@ -159,7 +179,7 @@ pub fn wake(mut w:World,x:u64,y:u64,z:u64)->bool {
     let key=chunk_key(w,x,y,z)
     if !w.chunks.contains(key) { return false }
     let chunk=w.chunks.remove(key) ?? empty_chunk()
-    if chunk.state==0 { w.active_chunks+=1 }
+    if chunk.state==0 { w.active_chunks+=1; add_active(mut w,key) }
     chunk.state=1
     chunk.last_active_tick=w.tick
     w.chunks.insert(key,move chunk)
@@ -171,7 +191,7 @@ pub fn sleep(mut w:World,x:u64,y:u64,z:u64)->bool {
     let key=chunk_key(w,x,y,z)
     if !w.chunks.contains(key) { return false }
     let chunk=w.chunks.remove(key) ?? empty_chunk()
-    if chunk.state==1 { w.active_chunks-=1 }
+    if chunk.state==1 { w.active_chunks-=1; remove_active(mut w,key) }
     chunk.state=0
     w.chunks.insert(key,move chunk)
     true
@@ -188,6 +208,30 @@ pub fn dirty_version(w:World,x:u64,y:u64,z:u64)->Option<u64> {
     let key=chunk_key(w,x,y,z)
     if w.chunks.get_view(key) is .Some(chunk) { return .Some(chunk.dirty_version) }
     .Some(0)
+}
+
+@derive(Copy,std.Json)
+pub struct ChunkCoord {
+    pub x:u64
+    pub y:u64
+    pub z:u64
+}
+
+// Return a stable key-sorted snapshot of active chunk coordinates. The
+// internal map/vector indices are never exposed as public cell identities.
+pub fn active_chunks(w:World)->Vec<ChunkCoord> {
+    let keys:Vec<u64>=[]
+    for key in w.active_keys { keys.push(key) }
+    keys.sort()
+    let coords:Vec<ChunkCoord>=[]
+    for key in keys {
+        let x=key%w.chunks_x
+        let yz=key/w.chunks_x
+        let y=yz%w.chunks_y
+        let z=yz/w.chunks_y
+        coords.push(ChunkCoord { x,y,z })
+    }
+    coords
 }
 
 pub fn stats(w:World)->Stats {
@@ -245,6 +289,24 @@ test "empty chunks are reclaimed and active sleep state is counted" {
     assert stats(w).allocated_chunks==0
     assert stats(w).active_chunks==0
     assert stats(w).occupied==0
+}
+
+test "active chunk worklist is sorted and sleep wake is reflected" {
+    let .Some(w)=new(48,16,16,3) else { assert false }
+    assert put(mut w,32,0,0,4)
+    assert put(mut w,0,0,0,4)
+    assert put(mut w,16,0,0,4)
+    let active=active_chunks(w)
+    assert active.len()==3
+    assert active[0].x==0 && active[1].x==1 && active[2].x==2
+    assert sleep(mut w,16,0,0)
+    let sleeping=active_chunks(w)
+    assert sleeping.len()==2
+    assert sleeping[0].x==0 && sleeping[1].x==2
+    assert wake(mut w,16,0,0)
+    let awake=active_chunks(w)
+    assert awake.len()==3
+    assert awake[0].x==0 && awake[1].x==1 && awake[2].x==2
 }
 
 test "invalid edits, duplicate insertion and tick advancement are safe" {
