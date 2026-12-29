@@ -1,0 +1,274 @@
+namespace vloodx.vof_water_tank
+
+@derive(std.Json)
+pub struct WallShearMeasure {
+    pub cells:u64
+    pub gap_m:f64
+    pub time_s:f64
+    pub analytical_amplitude_ms:f64
+    pub discrete_amplitude_ms:f64
+    pub measured_amplitude_ms:f64
+    pub continuum_error_ms:f64
+    pub discrete_error_ms:f64
+    pub initial_energy_j_m2:f64
+    pub final_energy_j_m2:f64
+    pub wall_shear_pa:f64
+}
+
+// Analytical transverse shear in a 1cm water slab between two stationary
+// walls, no streamwise variation. This uses the exact same half-cell
+// wall traction primitive and interior Newtonian shear as the MAC operator.
+// Decay is physical diffusion, not a tuned damping factor.
+pub fn wall_shear_measure(n:u64,steps:u64,dt:f64)->Option<WallShearMeasure> {
+    if n<4 || n>64 || dt<=0.0 || !finite(dt) { return .None }
+    let h=0.01
+    let dx=h/n.to_f64()
+    let visc=mu(1.0)
+    let nu=visc/rw()
+    if dt*nu/sq(dx)>0.2 { return .None }
+    let pi=3.141592653589793
+    let velocity:Vec<f64>=Vec.filled(n,0.0)
+    let basis:Vec<f64>=Vec.filled(n,0.0)
+    let initial:f64=0.0
+    for i in 0..n {
+        basis[i]=std.f64.sin(pi*(i.to_f64()+0.5)/n.to_f64())
+        velocity[i]=0.1*basis[i]
+        initial+=0.5*rw()*dx*sq(velocity[i])
+    }
+    let expected:f64=0.1
+    let factor=1.0-dt*4.0*nu/sq(dx)*sq(std.f64.sin(pi/(2.0*n.to_f64())))
+    let tau:Vec<f64>=Vec.filled(n+1,0.0)
+    for _ in 0..steps {
+        tau[0]=wall_shear(visc,velocity[0],dx,true)
+        tau[n]=wall_shear(visc,velocity[n-1],dx,false)
+        for j in 1..n { tau[j]=visc*(velocity[j]-velocity[j-1])/dx }
+        for i in 0..n { velocity[i]+=dt*(tau[i+1]-tau[i])/(rw()*dx) }
+        expected*=factor
+    }
+    let actual:f64=0.0
+    let energy:f64=0.0
+    for i in 0..n { actual+=velocity[i]*basis[i]*2.0/n.to_f64()
+        energy+=0.5*rw()*dx*sq(velocity[i]) }
+    let analytical=0.1*std.f64.exp(-nu*sq(pi/h)*dt*steps.to_f64())
+    .Some(WallShearMeasure { cells:n,gap_m:h,time_s:dt*steps.to_f64(),analytical_amplitude_ms:analytical,discrete_amplitude_ms:expected,measured_amplitude_ms:actual,continuum_error_ms:abs(actual-analytical),discrete_error_ms:abs(actual-expected),initial_energy_j_m2:initial,final_energy_j_m2:energy,wall_shear_pa:wall_shear(visc,velocity[0],dx,true) })
+}
+
+@derive(std.Json)
+pub struct ManufacturedWall {
+    pub n:u64
+    pub acceleration_rms_error_ms2:f64
+    pub acceleration_reference_rms_ms2:f64
+    pub initial_energy:f64
+    pub final_energy:f64
+}
+
+// Manufactured divergence-free velocity, no-slip on all six faces:
+// streamfunction sin²(kx)sin²(ky)sin(kz*z), x-y/z-invariant w=0.
+// Native MAC stress is compared to analytical nu*Laplacian at true face
+// locations, not just the separate planar shear helper.
+pub fn manufactured_wall(n:u64)->Option<ManufacturedWall> {
+    let .Some(t)=new(n,0.0) else { return .None }
+    let a:Vec<f64>=Vec.filled(t.a.len(),1.0)
+    let u=t.u.clone()
+    let v=t.v.clone()
+    let w=t.w.clone()
+    let k=3.141592653589793/0.4
+    let kz=3.141592653589793/0.6
+    let dt=0.01
+    for z in 0..t.nz {
+        let sz=std.f64.sin(kz*(z.to_f64()+0.5)*t.dx)
+        for y in 0..n {
+            for x in 1..n {
+                u[ui(t,x,y,z)]=0.1*sq(std.f64.sin(k*x.to_f64()*t.dx))*std.f64.sin(2.0*k*(y.to_f64()+0.5)*t.dx)*sz
+            }
+        }
+        for y in 1..n {
+            for x in 0..n {
+                v[vi(t,x,y,z)]=-0.1*std.f64.sin(2.0*k*(x.to_f64()+0.5)*t.dx)*sq(std.f64.sin(k*y.to_f64()*t.dx))*sz
+            }
+        }
+    }
+    let old_u=u.clone()
+    let old_v=v.clone()
+    if !viscous_step_walls(t,a,mut u,mut v,mut w,dt,true) { return .None }
+    let error:f64=0.0
+    let ref:f64=0.0
+    let samples:u64=0
+    let e0:f64=0.0
+    let e1:f64=0.0
+    let nu=mu(1.0)/rw()
+    for z in 0..t.nz {
+        let zz=(z.to_f64()+0.5)*t.dx
+        for y in 0..n {
+            for x in 1..n {
+                let xx=x.to_f64()*t.dx
+                let yy=(y.to_f64()+0.5)*t.dx
+                let exact=0.1*nu*(2.0*k*k*std.f64.cos(2.0*k*xx)-(4.0*k*k+kz*kz)*sq(std.f64.sin(k*xx)))*std.f64.sin(2.0*k*yy)*std.f64.sin(kz*zz)
+                let j=ui(t,x,y,z)
+                error+=sq((u[j]-old_u[j])/dt-exact)
+                ref+=sq(exact)
+                samples+=1
+                e0+=sq(old_u[j])
+                e1+=sq(u[j])
+            }
+        }
+        for y in 1..n {
+            for x in 0..n {
+                let xx=(x.to_f64()+0.5)*t.dx
+                let yy=y.to_f64()*t.dx
+                let exact=-0.1*nu*(2.0*k*k*std.f64.cos(2.0*k*yy)-(4.0*k*k+kz*kz)*sq(std.f64.sin(k*yy)))*std.f64.sin(2.0*k*xx)*std.f64.sin(kz*zz)
+                let j=vi(t,x,y,z)
+                error+=sq((v[j]-old_v[j])/dt-exact)
+                ref+=sq(exact)
+                samples+=1
+                e0+=sq(old_v[j])
+                e1+=sq(v[j])
+            }
+        }
+    }
+    for val in w { e1+=sq(val) }
+    let scale=0.5*rw()*t.dx*t.dx*t.dx
+    .Some(ManufacturedWall { n,acceleration_rms_error_ms2:std.f64.sqrt(error/samples.to_f64()),acceleration_reference_rms_ms2:std.f64.sqrt(ref/samples.to_f64()),initial_energy:e0*scale,final_energy:e1*scale })
+}
+
+test "VOF stationary no-slip wall physical transient shear converges" {
+    let .Some(a)=wall_shear_measure(8,5000,0.001) else { assert false
+        return }
+    let .Some(b)=wall_shear_measure(16,5000,0.001) else { assert false
+        return }
+    let .Some(c)=wall_shear_measure(32,5000,0.001) else { assert false
+        return }
+    assert a.discrete_error_ms<1e-12 && b.discrete_error_ms<1e-12 && c.discrete_error_ms<1e-12
+    assert b.continuum_error_ms<a.continuum_error_ms && c.continuum_error_ms<b.continuum_error_ms
+    assert c.final_energy_j_m2<c.initial_energy_j_m2 && c.wall_shear_pa>0.0
+}
+
+test "VOF full MAC no-slip manufactured viscous stress converges and dissipates" {
+    let .Some(a)=manufactured_wall(8) else { assert false
+        return }
+    let .Some(b)=manufactured_wall(16) else { assert false
+        return }
+    let .Some(c)=manufactured_wall(24) else { assert false
+        return }
+    assert b.acceleration_rms_error_ms2<a.acceleration_rms_error_ms2 && c.acceleration_rms_error_ms2<b.acceleration_rms_error_ms2
+    assert a.final_energy<a.initial_energy && b.final_energy<b.initial_energy && c.final_energy<c.initial_energy
+    assert c.acceleration_rms_error_ms2<c.acceleration_reference_rms_ms2*0.15
+}
+
+@derive(std.Json)
+pub struct SloshMeasure {
+    pub n:u64
+    pub no_slip:bool
+    pub simulated_s:f64
+    pub linear_reference_period_s:f64
+    pub initial_mode_m:f64
+    pub first_zero_s:f64
+    pub first_trough_normalized:f64
+    pub first_trough_time_s:f64
+    pub same_direction_crossings:u64
+    pub mean_measured_period_s:f64
+    pub relative_period_error:f64
+    pub final_mode_ratio:f64
+    pub final_water_speed_ms:f64
+    pub max_volume_error_m3:f64
+    pub max_divergence_s1:f64
+    pub max_wall_normal_ms:f64
+    pub viscous_diffusion_length_m:f64
+    pub oscillatory_layer_m:f64
+    pub cells_across_oscillatory_layer:f64
+    pub period_within_10_percent:bool
+    pub boundary_layer_resolved:bool
+}
+priv fn mode(s:Report)->f64 {
+    let m:f64=0.0
+    let pi=3.141592653589793
+    for y in 0..s.ny {
+        for x in 0..s.nx {
+            m+=(s.column_depth_m[y*s.nx+x]-0.3)*std.f64.cos(pi*(x.to_f64()+0.5)/s.nx.to_f64())*2.0/(s.nx*s.ny).to_f64()
+        }
+    }
+    m
+}
+
+// First horizontal mode of actual water volume columns, not a rendered
+// interface. Small-amplitude two-layer, rigid top/bottom dispersion relation
+// is the *comparison* reference for this nonlinear tilted tank.
+pub fn slosh_measure(n:u64,no_slip:bool,steps:u64,dt:f64)->Option<SloshMeasure> {
+    let .Some(t)=new(n,0.015) else { return .None }
+    let init=snapshot(t)
+    let m0=mode(init)
+    let pi=3.141592653589793
+    let k=pi/0.4
+    let ex=std.f64.exp(2.0*k*0.3)
+    let omega=std.f64.sqrt((rw()-ra())*g()*k*(ex-1.0)/((rw()+ra())*(ex+1.0)))
+    let ref_period=2.0*pi/omega
+    let prev:f64=1.0
+    let first_zero:f64=0.0
+    let last_down:f64=0.0
+    let count:u64=0
+    let sum_period:f64=0.0
+    let trough:f64=0.0
+    let trough_time:f64=0.0
+    let first_return=false
+    let volume:f64=0.0
+    let divergence:f64=0.0
+    let wall:f64=0.0
+    for _ in 0..steps {
+        let .Some(r)=step_consistent_walls(mut t,dt,true,no_slip) else { return .None }
+        let now=mode(r.state)/m0
+        if prev>0.0 && now<=0.0 {
+            let cross=t.t-dt+dt*prev/(prev-now)
+            if count==0 { first_zero=cross }
+            else { sum_period+=cross-last_down }
+            last_down=cross
+            count+=1
+        }
+        if count==1 && !first_return && now<trough { trough=now
+            trough_time=t.t }
+        if prev<0.0 && now>=0.0 && count==1 { first_return=true }
+        prev=now
+        volume=max(volume,abs(r.state.volume_m3-init.volume_m3))
+        divergence=max(divergence,r.state.divergence_rms_s1)
+        wall=max(wall,r.state.wall_normal_max_ms)
+    }
+    let measured=if count>1 { sum_period/(count-1).to_f64() } else { 0.0 }
+    let period_error=if count>1 { abs(measured/ref_period-1.0) } else { 1.0 }
+    let layer=std.f64.sqrt(2.0*mu(1.0)/(rw()*omega))
+    let s=snapshot(t)
+    .Some(SloshMeasure { n,no_slip,simulated_s:t.t,linear_reference_period_s:ref_period,initial_mode_m:m0,first_zero_s:first_zero,first_trough_normalized:trough,first_trough_time_s:trough_time,same_direction_crossings:count,mean_measured_period_s:measured,relative_period_error:period_error,final_mode_ratio:prev,final_water_speed_ms:s.max_water_speed_ms,max_volume_error_m3:volume,max_divergence_s1:divergence,max_wall_normal_ms:wall,viscous_diffusion_length_m:std.f64.sqrt(mu(1.0)/rw()*t.t),oscillatory_layer_m:layer,cells_across_oscillatory_layer:layer/t.dx,period_within_10_percent:count>1 && period_error<0.1,boundary_layer_resolved:layer/t.dx>=3.0 })
+}
+
+test "VOF no-slip transient tank reports actual modal oscillation not arbitrary rest" {
+    let .Some(a)=slosh_measure(8,true,180,0.008333333333333333) else { assert false
+        return }
+    assert a.same_direction_crossings>=2 && a.first_zero_s>0.0 && a.first_trough_normalized<0.0
+    assert a.max_volume_error_m3<1e-9 && a.max_divergence_s1<1e-8 && a.max_wall_normal_ms==0.0
+    assert !a.boundary_layer_resolved && a.cells_across_oscillatory_layer<0.1
+}
+
+test "VOF no-slip pressure rest preserved and actual replay deterministic" {
+    for n in [4u64,8u64,12u64] {
+        let .Some(t)=new(n,0.0) else { assert false
+            return }
+        for _ in 0..10 {
+            let .Some(r)=step_consistent_walls(mut t,0.008333333333333333,true,true) else { assert false
+                return }
+            assert abs(r.state.volume_m3-0.048)<1e-10 && r.state.max_water_speed_ms<1e-8
+            assert r.state.wall_normal_max_ms==0.0 && r.state.divergence_rms_s1<1e-8
+        }
+        assert snapshot(t).pressure_valid
+    }
+    let .Some(a)=new(8,0.015) else { assert false
+        return }
+    let .Some(b)=new(8,0.015) else { assert false
+        return }
+    for _ in 0..20 {
+        let .Some(ra)=step_consistent_walls(mut a,0.008333333333333333,true,true) else { assert false
+            return }
+        let .Some(rb)=step_consistent_walls(mut b,0.008333333333333333,true,true) else { assert false
+            return }
+        assert ra.state.fractions==rb.state.fractions && ra.state.pressure_pa==rb.state.pressure_pa
+        assert ra.state.u_face_ms==rb.state.u_face_ms && ra.state.v_face_ms==rb.state.v_face_ms && ra.state.w_face_ms==rb.state.w_face_ms
+    }
+    assert snapshot(a).pressure_valid
+}

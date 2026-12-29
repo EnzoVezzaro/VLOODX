@@ -1,0 +1,290 @@
+namespace vloodx.vof_water_tank
+
+// Actual primal phase mass flux through the faces, in kg/m³ of one cell
+// volume (integrated over this step). Dual MAC momentum volumes are averages
+// of adjacent cell volumes; their mass fluxes average the same primal fluxes.
+priv struct MassTransport {
+    a:Vec<f64>
+    mx:Vec<f64>
+    my:Vec<f64>
+    mz:Vec<f64>
+    cfl:f64
+    roundoff:f64
+}
+priv fn transport(t:Tank,dt:f64)->Option<MassTransport> {
+    let nx=t.nx
+    let ny=t.ny
+    let nz=t.nz
+    let layer=nx*ny
+    let count=layer*nz
+    let scale=dt/t.dx
+    let cfl:f64=0.0
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                cfl=max(cfl,scale*(max(0.0,t.u[ui(t,x+1,y,z)])+max(0.0,-t.u[ui(t,x,y,z)])+max(0.0,t.v[vi(t,x,y+1,z)])+max(0.0,-t.v[vi(t,x,y,z)])+max(0.0,t.w[ci(t,x,y,z+1)])+max(0.0,-t.w[ci(t,x,y,z)])))
+            }
+        }
+    }
+    if !finite(cfl) || cfl>0.5 { return .None }
+    let next=t.a.clone()
+    let mx:Vec<f64>=Vec.filled(t.u.len(),0.0)
+    let my:Vec<f64>=Vec.filled(t.v.len(),0.0)
+    let mz:Vec<f64>=Vec.filled(t.w.len(),0.0)
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 1..nx {
+                let i=ci(t,x,y,z)
+                let j=ui(t,x,y,z)
+                let vol=t.u[j]*scale
+                let f=vol*(if vol>=0.0 { t.a[i-1] } else { t.a[i] })
+                next[i-1]-=f
+                next[i]+=f
+                mx[j]=ra()*vol+(rw()-ra())*f
+            }
+        }
+        for y in 1..ny {
+            for x in 0..nx {
+                let i=ci(t,x,y,z)
+                let j=vi(t,x,y,z)
+                let vol=t.v[j]*scale
+                let f=vol*(if vol>=0.0 { t.a[i-nx] } else { t.a[i] })
+                next[i-nx]-=f
+                next[i]+=f
+                my[j]=ra()*vol+(rw()-ra())*f
+            }
+        }
+    }
+    for z in 1..nz {
+        for j in 0..layer {
+            let i=z*layer+j
+            let vol=t.w[i]*scale
+            let f=vol*(if vol>=0.0 { t.a[i-layer] } else { t.a[i] })
+            next[i-layer]-=f
+            next[i]+=f
+            mz[i]=ra()*vol+(rw()-ra())*f
+        }
+    }
+    if t.geometric {
+        let used=sharpen(t,mut next,t.u,t.v,t.w,scale)
+        for c in used {
+            let f=(rw()-ra())*c.delta
+            if c.axis==0 { mx[c.face]+=f }
+            if c.axis==1 { my[c.face]+=f }
+            if c.axis==2 { mz[c.face]+=f }
+        }
+    }
+    let clipped:f64=0.0
+    for i in 0..count {
+        if !finite(next[i]) || next[i]<-1e-8 || next[i]>1.00000001 { return .None }
+        let bounded=max(0.0,min(1.0,next[i]))
+        clipped+=(bounded-next[i])*t.dx*t.dx*t.dx
+        next[i]=bounded
+    }
+    .Some(MassTransport { a:move next,mx:move mx,my:move my,mz:move mz,cfl,roundoff:clipped })
+}
+
+priv fn avg(a:f64,b:f64)->f64 { 0.5*(a+b) }
+priv fn massface(a:Vec<f64>,l:u64,r:u64)->f64 { avg(density(a[l]),density(a[r])) }
+priv fn upwind(flux:f64,left:f64,right:f64)->f64 { flux*(if flux>=0.0 { left } else { right }) }
+// Momentum balance on a dual volume: six oriented, shared face fluxes.
+// Transverse outer walls have zero flux, so neighbor value is irrelevant.
+priv fn mom(old:f64,dold:f64,dnew:f64,fl:f64,fr:f64,fb:f64,ff:f64,fd:f64,fu:f64,l:f64,r:f64,b:f64,f:f64,d:f64,u:f64)->f64 {
+    (dold*old+upwind(fl,l,old)-upwind(fr,old,r)+upwind(fb,b,old)-upwind(ff,old,f)+upwind(fd,d,old)-upwind(fu,old,u))/dnew
+}
+priv struct Velocity { u:Vec<f64>,v:Vec<f64>,w:Vec<f64>,density_residual:f64 }
+priv fn dual_momentum(t:Tank,m:MassTransport)->Velocity {
+    let nx=t.nx
+    let ny=t.ny
+    let nz=t.nz
+    let layer=nx*ny
+    let u=t.u.clone()
+    let v=t.v.clone()
+    let w=t.w.clone()
+    let residual:f64=0.0
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 1..nx {
+                let i=ci(t,x,y,z)
+                let j=ui(t,x,y,z)
+                let dl=massface(t.a,i-1,i)
+                let dn=massface(m.a,i-1,i)
+                let fl=avg(m.mx[j-1],m.mx[j])
+                let fr=avg(m.mx[j],m.mx[j+1])
+                let fb=avg(m.my[vi(t,x-1,y,z)],m.my[vi(t,x,y,z)])
+                let ff=avg(m.my[vi(t,x-1,y+1,z)],m.my[vi(t,x,y+1,z)])
+                let fd=avg(m.mz[ci(t,x-1,y,z)],m.mz[ci(t,x,y,z)])
+                let fu=avg(m.mz[ci(t,x-1,y,z+1)],m.mz[ci(t,x,y,z+1)])
+                residual=max(residual,abs(dn-(dl+fl-fr+fb-ff+fd-fu)))
+                u[j]=mom(t.u[j],dl,dn,fl,fr,fb,ff,fd,fu,t.u[j-1],t.u[j+1],t.u[ui(t,x,if y>0 { y-1 } else { y },z)],t.u[ui(t,x,if y+1<ny { y+1 } else { y },z)],t.u[ui(t,x,y,if z>0 { z-1 } else { z })],t.u[ui(t,x,y,if z+1<nz { z+1 } else { z })])
+            }
+        }
+        for y in 1..ny {
+            for x in 0..nx {
+                let i=ci(t,x,y,z)
+                let j=vi(t,x,y,z)
+                let dl=massface(t.a,i-nx,i)
+                let dn=massface(m.a,i-nx,i)
+                let fl=avg(m.mx[ui(t,x,y-1,z)],m.mx[ui(t,x,y,z)])
+                let fr=avg(m.mx[ui(t,x+1,y-1,z)],m.mx[ui(t,x+1,y,z)])
+                let fb=avg(m.my[j-nx],m.my[j])
+                let ff=avg(m.my[j],m.my[j+nx])
+                let fd=avg(m.mz[ci(t,x,y-1,z)],m.mz[ci(t,x,y,z)])
+                let fu=avg(m.mz[ci(t,x,y-1,z+1)],m.mz[ci(t,x,y,z+1)])
+                residual=max(residual,abs(dn-(dl+fl-fr+fb-ff+fd-fu)))
+                v[j]=mom(t.v[j],dl,dn,fl,fr,fb,ff,fd,fu,t.v[vi(t,if x>0 { x-1 } else { x },y,z)],t.v[vi(t,if x+1<nx { x+1 } else { x },y,z)],t.v[j-nx],t.v[j+nx],t.v[vi(t,x,y,if z>0 { z-1 } else { z })],t.v[vi(t,x,y,if z+1<nz { z+1 } else { z })])
+            }
+        }
+    }
+    for z in 1..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let i=ci(t,x,y,z)
+                let dl=massface(t.a,i-layer,i)
+                let dn=massface(m.a,i-layer,i)
+                let fl=avg(m.mx[ui(t,x,y,z-1)],m.mx[ui(t,x,y,z)])
+                let fr=avg(m.mx[ui(t,x+1,y,z-1)],m.mx[ui(t,x+1,y,z)])
+                let fb=avg(m.my[vi(t,x,y,z-1)],m.my[vi(t,x,y,z)])
+                let ff=avg(m.my[vi(t,x,y+1,z-1)],m.my[vi(t,x,y+1,z)])
+                let fd=avg(m.mz[i-layer],m.mz[i])
+                let fu=avg(m.mz[i],m.mz[i+layer])
+                residual=max(residual,abs(dn-(dl+fl-fr+fb-ff+fd-fu)))
+                w[i]=mom(t.w[i],dl,dn,fl,fr,fb,ff,fd,fu,t.w[ci(t,if x>0 { x-1 } else { x },y,z)],t.w[ci(t,if x+1<nx { x+1 } else { x },y,z)],t.w[ci(t,x,if y>0 { y-1 } else { y },z)],t.w[ci(t,x,if y+1<ny { y+1 } else { y },z)],t.w[i-layer],t.w[i+layer])
+            }
+        }
+    }
+    .{ u:move u,v:move v,w:move w,density_residual:residual }
+}
+
+@derive(std.Json)
+pub struct ConsistentReport {
+    pub state:Report
+    pub dual_density_balance_max_kg_m3:f64
+    pub viscous:bool
+}
+
+// One consistent phase/dual-momentum step, followed by the shared pressure
+// solve using the NEW density. No duplicate active pressure solve.
+pub fn step_consistent(mut t:Tank,dt:f64,viscous:bool)->Option<ConsistentReport> {
+    step_consistent_walls(mut t,dt,viscous,false)
+}
+
+pub fn step_consistent_walls(mut t:Tank,dt:f64,viscous:bool,no_slip:bool)->Option<ConsistentReport> {
+    if !finite(dt) || dt<=0.0 || dt>0.02 { return .None }
+    let .Some(m)=transport(t,dt) else { return .None }
+    let velocities=dual_momentum(t,m)
+    let balance=velocities.density_residual
+    if !finite(balance) || balance>0.0001 { return .None }
+    let u=move velocities.u
+    let v=move velocities.v
+    let w=move velocities.w
+    if viscous { if !viscous_step_walls(t,m.a,mut u,mut v,mut w,dt,no_slip) { return .None } }
+    let layer=t.nx*t.ny
+    for z in 1..t.nz {
+        for j in 0..layer { w[z*layer+j]-=g()*dt }
+    }
+    let .Some(pr)=project(t,m.a,move u,move v,move w,dt) else { return .None }
+    let divmax:f64=0.0
+    let cfl:f64=0.0
+    let scale=dt/t.dx
+    for z in 0..t.nz {
+        for y in 0..t.ny {
+            for x in 0..t.nx {
+                divmax=max(divmax,abs(div(t,pr.u,pr.v,pr.w,x,y,z)))
+                cfl=max(cfl,scale*(max(0.0,pr.u[ui(t,x+1,y,z)])+max(0.0,-pr.u[ui(t,x,y,z)])+max(0.0,pr.v[vi(t,x,y+1,z)])+max(0.0,-pr.v[vi(t,x,y,z)])+max(0.0,pr.w[ci(t,x,y,z+1)])+max(0.0,-pr.w[ci(t,x,y,z)])))
+            }
+        }
+    }
+    if cfl>0.5 || divmax>1e-6 || !finite(cfl) { return .None }
+    t.roundoff_volume_m3+=m.roundoff
+    t.t+=dt
+    t.pressure_fraction_time=t.t
+    t.a=move m.a
+    t.u=move pr.u
+    t.v=move pr.v
+    t.w=move pr.w
+    t.p=move pr.p
+    t.residual=pr.residual
+    t.iterations=pr.iterations
+    t.cfl=max(m.cfl,cfl)
+    t.valid=true
+    .Some(ConsistentReport { state:snapshot(t),dual_density_balance_max_kg_m3:balance,viscous })
+}
+
+@derive(std.Json)
+pub struct ConsistentMeasurement {
+    pub n:u64
+    pub tilt_m:f64
+    pub viscous:bool
+    pub steps:u64
+    pub time_s:f64
+    pub max_volume_error_m3:f64
+    pub max_dual_density_balance_kg_m3:f64
+    pub max_wall_normal_ms:f64
+    pub max_divergence_s1:f64
+    pub final_water_speed_ms:f64
+    pub final_column_rms_m:f64
+    pub static_profile_difference_rms_pa:f64
+    pub peak_water_speed_ms:f64
+    pub mixed_cells:u64
+    pub roundoff_volume_m3:f64
+}
+pub fn consistent_measure(n:u64,tilt:f64,steps:u64,dt:f64,viscous:bool)->Option<ConsistentMeasurement> {
+    let .Some(t)=new(n,tilt) else { return .None }
+    let initial=snapshot(t)
+    let volume:f64=0.0
+    let density_error:f64=0.0
+    let wall:f64=0.0
+    let divergence:f64=0.0
+    let peak:f64=0.0
+    for _ in 0..steps {
+        let .Some(r)=step_consistent(mut t,dt,viscous) else { return .None }
+        volume=max(volume,abs(r.state.volume_m3-initial.volume_m3))
+        density_error=max(density_error,r.dual_density_balance_max_kg_m3)
+        wall=max(wall,r.state.wall_normal_max_ms)
+        divergence=max(divergence,r.state.divergence_rms_s1)
+        peak=max(peak,r.state.max_water_speed_ms)
+    }
+    let s=snapshot(t)
+    let pressure_error:f64=0.0
+    let mixed:u64=0
+    let layer=n*n
+    let ztop=(t.nz.to_f64()-0.5)*t.dx
+    for i in 0..t.a.len() {
+        let z=(i/layer).to_f64()*t.dx+0.5*t.dx
+        let p=ra()*g()*(ztop-0.3)+(if z<0.3 { rw()*g()*(0.3-z) } else { ra()*g()*(0.3-z) })
+        pressure_error+=sq(t.p[i]-p)
+        if t.a[i]>1e-6 && t.a[i]<1.0-1e-6 { mixed+=1 }
+    }
+    .Some(ConsistentMeasurement { n,tilt_m:tilt,viscous,steps,time_s:t.t,max_volume_error_m3:volume,max_dual_density_balance_kg_m3:density_error,max_wall_normal_ms:wall,max_divergence_s1:divergence,final_water_speed_ms:s.max_water_speed_ms,final_column_rms_m:surface_rms(s),static_profile_difference_rms_pa:std.f64.sqrt(pressure_error/t.a.len().to_f64()),peak_water_speed_ms:peak,mixed_cells:mixed,roundoff_volume_m3:t.roundoff_volume_m3 })
+}
+
+test "VOF consistent phase mass and staggered dual momentum with pressure projection" {
+    let .Some(a)=new(8,0.015) else { assert false
+        return }
+    let .Some(b)=new(8,0.015) else { assert false
+        return }
+    let init=snapshot(a)
+    for _ in 0..60 {
+        let .Some(ra)=step_consistent(mut a,0.008333333333333333,true) else { assert false
+            return }
+        let .Some(rb)=step_consistent(mut b,0.008333333333333333,true) else { assert false
+            return }
+        assert ra.dual_density_balance_max_kg_m3<1e-5
+        assert ra.state.fractions==rb.state.fractions && ra.state.pressure_pa==rb.state.pressure_pa
+        assert ra.state.u_face_ms==rb.state.u_face_ms && ra.state.v_face_ms==rb.state.v_face_ms && ra.state.w_face_ms==rb.state.w_face_ms
+        assert ra.state.wall_normal_max_ms==0.0 && ra.state.divergence_rms_s1<1e-8 && abs(ra.state.volume_m3-init.volume_m3)<1e-9
+    }
+    let end=snapshot(a)
+    assert end.fractions!=init.fractions && end.pressure_fraction_time_s==end.time_s
+}
+
+test "VOF consistent density pressure preserves ordinary flat water head" {
+    for n in [4u64,8u64,12u64] {
+        let .Some(r)=consistent_measure(n,0.0,20,0.008333333333333333,true) else { assert false
+            return }
+        assert r.final_column_rms_m<1e-10 && r.static_profile_difference_rms_pa<1e-6
+        assert r.final_water_speed_ms<1e-8 && r.max_volume_error_m3<1e-10
+        assert r.max_wall_normal_ms==0.0 && r.max_divergence_s1<1e-8
+    }
+}

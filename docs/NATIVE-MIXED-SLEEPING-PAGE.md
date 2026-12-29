@@ -1,7 +1,7 @@
 # Native occupied sleeping-stone page transaction
 
-The native mixed spatial wrapper now supports one **actual occupied** page
-reservation, in addition to empty unavailable pages. This is not active-fluid
+The native mixed spatial wrapper now supports up to eight independent **actual occupied** page
+reservations, in addition to empty unavailable pages. This is not active-fluid
 paging, arbitrary sleeping-body streaming, or an out-of-core CFD solver. It
 qualifies a narrow exact-invariant physical subset and refuses all other
 unloads rather than retaining a second live representation or freezing matter
@@ -9,8 +9,8 @@ that would otherwise interact.
 
 ## Admission
 
-`prepare_mixed_occupied_page(stream, region_id)` requires all regions resident,
-no prior occupied reservation, at least one remaining resident matter identity,
+`prepare_mixed_occupied_page(stream, region_id)` requires the target region resident, at most seven existing occupied reservations,
+at least one remaining resident matter identity,
 and a cold mixed world with no phase history, retained moisture or fixed
 baffle. The existing guarded frontier proof must admit the current native
 motion (≤64 isolated solids and ≤512 liquid parcels, no possible solid or
@@ -33,7 +33,7 @@ Prepare returns `{receipt, token, packet}`. The packet (≤64 KiB) stores the
 exact native solid checkpoint records: stable IDs, material, density, position,
 linear/angular velocity, actual edge, inverse mass/inertia and enthalpy. The
 receipt contains only the page ID, packet byte count and SHA-256, eviction tick,
-prior scanned count, stable IDs and original solver order, and conservation
+prior logical scanned count, stable IDs and canonical global original solver order, and conservation
 metadata (not body positions or a second solver). Token binds the exact native
 world, clock, availability manifest and proposed receipt.
 
@@ -47,7 +47,9 @@ world, clock, availability manifest and proposed receipt.
    `next_id` is not changed. No detached solver remains in memory. The region
    becomes unavailable with receipt metadata only.
 3. The active native initial-mass and placed-energy ledgers are reduced by
-   the exact departed mass and enthalpy. The stream manifest includes detached
+   the exact aggregate departed mass and enthalpy. All receipts share one
+   canonical original solid order and initial ledger, and detached totals
+   are accumulated in original first-ID order independent of host request order. The stream manifest includes detached
    totals and computes global residual against original ledger values, and
    reports logical vs resident and paged matter counts. Region `owner_ids`
    include logical paged IDs, but `geometry` and `halo` counters describe
@@ -68,12 +70,14 @@ world, clock, availability manifest and proposed receipt.
    with the actual body records reinserted in their exact original solver order.
    Restore uses original floating ledger values, not a subtraction/readdition
    roundtrip. The native logical count and prior/continued scanned count are
-   restored; the receipt is consumed and region available again. A mismatched
+   restored; the matching receipt is consumed and its region available again. Any other
+   occupied reservations remain unavailable and their ledger remains exact. A mismatched
    or repeated restore refuses without mutation.
 
-`save_mixed_stream` schema 2 stores the validated receipt and exact resident
+`save_mixed_stream` schema 3 stores the validated receipt and exact resident
 native checkpoint; packet bytes remain caller-owned externally. Existing schema
-1 empty-frontier checkpoints remain accepted; output is schema 2. Restore of
+1 empty-frontier and schema 2 single-page checkpoints remain accepted; output
+is schema 3 with sorted `pages` and legacy first-page `paged` mirror. Restore of
 a manifest validates that the reserved page is unavailable, detached IDs are
 absent from the actual resident identity index and below the native allocator,
 resident ordering and adjusted ledger match the receipt, and active geometry
@@ -98,12 +102,20 @@ against an unwrapped native control. It also refuses active liquid, floating
 stone and internal halo crossings. Previous native empty-frontier selectors
 remain regression gates.
 
-One outstanding page only. The guarded path is expensive native checkpoint
+Up to eight outstanding pages, ≤64 original solid IDs, ≤512 active liquid
+parcels, ≤64 KiB per packet and ≤512 KiB aggregate caller-owned packets.
+Duplicate region IDs, duplicate physical IDs and duplicate packet digests reject;
+all packet bytes remain external. The guarded path is expensive native checkpoint
 transaction validation, not a production performance claim. Future gates:
-multiple disjoint page reservations, independent active/parked ledger sums,
-actual sleeping contact islands, local conservative thermal coupling, phase
+larger disjoint page sets and actual sleeping contact islands, local conservative thermal coupling, phase
 and active-fluid cross-region ownership and halo updates, native region cache
-and caller APIs. Public C/MCP/CLI adapters and occupied dynamic streaming are
-not provided by this patch.
+and caller APIs. Existing managed C/MCP interfaces support the enlarged bounded set without
+new operations; occupied dynamic streaming and CLI adapters remain absent.
 
 For bounded managed C and local MCP usage see [NATIVE-MIXED-STREAM-HOST.md](NATIVE-MIXED-STREAM-HOST.md).
+
+`blood test -k 'native multiple occupied sleeping' --release` additionally
+verifies reverse-order eviction produces byte-identical manifests and packets,
+out-of-order restore yields exact unwrapped native continuation, fresh restart,
+correctly rehashed duplicate receipt rejection, guard-blocked water crossing
+with another occupied page, and eight-page quota refusal with exact restore.

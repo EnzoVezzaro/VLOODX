@@ -1,0 +1,233 @@
+namespace vloodx.cuboid
+
+// Relative body-local axis cone. It constrains only maximum angular
+// separation; relative twist and all translation are unconstrained.
+@derive(Copy)
+priv struct AngularLimitRow {
+    id:u64
+    first:u64
+    second:u64
+    first_local:vloodx.contact3d.Vec3
+    second_local:vloodx.contact3d.Vec3
+    max_angle_rad:f64
+    compliance_rad_per_nm:f64
+    lambda:f64
+}
+@derive(std.Json)
+pub struct OrientedAngularLimitState {
+    pub id:u64
+    pub first_id:u64
+    pub second_id:u64
+    pub first_local:OrientedVector
+    pub second_local:OrientedVector
+    pub first_world:OrientedVector
+    pub second_world:OrientedVector
+    pub max_angle_rad:f64
+    pub compliance_rad_per_nm:f64
+    pub angle_rad:f64
+    pub excess_rad:f64
+    pub residual_rad:f64
+    pub resisting_torque_nm:f64
+    pub elastic_energy_j:f64
+}
+@derive(std.Json)
+pub struct OrientedAngularReport {
+    pub limits:Vec<OrientedAngularLimitState>
+    pub iterations:u64
+    pub elastic_energy_j:f64
+    pub maximum_residual_rad:f64
+    pub last_projection_kinetic_work_j:f64
+}
+priv fn angular_angle(a:vloodx.contact3d.Vec3,b:vloodx.contact3d.Vec3)->f64 {
+    std.f64.atan2(norm(cross(a,b)),dot(a,b))
+}
+priv fn angular_limit_params(w:OrientedWorld,id:u64,first_id:u64,second_id:u64,first_local:vloodx.contact3d.Vec3,second_local:vloodx.contact3d.Vec3,max_angle_rad:f64,compliance_rad_per_nm:f64)->Option<AngularLimitRow> {
+    if id==0 || first_id==second_id || w.angular_limits.len()>=32 ||
+        !(std.f64.abs(norm(first_local)-1.0)<0.000001 && std.f64.abs(norm(second_local)-1.0)<0.000001) ||
+        !(max_angle_rad>=0.02 && max_angle_rad<=3.12) ||
+        !((compliance_rad_per_nm==0.0 || compliance_rad_per_nm>=0.000000001) && compliance_rad_per_nm<=1.0) {return .None}
+    let .Some(a)=oriented_index(w,first_id) else {return .None}
+    let .Some(b)=oriented_index(w,second_id) else {return .None}
+    if w.bodies[a].fixed && w.bodies[b].fixed {return .None}
+    for l in w.angular_limits {if l.id==id || (l.first==a && l.second==b) || (l.first==b && l.second==a) {return .None}}
+    .Some(AngularLimitRow{id,first:a,second:b,first_local,second_local,max_angle_rad,compliance_rad_per_nm,lambda:0.0})
+}
+priv fn reset_angular_limits(mut w:OrientedWorld) {
+    for i in 0..w.angular_limits.len() {w.angular_limits[i].lambda=0.0}
+    w.angular_iterations=0;w.angular_work_j=0.0
+}
+priv fn angular_pin_allowed(w:OrientedWorld,index:u64)->bool {
+    for l in w.angular_limits {
+        if (l.first==index && w.bodies[l.second].fixed) || (l.second==index && w.bodies[l.first].fixed) {return false}
+    }
+    true
+}
+pub fn oriented_angular_limit_add(mut w:OrientedWorld,id:u64,first_id:u64,second_id:u64,first_local:vloodx.contact3d.Vec3,second_local:vloodx.contact3d.Vec3,max_angle_rad:f64,compliance_rad_per_nm:f64)->bool {
+    let .Some(l)=angular_limit_params(w,id,first_id,second_id,first_local,second_local,max_angle_rad,compliance_rad_per_nm) else {return false}
+    w.angular_limits.push(l);reset_angular_limits(mut w);true
+}
+pub fn oriented_angular_limit_remove(mut w:OrientedWorld,id:u64)->bool {
+    let remaining:Vec<AngularLimitRow>=[]
+    let found=false
+    for l in w.angular_limits {if l.id==id {found=true} else {remaining.push(l)}}
+    if !found {return false}
+    w.angular_limits=move remaining;reset_angular_limits(mut w);true
+}
+priv fn angular_alpha(l:AngularLimitRow)->f64 {l.compliance_rad_per_nm/(LINK_DT*LINK_DT)}
+priv fn angular_limit_state(w:OrientedWorld,l:AngularLimitRow)->OrientedAngularLimitState {
+    let a=rotate(w.bodies[l.first].body.orientation,l.first_local)
+    let b=rotate(w.bodies[l.second].body.orientation,l.second_local)
+    let angle=angular_angle(a,b)
+    let c=angle-l.max_angle_rad
+    let excess=std.num.max(0.0,c)
+    let residual=c+angular_alpha(l)*l.lambda
+    OrientedAngularLimitState{id:l.id,first_id:w.bodies[l.first].id,second_id:w.bodies[l.second].id,
+        first_local:ov(l.first_local),second_local:ov(l.second_local),first_world:ov(a),second_world:ov(b),
+        max_angle_rad:l.max_angle_rad,compliance_rad_per_nm:l.compliance_rad_per_nm,
+        angle_rad:angle,excess_rad:excess,residual_rad:if l.lambda<0.0 {std.f64.abs(residual)} else {std.num.max(0.0,residual)},
+        resisting_torque_nm: -l.lambda/(LINK_DT*LINK_DT),elastic_energy_j:if l.compliance_rad_per_nm>0.0 {excess*excess/(2.0*l.compliance_rad_per_nm)} else {0.0}}
+}
+pub fn oriented_angular_limit(w:OrientedWorld,id:u64)->Option<OrientedAngularLimitState> {
+    for l in w.angular_limits {if l.id==id {return .Some(angular_limit_state(w,l))}}
+    .None
+}
+pub fn oriented_angular_report(w:OrientedWorld)->OrientedAngularReport {
+    let rows:Vec<OrientedAngularLimitState>=[]
+    let residual=0.0;let energy=0.0
+    for l in w.angular_limits {
+        let r=angular_limit_state(w,l)
+        residual=std.num.max(residual,r.residual_rad);energy+=r.elastic_energy_j;rows.push(move r)
+    }
+    OrientedAngularReport{limits:move rows,iterations:w.angular_iterations,elastic_energy_j:energy,
+        maximum_residual_rad:residual,last_projection_kinetic_work_j:w.angular_work_j}
+}
+priv fn project_angular_limits(mut w:OrientedWorld)->bool {
+    if w.angular_limits.len()==0 {return true}
+    reset_angular_limits(mut w)
+    let before:Vec<f64>=[]
+    let impulses:Vec<vloodx.contact3d.Vec3>=Vec.filled(w.bodies.len(),v(0.0,0.0,0.0))
+    for b in w.bodies {before.push(rotational_energy(b.body))}
+    for _ in 0..LINK_ITERATIONS {
+        let changed=false
+        for i in 0..w.angular_limits.len() {
+            let l=w.angular_limits[i]
+            let a=rotate(w.bodies[l.first].body.orientation,l.first_local)
+            let b=rotate(w.bodies[l.second].body.orientation,l.second_local)
+            let axis=cross(a,b);let sine=norm(axis)
+            let c=angular_angle(a,b)-l.max_angle_rad
+            if c<=0.0 && l.lambda==0.0 {continue}
+            // At antiparallel axes the correction direction is undefined.
+            // Reject the complete detached candidate rather than invent it.
+            if !(sine>0.000000001) {return false}
+            let n=mul(axis,1.0/sine)
+            let ga=mul(n,-1.0);let gb=n
+            let ja=anchor_inverse_inertia(w.bodies[l.first],ga)
+            let jb=anchor_inverse_inertia(w.bodies[l.second],gb)
+            let effective=dot(ga,ja)+dot(gb,jb)
+            if !(effective>0.0) {return false}
+            let alpha=angular_alpha(l)
+            let unconstrained=l.lambda-(c+alpha*l.lambda)/(effective+alpha)
+            let next=std.num.min(0.0,unconstrained)
+            let dl=next-l.lambda
+            if !std.f64.is_finite(next) || std.f64.abs(next)>1000000000.0 {return false}
+            if dl==0.0 {continue}
+            changed=true
+            let da=mul(ja,dl);let db=mul(jb,dl)
+            if norm(da)>0.25 || norm(db)>0.25 {return false}
+            let .Some(qa)=rotate_by(w.bodies[l.first].body.orientation,da,1.0) else {return false}
+            let .Some(qb)=rotate_by(w.bodies[l.second].body.orientation,db,1.0) else {return false}
+            w.bodies[l.first].body.orientation=qa;w.bodies[l.second].body.orientation=qb
+            if !w.bodies[l.first].fixed {impulses[l.first]=add(impulses[l.first],mul(ga,dl/LINK_DT))}
+            if !w.bodies[l.second].fixed {impulses[l.second]=add(impulses[l.second],mul(gb,dl/LINK_DT))}
+            w.angular_limits[i].lambda=next
+        }
+        if changed {correct_positions_pass(mut w)}
+    }
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].fixed {continue}
+        w.bodies[i].body.angular_momentum=add(w.bodies[i].body.angular_momentum,impulses[i])
+        if !(norm(angular_velocity(w.bodies[i].body))<=100.0) {return false}
+        w.angular_work_j+=rotational_energy(w.bodies[i].body)-before[i]
+    }
+    w.angular_iterations=LINK_ITERATIONS
+    std.f64.is_finite(w.angular_work_j)
+}
+priv fn angular_limits_valid(w:OrientedWorld)->bool {
+    for l in w.angular_limits {
+        let s=angular_limit_state(w,l)
+        if !std.f64.is_finite(s.residual_rad) || !std.f64.is_finite(s.resisting_torque_nm) || !std.f64.is_finite(s.elastic_energy_j) {return false}
+        if l.compliance_rad_per_nm==0.0 && s.excess_rad>0.00001 {return false}
+    }
+    true
+}
+
+test "native oriented angular cone matches analytic unequal-inertia torque and exact checkpoint" {
+    let z=v(0.0,0.0,0.0);let h=v(0.1,0.1,0.1);let axis=v(1.0,0.0,0.0)
+    let .Some(q)=axis_angle(v(0.0,0.0,1.0),0.201) else {assert false;return}
+    let .Some(w)=oriented_new(z,false) else {assert false;return}
+    let .Some(a)=create(v(0.5,0.5,1.0),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(b)=create(v(1.5,0.5,1.0),z,h,2000.0,q,z) else {assert false;return}
+    assert oriented_add(mut w,1,a,false,0.3,0.0) && oriented_add(mut w,2,b,false,0.3,0.0)
+    let .Some(legacy)=oriented_save_checkpoint(w) else {assert false;return}
+    assert !oriented_angular_limit_add(mut w,9,1,2,v(2.0,0.0,0.0),axis,0.2,0.001)
+    assert oriented_angular_limit_add(mut w,9,1,2,axis,axis,0.2,0.001)
+    assert !oriented_angular_limit_add(mut w,10,2,1,axis,axis,0.2,0.001)
+    assert oriented_angular_limit_remove(mut w,9) && oriented_save_checkpoint(w)==.Some(legacy)
+    assert oriented_angular_limit_add(mut w,9,1,2,axis,axis,0.2,0.001)
+    let expected= -(0.201-0.2)/(1.0/a.inertia.z+1.0/b.inertia.z+0.001/(LINK_DT*LINK_DT))
+    assert oriented_step(mut w)
+    let .Some(aa)=oriented_body(w,1) else {assert false;return}
+    let .Some(bb)=oriented_body(w,2) else {assert false;return}
+    assert std.f64.abs(aa.body.angular_momentum.z+expected/LINK_DT)<0.000000001
+    assert std.f64.abs(bb.body.angular_momentum.z-expected/LINK_DT)<0.000000001
+    assert norm(oriented_report(w).angular_momentum)<0.000000001
+    assert aa.body.position.x==0.5 && bb.body.position.x==1.5 && norm(oriented_report(w).linear_momentum)==0.0
+    let .Some(s)=oriented_angular_limit(w,9) else {assert false;return}
+    assert std.f64.abs(s.resisting_torque_nm+expected/(LINK_DT*LINK_DT))<0.000000001
+    assert s.excess_rad>0.0 && s.residual_rad<0.000000001
+    assert std.f64.abs(s.elastic_energy_j-s.excess_rad*s.excess_rad/0.002)<0.000000001
+    let .Some(saved)=oriented_save_checkpoint(w) else {assert false;return}
+    let .Some(copy)=oriented_load_checkpoint(saved) else {assert false;return}
+    for _ in 0..120 {assert oriented_step(mut w) && oriented_step(mut copy);assert oriented_save_checkpoint(w)==oriented_save_checkpoint(copy)}
+    let e=try {std.json.decode<OrientedEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let p=try {std.json.decode<OrientedAngularSave>(e.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    p.limits[0].lambda=1.0
+    let payload=std.json.encode(p)
+    assert oriented_load_checkpoint(std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload})).is_none()
+}
+test "native oriented angular cone leaves translation and twist free on fixed support" {
+    let z=v(0.0,0.0,0.0);let h=v(0.05,0.05,0.05);let axis=v(1.0,0.0,0.0)
+    let .Some(w)=oriented_new(z,false) else {assert false;return}
+    let .Some(a)=create(v(0.5,1.0,1.0),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(b)=create(v(1.5,1.0,1.0),v(0.1,0.0,0.0),h,1000.0,identity(),v(1.0,0.0,0.0)) else {assert false;return}
+    assert oriented_add(mut w,1,a,true,0.3,0.0) && oriented_add(mut w,2,b,false,0.3,0.0)
+    assert oriented_angular_limit_add(mut w,9,1,2,axis,axis,0.2,0.0)
+    assert !oriented_pin(mut w,2,true)
+    for _ in 0..120 {assert oriented_step(mut w)}
+    let .Some(bb)=oriented_body(w,2) else {assert false;return}
+    let .Some(aa)=oriented_body(w,1) else {assert false;return}
+    let .Some(s)=oriented_angular_limit(w,9) else {assert false;return}
+    assert std.f64.abs(bb.body.position.x-1.6)<0.000000001
+    assert std.f64.abs(bb.body.orientation.x-std.f64.sin(0.5))<0.000000001
+    assert s.angle_rad<0.000000001 && s.resisting_torque_nm==0.0 && aa.body.orientation.w==1.0
+}
+test "native oriented angular cone actual hard limit and ambiguous antiparallel reject atomically" {
+    let z=v(0.0,0.0,0.0);let h=v(0.1,0.1,0.1);let axis=v(1.0,0.0,0.0)
+    let .Some(w)=oriented_new(z,false) else {assert false;return}
+    let .Some(a)=create(v(0.5,1.0,1.0),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(q)=axis_angle(v(0.0,0.0,1.0),0.21) else {assert false;return}
+    let .Some(b)=create(v(1.5,1.0,1.0),z,h,1000.0,q,z) else {assert false;return}
+    assert oriented_add(mut w,1,a,true,0.3,0.0) && oriented_add(mut w,2,b,false,0.3,0.0)
+    assert oriented_angular_limit_add(mut w,9,1,2,axis,axis,0.2,0.0)
+    assert oriented_step(mut w)
+    let .Some(s)=oriented_angular_limit(w,9) else {assert false;return}
+    assert s.excess_rad<0.000000001 && s.resisting_torque_nm>0.0
+    let .Some(bad)=oriented_new(z,false) else {assert false;return}
+    assert oriented_add(mut bad,1,a,true,0.3,0.0)
+    let .Some(c)=create(v(1.5,1.0,1.0),z,h,1000.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut bad,2,c,false,0.3,0.0)
+    assert oriented_angular_limit_add(mut bad,9,1,2,axis,v(-1.0,0.0,0.0),0.2,0.0)
+    let .Some(before)=oriented_save_checkpoint(bad) else {assert false;return}
+    assert !oriented_step(mut bad) && oriented_save_checkpoint(bad)==.Some(before)
+    assert oriented_report(bad).tick==0
+}

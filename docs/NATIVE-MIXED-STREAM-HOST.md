@@ -1,7 +1,7 @@
 # Native mixed spatial stream: managed C SDK and local MCP
 
 This is a scoped **native Blood engine** product interface to the metric
-availability frontier and isolated sleeping-stone page transaction. The web
+availability frontier and isolated sleeping-stone page transactions. The web
 showcase is not involved. It is not active fluid paging, general sleeping
 islands, a fully streamed game engine or a realtime performance guarantee.
 Review [NATIVE-MIXED-EMPTY-FRONTIER.md](NATIVE-MIXED-EMPTY-FRONTIER.md) and
@@ -14,8 +14,9 @@ atomic manifest publication, detached page retention, and one-owner lease
 across processes. Checksums are corruption detection, not authentication or
 cross-process uniqueness. The engine does not implicitly own or write files.
 The outer stream checkpoint is bounded by 64 MiB and an occupied page packet
-by 64 KiB. Retiring/loading a checkpoint does not remove or recreate the
-separate caller-owned occupied page packet.
+by 64 KiB, at most eight detached pages / 512 KiB aggregate caller-owned
+packets, with at most 64 logical solids. Retiring/loading a checkpoint does not remove or recreate the
+separate caller-owned occupied page packets.
 
 ## Managed C SDK (ABI 1 capability bit 31)
 
@@ -24,7 +25,9 @@ constructors are managed-session operations: opening retires the original
 World handle and replaces it with a typed stream handle under the same
 reservation. Existing ordinary World APIs cannot operate on it. The stream
 handle consumes the original conservative World reservation plus 4,096
-weighted availability units. Restored detached manifests reserve one handle
+weighted region/metadata units. The original World reservation continues to
+cover all logical IDs (resident or paged); no extra active-world admission is
+created by eviction. Restored detached manifests reserve one handle
 and 1,052,672 weighted units (1,048,576 maximum underlying world, 4,096
 availability). Exit releases the 4,096 metadata units, preserving the
 underlying conservative reservation. Every release/destroy retires the
@@ -46,7 +49,9 @@ before executing.
 2. `vloodx_stream_manifest` returns actual logical and resident counts,
    metric region IDs and availability, exact pending clock, stable owner IDs,
    native geometry/halo counts and global conservation. Paged IDs remain
-   logical owners; resident geometry counters exclude them.
+   logical owners; resident geometry counters exclude them. `pages` lists all
+   receipts in metric region order; `paged` is the compatibility first-page
+   alias. Each page packet must be stored separately.
 3. Empty availability: `vloodx_stream_region_prepare(handle, region_id,
    available, output, len)` returns token-bound plan, then
    `vloodx_stream_region_switch(handle, region_id, available, token_ptr,
@@ -57,7 +62,7 @@ before executing.
    then independently read it back and pass its exact bytes and token to
    `vloodx_stream_occupied_evict(handle, region_id, token_ptr, token_len,
    packet_ptr, packet_len)`. The admitted isolated sleeping-stone records
-   are removed from the actual native body array. To restore, pass the exact
+   are removed from the actual native body array. Up to eight disjoint pages may be detached. To restore any page in any order, pass the exact
    packet to `vloodx_stream_occupied_restore(handle, packet_ptr, packet_len)`.
    Failures leave original authority/receipt intact; no active fluid eviction.
 5. `vloodx_stream_advance(handle, elapsed_ns, output, output_len)` requires
@@ -66,7 +71,7 @@ before executing.
    can stop before physical crossing; all backlog remains exact. Zero elapsed
    can drain pending credit after page recovery.
 6. `vloodx_stream_checkpoint` returns the complete stream manifest with
-   native resident checkpoint and occupied metadata but no detached packet.
+   native resident checkpoint and occupied metadata but no detached packets.
    Store both independently, then pass exact readback to
    `vloodx_session_stream_retire(context, handle, checkpoint_ptr,
    checkpoint_len)`. Only matching live bytes retire the handle and free its
@@ -102,12 +107,12 @@ preserves exact clock only after every unavailable page is restored.
 - `region_prepare`, `region_switch` use `region_id`, Boolean `available` and
   the returned `token`.
 - `occupied_prepare` uses `region_id`. Persist its exact returned `packet`
-  and receipt; `occupied_evict` uses `region_id`, `token`, packet bytes in
+  and receipt for each selected page; `occupied_evict` uses `region_id`, `token`, packet bytes in
   `text`. `occupied_restore` uses the exact packet string in `text`.
 - `checkpoint_prepare` opens bounded export and returns a transfer manifest.
   Read `checkpoint_export_chunk` at `offset` using `transfer_id` (262,144 ASCII
   bytes per full fragment); close export with `checkpoint_transfer_abort`.
-- Persist the decoded native checkpoint plus any detached page packet. To
+- Persist the decoded native checkpoint plus all detached page packets. To
   retire or recover, `checkpoint_import_begin` with exact `bytes` and `sha256`,
   then ordered `checkpoint_import_append` fragments (`text`, `offset`,
   `transfer_id`). During import no stream state mutation is admitted.
@@ -116,7 +121,7 @@ preserves exact clock only after every unavailable page is restored.
   readback leaves active ownership intact. `load_commit` with an imported
   packet validates complete manifest and recovers a stream only into an
   empty unstepped ordinary owning destination with no pending clock/suspension.
-  Fresh-process recovery still requires the original detached page packet to
+  Fresh-process recovery still requires each original detached page packet to
   restore its actual records. Import failure leaves owning state unchanged.
 
 No file paths are accepted. Limits and capabilities are discoverable in

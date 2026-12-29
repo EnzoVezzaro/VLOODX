@@ -1,0 +1,5 @@
+# Exact native dry pair fast path
+
+Astra's Blood-native optimization rejects separated cube candidates before material coefficient lookup, then updates only the physical fields on actual contacts. It preserves exact tangent contacts, normal priority, candidate order, contact impulse/friction, and all twelve support sweeps. The regression compares the exact prior checkpoint for a heterogeneous case with 210 candidate pairs, 188 initial contacts and 2,226 swept contacts. An actual 1,024-solid bed visits 2,530 separated candidate pairs without mutation.
+
+Target Apple M2, Blood 0.0.26 release, same 600-tick dense mixed fixture and incremental contact index; three interleaved runs per variant. Baseline p95 19.209/18.908/19.195 ms; candidate 18.422/18.598/18.330 ms. Median p95 19.195 → 18.422 ms (4.0% lower). All six exact state/checkpoint hashes, mass/energy and contact ledgers match. No change in allocation counts. [Raw samples](../benchmarks/results/m2-native-astra-dry-support-600.json). This does not yet satisfy the sustained 120Hz target.

@@ -144,3 +144,109 @@ pub fn consume_sleep_restore(move w:World,readback:str,info:SleepPageInfo)->Resu
     let .Some(out)=build_sleep_restore(w,readback,info) else {return .Err(move w)}
     .Ok(move out)
 }
+
+// Multiple reservations share one canonical original native solid order and
+// exact starting ledger. Accumulate masses/energies in canonical first-ID
+// order, never eviction/restore request order, for stable floating bytes.
+@derive(std.Json)
+pub struct SleepPageTotals {pub ids:Vec<u64>,pub original_order:Vec<u64>,pub mass_kg:f64,pub energy_j:f64,pub initial_mass_kg:f64,pub placed_energy_j:f64}
+pub const SLEEP_PAGE_LIMIT:u64=8
+pub fn sleep_page_totals(pages:Vec<SleepPageInfo>)->Option<SleepPageTotals> {
+    if pages.len()<1||pages.len()>SLEEP_PAGE_LIMIT {return .None}
+    let first=pages[0]
+    let detached:Vec<u64>=[]
+    for p in pages {
+        if !sleep_info_valid(p)||p.original_order!=first.original_order||p.initial_mass_kg!=first.initial_mass_kg||p.placed_energy_j!=first.placed_energy_j {return .None}
+        let k=0u64
+        for id in p.original_order {
+            if !has_sleep_id(p.ids,id) {continue}
+            if k>=p.ids.len()||p.ids[k]!=id||has_sleep_id(detached,id) {return .None}
+            detached.push(id);k+=1
+        }
+        if k!=p.ids.len() {return .None}
+    }
+    let ordered:Vec<u64>=[];let mass=0.0;let energy=0.0
+    for id in first.original_order {
+        if has_sleep_id(detached,id) {ordered.push(id)}
+        for p in pages {if p.ids[0]==id {mass+=p.mass_kg;energy+=p.energy_j}}
+    }
+    if ordered.len()!=detached.len()||!std.f64.is_finite(mass)||mass>first.initial_mass_kg||!std.f64.is_finite(energy) {return .None}
+    .Some(SleepPageTotals{ids:move ordered,original_order:first.original_order.clone(),mass_kg:mass,energy_j:energy,initial_mass_kg:first.initial_mass_kg,placed_energy_j:first.placed_energy_j})
+}
+pub fn sleep_page_receipts_match(w:World,pages:Vec<SleepPageInfo>)->bool {
+    if pages.len()==0 {return true}
+    let .Some(t)=sleep_page_totals(pages) else {return false}
+    if !sleeping_scope(w)||w.solids.len()+t.ids.len()!=t.original_order.len()||w.initial_mass_kg!=t.initial_mass_kg-t.mass_kg||w.placed_energy_j!=t.placed_energy_j-t.energy_j {return false}
+    let k=0u64
+    for id in t.original_order {
+        if has_sleep_id(t.ids,id) {if contains_id(w,id) {return false};continue}
+        if k>=w.solids.len()||w.solids[k].id!=id {return false}
+        k+=1
+    }
+    k==w.solids.len()
+}
+pub fn prepare_sleep_page_set(w:World,ids:Vec<u64>,pages:Vec<SleepPageInfo>)->Option<SleepPagePacket> {
+    if pages.len()>=SLEEP_PAGE_LIMIT||!sleep_page_receipts_match(w,pages) {return .None}
+    let .Some(local)=prepare_sleep_page(w,ids) else {return .None}
+    if pages.len()==0 {return .Some(move local)}
+    let .Some(t)=sleep_page_totals(pages) else {return .None}
+    let .Some(data)=decode_sleep_page(local.text) else {return .None}
+    let info=SleepPageInfo{ids:local.info.ids.clone(),original_order:t.original_order.clone(),mass_kg:local.info.mass_kg,energy_j:local.info.energy_j,initial_mass_kg:t.initial_mass_kg,placed_energy_j:t.placed_energy_j}
+    let next=pages.clone();next.push(info.clone())
+    if sleep_page_totals(next).is_none() {return .None}
+    let payload=std.json.encode(SleepPageData{schema_version:1,info:info.clone(),records:move data.records})
+    let text=std.json.encode(SleepPageEnvelope{sha256:digest(payload),payload:move payload})
+    if std.bytes.of_str(text).len()>65536 {return .None}
+    .Some(SleepPagePacket{info:move info,text:move text})
+}
+priv fn build_sleep_removal_set(w:World,ids:Vec<u64>,readback:str,pages:Vec<SleepPageInfo>)->Option<World> {
+    let .Some(plan)=prepare_sleep_page_set(w,ids,pages) else {return .None}
+    if plan.text!=readback {return .None}
+    let next=pages.clone();next.push(plan.info.clone())
+    let .Some(t)=sleep_page_totals(next) else {return .None}
+    let p=capture(w)
+    let rest:Vec<SolidSave>=[]
+    for a in p.solids {if !has_sleep_id(plan.info.ids,a.id) {rest.push(a.clone())}}
+    p.solids=move rest;p.initial_mass_kg=t.initial_mass_kg-t.mass_kg;p.placed_energy_j=t.placed_energy_j-t.energy_j
+    let .Some(out)=restore(p) else {return .None}
+    if !sleep_page_receipts_match(out,next) {return .None}
+    .Some(move out)
+}
+priv fn build_sleep_restore_set(w:World,readback:str,info:SleepPageInfo,pages:Vec<SleepPageInfo>)->Option<World> {
+    if !sleep_page_receipts_match(w,pages) {return .None}
+    let .Some(t)=sleep_page_totals(pages) else {return .None}
+    let .Some(page)=decode_sleep_page(readback) else {return .None}
+    let exact=std.json.encode(info)
+    if std.json.encode(page.info)!=exact {return .None}
+    let remaining:Vec<SleepPageInfo>=[];let found=false
+    for p in pages {if std.json.encode(p)==exact {if found {return .None};found=true}else{remaining.push(p.clone())}}
+    if !found {return .None}
+    let p=capture(w);let all:Vec<SolidSave>=[];let live=0u64;let detached=0u64
+    for id in t.original_order {
+        if has_sleep_id(info.ids,id) {
+            if detached>=page.records.len()||page.records[detached].id!=id {return .None}
+            all.push(page.records[detached].clone());detached+=1
+        } else if !has_sleep_id(t.ids,id) {
+            if live>=p.solids.len()||p.solids[live].id!=id {return .None}
+            all.push(p.solids[live].clone());live+=1
+        }
+    }
+    if live!=p.solids.len()||detached!=page.records.len() {return .None}
+    p.solids=move all
+    p.initial_mass_kg=t.initial_mass_kg;p.placed_energy_j=t.placed_energy_j
+    if remaining.len()>0 {
+        let .Some(r)=sleep_page_totals(remaining) else {return .None}
+        p.initial_mass_kg=r.initial_mass_kg-r.mass_kg;p.placed_energy_j=r.placed_energy_j-r.energy_j
+    }
+    let .Some(out)=restore(p) else {return .None}
+    if !sleep_page_receipts_match(out,remaining) {return .None}
+    .Some(move out)
+}
+pub fn consume_sleep_removal_set(move w:World,ids:Vec<u64>,readback:str,pages:Vec<SleepPageInfo>)->Result<World,World> {
+    let .Some(out)=build_sleep_removal_set(w,ids,readback,pages) else {return .Err(move w)}
+    .Ok(move out)
+}
+pub fn consume_sleep_restore_set(move w:World,readback:str,info:SleepPageInfo,pages:Vec<SleepPageInfo>)->Result<World,World> {
+    let .Some(out)=build_sleep_restore_set(w,readback,info,pages) else {return .Err(move w)}
+    .Ok(move out)
+}
