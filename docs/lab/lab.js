@@ -28,7 +28,9 @@ const scenarios=[
  ["19","Dry Highlands · cube physics","144 × 96 × 72","Large solid-only native terrain from the Highlands generator. Edit every physical cube edge and settle vertically at 60 Hz; liquid coupling uses separate wet landscapes."],
  ["20","Mixed water & solids","2 × 2 × 2 m","A bounded native tank with sixteen wooden cubes and 200 water parcels. Inspect actual positions, resize, apply measured heat and step the 120 Hz model."],
 ];
-const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Grass","Roof","Trim","Leaves","Wood"];
+const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Soil / grass","Roof","Trim","Leaves","Wood"];
+names[20]="Steel";names[25]="Quartz crystal";names[26]="Aluminum";names[27]="Copper";names[28]="Gypsum plaster";
+const validMaterial=m=>Number.isInteger(m)&&((m>=0&&m<=12)||m===20||(m>=25&&m<=28));
 let frameSerial=0,materialSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null;
 function cameraMotion(){
  if(!nativeView()){render();return}
@@ -38,12 +40,13 @@ function cameraMotion(){
 function nativeView(){return true}
 // Fixed quality: neither playback state nor an active gesture can change
 // the selected native framebuffer sampling or material LOD.
+function materialSurfaceAvailable(s){return !!s&&s.depth>1&&!s.cube_mode&&!s.mixed_mode&&!s.oriented_mode&&!s.bodies?.length}
 function frameRequest(){
  const factor=Math.min(devicePixelRatio||1,1920/width,1280/height,Math.sqrt(2073600/(width*height)));
  const fw=Math.max(96,Math.floor(width*factor)),fh=Math.max(96,Math.floor(height*factor));
  return {op:"frame",fw,fh,fit_width:fw,fit_height:fh,
    pan_x:Math.round(panX*factor),pan_y:Math.round(panY*factor),turn:rotation,
-   zoom:1000,grid:showGrid,shadows:prefs.shadows,detail:Number($("detail").value)};
+   zoom:cameraZoom,grid:showGrid,shadows:prefs.shadows,detail:Number($("detail").value),...(materialSurfaceAvailable(state)&&$("surfaceMaterials").value==="recipe"?{surface_materials:true}:{})};
 }
 function requestFrame(advanceSteps=0){
  frameSerial++;
@@ -101,12 +104,24 @@ function requestFrame(advanceSteps=0){
  return frameTask;
 }
 
-let state=null,grid=null,nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,panX=0,panY=0;
+let state=null,grid=null,nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,panX=0,panY=0,cameraZoom=1000;
 let mixedSelection=null;
 let playing=false,mode="hand",width=0,height=0,transform=null,drag=null,renderMs=0;
 let requestCount=0,showGrid=false,loopToken=0,clockLast=0,clockDebt=0,autoSettling=false,quietTicks=0;
 const fmt=n=>typeof n==="string"&&/^\d{16,}$/.test(n)?BigInt(n).toLocaleString("en-US"):Number(n).toLocaleString("en-US");
 const metric=n=>Number(n.toPrecision(9));
+const edgeUnits={mm:1,cm:10,m:1000,um:0.001,in:25.4};
+const unitLabel=u=>u==="um"?"µm":u;
+let edgeUnit="mm",edgeEditUnit="mm",edgeApplying=false;
+const currentEdge=s=>s?.cube_size_mm||s?.cell_mm||250;
+const edgeText=(mm,unit=edgeUnit)=>metric(mm/edgeUnits[unit])+" "+unitLabel(unit);
+function edgeLimits(){return state?.mixed_mode?[20,400]:[1,1000]}
+function formatEdgeEditor(mm,unit){
+ const input=$("physicalSizeInput"), [min,max]=edgeLimits(),factor=edgeUnits[unit];
+ input.min=String(min/factor);input.max=String(max/factor);
+ input.step="any";input.setAttribute("aria-label","Physical cube edge in "+unitLabel(unit));
+ input.value=Number.isFinite(mm)?String(metric(mm/factor)):"";
+}
 const worlds=new Set([8,12,13,15,17,18]);
 const sceneKinds=["Granular · 2D","Fluid · 2D","Structures","Structures","City","Stress test","Sandbox","Atmosphere","Water","Micro · 2D","Micro · 3D","Contacts","Coast","Highlands","Contacts","Islands","Planar · Blood raster","Lake","Large solid physics","Mixed materials · 120 Hz"];
 scenarios.forEach((s,i)=>{
@@ -161,7 +176,7 @@ function decode(s){
  const result=new Uint8Array(s.width*s.depth*s.height);let offset=0;
  for(let i=0;i<s.runs.length;i+=2){
   const n=s.runs[i],material=s.runs[i+1];
-  if(!Number.isInteger(n)||n<=0||offset+n>result.length||material<0||material>12) throw Error("Invalid native raster");
+  if(!Number.isInteger(n)||n<=0||offset+n>result.length||!validMaterial(material)) throw Error("Invalid native raster");
   result.fill(material,offset,offset+n);offset+=n;
  }
  if(offset!==result.length) throw Error("Incomplete native raster");
@@ -170,9 +185,9 @@ function decode(s){
 function updateStats(result){
  const s=result.state;
  $("nativeClock").textContent=nativePlaybackHz(s)+" Hz native · "+(1000/nativePlaybackHz(s)).toFixed(2)+" ms per tick";
- $("physicalCubeSize").textContent=s.bodies?.length?"Rigid workshop":"Cube "+metric(s.cube_size_mm||s.cell_mm||250)+" mm";
+ $("physicalCubeSize").textContent=s.bodies?.length?"Rigid workshop":"Cube "+edgeText(currentEdge(s));
  $("physicalCubeSize").disabled=!!s.bodies?.length;
- $("physicalCubeSize").title=s.cube_resize_supported?"Edit physical cube edge (mm); center stays fixed":"Physical resizing is available in solid-only scenes; large worlds support aligned shrinking.";
+ $("physicalCubeSize").title=s.cube_resize_supported?"Edit physical cube edge and unit; centers stay fixed":"Physical resizing requires a supported native world; unsupported worlds remain unchanged.";
  if(s.cube_mode||s.mixed_mode){
   $("environment").hidden=true;document.querySelector(".powers").hidden=true;
   for(const id of ["solver","grid","radius","material","viscosity","microDemoOpen","settings","detail"])$(id).disabled=true;
@@ -228,7 +243,7 @@ function applyPlayback(result){
   let last=-1;
   for(let i=0;i<patch.length;i+=2){
    const k=patch[i],m=patch[i+1];
-   if(!Number.isInteger(k)||k<=last||k>=grid.length||!Number.isInteger(m)||m<0||m>12)throw Error("Invalid native material patch");
+   if(!Number.isInteger(k)||k<=last||k>=grid.length||!validMaterial(m))throw Error("Invalid native material patch");
    last=k;
   }
   for(let i=0;i<patch.length;i+=2)grid[patch[i]]=patch[i+1];
@@ -311,7 +326,7 @@ async function resetScene(i){
  const result=await call({op:"reset",scenario:i,divisions:prefs.divisions,...profile});
  const s=result.state,flat=s.depth===1,rigid=!!s.bodies?.length;
   document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
- clearTimeout(cameraTimer);cameraMoving=false;nativeImage=null;scene=i;rotation=0;panX=panY=0;mixedSelection=null;tool(s.mixed_mode?"inspect":rigid?"pan":"hand");
+ clearTimeout(cameraTimer);cameraMoving=false;nativeImage=null;scene=i;rotation=0;panX=panY=0;cameraZoom=1000;mixedSelection=null;tool(s.mixed_mode?"inspect":rigid?"pan":"hand");
  for(const b of document.querySelectorAll(".scene")){
   const selected=Number(b.dataset.scenario)===i;
   b.classList.toggle("active",selected);b.setAttribute("aria-current",String(selected));
@@ -365,8 +380,32 @@ for(const id of ["radius","material"])$(id).addEventListener("change",()=>{
 $("play").onclick=()=>{if(playing)setPlaying(false);else enqueue(()=>resume(false))};
 $("step").onclick=()=>action(()=>advance());
 $("reset").onclick=()=>load(scene);
+let weatherBusy=false,weatherReadyAt=0,weatherCooldownTimer=null;
+function updateWeatherCooldown(){
+ const remaining=Math.max(0,weatherReadyAt-performance.now());
+ const disabled=weatherBusy||remaining>0;
+ for(const id of ["effect","breeze","rainAll"])$(id).disabled=disabled;
+ $("effect").querySelector("span").textContent=weatherBusy?"Launching…":remaining>0?"Run FX · "+Math.ceil(remaining/1000)+"s":"Run FX";
+ clearTimeout(weatherCooldownTimer);
+ if(remaining>0)weatherCooldownTimer=setTimeout(updateWeatherCooldown,Math.min(remaining,120));
+}
 function startWeather(kind){
- return action(async()=>{tool("hand");apply(await call({op:"weather_start",kind}),true);status("Atmospheric simulation · 10 s");resume()});
+ if(weatherBusy||performance.now()<weatherReadyAt)return;
+ const previousPlaying=playing,previousAuto=autoSettling;
+ weatherBusy=true;updateWeatherCooldown();
+ return action(async()=>{
+  let success=false;
+  try{
+   apply(await call({op:"weather_start",kind}),true);
+   success=true;weatherReadyAt=performance.now()+3000;
+   status("Atmospheric simulation · 10 native seconds");
+  }catch(error){status(error.message)}
+  finally{
+   weatherBusy=false;updateWeatherCooldown();
+   if(previousPlaying)resume(previousAuto);
+   else if(success)resume(true);
+  }
+ });
 }
 $("breeze").onclick=()=>startWeather(2);
 $("rainAll").onclick=()=>startWeather(1);
@@ -406,6 +445,7 @@ $("viscosity").onchange=()=>{
  enqueue(async()=>{apply(await call({op:"resistance",viscosity}));status("Native flow resistance updated")});
 };
 $("detail").onchange=()=>render();
+$("surfaceMaterials").onchange=()=>render();
 $("solver").onchange=()=>status($("solver").value==="cached"?"Active-cell traversal enabled":"Dense reference traversal enabled");
 for(const id of ["tools","climateTools","belt"])$(id).onclick=e=>{
  const b=e.target.closest("button[data-mode]");if(!b||b.disabled)return;
@@ -497,6 +537,7 @@ new ResizeObserver(resize).observe(canvas);
 function render(){
  if(!state||!grid||width<1||height<1)return;
  $("detail").disabled=state.depth===1||state.cube_mode||state.mixed_mode;
+ $("surfaceMaterials").disabled=!materialSurfaceAvailable(state);
  requestFrame();
 }
 function pick(px,py){
@@ -533,7 +574,7 @@ function edit(px,py,openAir=false){
 }
 function showMixedInspection(c){
  const edge=c.edge_m??c.nominal_edge_m;
- $("inspector").textContent="Body #"+c.id+" · "+c.phase+" · "+c.temperature_c.toFixed(2)+" °C · "+c.enthalpy_j.toFixed(3)+" J · "+(edge*1000).toFixed(1)+" mm";
+ $("inspector").textContent="Body #"+c.id+" · "+c.phase+" · "+c.temperature_c.toFixed(2)+" °C · "+c.enthalpy_j.toFixed(3)+" J · "+(c.phase==="vapor"?c.mass_kg.toFixed(6)+" kg · vapor marker":(edge*1000).toFixed(1)+" mm");
 }
 $("mixedHeatApply").onclick=()=>{
  if(!state?.mixed_mode||!mixedSelection||mixedSelection.scene!==scene)return;
@@ -672,28 +713,67 @@ canvas.addEventListener("wheel",e=>{e.preventDefault();if(drag?.hit){
  return;
 }},{passive:false});
 function closeCubeEditor(){
+ if(edgeApplying)return;
  $("cubeSizeEditor").hidden=true;$("physicalCubeSize").hidden=false;
 }
 $("physicalCubeSize").onclick=()=>{
- if(!state)return;
- $("physicalSizeInput").min=state.mixed_mode?20:1;$("physicalSizeInput").max=state.mixed_mode?400:1000;
- $("physicalSizeInput").value=String(state.cube_size_mm||state.cell_mm||250);
+ if(!state||edgeApplying)return;
+ edgeEditUnit=edgeUnit;
+ $("physicalSizeUnit").value=edgeEditUnit;
+ formatEdgeEditor(currentEdge(state),edgeEditUnit);
  $("physicalCubeSize").hidden=true;$("cubeSizeEditor").hidden=false;
  $("physicalSizeInput").focus();$("physicalSizeInput").select();
 };
+$("physicalSizeUnit").onchange=()=>{
+ const input=$("physicalSizeInput"),raw=input.value.trim(),mm=raw===""?NaN:Number(raw)*edgeUnits[edgeEditUnit];
+ edgeEditUnit=$("physicalSizeUnit").value;
+ formatEdgeEditor(mm,edgeEditUnit);
+ input.focus();input.select();
+};
 function applyCubeSize(){
- const mm=Number($("physicalSizeInput").value);
- const min=state?.mixed_mode?20:1,max=state?.mixed_mode?400:1000;
- if(!Number.isFinite(mm)||mm<min||mm>max){status("Physical cube edge must be between "+min+" and "+max+" mm.");return}
- closeCubeEditor();
- action(async()=>{
-  const result=await call({op:"resize_blocks",edge_dmm:Math.round(mm*10)});
-  apply(result,true);$("tickRate").value="1";tool(state.mixed_mode?"inspect":"hand");status("Centers preserved · native contact and gravity");if(!state.mixed_mode)resume();
+ if(edgeApplying||!state)return;
+ const raw=$("physicalSizeInput").value.trim(),unit=edgeEditUnit,mm=raw===""?NaN:Number(raw)*edgeUnits[unit];
+ const [min,max]=edgeLimits(),dmm=Math.round(mm*10);
+ if(!Number.isFinite(mm)||mm<min-1e-9||mm>max+1e-9||Math.abs(mm*10-dmm)>1e-6){
+  status("Enter a physical edge between "+edgeText(min,unit)+" and "+edgeText(max,unit)+" (0.1 mm increments).");return;
+ }
+ const previousPlaying=playing,previousAuto=autoSettling;
+ edgeApplying=true;
+ $("cubeSizeEditor").setAttribute("aria-busy","true");
+ for(const id of ["physicalSizeInput","physicalSizeUnit","applyCubeSize"])$(id).disabled=true;
+ return action(async()=>{
+  let success=false;
+  try{
+   await frameTask;
+   const result=await call({op:"resize_blocks",edge_dmm:dmm});
+   if(Math.round(currentEdge(result.state)*10)!==dmm)throw Error("Native engine did not confirm the requested edge.");
+   edgeUnit=unit;
+   apply(result,true);
+   success=true;
+   status("Physical edge "+edgeText(currentEdge(state))+" · native contact and gravity; camera unchanged");
+  }catch(error){status(error.message)}
+  finally{
+   edgeApplying=false;
+   $("cubeSizeEditor").setAttribute("aria-busy","false");
+   for(const id of ["physicalSizeInput","physicalSizeUnit","applyCubeSize"])$(id).disabled=false;
+   if(success)closeCubeEditor();
+   else {$("physicalSizeInput").focus();$("physicalSizeInput").select()}
+   // Resume the existing playback mode, or settle the resized bodies through
+   // the same native gravity/contact solver. Never change camera or speed.
+   if(previousPlaying)resume(previousAuto);
+   else if(success)resume(true);
+  }
  });
 }
 $("applyCubeSize").onclick=applyCubeSize;
 $("physicalSizeInput").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();applyCubeSize()}else if(e.key==="Escape"){e.preventDefault();closeCubeEditor()}});
-$("fit").onclick=()=>{panX=panY=0;render()};
+function zoomCamera(factor){
+ cameraZoom=Math.max(250,Math.min(8000,Math.round(cameraZoom*factor)));
+ cameraMotion();
+}
+$("zoomOut").onclick=()=>zoomCamera(0.8);
+$("zoomIn").onclick=()=>zoomCamera(1.25);
+$("fit").onclick=()=>{panX=panY=0;cameraZoom=1000;render()};
 $("rotate").onclick=()=>{rotation=(rotation+1)%4;render()};
 $("focus").onclick=()=>{const active=document.body.classList.toggle("focus-lab");$("focus").setAttribute("aria-pressed",String(active));resize()};
 $("grid").onclick=()=>{showGrid=!showGrid;$("grid").setAttribute("aria-pressed",String(showGrid));$("grid").classList.toggle("active",showGrid);render()};
