@@ -235,8 +235,59 @@ pub fn water_ripple(mut w:World,x:i64,y:i64)->bool {
 
 pub fn water_step(mut w:World) { if !w.oriented_mode && !w.mixed_mode && !w.cube_mode {advance_surface(mut w,true)} }
 
+// Persistent authored atmospheric boundary. This changes only actual
+// native momentum on currently connected exposed liquid edges. The
+// existing conservative pressure/flux solver determines water heights;
+// no periodic height animation and no imported water mass.
+priv fn ambient_record(mut w:World,delta:i64) {
+    let amount=magnitude(delta).to_u64()
+    if amount==0 {return}
+    let prior=w.env.report.ambient_momentum_q
+    w.env.report.ambient_momentum_q=prior+std.num.min(std.u64.MAX-prior,amount)
+    w.env.report.ambient_wet_edges+=1
+}
+priv fn ambient_water_step(mut w:World) {
+    let kind=w.env.report.ambient_kind
+    if kind==0 || w.water.wet_count==0 {return}
+    // The normal wet-index authority is current for ordinary water
+    // landscapes. Viscous edit profiles use the exact stratified scene
+    // sampler instead; every selected edge still checks current topology.
+    let indexed=w.water.resistance==0 || w.water.basin
+    let count=if indexed {w.water.wet_ix.len()} else {w.width*w.depth}
+    let samples=std.num.min(count,64)
+    for k in 0..samples {
+        let first=k*count/samples
+        let end=(k+1)*count/samples
+        let seed=((w.tick%65521)*997+k*431+137)%65521
+        let index=first+seed%(end-first)
+        let i=if indexed {w.water.wet_ix[index]} else {index}
+        let x=i%w.width
+        let y=i/w.width
+        if kind==1 && x>0 && wave_connected(w.water,i-1,i) {
+            // Gentle westward wind stress on exposed coastal water, in
+            // the existing open-sea momentum's fractional units.
+            let stress= -(32+((w.tick/11+x/7+y/9)%65).to_i64())
+            let before=w.water.east_q[i-1]
+            let after=wave_clamp(before+stress,-8192,8192)
+            w.water.east_q[i-1]=after
+            ambient_record(mut w,after-before)
+        } else if kind==2 && y+1<w.depth && wave_connected(w.water,i,i+w.width) {
+            // Authored downstream direction, not a mass inlet/outlet.
+            // The native river still encounters actual dry banks, beds
+            // and pressure gradients; no water is created at the source.
+            let stress=(1+((w.tick/19+x/5+y/7)%3)).to_i64()
+            let before=w.water.north_q[i]
+            let after=wave_clamp(before+stress,-32,32)
+            w.water.north_q[i]=after
+            ambient_record(mut w,after-before)
+        }
+    }
+}
+
 priv fn advance_surface(mut w:World,cached:bool) {
     if w.depth==1 { return }
+    w.env.report.ambient_wet_edges=0
+    if w.env.report.ambient_kind!=0 && w.env.report.ambient_ticks<std.u64.MAX {w.env.report.ambient_ticks+=1}
     let wet=water_refresh(mut w)
     // Resolve entry disturbances after rebuilding the surface once for
     // all exchanges. Paired transfers preserve volume on each wet patch.
@@ -273,10 +324,14 @@ priv fn advance_surface(mut w:World,cached:bool) {
                 let i=end-distance
                 if !wave_connected(w.water,i,i+1) { break }
                 let stress=(gust-36000)*(6-distance.to_i64())/240
-                w.water.east_q[i]=wave_clamp(w.water.east_q[i]+stress,-6144,6144)
+                let before=w.water.east_q[i]
+                let after=wave_clamp(before+stress,-6144,6144)
+                w.water.east_q[i]=after
+                if w.env.report.ambient_kind==1 {ambient_record(mut w,after-before)}
             }
         }
     }
+    ambient_water_step(mut w)
     if w.water.basin {
         // g dt² / dx in Q12, multiplied by the local wet depth at the edge.
         let hz=vloodx.microcells.rate(w.edge_dmm)
@@ -603,6 +658,7 @@ test "flow releases bank soil without deleting its material or identity" {
 // Subsequent movement is driven exclusively by the momentum solver.
 priv fn ocean(mut w:World) {
     w.water.open_sea=true
+    w.env.report.ambient_kind=1
     let _=water_refresh(mut w)
     // The resting inland fountains have no connection to incoming swell.
     let sea:Vec<u8>=Vec.filled(w.width*w.depth,0)
@@ -659,4 +715,87 @@ test "late swell keeps propagating into the interior without net surface gain" {
         if magnitude(w.water.height_q[10*32+16]-mid)>4 { changed=true }
     }
     assert changed
+}
+
+test "authored maritime ambient wind remains native across weather expiry without importing water" {
+    let .Some(w)=new(24,16,8) else {assert false;return}
+    assert configure(mut w,250,9810)
+    floor(mut w,1)
+    box_fill(mut w,0,0,1,24,16,2,3)
+    ocean(mut w)
+    let initial=w.live
+    let before=w.water.height_q.clone()
+    for _ in 0..30 {step(mut w,true);assert water_balance(w)==0}
+    let r=w.env.report
+    assert r.ambient_kind==1 && r.ambient_ticks==30 && r.ambient_momentum_q>0 && r.ambient_wet_edges>0
+    assert w.water.height_q!=before && r.weather_mode==0 && r.supply_nl==0 && w.live==initial
+    assert start_weather(mut w,2)
+    for _ in 0..300 {step(mut w,true);assert water_balance(w)==0 && w.live==initial}
+    assert w.env.report.weather_mode==0 && w.env.report.ambient_ticks==330
+    let prior=w.env.report.ambient_momentum_q
+    let state=w.water.height_q.clone()
+    for _ in 0..30 {step(mut w,true);assert water_balance(w)==0}
+    assert w.env.report.ambient_ticks==360 && w.env.report.ambient_momentum_q>prior &&
+        w.water.height_q!=state && w.env.report.supply_nl==0
+}
+
+test "authored river ambient current moves native water in every quadrant and survives checkpoint" {
+    let .Some(w)=new(16,16,8) else {assert false;return}
+    floor(mut w,1)
+    box_fill(mut w,0,0,1,16,16,1,3)
+    w.env.report.ambient_kind=2
+    let initial=w.live
+    let seen:u64=0
+    for _ in 0..30 {
+        step(mut w,true)
+        assert water_balance(w)==0 && w.env.report.supply_nl==0 && w.live==initial
+        for i in 0..w.width*w.depth {
+            if w.water.height_q[i]!=0 || w.water.north_q[i]!=0 {
+                let quadrant=(i%w.width*2/w.width)+2*(i/w.width*2/w.depth)
+                seen|=1u64<<quadrant
+            }
+        }
+    }
+    assert seen==15 && w.env.report.ambient_ticks==30 && w.env.report.ambient_momentum_q>0
+    let .Some(saved)=save_world(w) else {assert false;return}
+    let .Some(restored)=load_world(saved) else {assert false;return}
+    for _ in 0..5 {
+        step(mut w,true)
+        step(mut restored,true)
+        assert w.water.height_q==restored.water.height_q && w.water.north_q==restored.water.north_q
+        assert w.env.report.ambient_ticks==restored.env.report.ambient_ticks &&
+            w.env.report.ambient_momentum_q==restored.env.report.ambient_momentum_q
+    }
+}
+
+test "real authored river has ongoing native surface motion while a sealed basin has no ambient forcing" {
+    let .Some(river)=scenario(13) else {assert false;return}
+    let live=river.live
+    let before=river.water.height_q.clone()
+    for _ in 0..12 {step(mut river,true);assert water_balance(river)==0}
+    assert river.env.report.ambient_kind==2 && river.env.report.ambient_ticks==12 &&
+        river.env.report.ambient_momentum_q>0 && river.water.height_q!=before &&
+        river.env.report.weather_mode==0 && river.env.report.supply_nl==0 && river.live==live
+    let .Some(basin)=scenario(8) else {assert false;return}
+    let heights=basin.water.height_q.clone()
+    let count=basin.live
+    for _ in 0..48 {step(mut basin,true);assert water_balance(basin)==0}
+    assert basin.env.report.ambient_kind==0 && basin.env.report.ambient_ticks==0 &&
+        basin.env.report.ambient_momentum_q==0 && basin.env.report.ambient_wet_edges==0
+    assert basin.water.height_q==heights && basin.env.report.supply_nl==0 && basin.live==count
+}
+
+test "real authored coastal plaza and archipelago apply continuous native maritime stress without new water" {
+    for scene in [12u64,15u64] {
+        let .Some(w)=scenario(scene) else {assert false;return}
+        let live=w.live
+        let before=w.water.height_q.clone()
+        for _ in 0..12 {
+            step(mut w,true)
+            assert water_balance(w)==0 && w.live==live && w.env.report.supply_nl==0
+        }
+        let r=w.env.report
+        assert r.ambient_kind==1 && r.ambient_ticks==12 && r.ambient_momentum_q>0 &&
+            r.ambient_wet_edges>0 && r.weather_mode==0 && w.water.height_q!=before
+    }
 }
