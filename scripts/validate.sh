@@ -24,6 +24,7 @@ python3 scripts/verify-unified-world.py
 python3 scripts/verify-pages-bridge.py
 ./scripts/build-sdk.sh
 python3 scripts/verify-sdk-runtime.py
+python3 scripts/verify-region-runtime.py
 
 python3 scripts/verify-effects.py
 

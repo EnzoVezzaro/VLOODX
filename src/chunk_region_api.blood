@@ -1,0 +1,71 @@
+namespace vloodx.chunks
+
+// Versioned caller-owned JSON transport contract for both C and local MCP.
+// The core supports up to 32 pages; the public aggregate transport may be
+// narrower, to bound request and response allocation.
+pub const REGION_API_SCHEMA:u64=1
+pub const REGION_API_BYTES:u64=16777216
+priv const REGION_RESULT_RESERVE:u64=2048
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RegionRequest {
+    pub schema_version:u64
+    pub bounds:RegionBounds
+    pub world_version:u64
+    pub tick:u64
+    pub token:str
+    pub packets:Vec<str>
+}
+@derive(std.Json)
+pub struct RegionStatus {pub bounds:Option<RegionBounds>}
+@derive(Copy,std.Json)
+pub struct RegionAvailability {
+    pub inside_world:bool
+    pub available:bool
+    pub paged:bool
+}
+
+pub fn region_status(w:World)->RegionStatus {RegionStatus{bounds:current_region(w)}}
+pub fn region_availability(w:World,x:u64,y:u64,z:u64)->RegionAvailability {
+    RegionAvailability{inside_world:in_logical_bounds(w,x,y,z),available:available(w,x,y,z),paged:is_paged(w,x,y,z)}
+}
+
+// Result and plan carry identical outbound page packet strings. The result
+// has only bounded extra scalar metadata (under 2 KiB) in place of the
+// plan's token and incoming coordinates.
+pub fn region_result_bound(p:RegionPlan)->u64 {
+    let n=std.bytes.of_str(std.json.encode(p)).len()
+    if n>REGION_API_BYTES-REGION_RESULT_RESERVE {return 0}
+    n+REGION_RESULT_RESERVE
+}
+
+pub fn prepare_region_transport(w:World,b:RegionBounds)->Option<RegionPlan> {
+    let .Some(p)=prepare_region(w,b) else {return .None}
+    if region_result_bound(p)==0 {return .None}
+    .Some(move p)
+}
+
+// Preflight only: validates transport sizes and the exact current preview,
+// not every incoming page identity. The native switch performs those full
+// validations before mutating.
+pub fn region_request_bound(w:World,r:RegionRequest)->u64 {
+    if r.schema_version!=REGION_API_SCHEMA || r.packets.len()>MAX_REGION_TRANSFERS || std.bytes.of_str(r.token).len()!=64 {return 0}
+    let bytes:u64=0
+    for packet in r.packets {
+        let n=std.bytes.of_str(packet).len()
+        if n>MAX_PAGE_BYTES || n>REGION_API_BYTES-bytes {return 0}
+        bytes+=n
+    }
+    // JSON escaping can expand packet text; enforce the actual transport
+    // size cap, not merely the sum of unescaped packet bytes.
+    if std.bytes.of_str(std.json.encode(r)).len()>REGION_API_BYTES {return 0}
+    let .Some(p)=prepare_region_transport(w,r.bounds) else {return 0}
+    if p.world_version!=r.world_version || p.tick!=r.tick || p.token!=r.token || p.incoming.len()!=r.packets.len() {return 0}
+    region_result_bound(p)
+}
+
+pub fn switch_region_transport(mut w:World,r:RegionRequest)->Option<RegionResult> {
+    if region_request_bound(w,r)==0 {return .None}
+    switch_region(mut w,r.bounds,r.world_version,r.tick,r.token,r.packets)
+}
