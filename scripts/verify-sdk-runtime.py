@@ -264,3 +264,47 @@ actual=decode(native,W*H)
 assert actual==reference,(digest(actual),digest(reference))
 assert native["raster_workers"]>=1
 print(f"PASS full native MCP strip packet: {W}x{H}, workers={native['raster_workers']}, raster_ns={native['raster_ns']}, exact scalar ABI RGB24+owner SHA-256={digest(actual)}")
+
+# The ordinary mixed starter fixture is identical for SDK and MCP; frame-local
+# owner indices resolve through decimal stable IDs supplied by native Blood.
+assert enter()==0
+h=create_scenario(19)
+assert h
+W,H=320,240
+try:
+    assert tick(h)==0
+    nbytes=world_mixed(h,None,0)
+    state_bytes=(C.c_uint8*nbytes)()
+    assert world_mixed(h,state_bytes,nbytes)==nbytes
+    state=json.loads(bytes(state_bytes))
+    ids=sorted([p["id"] for p in state["water"]]+[p["id"] for p in state["solids"]])
+    assert len(ids)==216 and len(set(ids))==216
+    image=(u64*(W*H))()
+    assert render(h,W,H,0,1,1000,0,0,1,image,W*H)==W*H
+    assert tick(h)==0
+    reference=list(image)
+finally:
+    assert destroy(h)==1
+    leave()
+req=requests[:2]+[
+    {"jsonrpc":"2.0","id":911,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"scenario","scenario":19,"compact":True}}},
+    {"jsonrpc":"2.0","id":912,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"mixed_snapshot"}}},
+    {"jsonrpc":"2.0","id":913,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"frame","fw":W,"fh":H,"turn":0,"detail":1}}},
+    {"jsonrpc":"2.0","id":914,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"mixed_snapshot"}}},
+    {"jsonrpc":"2.0","id":915,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"put","x":0,"y":0,"z":0,"material":1}}},
+    {"jsonrpc":"2.0","id":916,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"migrate_mixed","edge_dmm":1000}}},
+]
+p=subprocess.run([root/"build/vloodx-mcp"],input="\n".join(map(json.dumps,req))+"\n",text=True,capture_output=True,check=True,timeout=60)
+replies={r["id"]:r for r in map(json.loads,p.stdout.splitlines()) if "id" in r}
+for i in (911,912,913,914):
+    assert not replies[i]["result"].get("isError"),replies[i]
+for i in (915,916):
+    assert replies[i]["result"].get("isError"),replies[i]
+native=replies[913]["result"]["structuredContent"]
+assert native["mixed_mode"] and native["mixed_owner_ids"]==list(map(str,ids))
+assert replies[912]["result"]["structuredContent"]==state==replies[914]["result"]["structuredContent"]
+pixels=decode(native,W*H)
+assert pixels==reference
+owners={p>>26 for p in pixels if p>>26}
+assert owners and max(owners)<=len(ids)
+print(f"PASS ordinary mixed fixture19 native MCP/C: {len(ids)} decimal stable owner IDs, {len(owners)} visible, exact RGB/owner and unchanged world on frame/invalid grid edit.")
