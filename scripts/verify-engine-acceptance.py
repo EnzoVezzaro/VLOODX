@@ -237,6 +237,85 @@ def cubes(binary):
                 "rgb_owner_sha256": hbuf(pixels(f2))}
 
 
+
+def resolution_independence(binary):
+    """Screen samples do not change the metric world or advance its clock."""
+    with Native(binary) as low, Native(binary) as high:
+        def initialize(n):
+            initial = n.cmd("reset", scenario=14, divisions=4)
+            assert initial["cube_resize_supported"]
+            return n.cmd("resize_blocks", edge_dmm=1250)
+
+        sa, sb = initialize(low), initialize(high)
+        assert state_hash(sa) == state_hash(sb)
+        assert sa["physics_hz"] > 0
+        indices = sorted({0, 1, sa["cube_count"]//4, sa["cube_count"]//2,
+                          3*sa["cube_count"]//4, sa["cube_count"]-1})
+
+        def poses(n):
+            selected = [n.cmd("cube_inspect", body_index=i) for i in indices]
+            assert all(p["index"] == i and p["id"] > 0 and p["edge_mm"] == 125
+                       for i,p in zip(indices, selected))
+            assert len({p["id"] for p in selected}) == len(indices)
+            return selected
+
+        def metric(s):
+            return {k: s[k] for k in ("cell_mm", "cube_size_mm", "gravity_mm",
+                                       "physics_hz", "cube_count", "tick")}
+
+        def render(n, w, h):
+            # The virtual framing stays 1920x1080 with a constant detail
+            # request. Only output sampling changes; native LOD may cap
+            # detail at low projected pixel size, never physical state.
+            f = n.cmd("frame", fw=w, fh=h, fit_width=1920, fit_height=1080,
+                      zoom=1000, detail=4, turn=0, base=0)
+            assert (f["width"], f["height"]) == (w,h)
+            assert f["visible_pixels"] > 0
+            return f
+
+        initial_pos = poses(low)
+        assert initial_pos == poses(high)
+        initial_metric = metric(sa)
+        frames = []
+        for w,h in ((320,180),(1920,1080),(320,180)):
+            f = render(low,w,h)
+            assert f["tick"] == initial_metric["tick"]
+            assert metric(low.cmd("snapshot")) == initial_metric
+            assert state_hash(low.cmd("snapshot")) == state_hash(sa)
+            assert poses(low) == initial_pos
+            # Compare geometry normalized to the output sample dimension.
+            # Both framebuffers have identical aspect ratio/reference fit.
+            normalized = (f["scale"]/w, f["ox"]/w, f["oy"]/h)
+            if frames:
+                assert all(abs(x-y)<1e-10 for x,y in zip(normalized,frames[0][1]))
+            frames.append((f, normalized))
+        assert pixels(frames[0][0]) == pixels(frames[2][0])
+        assert state_hash(high.cmd("snapshot")) == state_hash(sb)
+        # Same native timeline with radically different presentation load.
+        # Neither process is allowed to use framebuffer cadence as physics dt.
+        for _ in range(4):
+            sl = low.cmd("step", steps=5, compact=True)
+            sh = high.cmd("step", steps=5, compact=True)
+            assert render(low,320,180)["tick"] == sl["tick"]
+            assert render(high,1920,1080)["tick"] == sh["tick"]
+        sl, sh = low.cmd("snapshot"), high.cmd("snapshot")
+        assert metric(sl) == metric(sh)
+        assert sl["tick"] == sa["tick"] + 20
+        assert state_hash(sl) == state_hash(sh)
+        end_pos = poses(low)
+        assert end_pos == poses(high)
+        assert [p["id"] for p in end_pos] == [p["id"] for p in initial_pos]
+        assert pixels(render(low,320,180)) == pixels(render(high,320,180))
+        return {"frame_samples": [[320,180],[1920,1080],[320,180]],
+                "native_metric": initial_metric, "selected_body_ids": [p["id"] for p in initial_pos],
+                "selected_poses_unchanged_on_read": True,
+                "normalized_camera_invariant": True, "ticks_advanced": sl["tick"]-sa["tick"],
+                "native_elapsed_s": (sl["tick"]-sa["tick"])/sl["physics_hz"],
+                "final_state_sha256": state_hash(sl), "equal_final_native_poses": True,
+                "equal_final_native_pixels_at_matched_size": True,
+                "note": "Native tick/Hz is model time, not displayed or recorded wall-clock FPS."}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT/"build"/"vloodx-lab")
@@ -247,6 +326,7 @@ def main():
     result = {"binary_sha256": hbuf(binary.read_bytes()),
               "observational_equivalence": observable_equivalence(binary),
               "independent_cubes": cubes(binary),
+              "cross_resolution_physical_invariance": resolution_independence(binary),
               "elapsed_s": round(time.monotonic()-start, 3)}
     print(json.dumps(result, indent=2))
 
