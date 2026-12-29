@@ -36,3 +36,11 @@ hosts, so the compiler archive could not be downloaded and local compilation
 could not be run. The source and tests follow the upstream 0.0.26 skill syntax,
 but they are not described as locally verified. The new CI workflow must pass
 before this baseline is treated as validated.
+
+## Subsequent native validation
+
+A macOS arm64 release archive was downloaded from the v0.0.26 release
+and verified against its official SHA256SUMS. The compiler reported
+`blood 0.0.26 (#26b18274, store vintage #33f2e756)`. Both native binaries
+built and ran, and the actual stdio MCP handshake and CLI parity checks passed.
+Linux CI remains a separate required verification.

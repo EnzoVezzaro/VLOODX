@@ -6,7 +6,7 @@ It treats pixels as physical matter: independently addressable elements that can
 
 Vloodx is an engine, not a game and not a falling-sand toy. It is infrastructure for developers building games, interactive worlds, and physical simulations.
 
-> Project status: early implementation. Vloodx now has a Blood-based scalar physics kernel and an append-only structure-of-arrays world prototype. It is not yet a complete world simulation: chunking, collision, materials registry, structural solvers, fluids, rendering, SDK, and MCP are still missing.
+> Project status: experimental native Blood 0.0.26 scalar CPU engine. The reusable discrete world core, continuous-motion SoA prototype, CLI and MCP adapter compile and run. Full continuous collision, rigid/deformable structures, chunk scheduling, thermal reactions, C ABI, production rendering and GPU are not implemented.
 
 ## Principles
 
@@ -19,16 +19,17 @@ Vloodx is an engine, not a game and not a falling-sand toy. It is infrastructure
 
 ## Implemented slice
 
-The initial Blood package includes:
+The initial `physics.blood` module defines:
+- A compact Vec2 value.
+- A physical-pixel state record with stable ID, material ID, position, velocity, and simulation mode.
+- Vector addition and scalar multiplication.
+- Semi-implicit Euler integration for free pixels under a uniform acceleration vector.
+- Append-only structure-of-arrays storage for stable IDs, materials, positions, velocities and modes; scalar world stepping.
+- Tests for vector arithmetic, gravity integration, zero timestep, stable IDs, and leaving non-free modes untouched.
 
-- Vec2 arithmetic and a physical-pixel state record with stable ID, material ID, position, velocity, and simulation mode.
-- A dense structure-of-arrays storage prototype for pixel IDs, material IDs, positions, velocities, and modes.
-- Monotonic pixel ID allocation and lookup by stable ID.
-- Semi-implicit Euler integration for free pixels under uniform acceleration.
-- A scalar world-step operation that advances free pixels and leaves other modes untouched.
-- Deterministic tests for vector arithmetic, integration, zero timestep, mode gating, world storage, stable IDs, and stepping.
+The bounded world core in `src/world.blood` adds cell occupancy, stable pixel identities, stone/sand/water, deterministic gravity and lateral motion, insertion/removal, raster inspection and conservation tests. The continuous-motion SoA solver above is a separate experimental backend, not wired into the cellular solver. The two representations have different numerical semantics; a shared abstraction and conformance plan are future work.
 
-This is a correctness-first reference implementation. It has no deletion/compaction, chunk addressing, spatial index, collision detection, material registry, connectivity solver, deformation, or conservation handling. The dense store is a prototype, not a final world-layout commitment.
+The same native scenario API drives CLI and MCP output. See [World contract](docs/WORLD-CORE.md) and [MCP quickstart](agent/mcp/README.md#working-native-server).
 
 ## Target capabilities
 
@@ -40,31 +41,36 @@ The compiler is pinned in package.blood. With Blood 0.0.26 installed:
 
 ```sh
 blood --version
-blood check
-blood test
-blood lint
+./scripts/validate.sh
+./build/vloodx doctor
+./build/vloodx simulate 48 32 120
+# Native benchmark (optional)
+blood build vloodx.benchmark.main --release -o build/vloodx-bench
+./build/vloodx-bench
 ```
 
-GitHub Actions runs the same checks on pushes and pull requests. See the toolchain decision in docs/decisions/0001-blood-toolchain.md.
+GitHub Actions runs the same checks on pushes and pull requests. See [the toolchain decision](docs/decisions/0001-blood-toolchain.md).
 
 ## Architecture direction
 
-The long-term world model remains chunked and data-oriented. The current dense SoA store is an initial benchmarkable baseline, not proof that one global dense allocation is the right final layout. Compact material tables, dirty-region tracking, sleeping chunks, and sparse allocation remain to be validated. CPU scalar execution is the correctness baseline. SIMD and GPU backends will be introduced only where profiling demonstrates a benefit and the target toolchain supports them.
+The engine will use a data-oriented, chunked world model. Compact storage, structure-of-arrays layouts, dirty-region tracking, sleeping chunks, and material tables are candidate techniques to validate. CPU scalar execution is the correctness baseline. SIMD and GPU backends will be introduced only where profiling demonstrates a benefit and the target toolchain supports them.
 
-See ARCHITECTURE.md, ROADMAP.md, and AGENTS.md.
+See [ARCHITECTURE.md](ARCHITECTURE.md), [ROADMAP.md](ROADMAP.md), and [AGENTS.md](AGENTS.md).
 
 ## Agent-native development
 
-- Agent integration: agent/README.md
-- MCP architecture: agent/mcp/README.md
-- Skills catalog: agent/skills/README.md
-- Agent workflows: agent/workflows/README.md
+- [Agent integration](agent/README.md)
+- [MCP architecture](agent/mcp/README.md)
+- [Skills catalog](agent/skills/README.md)
+- [Agent workflows](agent/workflows/README.md)
 
 ## Repository map
 
-- physics.blood — pixel state, dense SoA world storage, and scalar free-pixel integration.
-- physics_tests.blood — deterministic unit scenarios for the physics and world prototype.
-- agent/ — MCP architecture, skills, and workflows; the MCP server is not implemented yet.
+- `physics.blood` — continuous free-pixel integration kernel and SoA world prototype.
+- `physics_tests.blood` — deterministic unit scenarios for the continuous solver.
+- `src/` — scalar world, scenario SDK, native CLI and MCP entries, tests and benchmark.
+- `scripts/` — reproducible validation including a real stdio MCP client.
+- `agent/` — MCP documentation, skills and workflows.
 - docs/ — architecture, decisions, API references, and developer guides.
 - .github/workflows/ci.yml — pinned Blood type-check, test, and lint workflow.
 
@@ -72,7 +78,7 @@ Further directories will be added alongside working implementations rather than 
 
 ## Contributing
 
-Read CONTRIBUTING.md and review the open decisions in the architecture document.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and review the open decisions in the architecture document.
 
 ## License
 

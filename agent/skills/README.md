@@ -13,3 +13,8 @@ Planned follow-on skills include world building, pixel physics, materials, fluid
 ## Skill maintenance
 
 When a public API, CLI command, MCP tool, or workflow changes, update the relevant skill in the same change. Keep stable shared guidance here and link to canonical docs rather than duplicating long references.
+
+## Executable scalar-world skills
+
+- [vloodx-pixel-physics](vloodx-pixel-physics/SKILL.md): use the native world APIs.
+- [vloodx-testing](vloodx-testing/SKILL.md): exercise the native CLI, MCP and benchmark.

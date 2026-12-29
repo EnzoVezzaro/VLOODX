@@ -63,3 +63,31 @@ Pin supported MCP protocol behavior and test:
 ## Lifecycle
 
 A tool is not ready merely because it is listed in a manifest. It is ready when the underlying engine operation exists, authorization and limits are enforced, integration tests pass, and documentation/skills are updated.
+
+## Working native server
+
+The first native server uses Blood's pinned MCP/stdIO package:
+`blood build vloodx.mcp_server.main -o build/vloodx-mcp`.
+It implements a bounded, read-only isolated scenario. It shares
+`vloodx.run_demo` with the CLI; no agent commands execute arbitrary code or
+read/write paths.
+
+| Actual tool | Parameters | Result |
+| --- | --- | --- |
+| `vloodx_simulate` | integer width, height (12..128), steps (0..600) | Structured snapshot, raster and counts |
+| Resource `vloodx://engine/contracts` | none | Verified world semantics |
+| Prompt `verify-world` | none | Determinism/conservation verification workflow |
+
+Example MCP client configuration (replace the absolute path):
+
+```json
+{"mcpServers":{"vloodx":{"command":"/absolute/path/VLOODX/build/vloodx-mcp","args":[]}}}
+```
+
+For Codex, from the checkout: `codex mcp add vloodx -- "$(pwd)/build/vloodx-mcp"`.
+For Claude Code, use the same native executable in its MCP configuration.
+The transport handshake and tools are tested over real stdio using
+`python3 scripts/verify-mcp.py`. No live client installation is automatic.
+Project mutation, persisted worlds, custom materials and profiling tools remain
+future work. The server bounds each scenario but does not implement interruptible
+mid-step cancellation or concurrent session scheduling yet.

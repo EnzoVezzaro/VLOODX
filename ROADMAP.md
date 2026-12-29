@@ -124,3 +124,14 @@ Performance goals must not be treated as results. Candidate workloads include 10
 ## Release policy
 
 A milestone is complete only when its exit criteria are met, tests are reproducible, documentation matches implementation, and unsupported features are clearly labeled.
+
+## Implementation checkpoint: scalar world and MCP
+
+- [x] Verified Blood v0.0.26 compiler locally on Apple Silicon.
+- [x] Dense bounded world API, stable identity, fixed material catalog, deterministic
+  cellular movement and closed boundaries, conservation/scenario tests.
+- [x] Native executable CLI and bounded MCP tool/resource/prompt; real protocol tests.
+- [x] Native release benchmark entry with repeat measurements.
+- [ ] Complete M1 sparse chunk storage and general material registry.
+- [ ] Complete M2 continuous force/collision integration, support and structural solver.
+- [ ] C ABI, renderer, GPU/SIMD and production-grade physical effects remain open.
