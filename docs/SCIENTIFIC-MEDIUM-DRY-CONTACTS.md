@@ -23,3 +23,7 @@ blood test -k 'sparse cube residual includes new neighbors' --release --show-out
 blood build vloodx.native_medium_cube_benchmark.main --release -o /tmp/vloodx-medium-cubes
 /tmp/vloodx-medium-cubes
 ```
+
+## Native integration
+
+Read-only C export `vloodx_world_medium_cube_contact_report(handle, metadata, metadata_len, values, values_len)`: returns 1 for an eligible world and adequate buffers. Metadata[4] = tick, body count, strict convergence (0/1), pass cap; values[4] = actual penetration (m), closing speed (m/s), respective strict targets. Failure returns 0 without changing buffers. Local MCP `vloodx_world` operation `medium_cube_contacts` returns the exact named fields; unsupported worlds produce explicit error. On the fixture at tick 180, both native external hosts returned **identical** (2.183004107009223e-6 m, 0.0002602530212941108 m/s, strict_converged=false), preserving actual data rather than implying tolerance achieved. External parity checked using compiler-generated C header on Linux.
