@@ -1,0 +1,34 @@
+const {chromium}=require("playwright"), fs=require("node:fs"), assert=require("node:assert/strict");
+(async()=>{const b=await chromium.launch({channel:"chrome"});try{
+ const p=await b.newPage({viewport:{width:1920,height:1080},deviceScaleFactor:1});
+ const errors=[];p.on("pageerror",e=>errors.push(e.message));
+ await p.goto("http://127.0.0.1:"+(process.argv[2]||4247)+"/");
+ const ready=()=>p.waitForSelector('#view[data-renderer="native"][aria-busy="false"]');
+ await ready();await p.click('[data-scenario="13"]');await p.waitForFunction(()=>document.getElementById("sceneName").textContent==="River highlands");await ready();
+ await p.locator("#detail").selectOption("8");await ready();
+ const capture=await p.evaluate(async()=>{
+  const source=document.querySelector("#view"),out=document.createElement("canvas");
+  out.width=1920;out.height=1080;
+  const c=out.getContext("2d",{alpha:false});c.imageSmoothingEnabled=false;
+  const stream=out.captureStream(60),mime=["video/webm;codecs=vp8","video/webm;codecs=vp9","video/webm"].find(t=>MediaRecorder.isTypeSupported(t));
+  const rec=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:8000000});
+  const chunks=[],ticks=new Set(),samples=[],nativeDims=new Set();
+  rec.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+  const finished=new Promise((resolve,reject)=>{rec.onstop=resolve;rec.onerror=reject});
+  const t0=performance.now();
+  let live=true,raf=0;
+  const present=(t)=>{if(!live)return;const w=source.width,h=source.height,s=Math.min(out.width/w,out.height/h),dw=w*s,dh=h*s;
+    c.fillStyle="#121c28";c.fillRect(0,0,out.width,out.height);c.drawImage(source,(out.width-dw)/2,(out.height-dh)/2,dw,dh);
+    samples.push(t);ticks.add(source.dataset.tick);nativeDims.add(w+"x"+h);raf=requestAnimationFrame(present);};
+  rec.start(1000);document.querySelector("#rainAll").click();raf=requestAnimationFrame(present);
+  await new Promise(r=>setTimeout(r,6000));live=false;cancelAnimationFrame(raf);rec.stop();await finished;stream.getTracks().forEach(t=>t.stop());
+  const elapsed=(performance.now()-t0)/1000,blob=new Blob(chunks,{type:mime});
+  const bytes=new Uint8Array(await blob.arrayBuffer());let s="";for(let i=0;i<bytes.length;i+=0x8000)s+=String.fromCharCode(...bytes.subarray(i,i+0x8000));
+  const intervals=samples.slice(1).map((t,i)=>t-samples[i]).sort((a,b)=>a-b);
+  return {data:btoa(s),elapsed,output:[out.width,out.height],captureCallbacks:samples.length,nativeTicksSeen:ticks.size,nativeDims:[...nativeDims],callbackP95ms:intervals[Math.floor(intervals.length*.95)],mime};
+ });
+ if((await p.locator("#play").innerText()).includes("Pause"))await p.click("#play");
+ assert.deepEqual(errors,[]);
+ fs.writeFileSync(process.argv[3]||"/tmp/vloodx-external-capture.webm",Buffer.from(capture.data,"base64"));delete capture.data;
+ console.log(JSON.stringify({...capture,errors}));
+}finally{await b.close()}})().catch(e=>{console.error(e);process.exit(1)});
