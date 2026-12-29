@@ -16,7 +16,7 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 
 ## M2 — Motion and collision
 - [x] Discrete cellular motion and limited continuous free-pixel contacts.
-- [ ] General 3D collision manifolds, friction, resting contacts, collision filters and CCD.
+- [x] Experimental sparse granular solver with active-cell worklist, downward/diagonal motion, settled-cell sleep and neighbor wake-up.\n- [ ] General 3D collision manifolds, friction, resting contacts, collision filters and CCD.
 - [ ] Deterministic mixed-world reference scenarios.
 
 ## M3 — Structures and deformation
