@@ -1,0 +1,487 @@
+namespace vloodx.cfd
+
+// Original native 2D incompressible Navier-Stokes solver, periodic square.
+// Face-staggered MAC velocities, cell-centred pressure; conservative centred
+// convective momentum fluxes, centred viscosity, projected SSPRK(3,3), and
+// mean-zero conjugate-gradient Poisson pressure solve. Discrete divergence
+// and gradient use adjacent faces/cells (compatible operators).
+// Numerical background: Chorin projection, GPU Gems 38 pressure PDE:
+// https://developer.nvidia.com/gpugems/gpugems/part-vi-beyond-triangles/chapter-38-fast-fluid-dynamics-simulation-gpu
+// Exact Taylor-Green benchmark (periodic validation, section 4.2):
+// https://doi.org/10.1007/s42967-024-00367-0
+// Constant density, Newtonian viscosity, uniform spacing, 2D single phase.
+// Not compressible, turbulent closure, multiphase, free-surface or 3D CFD.
+
+pub struct World {
+    priv n:u64
+    priv dx_m:f64
+    priv viscosity_m2s:f64
+    priv density_kg_m3:f64
+    priv time_s:f64
+    priv uf:Vec<f64>
+    priv vf:Vec<f64>
+    priv pressure:Vec<f64>
+    priv last_before:f64
+    priv last_after:f64
+    priv last_poisson_rms:f64
+    priv last_iterations:u64
+    priv analytical:bool
+}
+
+@derive(std.Json)
+pub struct StepReport {
+    pub dt_s:f64
+    pub time_s:f64
+    pub advective_cfl:f64
+    pub diffusion_number:f64
+    pub divergence_before_l2_s1:f64
+    pub divergence_after_l2_s1:f64
+    pub poisson_residual_l2_s2:f64
+    pub pressure_iterations:u64
+    pub kinetic_energy_j:f64
+    pub mass_kg:f64
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub width:u64
+    pub height:u64
+    pub dx_m:f64
+    pub time_s:f64
+    pub viscosity_m2s:f64
+    pub density_kg_m3:f64
+    pub vx_ms:Vec<f64>
+    pub vy_ms:Vec<f64>
+    pub pressure_pa:Vec<f64>
+    pub vorticity_s1:Vec<f64>
+    pub kinetic_energy_j:f64
+    pub mass_kg:f64
+    pub divergence_l2_s1:f64
+    pub velocity_error_l2_ms:f64
+    pub analytical_valid:bool
+}
+
+priv struct Projection {
+    pressure:Vec<f64>
+    before:f64
+    after:f64
+    residual:f64
+    iterations:u64
+}
+
+priv fn abs(v:f64)->f64 { if v<0.0 { -v } else { v } }
+priv fn max(a:f64,b:f64)->f64 { if a>b { a } else { b } }
+priv fn min(a:f64,b:f64)->f64 { if a<b { a } else { b } }
+priv fn finite(a:f64)->bool { std.f64.is_finite(a) }
+priv fn sin(a:f64)->f64 { std.f64.sin(a) }
+priv fn cos(a:f64)->f64 { std.f64.cos(a) }
+priv fn sq(a:f64)->f64 { a*a }
+priv fn tau()->f64 { 6.2831853071795864769 }
+
+priv fn east(i:u64,n:u64)->u64 { if i%n==n-1 { i-(n-1) } else { i+1 } }
+priv fn west(i:u64,n:u64)->u64 { if i%n==0 { i+n-1 } else { i-1 } }
+priv fn north(i:u64,n:u64)->u64 { if i/n==n-1 { i-(n-1)*n } else { i+n } }
+priv fn south(i:u64,n:u64)->u64 { if i/n==0 { i+(n-1)*n } else { i-n } }
+
+// Face locations: uf(i,j)=(i*dx,(j+1/2)*dx);
+// vf(i,j)=((i+1/2)*dx,j*dx). Pressure lives at cell centres.
+pub fn new(n:u64,length_m:f64,viscosity_m2s:f64,density_kg_m3:f64)->Option<World> {
+    if n<8 || n>128 || !finite(length_m) || !finite(viscosity_m2s) || !finite(density_kg_m3) { return .None }
+    if length_m<0.01 || length_m>1000.0 || viscosity_m2s<0.0 || viscosity_m2s>100.0 || density_kg_m3<=0.0 || density_kg_m3>20000.0 { return .None }
+    .Some(World { n,dx_m:length_m/n.to_f64(),viscosity_m2s,density_kg_m3,time_s:0.0,
+        uf:Vec.filled(n*n,0.0),vf:Vec.filled(n*n,0.0),pressure:Vec.filled(n*n,0.0),
+        last_before:0.0,last_after:0.0,last_poisson_rms:0.0,last_iterations:0,analytical:false })
+}
+
+// Periodic velocity samples of the exact 2pi-m Taylor-Green decay, nu=.05,
+// rho=1000 kg/m³ and initial amplitude 1 m/s.
+pub fn demo(n:u64)->Option<World> {
+    let .Some(w)=new(n,tau(),0.05,1000.0) else { return .None }
+    for i in 0..n*n {
+        let x=(i%n).to_f64()*w.dx_m
+        let y=(i/n).to_f64()*w.dx_m
+        w.uf[i]=sin(x)*cos(y+0.5*w.dx_m)
+        w.vf[i]=-cos(x+0.5*w.dx_m)*sin(y)
+        w.pressure[i]=0.25*(cos(2.0*x+w.dx_m)+cos(2.0*y+w.dx_m))
+    }
+    w.analytical=true
+    .Some(move w)
+}
+
+// Compact periodic streamfunction-curl disturbance. The same vertex
+// streamfunction differences generate both MAC-face components, so the
+// discrete divergence telescopes to zero without a corrective fake force.
+// This explicitly adds kinetic energy and ends the analytical TGV case.
+pub fn vortex(mut w:World,x:u64,y:u64,amplitude_ms:f64,radius_cells:u64)->bool {
+    if x>=w.n || y>=w.n || radius_cells<2 || radius_cells>w.n/4 || !finite(amplitude_ms) || abs(amplitude_ms)>5.0 || amplitude_ms==0.0 { return false }
+    let psi:Vec<f64>=Vec.filled(w.n*w.n,0.0)
+    let radius=radius_cells.to_f64()
+    let scale=0.5*amplitude_ms*radius*w.dx_m
+    for i in 0..w.n*w.n {
+        let xx=abs((i%w.n).to_f64()-x.to_f64())
+        let yy=abs((i/w.n).to_f64()-y.to_f64())
+        let ox=min(xx,w.n.to_f64()-xx)
+        let oy=min(yy,w.n.to_f64()-yy)
+        let r2=(ox*ox+oy*oy)/(radius*radius)
+        if r2<1.0 { psi[i]=scale*sq(1.0-r2) }
+    }
+    for i in 0..w.n*w.n {
+        w.uf[i]+=(psi[north(i,w.n)]-psi[i])/w.dx_m
+        w.vf[i]-=(psi[east(i,w.n)]-psi[i])/w.dx_m
+    }
+    w.analytical=false
+    true
+}
+
+priv fn divergence_cell(uf:Vec<f64>,vf:Vec<f64>,i:u64,n:u64,dx:f64)->f64 {
+    (uf[east(i,n)]-uf[i]+vf[north(i,n)]-vf[i])/dx
+}
+
+priv fn divergence_rms(uf:Vec<f64>,vf:Vec<f64>,n:u64,dx:f64)->f64 {
+    let sum:f64=0.0
+    for i in 0..n*n { sum+=sq(divergence_cell(uf,vf,i,n,dx)) }
+    std.f64.sqrt(sum/(n*n).to_f64())
+}
+
+pub fn divergence(w:World)->f64 { divergence_rms(w.uf,w.vf,w.n,w.dx_m) }
+
+// Positive semidefinite periodic negative Laplacian. Remove the constant
+// nullspace by a mean-zero RHS/gauge. CG has a residual-based stop; failure
+// to converge under the bounded iteration budget rejects the candidate.
+priv fn lap_negative(a:Vec<f64>,i:u64,n:u64,inv_dx2:f64)->f64 {
+    (4.0*a[i]-a[east(i,n)]-a[west(i,n)]-a[north(i,n)]-a[south(i,n)])*inv_dx2
+}
+
+priv fn project(mut uf:Vec<f64>,mut vf:Vec<f64>,n:u64,dx:f64,dt:f64)->Option<Projection> {
+    let count=n*n
+    let before=divergence_rms(uf,vf,n,dx)
+    let rhs:Vec<f64>=Vec.filled(count,0.0)
+    let mean:f64=0.0
+    for i in 0..count {
+        rhs[i]=-divergence_cell(uf,vf,i,n,dx)/dt
+        mean+=rhs[i]
+    }
+    mean/=count.to_f64()
+    let p:Vec<f64>=Vec.filled(count,0.0)
+    let r:Vec<f64>=Vec.filled(count,0.0)
+    let d:Vec<f64>=Vec.filled(count,0.0)
+    let ap:Vec<f64>=Vec.filled(count,0.0)
+    let rr:f64=0.0
+    for i in 0..count {
+        r[i]=rhs[i]-mean
+        d[i]=r[i]
+        rr+=sq(r[i])
+    }
+    if !finite(rr) { return .None }
+    let initial_rr=rr
+    // RMS residual target <=1e-9/dt or relative <=1e-9;
+    // translates directly to small post-projection divergence.
+    let tolerance=max(1e-18*initial_rr,count.to_f64()*sq(0.000000001/dt))
+    let it:u64=0
+    let inv_dx2=1.0/(dx*dx)
+    while rr>tolerance && it<8*n {
+        let d_ad:f64=0.0
+        for i in 0..count {
+            ap[i]=lap_negative(d,i,n,inv_dx2)
+            d_ad+=d[i]*ap[i]
+        }
+        if d_ad<=0.0 || !finite(d_ad) { return .None }
+        let alpha=rr/d_ad
+        let next_rr:f64=0.0
+        for i in 0..count {
+            p[i]+=alpha*d[i]
+            r[i]-=alpha*ap[i]
+            next_rr+=sq(r[i])
+        }
+        if !finite(next_rr) { return .None }
+        let beta=next_rr/rr
+        for i in 0..count { d[i]=r[i]+beta*d[i] }
+        rr=next_rr
+        it+=1
+    }
+    if rr>tolerance { return .None }
+    let pmean:f64=0.0
+    for v in p { pmean+=v }
+    pmean/=count.to_f64()
+    for i in 0..count { p[i]-=pmean }
+    // u-face is between west/current pressure cells; v-face south/current.
+    for i in 0..count {
+        uf[i]-=dt*(p[i]-p[west(i,n)])/dx
+        vf[i]-=dt*(p[i]-p[south(i,n)])/dx
+        if !finite(uf[i]) || !finite(vf[i]) || !finite(p[i]) { return .None }
+    }
+    let after=divergence_rms(uf,vf,n,dx)
+    // Recompute actual residual, rather than just report recursive CG rr.
+    let residual:f64=0.0
+    for i in 0..count { residual+=sq(lap_negative(p,i,n,inv_dx2)-(rhs[i]-mean)) }
+    residual=std.f64.sqrt(residual/count.to_f64())
+    if !finite(after) || !finite(residual) { return .None }
+    .Some(Projection { pressure:move p,before,after,residual,iterations:it })
+}
+
+priv fn momentum_u(uf:Vec<f64>,vf:Vec<f64>,i:u64,n:u64,dx:f64,nu:f64)->f64 {
+    let e=east(i,n)
+    let w=west(i,n)
+    let t=north(i,n)
+    let b=south(i,n)
+    let ux_e=0.5*(uf[i]+uf[e])
+    let ux_w=0.5*(uf[w]+uf[i])
+    let uy_t=0.5*(uf[i]+uf[t])
+    let uy_b=0.5*(uf[b]+uf[i])
+    let vy_t=0.5*(vf[t]+vf[west(t,n)])
+    let vy_b=0.5*(vf[i]+vf[w])
+    let conv=(sq(ux_e)-sq(ux_w)+uy_t*vy_t-uy_b*vy_b)/dx
+    -conv-nu*lap_negative(uf,i,n,1.0/(dx*dx))
+}
+
+priv fn momentum_v(uf:Vec<f64>,vf:Vec<f64>,i:u64,n:u64,dx:f64,nu:f64)->f64 {
+    let e=east(i,n)
+    let w=west(i,n)
+    let t=north(i,n)
+    let b=south(i,n)
+    let vy_t=0.5*(vf[i]+vf[t])
+    let vy_b=0.5*(vf[b]+vf[i])
+    let vx_e=0.5*(vf[i]+vf[e])
+    let vx_w=0.5*(vf[w]+vf[i])
+    let ux_e=0.5*(uf[e]+uf[south(e,n)])
+    let ux_w=0.5*(uf[i]+uf[b])
+    let conv=(sq(vy_t)-sq(vy_b)+vx_e*ux_e-vx_w*ux_w)/dx
+    -conv-nu*lap_negative(vf,i,n,1.0/(dx*dx))
+}
+
+priv struct Stage { uf:Vec<f64>,vf:Vec<f64>,projection:Projection }
+
+priv fn stage(w:World,uf:Vec<f64>,vf:Vec<f64>,dt:f64,a:f64,b:f64)->Option<Stage> {
+    let nu=w.viscosity_m2s
+    let n=w.n
+    let dx=w.dx_m
+    let next_u:Vec<f64>=Vec.filled(n*n,0.0)
+    let next_v:Vec<f64>=Vec.filled(n*n,0.0)
+    for i in 0..n*n {
+        next_u[i]=a*w.uf[i]+b*(uf[i]+dt*momentum_u(uf,vf,i,n,dx,nu))
+        next_v[i]=a*w.vf[i]+b*(vf[i]+dt*momentum_v(uf,vf,i,n,dx,nu))
+    }
+    let .Some(p)=project(mut next_u,mut next_v,n,dx,b*dt) else { return .None }
+    .Some(Stage { uf:move next_u,vf:move next_v,projection:move p })
+}
+
+pub fn kinetic_energy(w:World)->f64 {
+    let sum:f64=0.0
+    for i in 0..w.n*w.n { sum+=sq(w.uf[i])+sq(w.vf[i]) }
+    // Constant-density slab of unit out-of-plane thickness (1 metre).
+    0.5*w.density_kg_m3*w.dx_m*w.dx_m*sum
+}
+
+pub fn mass(w:World)->f64 { w.density_kg_m3*sq(w.n.to_f64()*w.dx_m) }
+
+pub fn analytical_error(w:World)->f64 {
+    if !w.analytical { return 0.0 }
+    let a=std.f64.exp(-2.0*w.viscosity_m2s*w.time_s)
+    let err:f64=0.0
+    for i in 0..w.n*w.n {
+        let x=(i%w.n).to_f64()*w.dx_m
+        let y=(i/w.n).to_f64()*w.dx_m
+        err+=sq(w.uf[i]-a*sin(x)*cos(y+0.5*w.dx_m))+sq(w.vf[i]+a*cos(x+0.5*w.dx_m)*sin(y))
+    }
+    std.f64.sqrt(err/(w.n*w.n).to_f64())
+}
+
+pub fn step(mut w:World,requested_dt_s:f64)->Option<StepReport> {
+    if !finite(requested_dt_s) || requested_dt_s<=0.0 || requested_dt_s>60.0 { return .None }
+    let umax:f64=0.0
+    let vmax:f64=0.0
+    for i in 0..w.n*w.n {
+        umax=max(umax,abs(w.uf[i]))
+        vmax=max(vmax,abs(w.vf[i]))
+    }
+    let adv_rate=(umax+vmax)/w.dx_m
+    let diff_rate=w.viscosity_m2s/(w.dx_m*w.dx_m)
+    let dt=requested_dt_s
+    if adv_rate>0.0 { dt=min(dt,0.35/adv_rate) }
+    if diff_rate>0.0 { dt=min(dt,0.2/diff_rate) }
+    if !finite(dt)||dt<=0.0||!finite(w.time_s+dt) { return .None }
+    let .Some(a)=stage(w,w.uf,w.vf,dt,0.0,1.0) else { return .None }
+    let .Some(b)=stage(w,a.uf,a.vf,dt,0.75,0.25) else { return .None }
+    let .Some(c)=stage(w,b.uf,b.vf,dt,1.0/3.0,2.0/3.0) else { return .None }
+    let before=max(a.projection.before,max(b.projection.before,c.projection.before))
+    let after=max(a.projection.after,max(b.projection.after,c.projection.after))
+    let residual=max(a.projection.residual,max(b.projection.residual,c.projection.residual))
+    let iterations=a.projection.iterations+b.projection.iterations+c.projection.iterations
+    w.uf=move c.uf
+    w.vf=move c.vf
+    w.pressure=move c.projection.pressure
+    w.time_s+=dt
+    w.last_before=before
+    w.last_after=after
+    w.last_poisson_rms=residual
+    w.last_iterations=iterations
+    .Some(StepReport {
+        dt_s:dt,time_s:w.time_s,advective_cfl:adv_rate*dt,diffusion_number:diff_rate*dt,
+        divergence_before_l2_s1:before,divergence_after_l2_s1:after,poisson_residual_l2_s2:residual,
+        pressure_iterations:iterations,kinetic_energy_j:kinetic_energy(w),mass_kg:mass(w)
+    })
+}
+
+priv fn center_u(w:World,i:u64)->f64 { 0.5*(w.uf[i]+w.uf[east(i,w.n)]) }
+priv fn center_v(w:World,i:u64)->f64 { 0.5*(w.vf[i]+w.vf[north(i,w.n)]) }
+
+pub fn snapshot(w:World)->Snapshot {
+    let vx:Vec<f64>=[]
+    let vy:Vec<f64>=[]
+    let pressure:Vec<f64>=[]
+    let vorticity:Vec<f64>=[]
+    for i in 0..w.n*w.n {
+        vx.push(center_u(w,i))
+        vy.push(center_v(w,i))
+        pressure.push(w.pressure[i]*w.density_kg_m3)
+        vorticity.push((center_v(w,east(i,w.n))-center_v(w,west(i,w.n))-center_u(w,north(i,w.n))+center_u(w,south(i,w.n)))/(2.0*w.dx_m))
+    }
+    Snapshot {
+        width:w.n,height:w.n,dx_m:w.dx_m,time_s:w.time_s,viscosity_m2s:w.viscosity_m2s,density_kg_m3:w.density_kg_m3,
+        vx_ms:move vx,vy_ms:move vy,pressure_pa:move pressure,vorticity_s1:move vorticity,
+        kinetic_energy_j:kinetic_energy(w),mass_kg:mass(w),divergence_l2_s1:divergence(w),
+        velocity_error_l2_ms:analytical_error(w),analytical_valid:w.analytical
+    }
+}
+
+priv fn decay_case(n:u64,steps:u64)->Option<World> {
+    let .Some(w)=demo(n) else { return .None }
+    for _ in 0..steps {
+        let .Some(r)=step(mut w,0.01) else { return .None }
+        if r.advective_cfl>0.350000001 || r.diffusion_number>0.200000001 { return .None }
+    }
+    .Some(move w)
+}
+
+test "MAC projection reduces generic discrete velocity divergence" {
+    let .Some(w)=new(24,tau(),0.05,1000.0) else { assert false
+        return }
+    for i in 0..w.n*w.n {
+        let x=(i%w.n).to_f64()*w.dx_m
+        let y=(i/w.n).to_f64()*w.dx_m
+        w.uf[i]=0.7*sin(x)*cos(2.0*y+0.3)+0.3*cos(3.0*x+0.7)
+        w.vf[i]=0.2*sin(y)
+    }
+    let initial=kinetic_energy(w)
+    let .Some(r)=project(mut w.uf,mut w.vf,w.n,w.dx_m,0.01) else { assert false
+        return }
+    assert r.before>0.1
+    assert r.after<0.00000001
+    assert r.after<r.before*0.000001
+    assert r.iterations>0
+    assert kinetic_energy(w)<=initial+0.00000001
+}
+
+test "Taylor-Green decay agrees with exact velocity and refinement reduces error" {
+    let .Some(coarse)=decay_case(16,100) else { assert false
+        return }
+    let .Some(fine)=decay_case(32,100) else { assert false
+        return }
+    let err_c=analytical_error(coarse)
+    let err_f=analytical_error(fine)
+    assert abs(coarse.time_s-1.0)<0.00000001 && abs(fine.time_s-1.0)<0.00000001
+    assert err_f<0.002
+    assert err_c>err_f*3.0 && err_c<err_f*5.0
+    assert divergence(fine)<0.00000001
+    let expected=0.25*mass(fine)*std.f64.exp(-4.0*fine.viscosity_m2s*fine.time_s)
+    assert abs(kinetic_energy(fine)-expected)/expected<0.005
+}
+
+test "zero flow stays at rest, mass and CFL invariants hold" {
+    let .Some(w)=new(12,1.0,0.1,1000.0) else { assert false
+        return }
+    let prior=mass(w)
+    assert step(mut w,-1.0).is_none()
+    let .Some(r)=step(mut w,1.0) else { assert false
+        return }
+    assert r.diffusion_number<=0.200000001 && r.dt_s<1.0
+    assert r.mass_kg==prior && r.kinetic_energy_j==0.0
+    assert r.divergence_after_l2_s1==0.0
+}
+
+test "native vortex disturbance preserves discrete incompressibility and marks analytic case changed" {
+    let .Some(w)=demo(32) else { assert false
+        return }
+    let mass_before=mass(w)
+    assert vortex(mut w,0,0,0.8,6)
+    assert !w.analytical && divergence(w)<0.000000001
+    assert !vortex(mut w,32,0,0.8,6)
+    assert !vortex(mut w,0,0,0.8,20)
+    let .Some(r)=step(mut w,0.05) else { assert false
+        return }
+    assert r.mass_kg==mass_before
+    assert r.divergence_after_l2_s1<0.00000001
+    assert !snapshot(w).analytical_valid
+}
+
+test "projected fluid deterministic replay and native snapshot dimensions" {
+    let .Some(a)=decay_case(12,12) else { assert false
+        return }
+    let .Some(b)=decay_case(12,12) else { assert false
+        return }
+    let sa=snapshot(a)
+    let sb=snapshot(b)
+    assert sa.vx_ms==sb.vx_ms && sa.vy_ms==sb.vy_ms
+    assert sa.pressure_pa==sb.pressure_pa && sa.vorticity_s1==sb.vorticity_s1
+    assert sa.width==12 && sa.height==12 && sa.vx_ms.len()==144
+    assert sa.mass_kg==sb.mass_kg
+    assert sa.analytical_valid
+}
+
+@derive(std.Json)
+pub struct Measurement {
+    pub side:u64
+    pub steps:u64
+    pub elapsed_ns:u64
+    pub simulated_s:f64
+    pub velocity_error_l2_ms:f64
+    pub initial_energy_j:f64
+    pub final_energy_j:f64
+    pub analytical_energy_j:f64
+    pub mass_kg:f64
+    pub divergence_before_l2_s1:f64
+    pub divergence_after_l2_s1:f64
+    pub poisson_residual_l2_s2:f64
+    pub max_advective_cfl:f64
+    pub max_diffusion_number:f64
+    pub pressure_iterations:u64
+}
+
+priv fn measure(n:u64,steps:u64)->Option<Measurement> {
+    let .Some(w)=demo(n) else { return .None }
+    let energy=kinetic_energy(w)
+    let before:f64=0.0
+    let after:f64=0.0
+    let residual:f64=0.0
+    let cfl:f64=0.0
+    let diffusion:f64=0.0
+    let iterations:u64=0
+    let start=std.perf.now_ns()
+    for _ in 0..steps {
+        let .Some(r)=step(mut w,0.01) else { return .None }
+        before=max(before,r.divergence_before_l2_s1)
+        after=max(after,r.divergence_after_l2_s1)
+        residual=max(residual,r.poisson_residual_l2_s2)
+        cfl=max(cfl,r.advective_cfl)
+        diffusion=max(diffusion,r.diffusion_number)
+        iterations+=r.pressure_iterations
+    }
+    let elapsed_ns=std.perf.now_ns()-start
+    .Some(Measurement {
+        side:n,steps,elapsed_ns,simulated_s:w.time_s,velocity_error_l2_ms:analytical_error(w),
+        initial_energy_j:energy,final_energy_j:kinetic_energy(w),analytical_energy_j:0.25*mass(w)*std.f64.exp(-4.0*w.viscosity_m2s*w.time_s),
+        mass_kg:mass(w),divergence_before_l2_s1:before,divergence_after_l2_s1:after,poisson_residual_l2_s2:residual,
+        max_advective_cfl:cfl,max_diffusion_number:diffusion,pressure_iterations:iterations
+    })
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    let output:Vec<Measurement>=[]
+    for n in [16u64,32u64,64u64] {
+        let .Some(m)=measure(n,100) else { return 1 }
+        output.push(move m)
+    }
+    let json=std.json.encode(output)
+    std.sys.Stdio.write_out("$json\n") ?? ()
+    0
+}

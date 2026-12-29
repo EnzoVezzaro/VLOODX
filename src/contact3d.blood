@@ -1,0 +1,188 @@
+namespace vloodx.contact3d
+
+// Original scalar reference contact kernel, inspired by the separated
+// rigid-body/collider and impulse-solver architecture of Cannon-es/Rapier.
+// SI units: metres, seconds, kilograms, rad/s. Sphere contacts and planes
+// only; no general convex solver, CCD, joint or rotation integration claim.
+
+@derive(Copy)
+pub struct Vec3 { pub x:f64
+    pub y:f64
+    pub z:f64 }
+
+pub struct Body {
+    pub position:Vec3
+    pub velocity:Vec3
+    pub omega:Vec3
+    pub inv_mass:f64
+    pub inv_inertia:f64
+    pub radius:f64
+}
+
+pub struct Pair {
+    pub a:Body
+    pub b:Body
+    pub normal_impulse:f64
+    pub tangent_impulse:f64
+}
+
+pub fn v(x:f64,y:f64,z:f64)->Vec3 { Vec3 { x,y,z } }
+pub fn add(a:Vec3,b:Vec3)->Vec3 { v(a.x+b.x,a.y+b.y,a.z+b.z) }
+pub fn sub(a:Vec3,b:Vec3)->Vec3 { v(a.x-b.x,a.y-b.y,a.z-b.z) }
+pub fn mul(a:Vec3,s:f64)->Vec3 { v(a.x*s,a.y*s,a.z*s) }
+pub fn dot(a:Vec3,b:Vec3)->f64 { a.x*b.x+a.y*b.y+a.z*b.z }
+pub fn cross(a:Vec3,b:Vec3)->Vec3 { v(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x) }
+pub fn norm(a:Vec3)->f64 { dot(a,a).sqrt() }
+priv fn valid(x:f64)->bool { x>=-1000000.0 && x<=1000000.0 }
+priv fn vec_valid(a:Vec3)->bool { valid(a.x)&&valid(a.y)&&valid(a.z) }
+
+pub fn sphere(position:Vec3,velocity:Vec3,radius:f64,mass:f64)->Option<Body> {
+    if !vec_valid(position)||!vec_valid(velocity)||!(radius>=0.0001&&radius<=100.0)||!(mass>=0.000001&&mass<=1000000.0) {
+        return .None
+    }
+    .Some(Body { position,velocity,omega:v(0.0,0.0,0.0),inv_mass:1.0/mass,inv_inertia:1.0/(0.4*mass*radius*radius),radius })
+}
+
+pub fn static_body(position:Vec3)->Body {
+    Body { position,velocity:v(0.0,0.0,0.0),omega:v(0.0,0.0,0.0),inv_mass:0.0,inv_inertia:0.0,radius:0.0 }
+}
+
+priv fn at_contact(b:Body,r:Vec3)->Vec3 { add(b.velocity,cross(b.omega,r)) }
+priv fn denom(a:Body,b:Body,ra:Vec3,rb:Vec3,n:Vec3)->f64 {
+    let xa=cross(ra,n)
+    let xb=cross(rb,n)
+    a.inv_mass+b.inv_mass+a.inv_inertia*dot(xa,xa)+b.inv_inertia*dot(xb,xb)
+}
+priv fn copy_body(b:Body)->Body {
+    Body { position:b.position,velocity:b.velocity,omega:b.omega,inv_mass:b.inv_mass,inv_inertia:b.inv_inertia,radius:b.radius }
+}
+priv fn impulse(b:Body,r:Vec3,p:Vec3)->Body {
+    let result=copy_body(b)
+    result.velocity=add(b.velocity,mul(p,b.inv_mass))
+    result.omega=add(b.omega,mul(cross(r,p),b.inv_inertia))
+    move result
+}
+
+// Unit normal points A->B. Caller provides contact point and nonnegative
+// penetration from narrowphase. Impulses are equal and opposite, friction
+// uses the Coulomb bound. No angular inertia is invented for static bodies.
+pub fn resolve(a:Body,b:Body,point:Vec3,normal:Vec3,penetration:f64,restitution:f64,friction:f64)->Option<Pair> {
+    if !vec_valid(point)||!vec_valid(normal)||!(penetration>=0.0&&penetration<=100.0)
+        ||!(restitution>=0.0&&restitution<=1.0)||!(friction>=0.0&&friction<=2.0) { return .None }
+    let total=a.inv_mass+b.inv_mass
+    let length=norm(normal)
+    if !(length>0.999999&&length<1.000001)||total<=0.0 { return .None }
+    let ra=sub(point,a.position)
+    let rb=sub(point,b.position)
+    let rv=sub(at_contact(b,rb),at_contact(a,ra))
+    let closing=dot(rv,normal)
+    let j:f64=0.0
+    let jt:f64=0.0
+    let aa=copy_body(a)
+    let bb=copy_body(b)
+    if closing<0.0 {
+        j=-(1.0+restitution)*closing/denom(a,b,ra,rb,normal)
+        let p=mul(normal,j)
+        aa=impulse(a,ra,mul(p,-1.0))
+        bb=impulse(b,rb,p)
+        let after=sub(at_contact(bb,rb),at_contact(aa,ra))
+        let tv=sub(after,mul(normal,dot(after,normal)))
+        let speed=norm(tv)
+        if speed>0.0000001 {
+            let tangent=mul(tv,1.0/speed)
+            let raw=-speed/denom(aa,bb,ra,rb,tangent)
+            jt=std.num.max(-friction*j,std.num.min(friction*j,raw))
+            let p2=mul(tangent,jt)
+            aa=impulse(aa,ra,mul(p2,-1.0))
+            bb=impulse(bb,rb,p2)
+        }
+    }
+    // Mass-weighted geometric depenetration; separate position correction
+    // from velocity so it cannot artificially inject collision energy.
+    let correction=mul(normal,penetration/total)
+    aa.position=sub(aa.position,mul(correction,aa.inv_mass))
+    bb.position=add(bb.position,mul(correction,bb.inv_mass))
+    .Some(Pair { a:move aa,b:move bb,normal_impulse:j,tangent_impulse:jt })
+}
+
+pub fn spheres(a:Body,b:Body,restitution:f64,friction:f64)->Option<Pair> {
+    let d=sub(b.position,a.position)
+    let distance=norm(d)
+    let reach=a.radius+b.radius
+    if distance>reach { return .None }
+    let n=if distance>0.0000001 { mul(d,1.0/distance) } else { v(1.0,0.0,0.0) }
+    let point=add(a.position,mul(n,a.radius-(reach-distance)*0.5))
+    resolve(a,b,point,n,reach-distance,restitution,friction)
+}
+
+// Validated ordinary tabletop sphere. Use small fixed time steps; this
+// reference handles plane contact, not arbitrary-shape fast-motion CCD.
+pub fn ground_step(b:Body,dt:f64,restitution:f64,friction:f64)->Option<Body> {
+    if !(dt>0.0&&dt<=1.0/60.0)||!(restitution>=0.0&&restitution<=1.0)||!(friction>=0.0&&friction<=2.0){return .None}
+    let out=copy_body(b)
+    out.velocity=add(out.velocity,v(0.0,0.0,-9.81*dt))
+    out.position=add(out.position,mul(out.velocity,dt))
+    if out.position.z<out.radius {
+        let point=v(out.position.x,out.position.y,0.0)
+        let .Some(hit)=resolve(out,static_body(point),point,v(0.0,0.0,-1.0),out.radius-out.position.z,
+            if out.velocity.z>=-0.1 { 0.0 } else { restitution },friction) else { return .None }
+        out=move hit.a
+    }
+    .Some(move out)
+}
+
+priv fn near(a:f64,b:f64,e:f64)->bool { a-b<=e&&b-a<=e }
+
+test "native unequal mass sphere contact conserves linear momentum and elastic energy" {
+    let .Some(a)=sphere(v(0.0,0.0,1.0),v(3.0,0.0,0.0),0.5,2.0) else { assert false
+        return }
+    let .Some(b)=sphere(v(0.99,0.0,1.0),v(0.0,0.0,0.0),0.5,1.0) else { assert false
+        return }
+    let .Some(result)=spheres(a,b,1.0,0.0) else { assert false
+        return }
+    assert near(result.a.velocity.x,1.0,0.000001)
+    assert near(result.b.velocity.x,4.0,0.000001)
+    assert near(2.0*result.a.velocity.x+result.b.velocity.x,6.0,0.000001)
+    assert near(dot(result.a.velocity,result.a.velocity)+0.5*dot(result.b.velocity,result.b.velocity),9.0,0.000001)
+}
+
+test "native tangential friction obeys Coulomb bound and produces spin" {
+    let .Some(a)=sphere(v(0.0,0.0,0.49),v(2.0,0.0,-1.0),0.5,2.0) else { assert false
+        return }
+    let p=v(0.0,0.0,0.0)
+    let .Some(hit)=resolve(a,static_body(p),p,v(0.0,0.0,-1.0),0.01,0.2,0.5) else { assert false
+        return }
+    assert hit.a.velocity.z>0.0 && hit.a.velocity.x<2.0
+    assert norm(hit.a.omega)>0.0
+    assert near(hit.a.position.z,0.5,0.000001)
+    assert hit.tangent_impulse<=0.5*hit.normal_impulse && hit.tangent_impulse>=-0.5*hit.normal_impulse
+}
+
+test "native sphere rests on tabletop and airborne free fall agrees with gravity" {
+    let .Some(a)=sphere(v(0.0,0.0,5.0),v(0.0,0.0,0.0),0.5,1.0) else { assert false
+        return }
+    let b=copy_body(a)
+    for _ in 0..60 {
+        let .Some(next)=ground_step(b,1.0/240.0,0.0,0.5) else { assert false
+            return }
+        b=move next
+    }
+    assert near(b.position.z,5.0-0.5*9.81*0.25*0.25,0.006)
+    for _ in 0..600 {
+        let .Some(next)=ground_step(b,1.0/240.0,0.0,0.5) else { assert false
+            return }
+        b=move next
+    }
+    assert near(b.position.z,0.5,0.000001)
+    assert near(b.velocity.z,0.0,0.000001)
+}
+
+test "contact validates malformed input and non-overlap" {
+    assert sphere(v(0.0,0.0,0.0),v(0.0,0.0,0.0),0.0,1.0).is_none()
+    let .Some(a)=sphere(v(0.0,0.0,1.0),v(0.0,0.0,0.0),0.5,1.0) else { assert false
+        return }
+    let .Some(b)=sphere(v(2.0,0.0,1.0),v(0.0,0.0,0.0),0.5,1.0) else { assert false
+        return }
+    assert spheres(a,b,0.5,0.5).is_none()
+    assert ground_step(a,1.0,0.5,0.5).is_none()
+}

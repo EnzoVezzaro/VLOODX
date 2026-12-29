@@ -1,0 +1,145 @@
+namespace vloodx.ports_lab
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Args {
+    pub op:str
+    pub mode:str = "hydro"
+    pub steps:u64 = 1
+    pub x:u64 = 0
+    pub y:u64 = 0
+    pub wind:i64 = 4000
+}
+
+pub struct State {
+    pub hydro:vloodx.hydro.World
+    pub particles:vloodx.particle_fluid.Fluid
+    pub sky:vloodx.atmosphere.Atmosphere
+    pub earth:vloodx.granular_earth.Earth
+    pub thermal:vloodx.thermal_elements.ThermalWorld
+    pub cfd:vloodx.cfd.World
+    pub mode:str
+}
+
+priv fn new_hydro()->Option<vloodx.hydro.World> {
+    let .Some(w)=vloodx.hydro.new(80,64,0.25,0.25,9.81) else { return .None }
+    // Raised pool with low depth around it, sloped shelves and two islands.
+    // Every value is an actual water level and bed elevation in SI units.
+    for y in 0..64 {
+        for x in 0..80 {
+            let dx=x.to_i64()-22
+            let dy=y.to_i64()-31
+            let bx=x.to_i64()-52
+            let by=y.to_i64()-20
+            let cx=x.to_i64()-65
+            let cy=y.to_i64()-48
+            let hill1=std.num.max(0,100-bx*bx-by*by).to_f64()*0.012
+            let hill2=std.num.max(0,64-cx*cx-cy*cy).to_f64()*0.014
+            let bed=std.num.max(hill1,hill2)
+            let surface=if dx*dx+dy*dy<128 { 1.25 } else { 0.25 }
+            let _=vloodx.hydro.set(mut w,x,y,std.num.max(0.0,surface-bed),0.0,0.0,bed)
+        }
+    }
+    .Some(move w)
+}
+
+priv fn packet(s:State)->mcp.Tool.Result {
+    if s.mode=="hydro" { return mcp.Tool.Result.structured(vloodx.hydro.snapshot(s.hydro)) ?? mcp.Tool.Result.error("hydro snapshot failed") }
+    if s.mode=="particles" { return mcp.Tool.Result.structured(vloodx.particle_fluid.snapshot(s.particles)) ?? mcp.Tool.Result.error("particle snapshot failed") }
+    if s.mode=="earth" { return mcp.Tool.Result.structured(vloodx.granular_earth.snapshot(s.earth)) ?? mcp.Tool.Result.error("earth snapshot failed") }
+    if s.mode=="cfd" { return mcp.Tool.Result.structured(vloodx.cfd.snapshot(s.cfd)) ?? mcp.Tool.Result.error("CFD snapshot failed") }
+    if s.mode=="thermal" { return mcp.Tool.Result.structured(vloodx.thermal_elements.snapshot(s.thermal)) ?? mcp.Tool.Result.error("thermal snapshot failed") }
+    mcp.Tool.Result.structured(vloodx.atmosphere.snapshot(s.sky)) ?? mcp.Tool.Result.error("weather snapshot failed")
+}
+
+priv fn run(mut s:State,args:Args)->mcp.Tool.Result {
+    match args.op {
+        "reset" => {
+            if args.mode=="hydro" {
+                let .Some(w)=new_hydro() else { return mcp.Tool.Result.error("water initialization failed") }
+                s.hydro=move w
+            } else if args.mode=="particles" {
+                let .Some(w)=vloodx.particle_fluid.tank(6,6,6) else { return mcp.Tool.Result.error("particle initialization failed") }
+                s.particles=move w
+            } else if args.mode=="weather" {
+                let .Some(w)=vloodx.atmosphere.demo(80,32) else { return mcp.Tool.Result.error("weather initialization failed") }
+                s.sky=move w
+            } else if args.mode=="earth" {
+                let .Some(w)=vloodx.granular_earth.demo(7,5,5,1) else { return mcp.Tool.Result.error("earth initialization failed") }
+                s.earth=move w
+            } else if args.mode=="cfd" {
+                let .Some(w)=vloodx.cfd.demo(64) else { return mcp.Tool.Result.error("CFD initialization failed") }
+                s.cfd=move w
+            } else if args.mode=="thermal" {
+                let .Some(w)=vloodx.thermal_elements.demo(64,32) else { return mcp.Tool.Result.error("thermal initialization failed") }
+                s.thermal=move w
+            } else { return mcp.Tool.Result.error("unknown mode") }
+            s.mode=args.mode.clone()
+        },
+        "step" => {
+            if args.steps<1 || args.steps>12 { return mcp.Tool.Result.error("steps must be 1..12") }
+            if s.mode=="hydro" {
+                for _ in 0..args.steps {
+                    if vloodx.hydro.step(mut s.hydro,0.03).is_none() { return mcp.Tool.Result.error("hydro timestep rejected") }
+                }
+            } else if s.mode=="particles" {
+                if !vloodx.particle_fluid.step(mut s.particles,args.steps) { return mcp.Tool.Result.error("particle timestep rejected") }
+            } else if s.mode=="earth" {
+                if !vloodx.granular_earth.step(mut s.earth,args.steps) { return mcp.Tool.Result.error("earth timestep rejected") }
+            } else if s.mode=="cfd" {
+                for _ in 0..args.steps { if vloodx.cfd.step(mut s.cfd,0.01).is_none() { return mcp.Tool.Result.error("CFD timestep rejected") } }
+            } else if s.mode=="thermal" {
+                for _ in 0..args.steps { vloodx.thermal_elements.step(mut s.thermal) }
+            } else { for _ in 0..args.steps { vloodx.atmosphere.step(mut s.sky) } }
+        },
+        "disturb" => {
+            if s.mode=="cfd" {
+                if !vloodx.cfd.vortex(mut s.cfd,args.x,args.y,0.6,6) { return mcp.Tool.Result.error("invalid vortex coordinate") }
+                return packet(s)
+            }
+            if s.mode!="hydro" || vloodx.hydro.disturb(mut s.hydro,args.x,args.y,0.08,3).is_none() {
+                return mcp.Tool.Result.error("select a wet surface")
+            }
+        },
+        "wind" => {
+            if s.mode!="weather" || !vloodx.atmosphere.set_wind(mut s.sky,args.wind) { return mcp.Tool.Result.error("weather wind must be -10000..10000 mm/s") }
+        },
+        "snapshot" => (),
+        _ => return mcp.Tool.Result.error("unknown physics operation"),
+    }
+    packet(s)
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    try {
+        let .Some(hydro)=new_hydro() else { return 1 }
+        let .Some(particles)=vloodx.particle_fluid.tank(6,6,6) else { return 1 }
+        let .Some(sky)=vloodx.atmosphere.demo(80,32) else { return 1 }
+        let .Some(earth)=vloodx.granular_earth.demo(7,5,5,1) else { return 1 }
+        let .Some(thermal)=vloodx.thermal_elements.demo(64,32) else { return 1 }
+        let .Some(cfd)=vloodx.cfd.demo(64) else { return 1 }
+        let state=State { cfd:move cfd,hydro:move hydro,particles:move particles,sky:move sky,earth:move earth,thermal:move thermal,mode:"hydro" }
+        let schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"required":["op"],"properties":{"op":{"type":"string","enum":["reset","step","wind","snapshot","disturb"]},"mode":{"type":"string","enum":["hydro","particles","weather","earth","thermal","cfd"]},"steps":{"type":"integer","minimum":1,"maximum":12},"wind":{"type":"integer","minimum":-10000,"maximum":10000},"x":{"type":"integer","minimum":0,"maximum":79},"y":{"type":"integer","minimum":0,"maximum":63}}}"#)?
+        let catalog=mcp.Catalog.new(tools:[mcp.Tool.new("vloodx_physics","Bounded native fluid/weather laboratory; no disk access.",move schema)])?
+        let session=mcp.Session.new(mcp.Session.Config.new("vloodx-physics","0.1.0"),move catalog)?
+        let runner=mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let result=if call.name!="vloodx_physics" { mcp.Tool.Result.error("unknown tool") } else {
+                        match try call.decode<Args>() {
+                            .Ok(args)=>run(mut state,args),
+                            .Err(bad)=>mcp.Tool.Result.error(bad.format()),
+                        }
+                    }
+                    let _=session.reply_tool(call.id,move result)
+                },
+                _=>(),
+            }
+        }
+        0
+    } catch {
+        mcp.Error {message,..} => { std.sys.Stdio.eprintln("vloodx-physics: $message"); 1 },
+        mcp.stdio.Error {message,..} => { std.sys.Stdio.eprintln("vloodx-physics: $message"); 1 },
+    }
+}

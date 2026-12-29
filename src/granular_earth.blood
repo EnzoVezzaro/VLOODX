@@ -1,0 +1,448 @@
+namespace vloodx.granular_earth
+
+// Original coarse-grain native reference for ordinary dry soil/sand in a bin.
+// Contact-by-contact particle simulation inspired by Cundall & Strack,
+// "A discrete numerical model for granular assemblies", Géotechnique 29(1),
+// 1979, DOI 10.1680/geot.1979.29.1.47. This is a different, simplified
+// sequential impulse/nonpenetration solver, not their spring-history DEM.
+// Identical-radius spheres, gravity, inelastic normal impulses and
+// Coulomb-capped tangential impulses. No rotation, moisture, interlocking,
+// calibrated cohesion, plasticity or engineering-grade soil mechanics.
+// Friction/density per material are representative visual-physics parameters.
+
+@derive(Copy,std.Json)
+pub struct Vec3 {
+    pub x:f64
+    pub y:f64
+    pub z:f64
+}
+
+pub struct Earth {
+    priv bounds:Vec3
+    priv radius:f64
+    priv volume:f64
+    priv positions:Vec<Vec3>
+    priv velocities:Vec<Vec3>
+    priv materials:Vec<u8>
+    priv tick:u64
+    priv grain_contacts:u64
+    priv boundary_contacts:u64
+    priv velocity_clamps:u64
+}
+
+@derive(std.Json)
+pub struct EarthStats {
+    pub grains:u64
+    pub sand_grains:u64
+    pub soil_grains:u64
+    pub mass_kg:f64
+    pub solid_volume_m3:f64
+    pub settled_grains:u64
+    pub mean_speed_m_s:f64
+    pub max_speed_m_s:f64
+    pub kinetic_energy_j:f64
+    pub mean_z_m:f64
+    pub min_z_m:f64
+    pub max_z_m:f64
+    pub footprint_radius_m:f64
+    pub height_to_radius_proxy:f64
+    pub max_overlap_m:f64
+    pub grain_contacts:u64
+    pub boundary_contacts:u64
+    pub velocity_clamps:u64
+    pub ticks:u64
+    pub physics_hz:u64
+    pub solver_iterations:u64
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub bounds:Vec3
+    pub radius_m:f64
+    pub positions:Vec<Vec3>
+    pub velocities:Vec<Vec3>
+    pub materials:Vec<u8>
+    pub stats:EarthStats
+}
+
+priv fn vec(x:f64,y:f64,z:f64)->Vec3 { Vec3 { x,y,z } }
+priv fn plus(a:Vec3,b:Vec3)->Vec3 { vec(a.x+b.x,a.y+b.y,a.z+b.z) }
+priv fn minus(a:Vec3,b:Vec3)->Vec3 { vec(a.x-b.x,a.y-b.y,a.z-b.z) }
+priv fn scale(v:Vec3,s:f64)->Vec3 { vec(v.x*s,v.y*s,v.z*s) }
+priv fn dot(a:Vec3,b:Vec3)->f64 { a.x*b.x+a.y*b.y+a.z*b.z }
+priv fn norm2(v:Vec3)->f64 { dot(v,v) }
+priv fn norm(v:Vec3)->f64 { std.f64.sqrt(norm2(v)) }
+priv fn finite(v:Vec3)->bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+priv fn limit(v:Vec3,max:f64)->Vec3 {
+    let n=norm2(v)
+    if n>max*max { return scale(v,max/std.f64.sqrt(n)) }
+    v
+}
+
+priv fn density(material:u8)->f64 {
+    if material==1 { 2600.0 } else { 1800.0 }
+}
+priv fn friction(material:u8)->f64 {
+    if material==1 { 0.55 } else { 0.8 }
+}
+priv fn mass(e:Earth,material:u8)->f64 { e.volume*density(material) }
+
+pub fn new(bounds:Vec3,radius:f64)->Option<Earth> {
+    if !finite(bounds) || !std.f64.is_finite(radius) || radius<0.005 || radius>0.12 { return .None }
+    if bounds.x<radius*6.0 || bounds.y<radius*6.0 || bounds.z<radius*6.0 ||
+       bounds.x>3.0 || bounds.y>3.0 || bounds.z>3.0 { return .None }
+    .Some(Earth { bounds,radius,volume:4.0/3.0*3.141592653589793*radius*radius*radius,
+        positions:[],velocities:[],materials:[],tick:0,grain_contacts:0,boundary_contacts:0,velocity_clamps:0 })
+}
+
+priv fn inside(e:Earth,p:Vec3)->bool {
+    let r=e.radius
+    p.x>=r && p.x<=e.bounds.x-r && p.y>=r && p.y<=e.bounds.y-r && p.z>=r && p.z<=e.bounds.z-r
+}
+
+pub fn add(mut e:Earth,material:u8,position:Vec3,velocity:Vec3)->bool {
+    let speed_cap=e.radius*192.0
+    if (material!=1 && material!=2) || e.positions.len()>=512 || !finite(position) ||
+       !finite(velocity) || !inside(e,position) || norm2(velocity)>speed_cap*speed_cap { return false }
+    for p in e.positions {
+        if norm2(minus(p,position))<4.0*e.radius*e.radius { return false }
+    }
+    e.positions.push(position)
+    e.velocities.push(velocity)
+    e.materials.push(material)
+    true
+}
+
+// Inelastic support below the small contact-speed threshold prevents chatter.
+// The tangent impulse is limited by mu times the normal impulse; for a static
+// wall we can express the same bound as a velocity correction.
+priv fn wall_velocity(v:Vec3,n:Vec3,mu:f64)->Vec3 {
+    let vn=dot(v,n)
+    if vn>=0.0 { return v }
+    let restitution=if vn < -0.2 { 0.05 } else { 0.0 }
+    let dv=-(1.0+restitution)*vn
+    let tangent=minus(v,scale(n,vn))
+    let speed=norm(tangent)
+    let out=plus(v,scale(n,dv))
+    if speed>0.0 {
+        out=minus(out,scale(tangent,std.num.min(speed,mu*dv)/speed))
+    }
+    out
+}
+
+priv fn walls(mut e:Earth,i:u64) {
+    let r=e.radius
+    let p=e.positions[i]
+    let v=e.velocities[i]
+    let mu=friction(e.materials[i])
+    if p.x<r {
+        p.x=r
+        v=wall_velocity(v,vec(1.0,0.0,0.0),mu)
+        e.boundary_contacts+=1
+    }
+    if p.x>e.bounds.x-r {
+        p.x=e.bounds.x-r
+        v=wall_velocity(v,vec(-1.0,0.0,0.0),mu)
+        e.boundary_contacts+=1
+    }
+    if p.y<r {
+        p.y=r
+        v=wall_velocity(v,vec(0.0,1.0,0.0),mu)
+        e.boundary_contacts+=1
+    }
+    if p.y>e.bounds.y-r {
+        p.y=e.bounds.y-r
+        v=wall_velocity(v,vec(0.0,-1.0,0.0),mu)
+        e.boundary_contacts+=1
+    }
+    if p.z<r {
+        p.z=r
+        v=wall_velocity(v,vec(0.0,0.0,1.0),mu)
+        e.boundary_contacts+=1
+    }
+    if p.z>e.bounds.z-r {
+        p.z=e.bounds.z-r
+        v=wall_velocity(v,vec(0.0,0.0,-1.0),mu)
+        e.boundary_contacts+=1
+    }
+    e.positions[i]=p
+    e.velocities[i]=v
+}
+
+// Equal radius, different mass particles with mass-weighted stabilization.
+// Iteration order is stable and serial; no hash or random scheduling.
+priv fn contact(mut e:Earth,i:u64,j:u64) {
+    let diameter=2.0*e.radius
+    let delta=minus(e.positions[j],e.positions[i])
+    let d2=norm2(delta)
+    let tolerance=diameter*0.0005
+    if d2>(diameter+tolerance)*(diameter+tolerance) { return }
+    e.grain_contacts+=1
+    let distance=std.f64.sqrt(d2)
+    let n=if distance>0.00000001 { scale(delta,1.0/distance) } else { vec(0.0,0.0,1.0) }
+    let wi=1.0/mass(e,e.materials[i])
+    let wj=1.0/mass(e,e.materials[j])
+    let inv_total=1.0/(wi+wj)
+    let penetration=std.num.max(0.0,diameter-distance-tolerance)
+    // This positional stabilization is a numerical overlap correction rather
+    // than contact deformation. Momentum changes are separate impulses.
+    if penetration>0.0 {
+        let correction=scale(n,penetration*0.9*inv_total)
+        e.positions[i]=minus(e.positions[i],scale(correction,wi))
+        e.positions[j]=plus(e.positions[j],scale(correction,wj))
+    }
+    let vi=e.velocities[i]
+    let vj=e.velocities[j]
+    let rv=minus(vj,vi)
+    let vn=dot(rv,n)
+    if vn<0.0 {
+        let restitution=if vn < -0.2 { 0.05 } else { 0.0 }
+        let jn=-(1.0+restitution)*vn*inv_total
+        let normal=scale(n,jn)
+        vi=minus(vi,scale(normal,wi))
+        vj=plus(vj,scale(normal,wj))
+        let tangent=minus(rv,scale(n,vn))
+        let speed=norm(tangent)
+        if speed>0.0 {
+            let mu=std.num.min(friction(e.materials[i]),friction(e.materials[j]))
+            let jt=std.num.min(speed*inv_total,mu*jn)
+            let impulse=scale(tangent,jt/speed)
+            vi=plus(vi,scale(impulse,wi))
+            vj=minus(vj,scale(impulse,wj))
+        }
+        e.velocities[i]=vi
+        e.velocities[j]=vj
+    }
+}
+
+priv fn tick(mut e:Earth) {
+    let dt=1.0/240.0
+    let speed_cap=e.radius*192.0
+    let n=e.positions.len()
+    for i in 0..n {
+        let v=plus(e.velocities[i],vec(0.0,0.0,-9.81*dt))
+        if norm2(v)>speed_cap*speed_cap { e.velocity_clamps+=1 }
+        e.velocities[i]=limit(v,speed_cap)
+        e.positions[i]=plus(e.positions[i],scale(e.velocities[i],dt))
+        walls(mut e,i)
+    }
+    for _ in 0..6 {
+        for i in 0..n {
+            for j in i+1..n { contact(mut e,i,j) }
+        }
+        for i in 0..n { walls(mut e,i) }
+    }
+    e.tick+=1
+}
+
+// Bounded fixed 240 Hz native solver. The step speed cap (0.4 grain diameter
+// per tick) keeps ordinary small motions local, but no general continuous
+// collision detection is claimed for arbitrary initial positions/velocities.
+pub fn step(mut e:Earth,steps:u64)->bool {
+    if steps<1 || steps>240 || e.tick>std.u64.MAX-steps { return false }
+    for _ in 0..steps { tick(mut e) }
+    true
+}
+
+pub fn stats(e:Earth)->EarthStats {
+    let n=e.positions.len()
+    let sand:u64=0
+    let resting:u64=0
+    let speed=0.0
+    let max_speed=0.0
+    let energy=0.0
+    let z_sum=0.0
+    let x_sum=0.0
+    let y_sum=0.0
+    let min_z=if n==0 { 0.0 } else { e.bounds.z }
+    let max_z=0.0
+    let total_mass=0.0
+    let max_overlap=0.0
+    for i in 0..n {
+        if e.materials[i]==1 { sand+=1 }
+        let m=mass(e,e.materials[i])
+        let v2=norm2(e.velocities[i])
+        let v=std.f64.sqrt(v2)
+        if v<0.05 { resting+=1 }
+        speed+=v
+        max_speed=std.num.max(max_speed,v)
+        energy+=0.5*m*v2
+        total_mass+=m
+        let p=e.positions[i]
+        z_sum+=p.z
+        x_sum+=p.x
+        y_sum+=p.y
+        min_z=std.num.min(min_z,p.z)
+        max_z=std.num.max(max_z,p.z)
+        for j in i+1..n {
+            max_overlap=std.num.max(max_overlap,std.num.max(0.0,2.0*e.radius-norm(minus(p,e.positions[j]))))
+        }
+    }
+    let divisor=if n==0 { 1.0 } else { n.to_f64() }
+    let footprint=0.0
+    // Height-to-radius is an explicit shape proxy, not a measured angle of
+    // repose (the finite bin, bead geometry and sampling affect it).
+    for p in e.positions {
+        let dx=p.x-x_sum/divisor
+        let dy=p.y-y_sum/divisor
+        footprint=std.num.max(footprint,std.f64.sqrt(dx*dx+dy*dy)+e.radius)
+    }
+    EarthStats { grains:n,sand_grains:sand,soil_grains:n-sand,mass_kg:total_mass,solid_volume_m3:e.volume*n.to_f64(),
+        settled_grains:resting,mean_speed_m_s:speed/divisor,max_speed_m_s:max_speed,kinetic_energy_j:energy,
+        mean_z_m:z_sum/divisor,min_z_m:min_z,max_z_m:max_z,footprint_radius_m:footprint,
+        height_to_radius_proxy:if footprint==0.0 { 0.0 } else { (max_z+e.radius)/footprint },
+        max_overlap_m:max_overlap,grain_contacts:e.grain_contacts,boundary_contacts:e.boundary_contacts,
+        velocity_clamps:e.velocity_clamps,ticks:e.tick,physics_hz:240,solver_iterations:6 }
+}
+
+pub fn snapshot(e:Earth)->Snapshot {
+    let positions:Vec<Vec3>=[]
+    let velocities:Vec<Vec3>=[]
+    let materials:Vec<u8>=[]
+    for p in e.positions { positions.push(p) }
+    for v in e.velocities { velocities.push(v) }
+    for m in e.materials { materials.push(m) }
+    Snapshot { bounds:e.bounds,radius_m:e.radius,positions:move positions,velocities:move velocities,
+        materials:move materials,stats:stats(e) }
+}
+
+// Gravity-fed pile of dry grains. Slight deterministic layer offsets break
+// perfect symmetry without random impulses or nonphysical motion scripts.
+pub fn demo(nx:u64,ny:u64,nz:u64,material:u8)->Option<Earth> {
+    if nx<1 || ny<1 || nz<1 || nx>8 || ny>8 || nz>8 || (material!=1 && material!=2) { return .None }
+    let .Some(e)=new(vec(1.2,1.2,1.4),0.03) else { return .None }
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let stagger_x=(z%2).to_f64()*0.012
+                let stagger_y=((z+1)%3).to_f64()*0.007
+                let p=vec(0.6+(x.to_f64()-(nx-1).to_f64()*0.5)*0.066+stagger_x,
+                          0.6+(y.to_f64()-(ny-1).to_f64()*0.5)*0.066+stagger_y,
+                          0.24+z.to_f64()*0.066)
+                e.positions.push(p)
+                e.velocities.push(vec(0.0,0.0,0.0))
+                e.materials.push(material)
+            }
+        }
+    }
+    .Some(move e)
+}
+
+test "granular input bounds and SI gravity" {
+    assert new(vec(1.0,1.0,1.0),0.001).is_none()
+    assert demo(9,1,1,1).is_none()
+    assert demo(1,1,1,0).is_none()
+    let .Some(e)=new(vec(1.0,1.0,1.0),0.03) else { assert false }
+    assert !add(mut e,0,vec(0.5,0.5,0.9),vec(0.0,0.0,0.0))
+    assert !add(mut e,1,vec(-0.1,0.5,0.9),vec(0.0,0.0,0.0))
+    assert add(mut e,2,vec(0.5,0.5,0.9),vec(0.0,0.0,0.0))
+    assert !add(mut e,1,vec(0.5,0.5,0.9),vec(0.0,0.0,0.0))
+    assert !step(mut e,0)
+    assert !step(mut e,241)
+    assert step(mut e,24)
+    let expected=0.9-9.81*300.0/(240.0*240.0)
+    assert std.f64.abs(e.positions[0].z-expected)<0.00000001
+    assert step(mut e,240)
+    assert std.f64.abs(e.positions[0].z-e.radius)<0.00000001
+    assert norm2(e.velocities[0])<0.00000001
+    assert stats(e).grains==1
+}
+
+test "soil friction brings ordinary sliding grains to rest sooner than sand" {
+    let .Some(sand)=new(vec(1.0,1.0,1.0),0.03) else { assert false }
+    let .Some(soil)=new(vec(1.0,1.0,1.0),0.03) else { assert false }
+    assert add(mut sand,1,vec(0.25,0.5,0.03),vec(0.5,0.0,0.0))
+    assert add(mut soil,2,vec(0.25,0.5,0.03),vec(0.5,0.0,0.0))
+    assert step(mut sand,12)
+    assert step(mut soil,12)
+    assert sand.velocities[0].x>soil.velocities[0].x
+    assert sand.positions[0].x>soil.positions[0].x
+    assert step(mut sand,120)
+    assert step(mut soil,120)
+    assert norm2(sand.velocities[0])<0.00000001
+    assert norm2(soil.velocities[0])<0.00000001
+    assert stats(sand).grains==1 && stats(soil).grains==1
+}
+
+test "mixed material grains contact and conserve occupied volume" {
+    let .Some(e)=new(vec(1.0,1.0,1.0),0.03) else { assert false }
+    assert add(mut e,2,vec(0.5,0.5,0.03),vec(0.0,0.0,0.0))
+    assert add(mut e,1,vec(0.5,0.5,0.3),vec(0.0,0.0,0.0))
+    let before=stats(e)
+    assert step(mut e,240)
+    let after=stats(e)
+    assert after.grains==2 && after.sand_grains==1 && after.soil_grains==1
+    assert after.mass_kg==before.mass_kg && after.solid_volume_m3==before.solid_volume_m3
+    assert after.grain_contacts>0
+    assert std.f64.abs(e.positions[0].z-e.radius)<0.00001
+    assert std.f64.abs(e.positions[1].z-3.0*e.radius)<0.001
+    assert after.max_overlap_m<0.0005
+    assert after.mean_speed_m_s<0.01
+}
+
+test "soil heap settles and spreads with exact mass and material conservation" {
+    let .Some(e)=demo(4,4,5,2) else { assert false }
+    let before=stats(e)
+    for _ in 0..5 { assert step(mut e,240) }
+    let after=stats(e)
+    assert before.grains==80 && after.grains==80 && after.soil_grains==80
+    assert before.mass_kg==after.mass_kg && before.solid_volume_m3==after.solid_volume_m3
+    assert after.mean_z_m<before.mean_z_m
+    assert after.footprint_radius_m>before.footprint_radius_m
+    assert after.mean_speed_m_s<0.05
+    assert after.settled_grains>=70
+    assert after.max_overlap_m<e.radius*0.12
+    assert after.grain_contacts>0 && after.boundary_contacts>0
+    for i in 0..e.positions.len() {
+        assert finite(e.positions[i]) && inside(e,e.positions[i])
+        assert finite(e.velocities[i])
+    }
+}
+
+test "granular replay deterministic under different step batching" {
+    let .Some(a)=demo(3,3,3,1) else { assert false }
+    let .Some(b)=demo(3,3,3,1) else { assert false }
+    assert step(mut a,150)
+    assert step(mut b,60)
+    assert step(mut b,90)
+    for i in 0..a.positions.len() {
+        assert norm2(minus(a.positions[i],b.positions[i]))==0.0
+        assert norm2(minus(a.velocities[i],b.velocities[i]))==0.0
+    }
+    let packet=snapshot(a)
+    assert packet.positions.len()==27 && packet.velocities.len()==27 && packet.materials.len()==27
+    assert packet.stats.ticks==150 && packet.stats.physics_hz==240
+}
+
+@derive(std.Json)
+pub struct Measurement {
+    pub material:u8
+    pub steps:u64
+    pub elapsed_ns:u64
+    pub before:EarthStats
+    pub after:EarthStats
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    let results:Vec<Measurement>=[]
+    for material in [1u8,2u8] {
+        for n in [4u64,6u64,8u64] {
+            let .Some(e)=demo(n,n,n,material) else { return 1 }
+            let before=stats(e)
+            let start=std.perf.now_ns()
+            if !step(mut e,240) { return 2 }
+            let elapsed=std.perf.now_ns()-start
+            let after=stats(e)
+            if before.grains!=after.grains || before.mass_kg!=after.mass_kg { return 3 }
+            for i in 0..e.positions.len() {
+                if !finite(e.positions[i]) || !inside(e,e.positions[i]) || !finite(e.velocities[i]) { return 4 }
+            }
+            results.push(Measurement { material,steps:240,elapsed_ns:elapsed,before:move before,after:move after })
+        }
+    }
+    let output=std.json.encode(results)
+    std.sys.Stdio.write_out("$output\n") ?? ()
+    0
+}

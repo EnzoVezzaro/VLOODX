@@ -1,0 +1,537 @@
+namespace vloodx.hydro
+
+// Physically dimensioned, first-order finite-volume shallow-water solver.
+// State: h [m], qx=hu and qy=hv [m²/s]; bed elevation b [m], gravity [m/s²].
+// Governing PDE reference: Clawpack Riemann Problems and J.S. radial example:
+// https://www.clawpack.org/riemann_book/html/Shallow_water.html
+// https://www.clawpack.org/gallery/pyclaw/gallery/radial_dam_break.html
+// Original implementation: Rusanov local Lax-Friedrichs face flux, with
+// Audusse et al. (2004) hydrostatic reconstruction for bathymetry:
+// https://doi.org/10.1137/S1064827503431090
+// Closed reflecting walls; nonnegative depth; adaptive CFL timestep. This
+// models depth-averaged hydrostatic flow, not 3D CFD, breaking-wave spray,
+// turbulence, surface tension, viscosity or fluid-solid impact stresses.
+
+@derive(Copy,std.Json)
+pub struct Column {
+    pub depth_m:f64
+    pub qx_m2s:f64
+    pub qy_m2s:f64
+    pub bed_m:f64
+}
+
+pub struct World {
+    priv width:u64
+    priv height:u64
+    priv dx_m:f64
+    priv dy_m:f64
+    priv gravity_ms2:f64
+    priv time_s:f64
+    priv cells:Vec<Column>
+}
+
+@derive(Copy,std.Json)
+pub struct StepReport {
+    pub dt_s:f64
+    pub time_s:f64
+    pub cfl:f64
+    pub volume_m3:f64
+    pub min_depth_m:f64
+    pub max_depth_m:f64
+    pub wet_cells:u64
+}
+
+@derive(Copy)
+priv struct FaceFlux {
+    mass:f64
+    qx_left:f64
+    qy_left:f64
+    qx_right:f64
+    qy_right:f64
+}
+
+priv fn abs(v:f64)->f64 { if v<0.0 { -v } else { v } }
+priv fn max(a:f64,b:f64)->f64 { if a>b { a } else { b } }
+priv fn min(a:f64,b:f64)->f64 { if a<b { a } else { b } }
+priv fn finite(v:f64)->bool { std.f64.is_finite(v) }
+priv fn dry_eps()->f64 { 0.00000001 }
+priv fn empty()->Column { Column { depth_m:0.0,qx_m2s:0.0,qy_m2s:0.0,bed_m:0.0 } }
+
+pub fn new(width:u64,height:u64,dx_m:f64,dy_m:f64,gravity_ms2:f64)->Option<World> {
+    if width==0 || height==0 || width>512 || height>512 || width*height>262144 { return .None }
+    if !finite(dx_m) || !finite(dy_m) || !finite(gravity_ms2) { return .None }
+    if dx_m<0.0001 || dy_m<0.0001 || dx_m>1000.0 || dy_m>1000.0 || gravity_ms2<=0.0 || gravity_ms2>100.0 { return .None }
+    .Some(World { width,height,dx_m,dy_m,gravity_ms2,time_s:0.0,cells:Vec.filled(width*height,empty()) })
+}
+
+pub fn at(w:World,x:u64,y:u64)->Option<Column> {
+    if x>=w.width || y>=w.height { return .None }
+    .Some(w.cells[y*w.width+x])
+}
+
+pub fn set(mut w:World,x:u64,y:u64,depth_m:f64,u_ms:f64,v_ms:f64,bed_m:f64)->bool {
+    if x>=w.width || y>=w.height || !finite(depth_m) || !finite(u_ms) || !finite(v_ms) || !finite(bed_m) { return false }
+    if depth_m<0.0 || depth_m>10000.0 || abs(bed_m)>10000.0 || abs(u_ms)>10000.0 || abs(v_ms)>10000.0 { return false }
+    let wet=depth_m>dry_eps()
+    w.cells[y*w.width+x]=Column {
+        depth_m,bed_m,
+        qx_m2s:if wet { depth_m*u_ms } else { 0.0 },
+        qy_m2s:if wet { depth_m*v_ms } else { 0.0 }
+    }
+    true
+}
+
+pub fn volume(w:World)->f64 {
+    let sum:f64=0.0
+    for c in w.cells { sum+=c.depth_m }
+    sum*w.dx_m*w.dy_m
+}
+
+pub fn speed(c:Column)->f64 {
+    if c.depth_m<=dry_eps() { return 0.0 }
+    std.f64.sqrt(c.qx_m2s*c.qx_m2s+c.qy_m2s*c.qy_m2s)/c.depth_m
+}
+
+pub fn surface(c:Column)->f64 { c.bed_m+c.depth_m }
+
+priv fn u(c:Column)->f64 { if c.depth_m>dry_eps() { c.qx_m2s/c.depth_m } else { 0.0 } }
+priv fn v(c:Column)->f64 { if c.depth_m>dry_eps() { c.qy_m2s/c.depth_m } else { 0.0 } }
+priv fn pressure(h:f64,g:f64)->f64 { 0.5*g*h*h }
+
+priv fn reconstruct(c:Column,face_bed:f64)->Column {
+    let h=max(0.0,surface(c)-face_bed)
+    Column { depth_m:h, qx_m2s:h*u(c), qy_m2s:h*v(c), bed_m:face_bed }
+}
+
+// The same mass flux is applied once with opposite signs to its two cells.
+// Pressure corrections on the normal discharge account for bed slope forces,
+// balancing nonflat still water without introducing a false circulation.
+priv fn face(left:Column,right:Column,g:f64,y_axis:bool)->FaceFlux {
+    let b=max(left.bed_m,right.bed_m)
+    let l=reconstruct(left,b)
+    let r=reconstruct(right,b)
+    let un_l=if y_axis { v(l) } else { u(l) }
+    let un_r=if y_axis { v(r) } else { u(r) }
+    let a=max(abs(un_l)+std.f64.sqrt(g*l.depth_m),abs(un_r)+std.f64.sqrt(g*r.depth_m))
+    let p_l=pressure(l.depth_m,g)
+    let p_r=pressure(r.depth_m,g)
+    let n_l=if y_axis { l.qy_m2s } else { l.qx_m2s }
+    let n_r=if y_axis { r.qy_m2s } else { r.qx_m2s }
+    let mass=0.5*(n_l+n_r-a*(r.depth_m-l.depth_m))
+    let fx=0.5*(l.qx_m2s*un_l+r.qx_m2s*un_r+(if y_axis { 0.0 } else { p_l+p_r })-a*(r.qx_m2s-l.qx_m2s))
+    let fy=0.5*(l.qy_m2s*un_l+r.qy_m2s*un_r+(if y_axis { p_l+p_r } else { 0.0 })-a*(r.qy_m2s-l.qy_m2s))
+    let corr_l=pressure(left.depth_m,g)-p_l
+    let corr_r=pressure(right.depth_m,g)-p_r
+    FaceFlux {
+        mass,
+        qx_left:fx+(if y_axis { 0.0 } else { corr_l }),
+        qy_left:fy+(if y_axis { corr_l } else { 0.0 }),
+        qx_right:fx+(if y_axis { 0.0 } else { corr_r }),
+        qy_right:fy+(if y_axis { corr_r } else { 0.0 })
+    }
+}
+
+priv fn reflect(c:Column,y_axis:bool)->Column {
+    Column {
+        depth_m:c.depth_m,bed_m:c.bed_m,
+        qx_m2s:if y_axis { c.qx_m2s } else { -c.qx_m2s },
+        qy_m2s:if y_axis { -c.qy_m2s } else { c.qy_m2s }
+    }
+}
+
+priv fn subtract(mut cells:Vec<Column>,i:u64,f:FaceFlux,ratio:f64) {
+    cells[i].depth_m-=ratio*f.mass
+    cells[i].qx_m2s-=ratio*f.qx_left
+    cells[i].qy_m2s-=ratio*f.qy_left
+}
+priv fn add(mut cells:Vec<Column>,i:u64,f:FaceFlux,ratio:f64) {
+    cells[i].depth_m+=ratio*f.mass
+    cells[i].qx_m2s+=ratio*f.qx_right
+    cells[i].qy_m2s+=ratio*f.qy_right
+}
+
+priv fn cfl_rate(w:World)->f64 {
+    let sx:f64=0.0
+    let sy:f64=0.0
+    for c in w.cells {
+        let wave=std.f64.sqrt(w.gravity_ms2*c.depth_m)
+        sx=max(sx,abs(u(c))+wave)
+        sy=max(sy,abs(v(c))+wave)
+    }
+    sx/w.dx_m+sy/w.dy_m
+}
+
+// Returns actual elapsed seconds, never the caller's oversized request.
+// The CFL=0.35 global cap is conservative for this unsplit first-order
+// discretization. Further advancement requires another step.
+pub fn step(mut w:World,requested_dt_s:f64)->Option<StepReport> {
+    if !finite(requested_dt_s) || requested_dt_s<=0.0 || requested_dt_s>60.0 { return .None }
+    let rate=cfl_rate(w)
+    if !finite(rate) { return .None }
+    let dt=if rate>0.0 { min(requested_dt_s,0.35/rate) } else { requested_dt_s }
+    if dt<=0.0 || !finite(w.time_s+dt) { return .None }
+    let dx=dt/w.dx_m
+    let dy=dt/w.dy_m
+    let g=w.gravity_ms2
+    let next:Vec<Column>=[]
+    for c in w.cells { next.push(c) }
+    for y in 0..w.height { for x in 0..w.width {
+        let i=y*w.width+x
+        let c=w.cells[i]
+        if x==0 { add(mut next,i,face(reflect(c,false),c,g,false),dx) }
+        if x+1<w.width {
+            let f=face(c,w.cells[i+1],g,false)
+            subtract(mut next,i,f,dx)
+            add(mut next,i+1,f,dx)
+        } else { subtract(mut next,i,face(c,reflect(c,false),g,false),dx) }
+        if y==0 { add(mut next,i,face(reflect(c,true),c,g,true),dy) }
+        if y+1<w.height {
+            let f=face(c,w.cells[i+w.width],g,true)
+            subtract(mut next,i,f,dy)
+            add(mut next,i+w.width,f,dy)
+        } else { subtract(mut next,i,face(c,reflect(c,true),g,true),dy) }
+    }}
+    // Reject a materially negative or non-finite candidate transactionally.
+    // Only roundoff-scale negative depth is rounded to zero. Momentum in
+    // the extremely thin dry-cell film is dissipated to avoid division by 0;
+    // its water depth is never deleted.
+    let wet:u64=0
+    let min_h:f64=100000.0
+    let max_h:f64=0.0
+    let volume_sum:f64=0.0
+    for i in 0..next.len() {
+        let c=next[i]
+        if !finite(c.depth_m) || !finite(c.qx_m2s) || !finite(c.qy_m2s) || c.depth_m< -0.0000000001 { return .None }
+        if c.depth_m<0.0 { next[i].depth_m=0.0 }
+        if next[i].depth_m<=dry_eps() {
+            next[i].qx_m2s=0.0
+            next[i].qy_m2s=0.0
+        } else { wet+=1 }
+        let h=next[i].depth_m
+        min_h=min(min_h,h)
+        max_h=max(max_h,h)
+        volume_sum+=h
+    }
+    let volume_m3=volume_sum*w.dx_m*w.dy_m
+    if !finite(volume_m3) { return .None }
+    w.cells=move next
+    w.time_s+=dt
+    .Some(StepReport { dt_s:dt,time_s:w.time_s,cfl:dt*rate,volume_m3,min_depth_m:min_h,max_depth_m:max_h,wet_cells:wet })
+}
+
+// Native lab preset, capped at 128² cells to bound full-frame IPC packets.
+pub fn demo(side:u64)->Option<World> {
+    if side<8 || side>128 { return .None }
+    let .Some(w)=new(side,side,0.25,0.25,9.81) else { return .None }
+    let center=(side/2).to_i64()
+    let radius=(side/8).to_i64()
+    for y in 0..side { for x in 0..side {
+        let a=x.to_i64()-center
+        let b=y.to_i64()-center
+        let h=if a*a+b*b<=radius*radius { 0.8 } else { 0.2 }
+        let _=set(mut w,x,y,h,0.0,0.0,0.0)
+    }}
+    .Some(move w)
+}
+
+test "shallow water closed basin conserves volume during radial pressure release" {
+    let .Some(w)=demo(48) else { assert false
+        return }
+    let initial=volume(w)
+    let moved:bool=false
+    for _ in 0..180 {
+        let .Some(r)=step(mut w,0.03) else { assert false
+            return }
+        assert r.min_depth_m>=0.0
+        assert r.cfl<=0.350000000001
+        assert abs(r.volume_m3-initial)<initial*0.0000000001
+        if speed(w.cells[(w.height/2)*w.width+w.width/2+w.width/8])>0.01 { moved=true }
+    }
+    assert moved
+}
+
+test "shallow water lake at rest stays still over a bed with a dry island" {
+    let .Some(w)=new(32,17,0.3,0.2,9.81) else { assert false
+        return }
+    for y in 0..w.height { for x in 0..w.width {
+        let bed=(if x==12 || x==13 { 1.2 } else { (x%7).to_f64()*0.09+(y%5).to_f64()*0.02 })
+        assert set(mut w,x,y,max(0.0,1.0-bed),0.0,0.0,bed)
+    }}
+    let initial=volume(w)
+    for _ in 0..120 {
+        let .Some(r)=step(mut w,0.1) else { assert false
+            return }
+        assert abs(r.volume_m3-initial)<0.000000001
+    }
+    for c in w.cells {
+        assert speed(c)<0.000000001
+        assert abs(c.depth_m-max(0.0,1.0-c.bed_m))<0.000000001
+    }
+}
+
+test "wetting dry terrain during ordinary elevated pool release" {
+    let .Some(w)=new(48,12,0.3,0.3,9.81) else { assert false
+        return }
+    for y in 0..w.height { for x in 0..w.width {
+        let high=x<12
+        assert set(mut w,x,y,if high { 0.5 } else { 0.0 },0.0,0.0,if high { 0.5 } else { 0.0 })
+    }}
+    let initial=volume(w)
+    let wetted:u64=0
+    for _ in 0..180 {
+        let .Some(r)=step(mut w,0.05) else { assert false
+            return }
+        assert r.min_depth_m>=0.0
+        assert abs(r.volume_m3-initial)<initial*0.0000000001
+        wetted=r.wet_cells
+    }
+    assert wetted>12*12
+    assert w.cells[20].depth_m>0.01
+}
+
+// Explicit, row-major native surface packet. Contains no browser-generated
+// state; values are SI quantities. General World is bounded to 512² cells;
+// demo() deliberately uses the much smaller IPC-friendly preset cap.
+@derive(std.Json)
+pub struct Snapshot {
+    pub width:u64
+    pub height:u64
+    pub dx_m:f64
+    pub dy_m:f64
+    pub gravity_ms2:f64
+    pub time_s:f64
+    pub volume_m3:f64
+    pub depth_m:Vec<f64>
+    pub bed_m:Vec<f64>
+    pub vx_ms:Vec<f64>
+    pub vy_ms:Vec<f64>
+}
+
+pub fn snapshot(w:World)->Snapshot {
+    let depths:Vec<f64>=[]
+    let beds:Vec<f64>=[]
+    let vx:Vec<f64>=[]
+    let vy:Vec<f64>=[]
+    for c in w.cells {
+        depths.push(c.depth_m)
+        beds.push(c.bed_m)
+        vx.push(u(c))
+        vy.push(v(c))
+    }
+    Snapshot { width:w.width,height:w.height,dx_m:w.dx_m,dy_m:w.dy_m,gravity_ms2:w.gravity_ms2,time_s:w.time_s,
+        volume_m3:volume(w),depth_m:move depths,bed_m:move beds,vx_ms:move vx,vy_ms:move vy }
+}
+
+// Local BFS for a disturbance, bounded by the <=8-cell radius. Connected
+// columns must genuinely overlap vertically; crossing dry banks or raised
+// barriers by redistributing water would violate the geometry contract.
+priv fn donor_visit(w:World,mut seen:Vec<u8>,mut queue:Vec<u64>,cx:i64,cy:i64,r:i64,lx:i64,ly:i64,from:u64) {
+    let span=2*r+1
+    if lx<0 || ly<0 || lx>=span || ly>=span { return }
+    let ox=lx-r
+    let oy=ly-r
+    if ox*ox+oy*oy>r*r { return }
+    let local=(ly*span+lx).to_u64()
+    if seen[local]!=0 { return }
+    let tx=cx+ox
+    let ty=cy+oy
+    if tx<0 || ty<0 || tx.to_u64()>=w.width || ty.to_u64()>=w.height { return }
+    let other=w.cells[ty.to_u64()*w.width+tx.to_u64()]
+    let a=w.cells[from]
+    if other.depth_m<=dry_eps() || min(surface(a),surface(other))<=max(a.bed_m,other.bed_m) { return }
+    seen[local]=1
+    queue.push(local)
+}
+
+// Create a positive local water-surface disturbance by redistributing up to
+// a quarter of adjacent donor depths into a selected wet center cell, not
+// injecting water. Advect donor discharge proportionally with transferred
+// depth so the operation conserves volume and net horizontal discharge.
+// Returns actual transferred depth [m]; invalid/no-capacity inputs fail.
+pub fn disturb(mut w:World,x:u64,y:u64,amplitude_m:f64,radius:u64)->Option<f64> {
+    if x>=w.width || y>=w.height || radius==0 || radius>8 || !finite(amplitude_m) || amplitude_m<=0.0 || amplitude_m>1.0 { return .None }
+    let center=y*w.width+x
+    if w.cells[center].depth_m<=dry_eps() { return .None }
+    let donors:Vec<u64>=[]
+    let available:f64=0.0
+    let r=radius.to_i64()
+    let span=2*radius+1
+    let middle=radius*span+radius
+    let seen:Vec<u8>=Vec.filled(span*span,0)
+    let queue:Vec<u64>=[]
+    seen[middle]=1
+    queue.push(middle)
+    let cursor:u64=0
+    while cursor<queue.len() {
+        let local=queue[cursor]
+        cursor+=1
+        let xx=(local%span).to_i64()
+        let yy=(local/span).to_i64()
+        let tx=(x.to_i64()+xx-r).to_u64()
+        let ty=(y.to_i64()+yy-r).to_u64()
+        let i=ty*w.width+tx
+        if i!=center {
+            donors.push(i)
+            available+=w.cells[i].depth_m*0.25
+        }
+        donor_visit(w,mut seen,mut queue,x.to_i64(),y.to_i64(),r,xx-1,yy,i)
+        donor_visit(w,mut seen,mut queue,x.to_i64(),y.to_i64(),r,xx+1,yy,i)
+        donor_visit(w,mut seen,mut queue,x.to_i64(),y.to_i64(),r,xx,yy-1,i)
+        donor_visit(w,mut seen,mut queue,x.to_i64(),y.to_i64(),r,xx,yy+1,i)
+    }
+    if available<=dry_eps() { return .None }
+    let transfer=min(amplitude_m,min(available,10000.0-w.cells[center].depth_m))
+    if transfer<=dry_eps() { return .None }
+    let fraction=0.25*transfer/available
+    for i in donors {
+        let c=w.cells[i]
+        let h=c.depth_m*fraction
+        let mx=c.qx_m2s*fraction
+        let my=c.qy_m2s*fraction
+        w.cells[i].depth_m-=h
+        w.cells[i].qx_m2s-=mx
+        w.cells[i].qy_m2s-=my
+        w.cells[center].depth_m+=h
+        w.cells[center].qx_m2s+=mx
+        w.cells[center].qy_m2s+=my
+    }
+    .Some(transfer)
+}
+
+test "surface snapshot and native local disturbance conserve volume and momentum" {
+    let .Some(w)=demo(16) else { assert false
+        return }
+    assert set(mut w,8,8,0.8,0.1,0.2,0.0)
+    assert set(mut w,8,9,0.8,0.2,-0.4,0.0)
+    let initial=volume(w)
+    let qx:f64=0.0
+    let qy:f64=0.0
+    for c in w.cells { qx+=c.qx_m2s; qy+=c.qy_m2s }
+    let .Some(moved)=disturb(mut w,8,8,0.15,2) else { assert false
+        return }
+    assert moved>0.0
+    let packet=snapshot(w)
+    assert packet.width==16 && packet.height==16
+    assert packet.depth_m.len()==256 && packet.bed_m.len()==256 && packet.vx_ms.len()==256 && packet.vy_ms.len()==256
+    assert abs(packet.volume_m3-initial)<0.000000001
+    assert abs(packet.depth_m[8*16+8]-(0.8+moved))<0.000000001
+    let qx_after:f64=0.0
+    let qy_after:f64=0.0
+    for c in w.cells { qx_after+=c.qx_m2s; qy_after+=c.qy_m2s }
+    assert abs(qx_after-qx)<0.000000001 && abs(qy_after-qy)<0.000000001
+    assert disturb(mut w,80,8,0.15,2).is_none()
+    assert disturb(mut w,8,8,0.15,99).is_none()
+    let .Some(r)=step(mut w,0.1) else { assert false
+        return }
+    assert abs(r.volume_m3-initial)<0.000000001
+}
+
+test "native water disturbance cannot transfer depth across a dry bank" {
+    let .Some(w)=new(7,3,0.3,0.3,9.81) else { assert false
+        return }
+    for y in 0..3 { for x in 0..7 {
+        assert set(mut w,x,y,if x==2 { 0.0 } else { 0.5 },0.0,0.0,if x==2 { 1.0 } else { 0.0 })
+    }}
+    let prior=volume(w)
+    assert disturb(mut w,1,1,0.2,4).is_some()
+    for y in 0..3 { for x in 3..7 { assert w.cells[y*7+x].depth_m==0.5 } }
+    assert abs(volume(w)-prior)<0.000000001
+}
+
+priv fn wave_case()->Option<World> {
+    let .Some(w)=new(256,1,0.1,0.1,9.81) else { return .None }
+    for x in 0..w.width {
+        let offset=abs((x.to_i64()-128).to_f64())
+        let h=1.0+0.02*max(0.0,1.0-offset/8.0)
+        let _=set(mut w,x,0,h,0.0,0.0,0.0)
+    }
+    .Some(move w)
+}
+
+priv fn right_peak(w:World)->u64 {
+    let index:u64=138
+    for i in 139..w.width {
+        if w.cells[i].depth_m>w.cells[index].depth_m { index=i }
+    }
+    index
+}
+
+test "small shallow water pulse travels at the physical characteristic speed" {
+    let .Some(w)=wave_case() else { assert false
+        return }
+    for _ in 0..200 {
+        let .Some(r)=step(mut w,0.01) else { assert false
+            return }
+        assert r.cfl<=0.350000000001
+    }
+    let index=right_peak(w)
+    let observed=(index-128).to_f64()*w.dx_m/w.time_s
+    let expected=std.f64.sqrt(w.gravity_ms2)
+    // Finite resolution and first-order diffusion allow 15% error.
+    assert abs(observed-expected)<0.15*expected
+}
+
+test "invalid hydrodynamic inputs rejected and CFL limits oversized timestep" {
+    assert new(0,10,1.0,1.0,9.81).is_none()
+    assert new(20,20,0.0,1.0,9.81).is_none()
+    let .Some(w)=new(8,8,0.1,0.1,9.81) else { assert false
+        return }
+    assert !set(mut w,10,0,1.0,0.0,0.0,0.0)
+    assert !set(mut w,0,0,-1.0,0.0,0.0,0.0)
+    assert set(mut w,0,0,1.0,0.0,0.0,0.0)
+    assert step(mut w,-0.01).is_none()
+    let .Some(r)=step(mut w,1.0) else { assert false
+        return }
+    assert r.dt_s>0.0 && r.dt_s<1.0
+    assert r.cfl<=0.350000000001
+}
+
+@derive(std.Json)
+pub struct Measurement {
+    pub grid_width:u64
+    pub grid_height:u64
+    pub steps:u64
+    pub elapsed_ns:u64
+    pub simulated_s:f64
+    pub initial_volume_m3:f64
+    pub final_volume_m3:f64
+    pub volume_error_m3:f64
+    pub peak_depth_m:f64
+    pub min_depth_m:f64
+    pub max_cfl:f64
+    pub wave_speed_observed_ms:f64
+    pub wave_speed_expected_ms:f64
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    let .Some(w)=demo(128) else { return 1 }
+    let initial=volume(w)
+    let start=std.perf.now_ns()
+    let peak:f64=0.0
+    let lowest:f64=10000.0
+    let max_cfl:f64=0.0
+    for _ in 0..180 {
+        let .Some(r)=step(mut w,0.03) else { return 2 }
+        peak=max(peak,r.max_depth_m)
+        lowest=min(lowest,r.min_depth_m)
+        max_cfl=max(max_cfl,r.cfl)
+    }
+    let elapsed=std.perf.now_ns()-start
+    let final=volume(w)
+    let .Some(wave)=wave_case() else { return 3 }
+    for _ in 0..200 {
+        let .Some(r)=step(mut wave,0.01) else { return 4 }
+        if r.cfl>0.350000000001 { return 5 }
+    }
+    let observed=(right_peak(wave)-128).to_f64()*wave.dx_m/wave.time_s
+    let expected=std.f64.sqrt(wave.gravity_ms2)
+    let m=Measurement {
+        grid_width:w.width,grid_height:w.height,steps:180,elapsed_ns:elapsed,
+        simulated_s:w.time_s,initial_volume_m3:initial,final_volume_m3:final,volume_error_m3:abs(final-initial),
+        peak_depth_m:peak,min_depth_m:lowest,max_cfl,
+        wave_speed_observed_ms:observed,wave_speed_expected_ms:expected
+    }
+    let output=std.json.encode(m)
+    std.sys.Stdio.write_out("$output\n") ?? ()
+    0
+}

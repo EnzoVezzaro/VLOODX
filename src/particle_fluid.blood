@@ -1,0 +1,435 @@
+namespace vloodx.particle_fluid
+
+// Original bounded CPU reference for ordinary water tanks. Inspired by:
+// Daniel Greenheck, threejs-particle-fluids (MIT; no upstream source copied):
+// https://github.com/dgreenheck/threejs-particle-fluids
+// Miles Macklin and Matthias Müller, Position Based Fluids, ACM TOG 32(4),
+// 2013: https://mmacklin.com/pbf_sig_preprint.pdf (density projection).
+// Here density uses Poly6 and its analytic gradient, compression-only
+// constraints and a small symmetric-velocity smoothing term. Unlike the
+// reference paper we omit artificial tensile pressure, vorticity, boundary
+// particles, and render-surface reconstruction. This is a scalar visual/game
+// physics reference, not a validated incompressible CFD solver.
+
+@derive(Copy, std.Json)
+pub struct Vec3 {
+    pub x:f64
+    pub y:f64
+    pub z:f64
+}
+
+pub struct Fluid {
+    priv bounds:Vec3
+    priv spacing:f64
+    priv h:f64
+    priv radius:f64
+    priv volume:f64
+    priv positions:Vec<Vec3>
+    priv velocities:Vec<Vec3>
+    priv tick:u64
+    priv contacts:u64
+    priv velocity_clamps:u64
+    priv pressure_before:f64
+    priv pressure_after:f64
+}
+
+@derive(std.Json)
+pub struct FluidStats {
+    pub particles:u64
+    pub mass_kg:f64
+    pub nominal_volume_m3:f64
+    pub rest_density_kg_m3:f64
+    pub mean_estimated_density_kg_m3:f64
+    pub max_compression_error:f64
+    pub mean_compression_error:f64
+    pub last_pressure_before:f64
+    pub last_pressure_after:f64
+    pub mean_neighbors:f64
+    pub mean_speed_m_s:f64
+    pub min_z_m:f64
+    pub max_z_m:f64
+    pub boundary_contacts:u64
+    pub velocity_clamps:u64
+    pub ticks:u64
+    pub physics_hz:u64
+    pub solver_iterations:u64
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub bounds:Vec3
+    pub spacing_m:f64
+    pub support_radius_m:f64
+    pub positions:Vec<Vec3>
+    pub velocities:Vec<Vec3>
+    pub stats:FluidStats
+}
+
+@derive(Copy)
+priv struct Density {
+    priv mean:f64
+    priv max_compression:f64
+    priv mean_compression:f64
+    priv mean_neighbors:f64
+}
+
+priv fn vec(x:f64,y:f64,z:f64)->Vec3 { Vec3 { x,y,z } }
+priv fn plus(a:Vec3,b:Vec3)->Vec3 { vec(a.x+b.x,a.y+b.y,a.z+b.z) }
+priv fn minus(a:Vec3,b:Vec3)->Vec3 { vec(a.x-b.x,a.y-b.y,a.z-b.z) }
+priv fn scaled(v:Vec3,s:f64)->Vec3 { vec(v.x*s,v.y*s,v.z*s) }
+priv fn length2(v:Vec3)->f64 { v.x*v.x+v.y*v.y+v.z*v.z }
+priv fn magnitude(v:Vec3)->f64 { std.f64.sqrt(length2(v)) }
+priv fn finite(v:Vec3)->bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+priv fn clamp(n:f64,lo:f64,hi:f64)->f64 { std.num.max(lo,std.num.min(hi,n)) }
+priv fn limit(v:Vec3,max:f64)->Vec3 {
+    let n=length2(v)
+    if n>max*max { return scaled(v,max/std.f64.sqrt(n)) }
+    v
+}
+
+pub fn new(bounds:Vec3,spacing:f64)->Option<Fluid> {
+    if !finite(bounds) || !std.f64.is_finite(spacing) || spacing<0.02 || spacing>0.4 {
+        return .None
+    }
+    if bounds.x<spacing*3.0 || bounds.y<spacing*3.0 || bounds.z<spacing*3.0 ||
+       bounds.x>5.0 || bounds.y>5.0 || bounds.z>5.0 { return .None }
+    .Some(Fluid {
+        bounds,spacing,h:spacing*2.0,radius:spacing*0.35,volume:spacing*spacing*spacing,
+        positions:[],velocities:[],tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0
+    })
+}
+
+priv fn inside(f:Fluid,p:Vec3)->bool {
+    p.x>=f.radius && p.x<=f.bounds.x-f.radius &&
+    p.y>=f.radius && p.y<=f.bounds.y-f.radius &&
+    p.z>=f.radius && p.z<=f.bounds.z-f.radius
+}
+
+pub fn add(mut f:Fluid,position:Vec3,velocity:Vec3)->bool {
+    if f.positions.len()>=512 || !finite(position) || !finite(velocity) ||
+       !inside(f,position) || length2(velocity)>2304.0*f.spacing*f.spacing { return false }
+    // Reject degenerate coincident seeds (vanishing radial kernel gradient).
+    for p in f.positions {
+        if length2(minus(p,position))<f.spacing*f.spacing*0.0256 { return false }
+    }
+    f.positions.push(position)
+    f.velocities.push(velocity)
+    true
+}
+
+// Fixed support h=2*spacing. Poly6 kernel multiplied by particle nominal
+// volume gives a dimensionless density contribution (mass/rho_0 * W).
+priv fn kernel(f:Fluid,r2:f64)->f64 {
+    let q=1.0-r2/(f.h*f.h)
+    if q<=0.0 { return 0.0 }
+    let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
+    coeff*q*q*q
+}
+
+// Derivative of the same normalized Poly6 kernel, not a copied Spiky kernel.
+// The gradient is in inverse meters. It points toward the neighbor.
+priv fn gradient(f:Fluid,r:Vec3)->Vec3 {
+    let h2=f.h*f.h
+    let q=1.0-length2(r)/h2
+    if q<=0.0 { return vec(0.0,0.0,0.0) }
+    let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
+    scaled(r,-6.0*coeff*q*q/h2)
+}
+
+priv fn density(f:Fluid)->Density {
+    let n=f.positions.len()
+    if n==0 { return Density { mean:0.0,max_compression:0.0,mean_compression:0.0,mean_neighbors:0.0 } }
+    let total=0.0
+    let compression=0.0
+    let max_compression=0.0
+    let neighbors:u64=0
+    for i in 0..n {
+        let rho=kernel(f,0.0)
+        for j in 0..n {
+            if i==j { continue }
+            let r2=length2(minus(f.positions[i],f.positions[j]))
+            if r2<f.h*f.h {
+                rho+=kernel(f,r2)
+                neighbors+=1
+            }
+        }
+        let excess=std.num.max(0.0,rho-1.0)
+        total+=rho
+        compression+=excess
+        max_compression=std.num.max(max_compression,excess)
+    }
+    Density { mean:total/n.to_f64(),max_compression,mean_compression:compression/n.to_f64(),mean_neighbors:neighbors.to_f64()/n.to_f64() }
+}
+
+priv fn bounded(mut f:Fluid,p:Vec3)->Vec3 {
+    let next=vec(clamp(p.x,f.radius,f.bounds.x-f.radius),clamp(p.y,f.radius,f.bounds.y-f.radius),
+                 clamp(p.z,f.radius,f.bounds.z-f.radius))
+    if p.x!=next.x || p.y!=next.y || p.z!=next.z { f.contacts+=1 }
+    next
+}
+
+// One Jacobi position correction: all multipliers are calculated from the
+// same predicted configuration, all deltas then applied together. A
+// unilateral compression constraint avoids pulling sparse free surfaces
+// toward neighbors. The positive regularization has dimensions m^-2.
+priv fn project(mut f:Fluid) {
+    let n=f.positions.len()
+    let lambdas:Vec<f64>=[]
+    for i in 0..n {
+        let rho=kernel(f,0.0)
+        let grad_i=vec(0.0,0.0,0.0)
+        let sum_grad=0.0
+        for j in 0..n {
+            if i==j { continue }
+            let r=minus(f.positions[i],f.positions[j])
+            if length2(r)>=f.h*f.h { continue }
+            rho+=kernel(f,length2(r))
+            let g=gradient(f,r)
+            grad_i=plus(grad_i,g)
+            sum_grad+=length2(g)
+        }
+        let c=std.num.max(0.0,rho-1.0)
+        let denominator=sum_grad+length2(grad_i)+0.01/(f.h*f.h)
+        lambdas.push(-c/denominator)
+    }
+    let delta:Vec<Vec3>=[]
+    for i in 0..n {
+        let corr=vec(0.0,0.0,0.0)
+        for j in 0..n {
+            if i==j { continue }
+            let r=minus(f.positions[i],f.positions[j])
+            if length2(r)>=f.h*f.h { continue }
+            corr=plus(corr,scaled(gradient(f,r),lambdas[i]+lambdas[j]))
+        }
+        // Bound the magnitude of one correction for a stable reference step.
+        delta.push(limit(corr,f.spacing*0.2))
+    }
+    for i in 0..n {
+        let p=plus(f.positions[i],delta[i])
+        f.positions[i]=bounded(mut f,p)
+    }
+}
+
+priv fn damp_walls(f:Fluid,p:Vec3,v:Vec3)->Vec3 {
+    let r=f.radius
+    let x=v.x
+    let y=v.y
+    let z=v.z
+    if (p.x<=r && v.x<0.0) || (p.x>=f.bounds.x-r && v.x>0.0) { x=0.0 }
+    if (p.y<=r && v.y<0.0) || (p.y>=f.bounds.y-r && v.y>0.0) { y=0.0 }
+    if (p.z<=r && v.z<0.0) || (p.z>=f.bounds.z-r && v.z>0.0) { z=0.0 }
+    vec(x,y,z)
+}
+
+priv fn tick(mut f:Fluid) {
+    let n=f.positions.len()
+    let previous:Vec<Vec3>=[]
+    let dt=1.0/120.0
+    let speed_cap=f.spacing*48.0
+    for i in 0..n {
+        let p=f.positions[i]
+        previous.push(p)
+        let velocity=plus(f.velocities[i],vec(0.0,0.0,-9.81*dt))
+        if length2(velocity)>speed_cap*speed_cap { f.velocity_clamps+=1 }
+        let predicted=plus(p,scaled(limit(velocity,speed_cap),dt))
+        f.positions[i]=bounded(mut f,predicted)
+    }
+    f.pressure_before=density(f).mean_compression
+    for _ in 0..4 { project(mut f) }
+    f.pressure_after=density(f).mean_compression
+    for i in 0..n {
+        let v=scaled(minus(f.positions[i],previous[i]),1.0/dt)
+        f.velocities[i]=damp_walls(f,f.positions[i],v)
+    }
+    // XSPH-style velocity differences from a fixed state, with a bounded
+    // smoothing gain. This is a numerical viscosity approximation, not
+    // a calibrated molecular viscosity coefficient.
+    let next:Vec<Vec3>=[]
+    for i in 0..n {
+        let sum=vec(0.0,0.0,0.0)
+        let weights=0.0
+        for j in 0..n {
+            if i==j { continue }
+            let weight=kernel(f,length2(minus(f.positions[i],f.positions[j])))
+            if weight>0.0 {
+                sum=plus(sum,scaled(minus(f.velocities[j],f.velocities[i]),weight))
+                weights+=weight
+            }
+        }
+        let smoothed=plus(f.velocities[i],scaled(sum,0.04/std.num.max(weights,1.0)))
+        let v=damp_walls(f,f.positions[i],smoothed)
+        if length2(v)>speed_cap*speed_cap { f.velocity_clamps+=1 }
+        next.push(limit(v,speed_cap))
+    }
+    f.velocities=move next
+    f.tick+=1
+}
+
+// 1..120 native 120 Hz steps per call. Work is bounded by 512 particles,
+// 4 position iterations and a fixed domain; no rendering or GPU dependency.
+pub fn step(mut f:Fluid,steps:u64)->bool {
+    if steps<1 || steps>120 || f.tick>std.u64.MAX-steps { return false }
+    for _ in 0..steps { tick(mut f) }
+    true
+}
+
+pub fn stats(f:Fluid)->FluidStats {
+    let d=density(f)
+    let n=f.positions.len()
+    let speed=0.0
+    let low=if n==0 { 0.0 } else { f.bounds.z }
+    let high=0.0
+    for i in 0..n {
+        speed+=magnitude(f.velocities[i])
+        low=std.num.min(low,f.positions[i].z)
+        high=std.num.max(high,f.positions[i].z)
+    }
+    let volume=f.volume*n.to_f64()
+    FluidStats { particles:n,mass_kg:volume*1000.0,nominal_volume_m3:volume,
+        rest_density_kg_m3:1000.0,mean_estimated_density_kg_m3:d.mean*1000.0,
+        max_compression_error:d.max_compression,mean_compression_error:d.mean_compression,
+        last_pressure_before:f.pressure_before,last_pressure_after:f.pressure_after,mean_neighbors:d.mean_neighbors,
+        mean_speed_m_s:if n==0 { 0.0 } else { speed/n.to_f64() },min_z_m:low,max_z_m:high,
+        boundary_contacts:f.contacts,velocity_clamps:f.velocity_clamps,ticks:f.tick,physics_hz:120,solver_iterations:4 }
+}
+
+pub fn snapshot(f:Fluid)->Snapshot {
+    let positions:Vec<Vec3>=[]
+    let velocities:Vec<Vec3>=[]
+    for p in f.positions { positions.push(p) }
+    for v in f.velocities { velocities.push(v) }
+    Snapshot { bounds:f.bounds,spacing_m:f.spacing,support_radius_m:f.h,
+        positions:move positions,velocities:move velocities,stats:stats(f) }
+}
+
+// A rectangular block of ordinary water, initially suspended above the floor,
+// in an enclosed static tank (no engineering accuracy or free-surface mesh).
+pub fn tank(nx:u64,ny:u64,nz:u64)->Option<Fluid> {
+    if nx<1 || ny<1 || nz<1 || nx>8 || ny>8 || nz>8 { return .None }
+    let .Some(f)=new(vec(1.2,1.2,1.4),0.1) else { return .None }
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let position=vec(0.18+x.to_f64()*0.1,0.18+y.to_f64()*0.1,0.38+z.to_f64()*0.1)
+                // Lattice construction has no overlaps and is in bounds
+                // after validating the dimensions. Avoid O(N²) add checks.
+                f.positions.push(position)
+                f.velocities.push(vec(0.0,0.0,0.0))
+            }
+        }
+    }
+    .Some(move f)
+}
+
+test "particle fluid rejects invalid size and bad input without mutation" {
+    assert new(vec(1.0,1.0,0.1),0.1).is_none()
+    assert new(vec(1.0,1.0,1.0),0.01).is_none()
+    assert tank(9,1,1).is_none()
+    let .Some(f)=new(vec(1.0,1.0,1.0),0.1) else { assert false }
+    assert !add(mut f,vec(-0.1,0.5,0.5),vec(0.0,0.0,0.0))
+    assert add(mut f,vec(0.5,0.5,0.5),vec(0.0,0.0,0.0))
+    assert !add(mut f,vec(0.5,0.5,0.5),vec(0.0,0.0,0.0))
+    assert !step(mut f,0)
+    assert !step(mut f,121)
+    assert stats(f).particles==1
+}
+
+test "single water particle free falls in SI units and rests inside tank" {
+    let .Some(f)=new(vec(1.0,1.0,1.2),0.1) else { assert false }
+    assert add(mut f,vec(0.5,0.5,0.9),vec(0.0,0.0,0.0))
+    assert step(mut f,24)
+    // Semi-implicit Euler prediction exactly 0.9 - g*dt²*(24*25/2).
+    let expected=0.9-9.81*300.0/(120.0*120.0)
+    assert std.f64.abs(f.positions[0].z-expected)<0.00000001
+    assert step(mut f,120)
+    assert std.f64.abs(f.positions[0].z-f.radius)<0.00000001
+    assert length2(f.velocities[0])<0.00000001
+    assert stats(f).particles==1
+    assert stats(f).boundary_contacts>0
+}
+
+test "Jacobi density projection reduces over-compression" {
+    let .Some(f)=new(vec(1.0,1.0,1.0),0.1) else { assert false }
+    // A compact 3³ lattice exercises nonzero density pressure.
+    for z in 0..3 {
+        for y in 0..3 {
+            for x in 0..3 {
+                assert add(mut f,vec(0.4+x.to_f64()*0.065,0.4+y.to_f64()*0.065,0.4+z.to_f64()*0.065),vec(0.0,0.0,0.0))
+            }
+        }
+    }
+    let before=density(f).mean_compression
+    assert before>0.2
+    for _ in 0..4 { project(mut f) }
+    let after=density(f).mean_compression
+    assert after<before*0.5
+    assert stats(f).particles==27
+    for p in f.positions {
+        assert finite(p) && inside(f,p)
+    }
+}
+
+test "water tank preserves mass and volume and settles in bounded domain" {
+    let .Some(f)=tank(4,4,4) else { assert false }
+    let before=stats(f)
+    assert step(mut f,120)
+    assert step(mut f,120)
+    assert step(mut f,120)
+    let after=stats(f)
+    assert before.particles==64 && after.particles==64
+    assert before.mass_kg==after.mass_kg && before.nominal_volume_m3==after.nominal_volume_m3
+    assert after.mean_speed_m_s<0.75
+    assert after.min_z_m<=f.radius+0.002
+    assert after.boundary_contacts>0
+    for i in 0..f.positions.len() {
+        assert finite(f.positions[i]) && inside(f,f.positions[i])
+        assert finite(f.velocities[i])
+    }
+}
+
+test "particle solver deterministic replay and native snapshot" {
+    let .Some(a)=tank(3,3,3) else { assert false }
+    let .Some(b)=tank(3,3,3) else { assert false }
+    assert step(mut a,45)
+    assert step(mut b,20)
+    assert step(mut b,25)
+    for i in 0..a.positions.len() {
+        let pa=a.positions[i]
+        let pb=b.positions[i]
+        let va=a.velocities[i]
+        let vb=b.velocities[i]
+        assert length2(minus(pa,pb))==0.0
+        assert length2(minus(va,vb))==0.0
+    }
+    let packet=snapshot(a)
+    assert packet.positions.len()==27 && packet.velocities.len()==27
+    assert packet.stats.ticks==45 && packet.stats.physics_hz==120
+    assert packet.stats.mean_neighbors>0.0
+}
+
+@derive(std.Json)
+pub struct Measurement {
+    pub steps:u64
+    pub elapsed_ns:u64
+    pub before:FluidStats
+    pub after:FluidStats
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    let results:Vec<Measurement>=[]
+    for n in [4u64,6u64,8u64] {
+        let .Some(f)=tank(n,n,n) else { return 1 }
+        let before=stats(f)
+        let start=std.perf.now_ns()
+        if !step(mut f,60) { return 2 }
+        let elapsed=std.perf.now_ns()-start
+        let after=stats(f)
+        if before.mass_kg!=after.mass_kg || before.particles!=after.particles { return 3 }
+        results.push(Measurement { steps:60,elapsed_ns:elapsed,before:move before,after:move after })
+    }
+    let output=std.json.encode(results)
+    std.sys.Stdio.write_out("$output\n") ?? ()
+    0
+}
