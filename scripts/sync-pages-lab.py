@@ -14,11 +14,11 @@ html=(studio/"index.html").read_text().replace("__SESSION_TOKEN__","__PAGES_PAIR
 html=html.replace('<span></span> Blood 0.0.26 / Native CPU','<span></span><b id="engineState">Preview · offline</b><button id="connectEngine" aria-haspopup="dialog">Connect engine</button>')
 html=html.replace('<div class="viewport">','<div class="viewport"><div id="offlinePreview" hidden><img id="offlineSceneImage" alt=""><div id="offlineSceneNote"></div></div>')
 dialog="""<dialog id="pairDialog" aria-labelledby="pairTitle">
-<h2 id="pairTitle">Connect your Blood engine.</h2>
-<p>Matter Lab is a testing interface, not the Vloodx SDK. It runs the real native engine on your computer and displays its frames. No JavaScript physics fallback.</p>
+<h2 id="pairTitle">Start your Blood engine.</h2>
+<p>Matter Lab is a testing interface, not the Vloodx SDK. It runs the real native engine on your computer and displays its frames. No JavaScript physics fallback. A web page cannot start programs on your computer, so run this once:</p>
 <pre>vloodx-agent lab --allow-pages</pre>
-<p>The command updates your installed engine to the latest published Vloodx release before it starts.</p>
-<p>Start a disposable local test session using the <a href="../index.html#install">developer package</a>. Copy the pairing token printed in your terminal. Allow local-network access if your browser asks. Commands stay on loopback.</p>
+<p>It updates your installed engine to the latest published Vloodx release, starts it and opens this lab, which connects by itself. Install the <a href="../index.html#install">developer package</a> first if you don't have it. Allow local-network access if your browser asks. Commands stay on loopback.</p>
+<p>If automatic pairing is blocked, paste the manual token printed in your terminal:</p>
 <form id="pairForm"><label>Local port<input id="pairPort" type="number" value="4193" min="1024" max="65535" required></label><label>Pairing token<input id="pairToken" type="password" autocomplete="off" spellcheck="false" required></label><button id="pairConnect">Connect to native engine</button><button id="pairCancel" type="button">Cancel</button></form>
 <p id="pairStatus" role="status"></p><p><a href="../index.html">← Back to Vloodx</a></p></dialog>"""
 html=html.replace("</body>",dialog+"\n</body>")

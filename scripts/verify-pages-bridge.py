@@ -13,10 +13,21 @@ def request(method,path,headers=None,data=None):
     except urllib.error.HTTPError as e:return e.code,e.headers,e.read()
 try:
     banner=server.stdout.readline()
+    hosted=server.stdout.readline()
     pair=server.stdout.readline()
-    assert "native studio:" in banner and "PAIRING TOKEN" in pair
+    assert "native studio:" in banner and "connects automatically" in hosted and "PAIRING TOKEN" in pair
     token=pair.rstrip().split(": ")[-1]
     assert len(token)>=24
+    # Automatic pairing: only the official Pages origin may read the token.
+    status,headers,data=request("GET","/api/pair",{"Origin":SITE})
+    info=json.loads(data)
+    assert status==200 and headers["Access-Control-Allow-Origin"]==SITE and info["token"]==token and info["port"]==port and info["version"]
+    assert request("GET","/api/pair",{"Origin":"https://not-vloodx.example"})[0]==403
+    assert request("GET","/api/pair")[0]==403
+    h={"Origin":SITE,"Access-Control-Request-Method":"GET","Access-Control-Request-Private-Network":"true"}
+    status,headers,_=request("OPTIONS","/api/pair",h)
+    assert status==204 and headers["Access-Control-Allow-Origin"]==SITE and headers["Access-Control-Allow-Methods"]=="GET"
+    assert request("OPTIONS","/api/pair",{**h,"Origin":"https://not-vloodx.example"})[0]==403
     h={"Origin":SITE,"Access-Control-Request-Method":"POST","Access-Control-Request-Headers":"content-type,x-vloodx-token","Access-Control-Request-Private-Network":"true"}
     status,headers,_=request("OPTIONS","/api/lab",h)
     assert status==204 and headers["Access-Control-Allow-Origin"]==SITE and headers["Access-Control-Allow-Private-Network"]=="true"
@@ -29,6 +40,6 @@ try:
     assert code==200 and headers["Access-Control-Allow-Origin"]==SITE and json.loads(data)["state"]["occupied"]>0
     code,headers,_=request("GET","/",{"Origin":SITE})
     assert code==200 and not headers.get("Access-Control-Allow-Origin")
-    print("PASS: paired Pages loopback, real Blood state, wrong token/origin denied, no cross-origin token discovery.")
+    print("PASS: automatic and manual Pages pairing on loopback, real Blood state, wrong token/origin denied, token readable only by the Pages origin.")
 finally:
     server.terminate();server.wait(timeout=5)
