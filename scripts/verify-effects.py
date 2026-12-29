@@ -41,6 +41,8 @@ try:
             record["total_relocations"]=s["effect_total"]
             record["cached" if cached else "dense"]={"median_step_ms":statistics.median(elapsed),"max_step_ms":max(elapsed)}
             traces.append(trace)
+            if kind==3:
+                s=cmd(op="stop_effect")
             s=cmd(op="step",cached=cached)
             assert s["effect_moves"]==0
         assert traces[0]==traces[1],"solver parity"

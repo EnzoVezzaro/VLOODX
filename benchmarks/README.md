@@ -63,3 +63,13 @@ results agree. Prism: 7,982 material cells, 2,655 released, zero airborne loose
 cells at 300 ticks. Fictional city: 14,323 material cells, actual contact voxel
 ID 4315, 945 released, zero airborne loose cells after settlement. These are
 observed game-cell counts, not calibrated damage or stress predictions.
+
+## Matter Lab 0.4 fine landscapes
+
+`blood build vloodx.landscape_benchmark.main --release -o build/vloodx-landscapes`
+then `./build/vloodx-landscapes` runs the two landscapes directly in Blood,
+without a browser, Python or network transport. Each performs 60 native
+steps; surface extraction is separately timed. Both conserve every occupied
+cell with zero unexpected released or airborne loose voxels. These are
+stable-terrain workloads, not all voxels actively moving at once.
+[Raw native samples](results/m2-native-landscapes-2026-12-29.json).

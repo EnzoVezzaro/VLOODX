@@ -1,4 +1,5 @@
 "use strict";
+import {projectIso,extentFor,nearestFace,rasterFace} from "./depth.mjs";
 const $=id=>document.getElementById(id);
 const canvas=$("view"), ctx=canvas.getContext("2d",{alpha:true});
 const gpuCanvas=$("gpu"),fxCanvas=$("fx"),fx=fxCanvas.getContext("2d");
@@ -12,38 +13,47 @@ const scenarios=[
  ["06","City stress test","96 × 96 × 40","The larger district increases world volume, occupancy and rendering work."],
  ["07","Prism burst","64 × 64 × 36","A luminous crystal sculpture disperses into its individual native material voxels."],
  ["08","Storm vortex","72 × 72 × 40","A stylized rotating funnel carries loose matter and decorative voxels through a town."],
- ["09","Living fountain","56 × 56 × 32","A recirculating water-cell fountain with luminous spray and reflections."],
+ ["09","Living fountain","56 × 56 × 32","A continuous native water-cell pump with a deeper, physically authored basin."],
  ["10","Micro glass workshop","192 × 1 × 96","A kinematic glass object made from small pixels translates intact and releases each pixel on contact."],
  ["11","Micro ceramic vase","144 × 56 × 56","A detailed hollow ceramic assembly moves as a unit until blocked, then its original voxels settle independently."],
  ["12","Gravity & contacts","48 × 40 × 32","Three loose voxels touch an intact column but must fall; authored beam constraints remain independent of contact."],
+ ["13","Caribbean coastal plaza","192 × 128 × 40","Fine native geometry: colonial church, tiled roofs, market stalls, palms, fountain, seawall and pier."],
+ ["14","River highlands","144 × 96 × 72","Dense native terrain with layered hills, river, forest, supported bridge and masonry buildings."],
+ ["15","Calibrated cube workshop","48 × 36 × 32","Quarter-meter loose cubes, 30 Hz native gravity, controlled drop, slide and stacking."],
 ];
 const baseColors=["#000000","#667787","#dfab53","#3bb9d4","#c37f59","#d8c0a0","#76b4c4","#4a5560","#647e57","#9b5044","#e2d6bd","#59875c","#8b6b4b"];
 let colors=baseColors;
 const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Grass","Roof","Trim","Leaves","Wood"];
 const shade=(hex,f)=>"#"+[1,3,5].map(i=>Math.round(Math.min(255,parseInt(hex.substring(i,i+2),16)*f)).toString(16).padStart(2,"0")).join("");
-let palette=[],rgb=new Map();
+let palette=[],rgb=new Map(),rgbBytes=new Map();
 const themes={
   6:["#000000","#343957","#ffaa55","#58caff","#d18c72","#bfafd8","#75e8ff","#252941","#425566","#bc66df","#ffd58c","#6084aa","#8d76a0"],
   7:["#000000","#758b9b","#bdcbd2","#559bc8","#aa907b","#d5c8ac","#81b2c8","#3d4854","#51664e","#715557","#d0d2bd","#597b66","#877665"],
   8:["#000000","#395b75","#d3ae77","#2ac4ed","#b47958","#c2cbd2","#72e6f8","#253f54","#527e56","#867ca1","#cbe2ea","#65aa78","#847255"],
   9:["#000000","#596777","#d3ac67","#3cb8d6","#df8e4f","#a9d9df","#56c9d9","#283b46","#557956","#be6d63","#f6e4b6","#78ae7c","#956c52"],
- 10:["#000000","#596675","#e3bb85","#3bb9d4","#ce9b6e","#6bc4dc","#8de7ed","#394451","#68835d","#2c73a4","#ffe5b2","#59875c","#8b6b4b"]
+ 10:["#000000","#596675","#e3bb85","#3bb9d4","#ce9b6e","#6bc4dc","#8de7ed","#394451","#68835d","#2c73a4","#ffe5b2","#59875c","#8b6b4b"],
+ 12:["#000000","#8d8173","#e5bb7b","#276c9d","#c48b69","#d9bb93","#4d7480","#626b6b","#78944e","#a65439","#eee0bd","#497b43","#956e4b"],
+ 13:["#000000","#737570","#d6ba7a","#3b87a1","#b38b67","#b3a38b","#799aae","#606b66","#6e9051","#a85c44","#cbb69a","#41784b","#8c6a47"]
 };
 function setPalette(id){
  colors=themes[id]||baseColors;
- palette=colors.map(h=>Array.from({length:4},(_,v)=>[shade(h,1.12+(v-1.5)*.023),shade(h,.84+(v-1.5)*.02),shade(h,.64+(v-1.5)*.018)]));
+ palette=colors.map((h,m)=>Array.from({length:4},(_,v)=>{
+ const noise=m===3?0:(v-1.5)*.016;
+ return m===3?[shade(h,1.02),shade(h,.89),shade(h,.79)]:[shade(h,1.12+noise),shade(h,.84+noise),shade(h,.64+noise)];
+ }));
+ rgbBytes=new Map(palette.flat(2).map(h=>[h,[1,3,5].map(i=>parseInt(h.substring(i,i+2),16))]));
  rgb=new Map(palette.flat(2).map(h=>[h,[1,3,5].map(i=>parseInt(h.substring(i,i+2),16)/255)]));
 }
 setPalette(6);
 let gl=null,gpuProgram=null,gpuBuffer=null,gpuResolution=null,gpuVertices=new Float32Array(0),gpuCount=0,useGPU=false,gpuName="Canvas 2D";
 function initGPU(){
  try{
-  gl=gpuCanvas.getContext("webgl2",{alpha:true,antialias:false,preserveDrawingBuffer:false});
-  if(!gl)throw Error("WebGL2 unavailable");
+  gl=gpuCanvas.getContext("webgl2",{alpha:true,depth:true,antialias:false,preserveDrawingBuffer:false});
+  if(!gl||gl.getParameter(gl.DEPTH_BITS)<16)throw Error("WebGL2 depth buffer unavailable");
   function shader(type,src){let s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s}
   let vs=shader(gl.VERTEX_SHADER,`#version 300 es
-  in vec2 a_pos;in vec3 a_color;out vec3 v_color;uniform vec2 u_resolution;
-  void main(){vec2 p=a_pos/u_resolution*2.0-1.0;gl_Position=vec4(p.x,-p.y,0.0,1.0);v_color=a_color;}`);
+  in vec3 a_pos;in vec3 a_color;out vec3 v_color;uniform vec2 u_resolution;
+  void main(){vec2 p=a_pos.xy/u_resolution*2.0-1.0;gl_Position=vec4(p.x,-p.y,a_pos.z,1.0);v_color=a_color;}`);
   let fs=shader(gl.FRAGMENT_SHADER,`#version 300 es
   precision mediump float;in vec3 v_color;out vec4 frag;
   void main(){frag=vec4(v_color,1.0);}`);
@@ -51,21 +61,21 @@ function initGPU(){
   if(!gl.getProgramParameter(gpuProgram,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(gpuProgram));
   gl.useProgram(gpuProgram);gpuBuffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,gpuBuffer);
   let a=gl.getAttribLocation(gpuProgram,"a_pos"),b=gl.getAttribLocation(gpuProgram,"a_color");
-  gl.enableVertexAttribArray(a);gl.vertexAttribPointer(a,2,gl.FLOAT,false,20,0);
-  gl.enableVertexAttribArray(b);gl.vertexAttribPointer(b,3,gl.FLOAT,false,20,8);
+  gl.enableVertexAttribArray(a);gl.vertexAttribPointer(a,3,gl.FLOAT,false,24,0);
+  gl.enableVertexAttribArray(b);gl.vertexAttribPointer(b,3,gl.FLOAT,false,24,12);
   gpuResolution=gl.getUniformLocation(gpuProgram,"u_resolution");
   gpuName="WebGL2";return true
  }catch(e){gl=null;$("renderer").value="canvas";$("renderer").options[0].disabled=true;return false}
 }
 initGPU();
-function vertex(q,c){gpuVertices[gpuCount++]=q[0];gpuVertices[gpuCount++]=q[1];gpuVertices[gpuCount++]=c[0];gpuVertices[gpuCount++]=c[1];gpuVertices[gpuCount++]=c[2]}
+function vertex(q,c){gpuVertices[gpuCount++]=q[0];gpuVertices[gpuCount++]=q[1];gpuVertices[gpuCount++]=q[2];gpuVertices[gpuCount++]=c[0];gpuVertices[gpuCount++]=c[1];gpuVertices[gpuCount++]=c[2]}
 function flushGPU(){
- gl.viewport(0,0,gpuCanvas.width,gpuCanvas.height);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
+ gl.viewport(0,0,gpuCanvas.width,gpuCanvas.height);gl.clearColor(0,0,0,0);gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LESS);gl.depthMask(true);gl.clearDepth(1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
  gl.useProgram(gpuProgram);gl.uniform2f(gpuResolution,width,height);
  gl.bindBuffer(gl.ARRAY_BUFFER,gpuBuffer);gl.bufferData(gl.ARRAY_BUFFER,gpuVertices.subarray(0,gpuCount),gl.DYNAMIC_DRAW);
- gl.drawArrays(gl.TRIANGLES,0,gpuCount/5)
+ gl.drawArrays(gl.TRIANGLES,0,gpuCount/6)
 }
-let state=null,grid=null,faces=[],lastRuns=null,scene=6,rotation=0,zoom=1,panX=0,panY=0;
+let state=null,grid=null,nativeSurfaces=[],nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,zoom=1,panX=0,panY=0;
 let busy=false,playing=false,mode="erase",width=0,height=0,transform=null,drag=null,renderMs=0;
 let requestCount=0,showGrid=false,effectStamp=performance.now(),breakTick=-1,orbTrail=[],loopToken=0,clockLast=0,clockDebt=0;
 const fmt=n=>Number(n).toLocaleString("en-US");
@@ -93,16 +103,30 @@ function decode(s){
  if(offset!==result.length) throw Error("Incomplete native raster");
  return result;
 }
+function decodeNativeSurfaces(s){
+ nativeSurfaces=[];nativeFaceCells=0;
+ if(s.depth===1)return;
+ if(!Array.isArray(s.surface_runs))throw Error("Native binary lacks surface packets; use updated Matter Lab server.");
+ let cursor=0,capacity=s.width*s.depth*s.height;
+ for(let i=0;i<s.surface_runs.length;i+=2){
+  const count=s.surface_runs[i],packed=s.surface_runs[i+1];
+  if(!Number.isInteger(count)||count<1||cursor+count>capacity||!Number.isInteger(packed)||packed<0||packed>415)throw Error("Invalid native surface packet");
+  if(packed){const material=Math.floor(packed/32),mask=packed%32;if(!material||!mask)throw Error("Invalid native exposed face");nativeSurfaces.push({start:cursor,end:cursor+count,material,mask});nativeFaceCells+=count}
+  cursor+=count;
+ }
+ if(cursor!==capacity)throw Error("Incomplete native surface packet");
+}
 function updateStats(result){
  const s=result.state;
  $("occupied").textContent=fmt(s.occupied);$("capacity").textContent=fmt(s.width*s.depth*s.height);
+ if(s.physical){$("tickRate").value="30"}
  $("tick").textContent=fmt(s.tick);$("nativeMs").textContent=(s.step_ns/1e6).toFixed(3)+" ms";
  $("scanned").textContent=fmt(s.scanned);$("drawMs").textContent=renderMs.toFixed(1)+" ms";
  $("roundtrip").textContent=result.roundtrip_ms.toFixed(1)+" ms";
  $("releasedCells").textContent=fmt(s.released_total||0);$("looseCells").textContent=fmt(s.loose_cells||0);
  $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=s.orb_hit_id?fmt(s.orb_hit_id):"—";
- $("contactAttempts").textContent=fmt(s.contacts||0);$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick";
- const active=s.effect_kind&&s.effect_age<s.effect_duration;
+ $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.physical?" · 25 cm cells / 30 Hz":"");
+ const active=s.effect_running??(s.effect_kind&&s.effect_age<s.effect_duration);
  $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.orb_state===3?"NO CONTACT / MISSED":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
  $("effectMoves").textContent=s.assembly_state===2?fmt(s.assembly_fragments)+" original fragments":s.assembly_state===1?fmt(s.assembly_moves)+" grouped moves":fmt(s.effect_total||0)+" relocated";
 }
@@ -115,7 +139,7 @@ function apply(result,force=false){
   orbTrail.push([s.orb_x,s.orb_y,s.orb_z]);orbTrail=orbTrail.slice(-12)
  }else if(!s.orb_state)orbTrail=[];
  state=s;
- if(changed){grid=decode(s);lastRuns=s.runs;render()}
+ if(changed){grid=decode(s);decodeNativeSurfaces(s);lastRuns=s.runs;render()}
  updateStats(result);refreshAtmosphere();
 }
 async function load(i){
@@ -125,7 +149,7 @@ async function load(i){
   document.querySelectorAll(".scene").forEach(b=>b.classList.toggle("active",Number(b.dataset.scenario)===i));
   $("sceneName").textContent=scenarios[i][1];$("description").textContent=scenarios[i][3];
   $("viewBadge").textContent=result.state.depth===1?"ORTHOGRAPHIC 2D":"ISOMETRIC 3D";$("rotate").disabled=result.state.depth===1;
-  $("effect").hidden=i<6||i>8;$("stopFx").hidden=result.state.depth===1||i>=9;$("throw").hidden=result.state.depth===1||i>=9;
+  $("effect").hidden=i<6||i>8;$("stopFx").hidden=result.state.depth===1||(i>=9&&i<=11);$("throw").hidden=result.state.depth===1||(i>=9&&i<=11);
   $("effect").textContent=i===6?"✦ Burst":i===7?"◉ Vortex":"✦ Fountain";
   $("inspector").textContent="No selection";apply(result,true);status("Native engine ready · click a voxel to edit");
  }catch(e){status(e.message)}finally{busy=false}
@@ -149,10 +173,10 @@ $("reset").onclick=()=>load(scene);
 $("effect").onclick=async()=>{if(busy||scene<6||scene>8)return;setPlaying(false);busy=true;
  try{apply(await call({op:"effect",kind:scene-5}),true);status("Native choreography active · all voxel identities preserved")}
  catch(e){status(e.message)}finally{busy=false}
- if(state?.effect_kind){setPlaying(true);loop()}
+ if(state?.effect_running){setPlaying(true);loop()}
 };
 $("stopFx").onclick=async()=>{if(busy)return;setPlaying(false);busy=true;try{apply(await call({op:"stop_effect"}));status("Effect stopped; world preserved")}catch(e){status(e.message)}finally{busy=false}};
-$("throw").onclick=()=>{if(!state||state.depth===1||scene>=9)return;mode=mode==="throw"?"erase":"throw";$("throw").setAttribute("aria-pressed",String(mode==="throw"));document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));status(mode==="throw"?"Click a visible voxel to throw the fictional orb":"Tool: erase")};
+$("throw").onclick=()=>{if(!state||state.depth===1||(scene>=9&&scene<=11))return;mode=mode==="throw"?"erase":"throw";$("throw").setAttribute("aria-pressed",String(mode==="throw"));document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));status(mode==="throw"?"Click a visible voxel to throw the fictional orb":"Tool: erase")};
 $("renderer").onchange=()=>render();
 $("solver").onchange=()=>status($("solver").value==="cached"?"Support cached; only active granular/liquid cells are traversed when structures are grounded.":"Reference full scan; same movement rules.");
 $("tools").onclick=e=>{const b=e.target.closest("button[data-mode]");if(!b)return;mode=b.dataset.mode;$("throw").setAttribute("aria-pressed","false");document.querySelectorAll("[data-mode]").forEach(el=>el.classList.toggle("active",el===b));status("Tool: "+mode)};
@@ -167,17 +191,27 @@ function resize(){
  ctx.setTransform(dpr,0,0,dpr,0,0);if(state)render();
 }
 new ResizeObserver(resize).observe(canvas);
-function pointIn(p,px,py){let prev=0;for(let i=0;i<p.length;i++){let a=p[i],b=p[(i+1)%p.length];let cross=(b[0]-a[0])*(py-a[1])-(b[1]-a[1])*(px-a[0]);if(Math.abs(cross)<.00001)continue;let sign=Math.sign(cross);if(prev&&prev!==sign)return false;prev=sign}return true}
+let refDepth=null,refImage=null,refOwners=null;
 function polygon(p,color,hit){
- const xs=p.map(q=>q[0]),ys=p.map(q=>q[1]);if(Math.max(...xs)<0||Math.min(...xs)>width||Math.max(...ys)<0||Math.min(...ys)>height)return;
- if(useGPU){
-  const c=rgb.get(color);
-  for(const i of [0,1,2,0,2,3])vertex(p[i],c);
- }else{
-  ctx.fillStyle=color;ctx.beginPath();ctx.moveTo(...p[0]);for(let i=1;i<p.length;i++)ctx.lineTo(...p[i]);ctx.closePath();ctx.fill();
-  if(showGrid){ctx.strokeStyle="#17202c80";ctx.lineWidth=.55;ctx.stroke()}
+ let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+ for(const q of p){minX=Math.min(minX,q[0]);minY=Math.min(minY,q[1]);maxX=Math.max(maxX,q[0]);maxY=Math.max(maxY,q[1])}
+ if(maxX<0||minX>width||maxY<0||minY>height)return;
+ if(useGPU){const c=rgb.get(color);for(const i of [0,1,2,0,2,3])vertex(p[i],c)}
+ faces.push({p,minX,minY,maxX,maxY,color:rgbBytes.get(color),...hit});
+}
+function renderReference(){
+ const W=canvas.width,H=canvas.height;
+ if(!refImage||refImage.width!==W||refImage.height!==H){refImage=ctx.createImageData(W,H);refDepth=new Float32Array(W*H);refOwners=new Uint32Array(W*H)}
+ refImage.data.fill(0);refDepth.fill(Infinity);if(showGrid)refOwners.fill(0);
+ for(let i=0;i<faces.length;i++)rasterFace(faces[i],W,H,W/width,H/height,refDepth,refImage.data,showGrid?refOwners:null,i+1);
+ if(showGrid){
+  for(let y=0;y<H-1;y++)for(let x=0;x<W-1;x++){
+   let i=y*W+x,n=refOwners[i];if(n&&((refOwners[i+1]&&refOwners[i+1]!==n)||(refOwners[i+W]&&refOwners[i+W]!==n))){
+    refImage.data[i*4]*=.72;refImage.data[i*4+1]*=.72;refImage.data[i*4+2]*=.72
+   }
+  }
  }
- faces.push({p,...hit});
+ ctx.putImageData(refImage,0,0)
 }
 function render2d(){
  const scale=Math.min((width-48)/state.width,(height-55)/state.height)*zoom;
@@ -192,24 +226,21 @@ function renderIso(){
  const scale=Math.min((width-50)/(uw+vd+2),(height-60)/((uw+vd)*.49+state.height*.94+2))*zoom;
  const ox=width/2+(vd-uw)*scale/2+panX;
  const oy=(height-((uw+vd)*.49+state.height*.94)*scale)/2+state.height*scale*.94+panY;
- transform={scale,ox,oy,flat:false};
- const P=(u,v,z)=>[ox+(u-v)*scale,oy+(u+v)*scale*.49-z*scale*.94];
+ transform={scale,ox,oy,flat:false,depthExtent:extentFor(uw,vd,state.height)};
+ const P=(u,v,z)=>projectIso(u,v,z,transform);
  const [axisU,axisV]=axes();
- // Painter buckets sort exposed voxel faces by view-space depth, not creation order.
- const buckets=Array.from({length:uw+vd+state.height+1},()=>[]);
- for(let z=0;z<state.height;z++)for(let y=0;y<state.depth;y++)for(let x=0;x<state.width;x++){
-  let m=cell(x,y,z);if(!m)continue;
-  const top=!cell(x,y,z+1),sideU=!cell(x+axisU[0],y+axisU[1],z),sideV=!cell(x+axisV[0],y+axisV[1],z);
+ // Mesh visibility is extracted by Blood, not inferred in JavaScript.
+ // The camera merely selects the two facing sides from native face masks.
+ const uBit=[2,8,4,16][rotation],vBit=[8,4,16,2][rotation];
+ for(const run of nativeSurfaces)for(let index=run.start;index<run.end;index++){
+  const m=run.material,mask=run.mask;
+  const top=(mask&1)!==0,sideU=(mask&uBit)!==0,sideV=(mask&vBit)!==0;
   if(!top&&!sideU&&!sideV)continue;
-  let [u,v]=orient(x,y);buckets[u+v+z].push({x,y,z,u,v,m,top,sideU,sideV});
- }
- // Cast a subtle ground-plane outline; all colored faces are actual occupied voxels.
- if(!useGPU){ctx.strokeStyle="#516471";ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(...P(0,0,0));ctx.lineTo(...P(uw,0,0));ctx.lineTo(...P(uw,vd,0));ctx.lineTo(...P(0,vd,0));ctx.closePath();ctx.stroke()}
- for(const bucket of buckets)for(const c of bucket){
-  const {u,v,z,x,y,m}=c;const hit={x,y,z};const pal=palette[m][(x*17+y*13+z*7)%4];
-  if(c.sideU)polygon([P(u+1,v,z),P(u+1,v+1,z),P(u+1,v+1,z+1),P(u+1,v,z+1)],pal[1],{...hit,normal:[...axisU,0]});
-  if(c.sideV)polygon([P(u,v+1,z),P(u+1,v+1,z),P(u+1,v+1,z+1),P(u,v+1,z+1)],pal[2],{...hit,normal:[...axisV,0]});
-  if(c.top)polygon([P(u,v,z+1),P(u+1,v,z+1),P(u+1,v+1,z+1),P(u,v+1,z+1)],pal[0],{...hit,normal:[0,0,1]});
+  const x=index%state.width,y=Math.floor(index/state.width)%state.depth,z=Math.floor(index/(state.width*state.depth));
+  const [u,v]=orient(x,y);const hit={x,y,z};const pal=palette[m][(x*17+y*13+z*7)%4];
+  if(sideU)polygon([P(u+1,v,z),P(u+1,v+1,z),P(u+1,v+1,z+1),P(u+1,v,z+1)],pal[1],{...hit,normal:[...axisU,0]});
+  if(sideV)polygon([P(u,v+1,z),P(u+1,v+1,z),P(u+1,v+1,z+1),P(u,v+1,z+1)],pal[2],{...hit,normal:[...axisV,0]});
+  if(top)polygon([P(u,v,z+1),P(u+1,v,z+1),P(u+1,v+1,z+1),P(u,v+1,z+1)],pal[0],{...hit,normal:[0,0,1]});
  }
 }
 function render(){
@@ -217,10 +248,10 @@ function render(){
  let started=performance.now();ctx.clearRect(0,0,width,height);faces=[];
  useGPU=!!gl&&state.depth>1&&!showGrid&&$("renderer").value==="gpu";
  gpuCanvas.style.visibility=useGPU?"visible":"hidden";
- if(useGPU){const cap=state.occupied*3*6*5;if(gpuVertices.length<cap)gpuVertices=new Float32Array(cap);gpuCount=0}
+ if(useGPU){const cap=nativeFaceCells*3*6*6;if(gpuVertices.length<cap)gpuVertices=new Float32Array(cap);gpuCount=0}
  if(state.depth===1)render2d();else renderIso();
- if(useGPU)flushGPU();
- $("viewBadge").textContent=state.depth===1?"2D · CANVAS":(useGPU?"ISO · WEBGL2":"ISO · CANVAS");
+ if(useGPU)flushGPU();else if(state.depth>1)renderReference();
+ $("viewBadge").textContent=state.depth===1?"2D · CANVAS":(useGPU?"ISO · WEBGL2 DEPTH":"ISO · CPU DEPTH");
  renderMs=performance.now()-started;$("drawMs").textContent=renderMs.toFixed(1)+" ms";$("pixelScale").textContent=(transform.scale*(transform.flat?1:2)*(canvas.width/width)).toFixed(1)+" device px / cell width";refreshAtmosphere();
 }
 // Cosmetic atmospheric rendering reads native effect phase and position.
@@ -304,7 +335,7 @@ function fountainAtmosphere(progress,age){
 let fxFrame=0;
 function drawAtmosphere(now){
  fxFrame=0;fx.clearRect(0,0,width,height);if(!state||!transform)return;
- const active=state.effect_kind&&state.effect_age<state.effect_duration;
+ const active=state.effect_running??(state.effect_kind&&state.effect_age<state.effect_duration);
  if(state.orb_state===1){
   fx.save();fx.globalCompositeOperation="screen";const s=transform.scale;
   for(let i=1;i<orbTrail.length;i++){
@@ -314,7 +345,7 @@ function drawAtmosphere(now){
  }
  if(active){
   const phase=state.effect_age+(playing?Math.min(.92,Math.max(0,(now-effectStamp)/80)):0);
-  const progress=phase/state.effect_duration;
+  const progress=state.effect_kind===3?(phase%state.effect_duration)/state.effect_duration:phase/state.effect_duration;
   if(state.effect_kind===1)prismAtmosphere(progress,phase);
   else if(state.effect_kind===2)stormAtmosphere(progress,phase);
   else if(state.effect_kind===3)fountainAtmosphere(progress,phase)
@@ -331,8 +362,7 @@ function refreshAtmosphere(){if(fxFrame)cancelAnimationFrame(fxFrame);fxFrame=re
 function pick(px,py){
  if(!transform)return null;
  if(transform.flat){let x=Math.floor((px-transform.ox)/transform.scale),z=state.height-1-Math.floor((py-transform.oy)/transform.scale);if(x>=0&&x<state.width&&z>=0&&z<state.height)return{x,y:0,z,normal:[0,0,1]};return null}
- for(let i=faces.length-1;i>=0;i--)if(pointIn(faces[i].p,px,py))return faces[i];
- return null
+ return nearestFace(faces,px,py)
 }
 async function edit(px,py){
  if(busy||!state)return;

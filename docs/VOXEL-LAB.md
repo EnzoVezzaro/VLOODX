@@ -23,8 +23,8 @@ tool, not an authenticated hosted service.
 
 ## Controls
 
-- Eleven scenarios: granular sandbox (2D), fluid barrier
-  (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase.
+- Fifteen scenarios: granular sandbox (2D), fluid barrier
+  (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase, gravity and contacts, Caribbean coastal plaza, river highlands, and calibrated cube workshop.
 - Play/pause, single-step, reset, 1/2/5 steps per request.
 - Dense reference solver or active-cell optimized solver.
 - WebGL2 batched visible faces or Canvas reference; the optional voxel grid
@@ -45,10 +45,7 @@ Materials: 0 empty, 1 stone, 2 sand, 3 water-like material, 4 brick, 5 stucco,
 6 glass, 7 asphalt, 8 grass, 9 roof, 10 trim, 11 leaves, 12 wood.
 
 The dense reference solver visits every grid cell, with deterministic
-bottom-up z order and alternating x/y scan direction. A voxel can transfer
-at most once per tick; free sand/water attempt empty neighbors. Solids are
-supported by six-neighbor connectivity to z=0; disconnected cells fall one
-cell at a time when space exists. This is a connectivity-based collapse model,
+bottom-up z order and alternating x/y scan direction. Granular and liquid material attempt neighboring empty cells; loose solids traverse each intermediate cell during a step. Solids use persistent reciprocal authored bonds to z=0; disconnected cells become loose, translating with fixed-point velocity and swept occupancy contact. This is a connectivity-based collapse model,
 not a stress/bending/fracture or full fluid solver.
 
 The optimized solver caches connected support until a structural edit or
@@ -59,7 +56,7 @@ Tests compare material rasters and stable identity across the two modes.
 
 Native snapshots contain dimensions, tick, occupied count, removed count,
 motion transfers, motion visits, native step time in ns and material RLE
-pairs (count, material). Rendering is derived from state; snapshots are
+pairs (count, material), physical profile metadata and native exposed-face RLE. Rendering is derived from state; snapshots are
 not persistence files. CPU step time excludes native snapshot encoding,
 IPC, browser mesh building, and GPU work. UI shows round-trip and CPU draw
 submission separately; neither is display FPS. WebGL2 renders the actual
@@ -70,7 +67,7 @@ exposed faces in a batch; the solver remains native CPU. No GPU physics claim.
 `blood build vloodx.lab.main --release -o build/vloodx-lab`
 runs the native MCP server standalone. It exposes one tool
 `vloodx_lab` with op reset/step/erase/paint/inspect/snapshot/effect/stop_effect/throw. Reset requires
-scenario 0..10; step 1..5; erase radius 0..3; coords bounded by world; material
+scenario 0..14; step 1..5; erase radius 0..3; coords bounded by world; material
 1..12. Changes affect only the ephemeral world, never project files.
 The original read-only `vloodx-mcp` server remains available for isolated
 2D scenario calls.
@@ -137,3 +134,34 @@ including material conservation and object IDs. See
   separately. The browser has a fixed clock with capped catch-up.
 - See [engine research playbook](physics/ENGINE-PLAYBOOK.md) and
   [visual target](VISUAL-TARGET.md).
+
+## Matter Lab 0.4: finer worlds and explicit physical scale
+
+- Caribbean coastal plaza: 192 × 128 × 40, 139,796 occupied cells.
+- River highlands: 144 × 96 × 72, 197,638 occupied cells.
+- Calibrated cube workshop: 48 × 36 × 32. Individually identifiable stone,
+  glass and wood cubes fall, a separate cube slides, and a cube lands on
+  another cube. These are ordinary game-physics fixtures.
+- The three new scenes select 0.25 m cubic cells and a 30 Hz native tick.
+  Fixed-point acceleration approximates 9.81 m/s² using 11 or 12 subcell
+  units per tick, with a deterministic fractional carry over 625 ticks.
+  Gravity is independent of material. Ground friction uses a bounded
+  tangential deceleration proxy (coefficient 0.5); restitution coefficients
+  remain illustrative game-material values. The profile removes automatic
+  downhill sliding for a supported cube. Earlier scenes retain their
+  unitless game timing and artistic behavior; no real-world calibration
+  is claimed for them.
+- Tests check half-second free fall against the analytical distance within
+  grid quantization, equal acceleration for unlike materials, stable
+  stacking, sliding to rest, no spontaneous creation or loss of matter.
+- Native Blood extracts the exposed face mask; the renderer decodes
+  native surface runs and uses a real depth buffer or CPU z-buffer.
+  Fixed-point cell coordinates remain the authoritative physical state.
+- Water lateral transfer requires a loaded column, with corner blocking;
+  the fountain pump runs continuously until stopped. Whole-cell water
+  equilibrium is a cellular approximation, not Navier–Stokes.
+
+Limitations: no continuous rotational rigid-body solver, angular inertia,
+density-dependent 3D impulse exchange, calibrated pairwise friction,
+deformable stress, or continuous fluids. Geometry remains stylized; the
+quarter-meter scale is separate from the projected screen-pixel size.

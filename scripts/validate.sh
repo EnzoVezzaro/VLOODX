@@ -18,3 +18,6 @@ python3 scripts/verify-lab.py
 python3 scripts/verify-effects.py
 
 python3 scripts/verify-physics.py
+blood build vloodx.landscape_benchmark.main --release -o build/vloodx-landscapes
+./build/vloodx-landscapes
+node scripts/verify-depth.mjs

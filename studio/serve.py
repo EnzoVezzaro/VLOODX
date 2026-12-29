@@ -84,7 +84,7 @@ def main():
             if self.path=="/":
                 content=(STUDIO/"index.html").read_text().replace("__SESSION_TOKEN__",token)
                 return self.reply(200,content.encode(),"text/html; charset=utf-8")
-            files={"/lab.js":("lab.js","text/javascript"),"/style.css":("style.css","text/css")}
+            files={"/lab.js":("lab.js","text/javascript"),"/depth.mjs":("depth.mjs","text/javascript"),"/style.css":("style.css","text/css")}
             if self.path in files:
                 f,typ=files[self.path]
                 return self.reply(200,(STUDIO/f).read_bytes(),typ)

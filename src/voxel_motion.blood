@@ -38,11 +38,29 @@ priv fn rebound(material:u8)->i64 {
     if material==6 { 48 } else if material==10 { 32 } else { 16 }
 }
 
+// Quarter-meter cells and 30 Hz: 9.81 m/s² * 256 / (0.25 * 30²)
+// = 11.1616 subcell units per tick². Distribute the fractional remainder
+// deterministically over a 625-tick period rather than round every step.
+priv fn gravity_quantum(w:World)->i64 {
+    if !w.physical { return 256 }
+    let phase=(w.tick%625).to_i64()
+    if phase*101%625<101 { 12 } else { 11 }
+}
+
+priv fn brake(v:i64,amount:i64)->i64 {
+    if v>0 { std.num.max(0,v-amount) } else { std.num.min(0,v+amount) }
+}
+
+priv fn grounded(w:World,i:u64)->bool {
+    let plane=w.width*w.depth
+    i<plane || w.cells[i-plane].material!=0
+}
+
 priv fn integrate_loose(mut w:World,i:u64,sign:i64) {
     let c=w.cells[i]
     let vx=std.num.max(-768,std.num.min(768,c.vx.to_i64()))
     let vy=std.num.max(-768,std.num.min(768,c.vy.to_i64()))
-    let vz=std.num.max(-768,std.num.min(768,c.vz.to_i64()-256))
+    let vz=std.num.max(-768,std.num.min(768,c.vz.to_i64()-gravity_quantum(w)))
     let px=c.rx.to_i64()+vx
     let py=c.ry.to_i64()+vy
     let pz=c.rz.to_i64()+vz
@@ -61,14 +79,24 @@ priv fn integrate_loose(mut w:World,i:u64,sign:i64) {
         rx=0 }
     if b.blocked { vy=-vy*e/256
         ry=0 }
-    if d.blocked {
-        vz=if magnitude(vz)>=512 { -vz*e/256 } else { 0 }
+    if d.blocked || (w.physical && vz<0 && grounded(w,j)) {
+        // Restitution is a bounded game material coefficient. Suppress
+        // numerical chatter below the chosen small-contact threshold.
+        let threshold:i64=if w.physical { 32 } else { 512 }
+        vz=if magnitude(vz)>=threshold { -vz*e/256 } else { 0 }
         rz=0
-        if dz<0 {
+        if dz<0 || (w.physical && grounded(w,j)) {
             // Friction removes tangential energy rather than sticking to a
             // side contact. Small residual speeds are rounded to rest.
-            vx=vx*3/4
-            vy=vy*3/4
+            if w.physical {
+                // Approximate Coulomb tangential deceleration (mu=0.5).
+                // Axis-separable contact, not a rigid-body impulse solver.
+                vx=brake(vx,gravity_quantum(w)/2)
+                vy=brake(vy,gravity_quantum(w)/2)
+            } else {
+                vx=vx*3/4
+                vy=vy*3/4
+            }
             if magnitude(vx)<16 { vx=0
                 rx=0 }
             if magnitude(vy)<16 { vy=0
@@ -78,7 +106,7 @@ priv fn integrate_loose(mut w:World,i:u64,sign:i64) {
             let cx=(j%w.width).to_i64()
             let cy=((j/w.width)%w.depth).to_i64()
             let cz=(j/(w.width*w.depth)).to_i64()
-            if cz>0 && vx==0 && vy==0 {
+            if !w.physical && cz>0 && vx==0 && vy==0 {
                 let slid=settle_slide(mut w,j,cx,cy,cz,sign)
                 j=slid
             }
