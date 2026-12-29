@@ -64,7 +64,9 @@ Measure memory overhead, iteration cost, mutation cost, cache behavior, and wors
 
 ## Simulation scheduling
 
-The initial scalar world step advances only free pixels under a uniform acceleration vector using semi-implicit Euler integration. Other modes are retained unchanged. This is a reference kernel, not yet a complete force, collision, or world-step pipeline.
+The scalar world step currently advances free pixels under a uniform acceleration vector using semi-implicit Euler integration, then runs a pairwise free/free collision pass. The collision prototype treats each pixel as an axis-aligned unit square with equal mass. It resolves overlap along the least-penetration axis and exchanges normal velocity only for closing contacts.
+
+The pair scan is O(n²), handles only free/free contacts, and is a correctness oracle rather than a scalable broadphase. It does not yet model boundaries, connected obstacles, mass differences, friction, rotation, or continuous collision detection. Replace it with a measured spatial broadphase before targeting large scenes.
 
 The runtime should expose an explicit step boundary. A future step pipeline may include command application, broad-phase updates, motion, collision, constraints, material interactions, structural updates, and event publication. Exact ordering must be specified by tests because order affects behavior and determinism.
 
@@ -81,7 +83,7 @@ Each subsystem must document:
 - conservation expectations and intentional losses;
 - overflow, saturation, and invalid-state behavior.
 
-The initial kernel uses world units, seconds, and world units per second for position, timestep, and velocity respectively. Gravity is in world units per second squared. The caller currently owns the fixed-timestep policy and must provide a non-negative timestep. Validation and numerical-stability limits remain to be added.
+The initial kernel uses world units, seconds, and world units per second for position, timestep, and velocity respectively. Gravity is in world units per second squared. The caller currently owns the timestep policy and must provide a non-negative timestep. Validation and numerical-stability limits remain to be added.
 
 A visually plausible result is not sufficient evidence of physically correct behavior. Define domain-appropriate invariants and test them.
 
