@@ -37,6 +37,7 @@ python3 scripts/verify-oriented-raster.py
 python3 scripts/verify-owning-oriented.py
 python3 scripts/verify-oriented-anchors.py
 python3 scripts/verify-oriented-connector-failure.py
+python3 scripts/verify-oriented-angular-cone.py
 python3 scripts/verify-surface-material-adapters.py
 python3 scripts/verify-api-atomicity.py
 python3 scripts/verify-mixed-tick-atomic.py
