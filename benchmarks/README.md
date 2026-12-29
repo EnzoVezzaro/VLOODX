@@ -173,3 +173,41 @@ changed from 11.14 to 8.55 on the plaza, 11.13 to 8.41 on the highlands,
 10.55 to 8.50 on the archipelago and 1.13 to 1.14 on the spillway.
 All 180 snapshot pairs matched after removing step_ns and surface_ns.
 These timings include stdio and JSON decoding, excluding HTTP and drawing.
+
+### Blood CPU rasterizer and UI transport
+
+The release fixture in src/raster_benchmark.blood measures a first draw
+and nine further frames with one optimized step before each draw. The
+step is outside the raster timer. On Apple M2, macOS, Blood 0.0.26,
+1258 × 572, shadows on, coastal plaza at fit, the first frame used
+180,373 visible pixels at 1× and 180,434 at 4×. Eight subsequent frames
+reused solid color and depth. Columns show submitted geometry, first
+raster time, median subsequent raster and packing times, and mean bytes
+of printable pixel runs before JSON escaping.
+
+| Surface and stream | Faces | Cold ms | Raster ms | Pack ms | Run bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1× full | 54,252 | 16.81 | 1.21 | 0.81 | 753,326 |
+| 2× full | 200,763 | 18.78 | 0.98 | 0.93 | 1,122,029 |
+| 4× full | 854,301 | 36.14 | 1.08 | 1.01 | 1,447,838 |
+| 4× incremental | 854,301 | 37.13 | 1.05 | 0.54 | 76,550 |
+
+A separate 64 × 64 × 32 fixture measured release and 80 steps in 1.92 ms
+and 40 combined rain and breeze steps in 2.29 ms. These single samples
+are regression fixtures, not performance thresholds.
+
+The Chrome stream check ran for 4.5 seconds per mode at 1560 × 990 with a
+30 Hz playback target. After excluding four warm-up frames the 4× view
+averaged 30.12 canvas writes/s with a 38.3 ms p95 gap, 130 incremental
+frames and 80,874 mean run bytes. Canvas writes are not display FPS.
+An earlier 4× full-packet run observed 21.96 HTTP frame responses/s with
+1,449,771 mean run bytes. The same response counter with incremental
+updates observed 29.92/s and 81,034 bytes. Moving the camera, editing or
+changing scene invalidates this steady-state comparison.
+
+The independent triangle oracle checks the calibrated workshop at base
+LOD with shadows disabled. Four rotations showed zero face-owner or RGB
+differences. Chrome canvas bytes matched the unpacked native buffer in
+each rotation. Twelve consecutive wave updates matched an independent
+full frame in both owner and RGBA buffers. These checks do not imply
+pixel parity between different shading models, detail levels or scenes.

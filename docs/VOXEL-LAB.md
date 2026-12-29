@@ -31,8 +31,9 @@ tool, not an authenticated hosted service.
   (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase, gravity and contacts, Caribbean coastal plaza, river highlands, calibrated cube workshop, tidal archipelago, rolling and impacts, and lake spillway.
 - Play/pause, single-step, reset, 1/2/5 steps per request.
 - Dense reference solver or active-cell optimized solver.
-- WebGL2 batched visible faces or Canvas reference; the optional voxel grid
-  uses Canvas for individual edge overlays. Rotate, fit, zoom, pan; Focus expands the viewport. The 1 px control sets one device pixel of projected cell width, not world scale.
+- The Blood CPU view has a depth-tested grid option, rotation, fit, zoom,
+  pan and focus. The 1 px control targets a projected base cell one buffer
+  pixel wide. Legacy browser renderers are available for comparison.
 - Erase exactly one cell by default, or select a bounded spherical brush.
   Paint adjacent cells of any supported material. Inspect stable identity.
 
@@ -62,9 +63,10 @@ Native snapshots contain dimensions, tick, occupied count, removed count,
 motion transfers, motion visits, native step time in ns and material RLE
 pairs (count, material), physical profile metadata and native exposed-face RLE. Rendering is derived from state; snapshots are
 not persistence files. CPU step time excludes native snapshot encoding,
-IPC, browser mesh building, and GPU work. UI shows round-trip and CPU draw
-submission separately; neither is display FPS. WebGL2 renders the actual
-exposed faces in a batch; the solver remains native CPU. No GPU physics claim.
+IPC and rasterization. In native mode Draw CPU is the Blood raster time.
+The frame HUD includes transport, decoding and the canvas write. Neither
+counter measures monitor refresh. The separate step round trip includes
+the simulation snapshot and does not include the frame request.
 
 ## Native MCP lab
 
@@ -158,8 +160,8 @@ including material conservation and object IDs. See
 - Tests check half-second free fall against the analytical distance within
   grid quantization, equal acceleration for unlike materials, stable
   stacking, sliding to rest, no spontaneous creation or loss of matter.
-- Native Blood extracts the exposed face mask; the renderer decodes
-  native surface runs and uses a real depth buffer or CPU z-buffer.
+- Blood extracts the exposed face mask. The native renderer reads masks
+  directly and resolves color and picking against the same depth buffer.
   Fixed-point cell coordinates remain the authoritative physical state.
 - Water lateral transfer requires a loaded column, with corner blocking;
   the fountain pump runs continuously until stopped. Whole-cell water
@@ -329,3 +331,44 @@ Scene rain uses an accelerated external dose of a quarter parcel (minimum
 the warm-rain model on a separate brush. Breeze drives exposed water and
 reports air samples without detaching solids. Sculpt / erase permanently
 removes the selected material for this session until scene reset.
+
+### Native resolution and verification
+
+Choose **Surface detail** in the solver panel. Fine projects four solid
+surface tiles along each parent edge. A 25 cm parent has 62.5 mm surface
+pitch while the coastal scene stays 48 × 32 × 10 m. Auto selects 1×, 2×
+or 4× by projected width. Material relief on roof tiles and vegetation is
+derived geometry. The coarse collision envelopes remain unchanged. Water
+uses its own shared-corner height field. The 2D view uses a flat raster.
+
+For an exact editable exception, choose **Settings → Subdivisions per
+edge → 4×**, use Fine, open the microscope on an exposed occupied block,
+paint or erase a fine cell and close the microscope. Blood samples its
+64 entries when meshing that block. This path does not draw independent
+grains in empty blocks or microscopic exceptions at other pitches. Hand
+selection and world sculpting still address the parent. The standalone
+microscope and planar rigid workshop have separate presentation paths.
+
+The HUD distinguishes occupied cells, candidate surface cells, submitted
+faces, detail faces before depth rejection and final visible pixels.
+Reused layers carry their original submission counts. The framebuffer is
+bounded to 1.2 million pixels. A stationary unlinked scene retains at most
+one solid color/depth layer plus liquid indices. The incremental stream
+keeps one previous packed pixel buffer. Each color/owner or depth array
+uses eight bytes per pixel in Blood. Camera changes invalidate the layer.
+Moving or linked scenes may require full geometry work every tick.
+
+**Chrome evidence** from the real CPU render path is available for the
+[same camera at 1×](evidence/native/base.png) and [4×](evidence/native/fine.png),
+the [full plaza](evidence/native/fine-fit.png), [release](evidence/native/release.png),
+[rest](evidence/native/rest.png), [rain](evidence/native/rainAll.png)
+and [breeze](evidence/native/breeze.png).
+
+Run the browser checks only against a newly started disposable studio.
+Both commands reset the scene and the quality test changes material.
+Use an unused port and verify the server started successfully.
+
+```sh
+node scripts/browser-quality.cjs PORT
+node scripts/browser-stream.cjs PORT
+```

@@ -133,15 +133,28 @@ fs.mkdirSync("build/quality",{recursive:true});
  await p.selectOption("#renderer","gpu");await p.waitForFunction(()=>document.querySelector("#viewBadge").textContent.includes("WEBGL2"));
  await p.selectOption("#renderer","native");await ready();
  const timings=[];
+ let prior;
+ const resetPacket=await run("frame",()=>click("rotate"));
+ await ready();
+ assert(!resetPacket.delta);
+ prior=unpackFrame(resetPacket);
+ const camera={...ops.filter(op=>op.op==="frame").at(-1),base:0};
  for(let k=0;k<12;k++){
   const start=Date.now(),packet=reply("frame");
   const result=await run("step",()=>click("step"));
   const frame=(await(await packet).json()).state;
   await ready();
   assert.equal(result.tick,frame.tick);
+  assert(frame.delta);prior=unpackFrame(frame,prior);
   assert.equal(frame.cells>0,true);assert.equal(result.occupied,coast.occupied);
   if(k>=2){assert(frame.reused);timings.push(Date.now()-start)}
  }
+ const full=(await(await p.request.post(origin+"/api/lab",{headers,data:camera})).json()).state;
+ const exact=unpackFrame(full);
+ assert(Buffer.from(exact.rgba).equals(Buffer.from(prior.rgba)));
+ assert(Buffer.from(exact.owners.buffer).equals(Buffer.from(prior.owners.buffer)));
+ const recovered=await run("frame",()=>click("step"));await ready();assert(!recovered.delta);
+ console.log("PASS 12 incremental frames match independent full pixels and picking, stale client recovered");
  console.log("PASS 18 scenes, legacy switch, live native ticks, median step-click to displayed frame ms",timings.sort((a,b)=>a-b)[5]);
  assert.deepEqual(errors,[]);
  }finally{await browser.close()}

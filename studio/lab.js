@@ -213,14 +213,16 @@ function requestFrame(){
  frameTask=(async()=>{
   while(nativeView()){
    const serial=frameSerial,started=performance.now(),request=frameRequest();
+   const key=JSON.stringify(request);
+   if(nativeImage?.key===key)request.base=nativeImage.serial;
    const {state:f}=await call(request);
    if(!nativeView())break;
    if(serial!==frameSerial)continue;
    if(f.tick!==state.tick)throw Error("Frame tick changed · refresh the scene");
-   const {rgba,owners}=unpackFrame(f);
+   const {rgba,owners}=unpackFrame(f,nativeImage);
    if(canvas.width!==f.width||canvas.height!==f.height){canvas.width=f.width;canvas.height=f.height}
    ctx.putImageData(new ImageData(rgba,f.width,f.height),0,0);
-   nativeImage={width:f.width,height:f.height,owners,turn:f.turn};
+   nativeImage={width:f.width,height:f.height,owners,rgba,key,turn:f.turn,serial:f.serial};
    transform={flat:state.depth===1,scale:f.scale*width/f.width,ox:f.ox*width/f.width,oy:f.oy*height/f.height};
    // Retain a visible top-face selection for existing center-target controls.
    faces=[];
@@ -240,7 +242,7 @@ function requestFrame(){
    $("gpuMs").textContent="—";$("drawMs").textContent=(f.raster_ns/1e6).toFixed(2)+" ms";
    $("pixelScale").textContent=(f.scale*(transform.flat?1:2)).toFixed(1)+" buffer px / cell · "+renderMs.toFixed(1)+" ms frame";
    const pitch=state.cell_mm?metric(state.cell_mm/f.detail)+" mm surface pitch · "+metric(state.width*state.cell_mm/1000)+" m wide":"";
-   $("frameReport").textContent=["Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px",f.detail+"× surface LOD · "+fmt(f.fine_faces)+" detail faces",pitch,f.reused?"Solid layer reused":"Fresh raster",
+   $("frameReport").textContent=["Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px",f.detail+"× surface LOD · "+fmt(f.fine_faces)+" detail faces",pitch,(f.reused?"Solid layer reused":"Fresh raster")+" · "+(f.delta?"Δ ":"")+fmt(f.pixels.length)+" B",
     f.edited_blocks?fmt(f.edited_blocks)+" edited 4³ blocks meshed":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
    canvas.dataset.lod=f.detail;canvas.dataset.tick=f.tick;canvas.dataset.renderer="native";
    break;

@@ -167,3 +167,11 @@ before depth rejection and is included in faces. edited_blocks counts
 visible candidate blocks meshed from linked 4³ material exceptions. Other
 pitches retain a separate microscope. reused indicates a retained native
 solid color/depth layer. The liquid surface is still drawn at every tick.
+
+Omit base or send zero for a self-contained frame. To request incremental
+transport, echo the previous frame serial as base. If delta is true,
+initialize the output from that exact previous frame and decode the same
+runs. ASCII 47 followed by four six-bit digits encodes a count of unchanged
+pixels to skip. Every other record overwrites both RGB and face owner.
+An unexpected base or a size change produces a full frame. Clients must
+reject malformed runs, missing bases and incomplete buffers.

@@ -17,6 +17,9 @@ pub struct View {
 
 @derive(std.Json)
 pub struct Frame {
+    pub serial:u64
+    pub base:u64
+    pub delta:bool
     pub width:u64
     pub height:u64
     pub turn:u64
@@ -241,12 +244,24 @@ priv fn streak(w:World,mut f:Film,col:u64,z:u64,rain:bool) {
 
 // 9 printable bytes per run: count minus one, RGB24, face owner24.
 // Each group uses six-bit digits starting at ASCII 48, little endian.
-priv fn pack_film(f:Film,start:u64)->Frame {
+priv fn pack_film(f:Film,start:u64,history:FrameHistory,base:u64)->Frame {
+    let delta=base>0 && base==history.serial && f.view.width==history.width &&
+        f.view.height==history.height && f.pixels.len()==history.previous.len()
     let now=std.perf.now_ns()
     let out=std.bytes.Bytes.with_capacity(f.pixels.len())
     let i:u64=0
     let visible:u64=0
     while i<f.pixels.len() {
+        if delta && history.previous[i]==f.pixels[i] {
+            let first=i
+            while i<f.pixels.len() && history.previous[i]==f.pixels[i] {
+                if f.pixels[i]>>24!=0 { visible+=1 }
+                i+=1
+            }
+            out.push_byte(47)
+            for shift in 0..4 { out.push_byte((48+(((i-first)>>(shift*6))&63)).to_u8()) }
+            continue
+        }
         let p=f.pixels[i]
         let j=i+1
         while j<f.pixels.len() && j-i<64 && f.pixels[j]==p { j+=1 }
@@ -256,11 +271,27 @@ priv fn pack_film(f:Film,start:u64)->Frame {
         i=j
     }
     let pixels=std.bytes.Bytes.into_str(move out) ?? ""
-    Frame { reused:f.reused,width:f.view.width,height:f.view.height,turn:f.view.turn,tick:0,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,
+    Frame { delta,base:if delta { base } else { 0 },serial:history.serial%2147483647+1,reused:f.reused,width:f.view.width,height:f.view.height,turn:f.view.turn,tick:0,scale:f.scale,ox:f.ox,oy:f.oy,cells:f.cells,faces:f.faces,
         detail:f.view.detail,edited_blocks:f.edited_blocks,fine_faces:f.fine_faces,visible_pixels:visible,raster_ns:now-start,pack_ns:std.perf.now_ns()-now,pixels:move pixels }
 }
 
+pub struct FrameHistory {
+    priv previous:Vec<u64>
+    priv serial:u64
+    priv width:u64
+    priv height:u64
+}
+
+pub fn empty_history()->FrameHistory {
+    FrameHistory { previous:[],serial:0,width:0,height:0 }
+}
+
 pub fn raster(mut w:World,v:View)->Option<Frame> {
+    let history=empty_history()
+    next_frame(mut w,v,mut history,0)
+}
+
+pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> {
     if v.detail!=0 && v.detail!=1 && v.detail!=2 && v.detail!=4 { return .None }
     if v.width<96 || v.height<96 || v.width>1920 || v.height>1280 || v.width*v.height>1200000 || v.turn>3 ||
         v.zoom<1 || v.zoom>16000 || v.pan_x< -100000 || v.pan_x>100000 || v.pan_y< -100000 || v.pan_y>100000 || rigid_scene(w) { return .None }
@@ -273,7 +304,11 @@ pub fn raster(mut w:World,v:View)->Option<Frame> {
     }
     for k in 0..w.env.rain_hits.len()/3 { streak(w,mut f,w.env.rain_hits[k*3],w.env.rain_hits[k*3+1],true) }
     for k in 0..w.env.wind.len()/2 { streak(w,mut f,w.env.wind[k*2],w.env.wind[k*2+1],false) }
-    let result=pack_film(f,start)
+    let result=pack_film(f,start,history,base)
+    history.serial=result.serial
+    history.width=v.width
+    history.height=v.height
+    history.previous=move f.pixels
     result.tick=w.tick
     .Some(move result)
 }
@@ -404,4 +439,22 @@ test "unchanged terrain reuses depth but fresh water and camera edits invalidate
     assert erase(mut w,12,5,5)
     let .Some(cut)=raster(mut w,v) else { assert false }
     assert !cut.reused && cut.pixels!=rot.pixels
+}
+
+test "frame history skips identical runs and stale clients get independent full frames" {
+    let .Some(w)=new(12,12,8) else { assert false }
+    floor(mut w,1)
+    let v=View {width:400,height:300,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:false,detail:4}
+    let h=empty_history()
+    let .Some(a)=next_frame(mut w,v,mut h,0) else { assert false }
+    let .Some(b)=next_frame(mut w,v,mut h,a.serial) else { assert false }
+    assert !a.delta && b.delta && b.pixels.len()==5 && b.base==a.serial
+    let .Some(c)=next_frame(mut w,v,mut h,a.serial) else { assert false }
+    assert !c.delta && c.pixels==a.pixels
+    assert put(mut w,4,4,1,4)
+    let .Some(d)=next_frame(mut w,v,mut h,c.serial) else { assert false }
+    assert d.delta && d.pixels.len()>5 && d.pixels.len()<c.pixels.len()
+    v.width+=1
+    let .Some(e)=next_frame(mut w,v,mut h,d.serial) else { assert false }
+    assert !e.delta && e.base==0
 }
