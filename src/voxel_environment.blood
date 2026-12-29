@@ -1,0 +1,164 @@
+namespace vloodx.voxel
+
+// Counters are measurements, never extra inventories of the voxel water.
+@derive(Copy,std.Json)
+pub struct EnvironmentReport {
+    pub x0:u64
+    pub y0:u64
+    pub flow:bool
+    pub detailed:bool
+    pub wet:u64
+    pub hydro_steps:u64
+    pub flux_q:u64
+    pub cfd_steps:u64
+    pub projected:bool
+    pub divergence:f64
+    pub rain_ticks:u64
+    pub air_mm3:u64
+    pub supply_mm3:u64
+    pub retained_mm3:u64
+    pub soil_mm3:u64
+    pub runoff_cells:u64
+    pub eroded:u64
+    pub thermal_contacts:u64
+}
+
+priv struct Environment {
+    report:EnvironmentReport
+    u:Vec<f64>
+    v:Vec<f64>
+    air:Vec<vloodx.atmosphere.Atmosphere>
+    rain_x:u64
+    rain_y:u64
+    store:Vec<u64>
+}
+
+priv fn environment_new()->Environment {
+    Environment { report:EnvironmentReport { x0:0,y0:0,flow:false,detailed:false,wet:0,hydro_steps:0,
+        flux_q:0,cfd_steps:0,projected:false,divergence:0.0,rain_ticks:0,air_mm3:0,supply_mm3:0,
+        retained_mm3:0,soil_mm3:0,runoff_cells:0,eroded:0,thermal_contacts:0 },
+        u:Vec.filled(64,0.0),v:Vec.filled(64,0.0),air:[],rain_x:0,rain_y:0,store:[] }
+}
+
+pub fn focus_flow(mut w:World,x:u64,y:u64,detailed:bool)->bool {
+    if w.width<8 || w.depth<8 || x>=w.width || y>=w.depth { return false }
+    w.env.report.x0=if x<4 { 0 } else { std.num.min(w.width-8,x-4) }
+    w.env.report.y0=if y<4 { 0 } else { std.num.min(w.depth-8,y-4) }
+    w.env.report.flow=true
+    w.env.report.detailed=detailed
+    w.env.report.projected=false
+    w.env.u=Vec.filled(64,0.0)
+    w.env.v=Vec.filled(64,0.0)
+    true
+}
+
+priv fn flow_index(w:World,k:u64)->u64 {
+    (w.env.report.y0+k/8)*w.width+w.env.report.x0+k%8
+}
+
+priv fn inside_flow(w:World,i:u64)->bool {
+    let x=i%w.width
+    let y=i/w.width
+    let r=w.env.report
+    r.flow && x>=r.x0 && x<r.x0+8 && y>=r.y0 && y<r.y0+8
+}
+
+// Hydro predicts depth-averaged momentum. Only a completely wet, continuous
+// patch may use the periodic projection. No CFD mass crosses its perimeter.
+priv fn project_patch(mut e:Environment,dx:f64,dt:f64,nu:f64)->bool {
+    let .Some(p)=vloodx.cfd.new(8,8.0*dx,nu,1000.0) else { return false }
+    for k in 0..64 {
+        let west=if k%8==0 { k+7 } else { k-1 }
+        let south=if k<8 { k+56 } else { k-8 }
+        if !vloodx.cfd.set_faces(mut p,k%8,k/8,(e.u[k]+e.u[west])*0.5,(e.v[k]+e.v[south])*0.5) { return false }
+    }
+    let .Some(_report)=vloodx.cfd.step(mut p,dt) else { return false }
+    let out=vloodx.cfd.snapshot(p)
+    e.report.divergence=out.divergence_l2_s1
+    e.report.cfd_steps+=1
+    for k in 0..64 {
+        e.u[k]=0.5*(e.u[k]+out.vx_ms[k])
+        e.v[k]=0.5*(e.v[k]+out.vy_ms[k])
+    }
+    true
+}
+
+priv fn surface_flux(mut w:World,h:vloodx.hydro.World,k:u64,j:u64,ratio:f64,g:f64) {
+    let a=flow_index(w,k)
+    let b=flow_index(w,j)
+    if !wave_connected(w.water,a,b) { return }
+    let .Some(left)=vloodx.hydro.at(h,k%8,k/8) else { return }
+    let .Some(right)=vloodx.hydro.at(h,j%8,j/8) else { return }
+    let north=j==k+8
+    let speed=if north { w.env.v[k]+w.env.v[j] } else { w.env.u[k]+w.env.u[j] }
+    let q=vloodx.hydro.discharge(left,right,g,north)
+    // Blend reconstructed discharge with the projected advective component.
+    let flux=if w.env.report.projected { 0.5*q+0.125*speed*(left.depth_m+right.depth_m) } else { q }
+    let amount=wave_clamp((flux*ratio).to_i64(),-32,32)
+    let moved=wave_transfer(mut w.water,a,b,amount)
+    w.env.report.flux_q+=magnitude(moved).to_u64()
+    if north { w.water.north_q[a]=moved } else { w.water.east_q[a]=moved }
+}
+
+priv fn solve_surface(mut w:World)->bool {
+    w.env.report.projected=false
+    w.env.report.wet=0
+    if !w.env.report.flow { return false }
+    let dx=w.cell_mm.to_f64()/1000.0
+    let g=w.gravity_mm.to_f64()/1000.0
+    let .Some(h)=vloodx.hydro.new(8,8,dx,dx,g) else { return false }
+    let plane=w.width*w.depth
+    let level=w.water.surface[flow_index(w,0)]
+    let full=true
+    for k in 0..64 {
+        let i=flow_index(w,k)
+        let z=w.water.surface[i]
+        if z==0 || z!=level { full=false }
+        if z==0 {
+            if !vloodx.hydro.set(mut h,k%8,k/8,0.0,0.0,0.0,100.0) { return false }
+            continue
+        }
+        let bed=z
+        while bed>0 && liquid_cell(w.cells[(bed-1)*plane+i]) { bed-=1 }
+        let depth=((z-bed).to_f64()+w.water.height_q[i].to_f64()/256.0)*dx
+        if !vloodx.hydro.set(mut h,k%8,k/8,depth,w.env.u[k],w.env.v[k],bed.to_f64()*dx) { return false }
+        w.env.report.wet+=1
+    }
+    if w.env.report.wet==0 { return false }
+    let .Some(report)=vloodx.hydro.step(mut h,1.0/30.0) else { return false }
+    let drag=0.99-w.water.resistance.to_f64()/8192.0
+    for k in 0..64 {
+        let .Some(c)=vloodx.hydro.at(h,k%8,k/8) else { return false }
+        w.env.u[k]=if c.depth_m>0.00001 { drag*c.qx_m2s/c.depth_m } else { 0.0 }
+        w.env.v[k]=if c.depth_m>0.00001 { drag*c.qy_m2s/c.depth_m } else { 0.0 }
+    }
+    if full && w.env.report.detailed {
+        let ok=project_patch(mut w.env,dx,report.dt_s,0.000001+w.water.resistance.to_f64()*0.000001)
+        w.env.report.projected=ok
+    }
+    let ratio=256.0*report.dt_s/(dx*dx)
+    for k in 0..64 {
+        if k%8<7 { surface_flux(mut w,h,k,k+1,ratio,g) }
+        if k<56 { surface_flux(mut w,h,k,k+8,ratio,g) }
+    }
+    w.env.report.hydro_steps+=1
+    true
+}
+
+test "coastal and river patches exchange conservative surface flux and project only on open water" {
+    for id in [12u64,13u64] {
+        let .Some(w)=scenario(id) else { assert false }
+        let x=w.env.report.x0+4
+        let y=w.env.report.y0+4
+        let live=w.live
+        assert water_ripple(mut w,x.to_i64(),y.to_i64())
+        assert focus_flow(mut w,x,y,true)
+        for _ in 0..4 { step(mut w,true) }
+        assert w.env.report.hydro_steps==4 && w.env.report.flux_q>0
+        assert w.env.report.cfd_steps>0 && w.env.report.divergence<0.0001
+        assert w.live==live && water_balance(w)==0
+        assert focus_flow(mut w,1,1,true)
+        step(mut w,true)
+        assert !w.env.report.projected
+    }
+}
