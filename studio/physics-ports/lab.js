@@ -1,6 +1,6 @@
 const $=id=>document.getElementById(id);
 const canvas=$("view"),ctx=canvas.getContext("2d"),token=document.querySelector('meta[name="vloodx-token"]').content;
-let state=null,mode="hydro",busy=false,playing=false,runId=0,pickPoints=[];
+let state=null,mode="hydro",tail=Promise.resolve(),playing=false,runId=0,pickPoints=[];
 const info={
  hydro:["CONSERVATIVE FINITE VOLUME","Coastal basin","Water depth • wet/dry shore • bathymetry • conserved volume","Depth-averaged free-surface hydrodynamics solves water depth and both momentum components with gravity, adaptive CFL time steps and reflecting walls. Click a wet tile to redistribute water into an actual propagating disturbance."],
  particles:["POSITION-BASED FLUIDS","3D particle tank","Native particle positions • fixed 120 Hz • compression-only constraint","Original bounded PBF reference with gravity, pressure correction, velocity smoothing and static boundary contacts. Mass and nominal particle volume are conserved; density is approximate."],
@@ -14,8 +14,30 @@ const fmt=(v,d=3)=>Number(v).toLocaleString(undefined,{maximumFractionDigits:d})
 function status(text){$("status").textContent=text}
 function stop(){playing=false;runId++;$("play").textContent="Play"}
 async function call(args){const r=await fetch("/api/lab",{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)}),j=await r.json();if(!r.ok)throw Error(j.error||"Native request failed");return j}
-async function request(args){if(busy)return false;busy=true;try{const result=await call(args);state=result.state;render(state);status("Native Blood state · "+fmt(result.roundtrip_ms,2)+" ms round trip");return true}catch(e){status(e.message);stop();return false}finally{busy=false}}
-async function load(next){if(busy)return;stop();mode=next;const a=info[mode];$("model").textContent=a[0];$("scene").textContent=a[1];$("legend").textContent=a[2];$("description").textContent=a[3];$("windBox").hidden=mode!=="weather";document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));await request({op:"reset",mode})}
+// Process one native command at a time. Change the active renderer only
+// when the matching reset succeeds, including during playback.
+function request(args){
+ tail=tail.then(async()=>{
+  try{
+   const result=await call(args);
+   if(args.op==="reset"){
+    mode=args.mode;
+    const [model,scene,legend,description]=info[mode];
+    for(const [id,text] of Object.entries({model,scene,legend,description}))$(id).textContent=text;
+    $("windBox").hidden=mode!=="weather";
+    document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));
+   }
+   state=result.state;
+   if(mode==="weather"){
+    const wind=state.summary.wind_mm_s/1000;
+    $("wind").value=String(wind);$("windValue").textContent=wind;
+   }
+   render(state);status("Native Blood state · "+fmt(result.roundtrip_ms,2)+" ms round trip");
+  }catch(e){status(e.message);stop()}
+ });
+ return tail;
+}
+function load(next){stop();return request({op:"reset",mode:next})}
 function poly(points,fill,stroke){ctx.beginPath();for(let i=0;i<points.length;i++)i?ctx.lineTo(...points[i]):ctx.moveTo(...points[i]);ctx.closePath();ctx.fillStyle=fill;ctx.fill();if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=.7;ctx.stroke()}}
 function shade(rgb,f){return "rgb("+rgb.map(c=>Math.max(0,Math.min(255,Math.round(c*f)))).join(",")+")"}
 function background(){const g=ctx.createLinearGradient(0,0,1100,620);g.addColorStop(0,"#142c3f");g.addColorStop(1,"#091724");ctx.fillStyle=g;ctx.fillRect(0,0,1100,620)}
@@ -103,5 +125,5 @@ document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>load(b.dataset
 $("reset").onclick=()=>load(mode);$("step").onclick=()=>{stop();request({op:"step",steps:mode==="weather"?12:mode==="particles"||mode==="earth"?12:4})};
 $("play").onclick=()=>{if(playing){stop();return}playing=true;runId++;$("play").textContent="Pause";loop(runId)};
 $("wind").onchange=()=>{const v=Number($("wind").value);$("windValue").textContent=v;request({op:"wind",wind:Math.round(v*1000)})};
-canvas.onclick=e=>{if((mode!=="hydro"&&mode!=="cfd")||busy)return;let rect=canvas.getBoundingClientRect(),x=(e.clientX-rect.left)*1100/rect.width,y=(e.clientY-rect.top)*620/rect.height;if(mode==="cfd"){let xx=Math.floor((x-300)/500*state.width),yy=Math.floor((536-y)/500*state.height);if(xx>=0&&xx<state.width&&yy>=0&&yy<state.height)request({op:"disturb",x:xx,y:yy});return}let best=null,d=100;for(const p of pickPoints){let v=(p.sx-x)**2+(p.sy-y)**2;if(v<d){d=v;best=p}}if(best)request({op:"disturb",x:best.x,y:best.y})};
+canvas.onclick=e=>{if((mode!=="hydro"&&mode!=="cfd")||!state)return;let rect=canvas.getBoundingClientRect(),x=(e.clientX-rect.left)*1100/rect.width,y=(e.clientY-rect.top)*620/rect.height;if(mode==="cfd"){let xx=Math.floor((x-300)/500*state.width),yy=Math.floor((536-y)/500*state.height);if(xx>=0&&xx<state.width&&yy>=0&&yy<state.height)request({op:"disturb",x:xx,y:yy});return}let best=null,d=100;for(const p of pickPoints){let v=(p.sx-x)**2+(p.sy-y)**2;if(v<d){d=v;best=p}}if(best)request({op:"disturb",x:best.x,y:best.y});else status("Click a wet tile to disturb the water")};
 load("hydro");

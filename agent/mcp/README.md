@@ -105,3 +105,9 @@ Scenario 17 starts hydraulic transport at resistance 128. Operation
 resistance accepts viscosity 64..1024. Snapshots report water_resistance
 and cumulative horizontal water_transfers. Effect kind 6 enables bank
 erosion. Reset clears the coefficient and counters to the scenario defaults.
+
+Reset accepts optional cell_mm (50..1000) and gravity_mm (1000..25000 mm/s²,
+default 9810) for voxel scenes. Omit both for scene defaults. A custom gravity
+requires a metric edge. Scenario 16 has fixed SI geometry. Invalid profiles
+leave the current world intact. The drop operation sweeps the selected
+column to its first native contact, even when the selected material moves.

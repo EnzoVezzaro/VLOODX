@@ -189,7 +189,7 @@ quarter-meter scale is separate from the projected screen-pixel size.
 - The new **Wind gust** and **Rain recirculation** controls transfer existing
   material through native occupancy rules, not a meteorological solver.
   **Cut column** is an explicit material edit with normal support settling.
-  **Drop sky prism** is a fictional arcade spectacle with a scripted vertical
+  **Drop bomb** is a fictional arcade spectacle with a scripted vertical
   appearance, not a physical weapon or energy/damage model.
 - **Micro lab** is a separate native 2.5 mm grain workshop. Activated individual grains move through contiguous fine cells under fixed-point gravity at 240 Hz, stop on occupied material, and conserve occupancy; up to 10,000 may be activated in the bounded fine solver. The vertical slice is rendered from native state. It is not linked to coarse-world edits.
 - Tidal archipelago provides broad ocean wave surfaces, rocky islands, beaches, native foliage and a lighthouse.
@@ -244,3 +244,28 @@ Unchanged land vertices stay resident during wave-only redraws.
 Actual Chrome captures from the native lab show the [market](evidence/market.png),
 [rolling workshop at tick 60](evidence/rigid-60.png) and
 [spillway at tick 100](evidence/flood-end.png).
+
+## Controls and settings
+
+**Drop bomb** sends one arcade prism down a visible column near the center.
+**Aim bomb** arms the pointer for repeated targeted drops. Click a voxel to
+choose its column. Escape cancels aiming. Stop FX cancels an in-flight prism
+and pauses playback. Native contact chooses the first occupied cell. A
+completely empty column is a miss. The base layer remains fixed. The
+fictional transfer pattern is not a real-world weapon model.
+
+Settings saves the cube edge, gravity, starting zoom, sun shadows and
+play-after-edit preference in this browser. Changing a physical profile
+resets the scene. View settings leave material edits intact. The edge changes
+world dimensions and calibrated loose-body gravity at fixed cell count.
+Fine cells inherit 1/100 of the edge. The separate grain test remains at
+2.5 mm. Playback rate changes wall-clock pacing. It does not recalibrate
+gravity, the grid transport rules, arcade effects or the rigid SI workshop.
+Select Scene default to restore each scene's original clock and scale.
+
+Run `node scripts/browser-controls.cjs PORT` with Playwright and Chrome on
+a disposable Matter Lab and `node scripts/browser-physics.cjs PORT` on the
+separate reference lab. Both reset ephemeral worlds. The controls test
+delays one step and verifies that drop, stop and reset still arrive in order.
+
+[Settings screenshot](evidence/settings.png) · [Native prism impact](evidence/impact.png)

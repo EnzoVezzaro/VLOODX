@@ -20,6 +20,8 @@ pub struct MicroWorld {
     priv sleepers:Vec<Grain>
     priv next_id:u64
     priv check_support:bool
+    priv cell_mm:u64
+    priv gravity_mm:u64
     priv linked:bool
     priv physics_ticks:u64
     priv quota_stalls:u64
@@ -90,7 +92,7 @@ pub fn new(width:u64,depth:u64,height:u64,max_chunks:u64,max_overrides:u64)->Opt
     if capacity>1048576 || max_chunks>1048576 || max_overrides>1048576 { return .None }
     .Some(MicroWorld { width,depth,height,chunks:Map.new(),occupied:0,overrides:0,edited_chunks:0,
         max_chunks:std.num.min(max_chunks,capacity),max_overrides,particles:[],active:Map.new(),
-        sleepers:[],next_id:1,check_support:false,linked:false,physics_ticks:0,quota_stalls:0 })
+        sleepers:[],next_id:1,check_support:false,linked:false,cell_mm:250,gravity_mm:9810,physics_ticks:0,quota_stalls:0 })
 }
 
 priv fn block_bounds(world:MicroWorld,x:u64,y:u64,z:u64)->bool {
@@ -119,7 +121,7 @@ priv fn uniform(material:u8)->Chunk {
 
 pub fn stats(world:MicroWorld)->MicroStats {
     MicroStats { width:world.width*100,depth:world.depth*100,height:world.height*100,
-        cell_um:2500,cells_per_axis:100,logical_capacity:world.width*world.depth*world.height*1000000,
+        cell_um:world.cell_mm*10,cells_per_axis:100,logical_capacity:world.width*world.depth*world.height*1000000,
         occupied:world.occupied,allocated_chunks:world.chunks.len(),edited_chunks:world.edited_chunks,
         overrides:world.overrides,max_chunks:world.max_chunks,max_overrides:world.max_overrides,
         active_particles:world.particles.len(),settled_particles:world.sleepers.len(),physics_ticks:world.physics_ticks,
@@ -295,12 +297,12 @@ priv fn rest_contact(world:MicroWorld,g:Grain)->GrainAdvance {
 priv fn advance_grain(mut world:MicroWorld,p:Grain)->GrainAdvance {
     if p.z==0 { return rest_contact(world,p) }
     if blocked_below(world,p) { return rest_contact(world,p) }
-    // 9.81 / (0.0025 m * 240^2) * 256 = 17.44 Q8 velocity
-    // units per tick. Explicit fractional remainder makes this deterministic.
-    let remainder=p.gravity_r+11
-    let velocity=std.num.min(8192,p.velocity_q+17+remainder/25)
+    // 100 fine cells per coarse edge, 240 Hz. Keep integer remainder.
+    let denominator=world.cell_mm*240*240
+    let remainder=p.gravity_r+world.gravity_mm*100*256
+    let velocity=std.num.min(8192,p.velocity_q+remainder/denominator)
     let pos=p.position_q+velocity
-    let g=Grain { id:p.id,x:p.x,y:p.y,z:p.z,velocity_q:velocity,position_q:pos%256,gravity_r:remainder%25 }
+    let g=Grain { id:p.id,x:p.x,y:p.y,z:p.z,velocity_q:velocity,position_q:pos%256,gravity_r:remainder%denominator }
     let target=p.z
     for _ in 0..pos/256 {
         if target==0 || blocked(world,p.x,p.y,target-1) { break }
@@ -641,4 +643,22 @@ pub fn grain_id(w:MicroWorld,x:u64,y:u64,z:u64)->u64 {
     for g in w.particles { if g.x==x && g.y==y && g.z==z { return g.id } }
     for g in w.sleepers { if g.x==x && g.y==y && g.z==z { return g.id } }
     0
+}
+
+pub fn configure(mut w:MicroWorld,cell_mm:u64,gravity_mm:u64)->bool {
+    if w.physics_ticks!=0 || cell_mm<50 || cell_mm>1000 || gravity_mm<1000 || gravity_mm>25000 { return false }
+    w.cell_mm=cell_mm
+    w.gravity_mm=gravity_mm
+    true
+}
+
+test "fine gravity uses configured physical edge length" {
+    let .Some(w)=new(1,1,2,2,10) else { assert false }
+    assert configure(mut w,500,9810)
+    assert stats(w).cell_um==5000
+    assert set_cell(mut w,1,1,150,2)
+    assert activate(mut w,1,1,150)
+    assert step_gravity(mut w,20)
+    assert grain_id(w,1,1,143)==1
+    assert !configure(mut w,250,9810)
 }
