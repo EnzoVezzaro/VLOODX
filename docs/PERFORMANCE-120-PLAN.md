@@ -92,3 +92,7 @@ A separately measured 215,448-body dry native terrain trial localized its two ex
 | 1mm | 5.403 | 2.811 | 8.672 | 6.165 | 60/60 |
 
 All 300 candidate transactions meet the 16.67 ms budget. Times in ms. Physical solver p95 max/min ratio ≈1.252, narrowly outside the provisional 25% consistency tolerance on this run despite every case getting faster; additional isolated repetitions are needed. Smaller cubes really cover fewer source pixels under the same fixed camera; do not equate them to a matched 120 FPS Minecraft workload. Raw [matched results](../benchmarks/results/m2-native-column-cache-matched-2026-12-29.json).
+
+### Integrated three-run repeat
+
+The final same-M2 run retained every observation. At 250mm, combined p95 was 17.785 / 13.301 / 13.398 ms, with 175 of 180 samples within 16.67 ms; the outlier run fails the stricter p95 gate. The five-size median-of-three solver p95 values ranged from 2.824 to 3.645 ms (about 29.1% max/min spread); the smallest visible coverage still cannot serve as a matched Minecraft workload. The six normal-scene matrix yielded five passing combined budgets, including the 215,448-body dry terrain at 10.554ms, and an archipelago miss at 16.949ms p95 (52/60 within budget). These measurements supersede any unconditional claim that all runs pass 60 Hz, and keep performance stability open. See [all three runs and the six-scene repeat](../benchmarks/results/m2-native-integrated-repeat-2026-12-29.json).
