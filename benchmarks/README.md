@@ -19,7 +19,9 @@ Observed on Apple M2, 16 GiB, macOS 26.6.2 arm64, Blood 0.0.26, release build:
 [Raw samples](results/m2-scalar-2026-12-29.json).
 This is one local run, not a comparative or GPU benchmark. No live FPS claim.
 
-## Matched Blood vs Rust sparse storage kernel\n\n[First CI measurement report](results/ci-linux-blood-rust-2026-12-29.md) records the initial five-sample Ubuntu comparison. Raw per-sample JSON is retained in the [workflow artifact](https://github.com/EnzoVezzaro/VLOODX/actions/runs/52521897748).
+## Matched Blood vs Rust sparse storage kernel
+
+[Latest optimized report](results/ci-linux-blood-rust-v2-2026-12-29.md) records the current storage and granular solver comparison. The [initial pre-solver baseline](results/ci-linux-blood-rust-2026-12-29.md) is retained for historical context. Raw JSON and RSS measurements are retained in the [latest workflow artifact](https://github.com/EnzoVezzaro/VLOODX/actions/runs/52523133796).
 
 The first cross-language benchmark is deliberately narrower than a full-engine
 shootout. It compares the same 16³ sparse-chunk storage design and the same
@@ -57,7 +59,18 @@ observation, not a universal language ranking. The Rust implementation is a
 small matched reference kernel, not a full substitute game engine. Add
 simulation workloads and peak-memory measurements before selecting a platform.
 
-## Matched granular solver benchmark\n\nThe second matched benchmark executes a sparse 32×32×128 world with a fixed floor and a 16×16×8 sand pile starting high above it. It warms one tick, then records 100 granular solver steps over five fresh worlds. Both Blood and Rust compare moves, scanned active cells, occupied cells, active-cell count, chunk count and final checksum before timing is accepted. The summary reports median/p95/p99 step times. This is a deliberately simple cellular-granular model, not a full DEM/contact solver.\n\nRun the complete language comparison workflow or build the native workload with:\n\n```sh\nblood build vloodx.granular_benchmark.main --release -o build/vloodx-granular-bench\n./build/vloodx-granular-bench\n```\n\n## Interactive voxel lab
+## Matched granular solver benchmark
+
+The second matched benchmark executes a sparse 32×32×128 world with a fixed floor and a 16×16×8 sand pile starting high above it. It warms one tick, then records 100 granular solver steps over five fresh worlds. Both Blood and Rust compare moves, scanned active cells, occupied cells, active-cell count, chunk count and final checksum before timing is accepted. The summary reports median/p95/p99 step times. This is a deliberately simple cellular-granular model, not a full DEM/contact solver.
+
+Run the complete language comparison workflow or build the native workload with:
+
+```sh
+blood build vloodx.granular_benchmark.main --release -o build/vloodx-granular-bench
+./build/vloodx-granular-bench
+```
+
+## Interactive voxel lab
 
 Native release build, same M2, 21 one-step requests per solver/scenario; first
 step omitted as warm-up, 20 actual samples per mode. Exact RLE state and movement
