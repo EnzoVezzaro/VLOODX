@@ -310,3 +310,18 @@ surface waves continue. Material edits, support loss, impulses and phase
 changes wake the grid. Linked microcell worlds and hydraulic transport with
 viscous credit continue to check motion each tick. Full traversal remains
 available to compare results.
+
+### Hand and weather controls
+
+Free air is the default hand mode. Drag vertically to lift the grasped
+point, horizontally to translate across the view, and use the wheel during
+a grab to shift depth. Escape abandons the pending edit. Release rounds to
+the nearest grid address on that plane. Blocked paths and out-of-world
+releases are rejected. With play after edit disabled, Step or Play starts
+the fall. Choose Place on surface for the previous explicit placement mode.
+
+Scene rain uses an accelerated external dose of a quarter parcel (minimum
+1 nL) per sample over a stratified grid up to 8 × 8. Local rain keeps
+the warm-rain model on a separate brush. Breeze drives exposed water and
+reports air samples without detaching solids. Sculpt / erase permanently
+removes the selected material for this session until scene reset.

@@ -281,6 +281,7 @@ function updateStats(result){
   const lines=[];
   if(flow)lines.push(flow,"Origin "+env.x0+", "+env.y0+" · "+env.wet+"/64 wet","Hydro "+fmt(env.hydro_steps)+" · CFD "+fmt(env.cfd_steps));
   if(env.supply_nl)lines.push("Rain · "+env.rain_ticks+" ticks left","Runoff "+fmt(env.runoff_cells)+" cells · Soil "+(env.soil_nl/1e9).toFixed(2)+" L","Stored "+(env.retained_nl/1e9).toFixed(2)+" L · Eroded "+fmt(env.eroded));
+  if(s.wind?.length)lines.push("Breeze · "+s.wind.length/2+" samples");
   if(env.thermal_contacts)lines.push("Heat exchanges "+fmt(env.thermal_contacts));
   $("climateReport").textContent=lines.join("\n");
  }
@@ -293,7 +294,7 @@ function updateStats(result){
  $("scanned").textContent=fmt(s.scanned);$("drawMs").textContent=renderMs.toFixed(1)+" ms";
  $("roundtrip").textContent=result.roundtrip_ms.toFixed(1)+" ms";
  $("releasedCells").textContent=fmt(s.released_total||0);$("looseCells").textContent=fmt(s.loose_cells||0);
- $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=s.orb_hit_id?fmt(s.orb_hit_id):"—";
+ $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=(s.orb_hit_id||s.contact_id)?fmt(s.orb_hit_id||s.contact_id):"—";
  $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.bodies?.length?" · 240 Hz":s.physical?" · "+(s.cell_mm>=10?metric(s.cell_mm/10)+" cm":s.cell_mm+" mm")+" cells / "+s.physics_hz+" Hz":"");
  const active=s.effect_running??(s.effect_kind&&s.effect_age<s.effect_duration);
  $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.orb_state===3?"NO CONTACT / MISSED":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
@@ -354,7 +355,7 @@ function tool(next){
  $("throw").title=aiming?"Cancel aiming (Esc)":"Select a target in the world";
  $("throw").querySelector("span").textContent=aiming?"Cancel aim":"Aim bomb";
  document.body.classList.toggle("aiming",aiming);
- document.querySelector(".hint").textContent=aiming?"Click a voxel to drop · Esc cancels":mode==="hand"?"Drag a cube · Shift-drag to pan · Wheel to zoom":mode==="pan"?"Drag to move the camera · Wheel to zoom":"Click a pixel · Shift-drag to pan · Wheel to zoom";
+ document.querySelector(".hint").textContent=aiming?"Click a voxel to drop · Esc cancels":mode==="hand"?"Drag to lift · Wheel while holding for depth · Esc cancels":mode==="pan"?"Drag to move the camera · Wheel to zoom":"Click a pixel · Shift-drag to pan · Wheel to zoom";
  for(const button of document.querySelectorAll("[data-mode]")){
   const selected=button.dataset.mode===mode;
   button.classList.toggle("active",selected);button.setAttribute("aria-pressed",String(selected));
@@ -406,6 +407,8 @@ $("pan").onclick=()=>tool("pan");
 $("play").onclick=()=>{if(playing)setPlaying(false);else enqueue(resume)};
 $("step").onclick=()=>action(()=>advance());
 $("reset").onclick=()=>load(scene);
+$("breeze").onclick=()=>action(async()=>{apply(await call({op:"breeze"}));resume()});
+$("rainAll").onclick=()=>action(async()=>{apply(await call({op:"effect",kind:5}));resume()});
 $("effect").onclick=()=>{
  const kind=Number($("weather").value);
  action(async()=>{
@@ -661,6 +664,11 @@ function drawEnvironment(){
    fx.fillStyle=fx.strokeStyle;fx.fillRect(a-1,b-1,2,2);
   }
  }
+ fx.strokeStyle="#c1eee0";fx.globalAlpha=.72;
+ for(let i=0;i<state.wind.length;i+=2){
+  const col=state.wind[i],z=state.wind[i+1],x=col%state.width,y=Math.floor(col/state.width);
+  fx.beginPath();fx.moveTo(...worldPoint(x,y,z));fx.lineTo(...worldPoint(x+2,y,z));fx.stroke();
+ }
  const hits=state.rain_hits||[];
  fx.strokeStyle="#a1deff";fx.lineWidth=1.5;
  for(let i=0;i<hits.length;i+=3){
@@ -753,10 +761,13 @@ function editHit(hit,op,openAir=false){
   if(prefs.auto)resume();
  });
 }
-function cancelDrag(){
+function cancelDrag(cancelled=true){
  const d=drag;drag=null;
  if(d&&canvas.hasPointerCapture(d.pointer))canvas.releasePointerCapture(d.pointer);
  canvas.classList.remove("grabbing");refreshAtmosphere();
+ if(cancelled&&d?.hit){
+  enqueue(async()=>{status("Grab cancelled · world unchanged");if(d.playing&&d.scene===scene)resume()});
+ }
 }
 function localPoint(e){
  const r=canvas.getBoundingClientRect();
@@ -768,14 +779,14 @@ canvas.addEventListener("pointerdown",e=>{
  if(!pan&&(mode!=="hand"||e.button!==0))return;
  const [px,py]=localPoint(e),hit=pan?null:pick(px,py);
  if(!pan&&!hit)return;
- const d={pointer:e.pointerId,x:e.clientX,y:e.clientY,panX,panY,hit,px,py,scene,playing};
+ const d={scale:transform.scale,turn:rotation,reach:0,air:$("releaseMode").value==="air",pointer:e.pointerId,x:e.clientX,y:e.clientY,panX,panY,hit,px,py,scene,playing};
  drag=d;canvas.setPointerCapture(e.pointerId);canvas.classList.add("grabbing");e.preventDefault();
  if(hit){
   const {x,y,z}=hit;
   action(async()=>{
    const s=(await call({op:"inspect",x,y,z})).state;
-   d.id=s.id;d.hit.material=s.material;
-   status("Holding "+names[s.material]+" #"+s.id+" · release on a face");
+   d.id=s.id;d.hit.material=s.material;if(drag!==d)return;
+   status("Holding "+names[s.material]+" #"+s.id+(d.air?" · lift to drop · wheel for depth":" · release on a face"));
    refreshAtmosphere();
   });
  }
@@ -791,16 +802,27 @@ canvas.addEventListener("pointerup",e=>{
  const [px,py]=localPoint(e);
  if(!drag){if(e.button===0&&mode!=="hand"&&mode!=="pan")edit(px,py,e.shiftKey);return}
  if(drag.pointer!==e.pointerId)return;
- const d=drag;cancelDrag();
+ const d=drag;cancelDrag(false);
  if(!d.hit)return;
  const dest=pick(px,py);
  action(async()=>{
-  if(scene!==d.scene||!d.id)return;
+  if(scene!==d.scene)return;
+  if(!d.id){status("No material at grab point");if(d.playing)resume();return}
   const {x,y,z}=d.hit;
-  if(!dest||Math.hypot(e.clientX-d.x,e.clientY-d.y)<3){
+  if(!d.reach&&Math.hypot(e.clientX-d.x,e.clientY-d.y)<3){
    status(names[d.hit.material]+" #"+d.id+" · drag to a different face");
    if(d.playing)resume();return;
   }
+  if(d.air){
+   const dx=Math.round((e.clientX-d.x)*1000/d.scale),dy=Math.round((e.clientY-d.y)*1000/d.scale);
+   const pos=(await call({op:"release",x,y,z,dx,dy,reach:d.reach,turn:d.turn,id:d.id})).state;
+   apply(await call({op:"snapshot"}),true);
+   $("inspector").textContent="Released #"+pos.id+" · ("+[pos.x,pos.y,pos.z].join(", ")+") · initial v = 0";
+   status(prefs.auto||d.playing?"Released under gravity":"Released · press Step or Play");
+   if(d.playing||prefs.auto)resume();
+   return;
+  }
+  if(!dest){status("Surface placement needs a face · cube unchanged");if(d.playing)resume();return}
   const normal=cell(dest.x,dest.y,dest.z)?dest.normal:[0,0,0];
   const tx=dest.x+normal[0],ty=dest.y+normal[1],tz=dest.z+normal[2];
   apply(await call({op:"move",x,y,z,tx,ty,tz,id:d.id}),true);
@@ -809,7 +831,10 @@ canvas.addEventListener("pointerup",e=>{
  });
 });
 canvas.addEventListener("contextmenu",e=>e.preventDefault());
-canvas.addEventListener("wheel",e=>{e.preventDefault();zoom=Math.min(5,Math.max(.02,zoom*Math.exp(-e.deltaY*.001)));render()},{passive:false});
+canvas.addEventListener("wheel",e=>{e.preventDefault();if(drag?.hit){
+ if(drag.air){drag.reach=Math.max(-192,Math.min(192,drag.reach-Math.sign(e.deltaY)));status("Grip depth offset · "+drag.reach+" cells")}
+ return;
+}zoom=Math.min(5,Math.max(.02,zoom*Math.exp(-e.deltaY*.001)));render()},{passive:false});
 $("zoomIn").onclick=()=>{zoom=Math.min(5,zoom*1.23);render()};
 $("zoomOut").onclick=()=>{zoom=Math.max(.02,zoom/1.23);render()};
 $("fit").onclick=()=>{zoom=1;panX=panY=0;render()};

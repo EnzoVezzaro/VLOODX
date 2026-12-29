@@ -134,3 +134,15 @@ For voxel snapshots, scanned counts motion visits only. It can be zero
 while water_runs changes. Inspect the same column before and after stepping
 to follow a released dense block as it exchanges places with water. A
 water surface can still be visible when a solid is submerged.
+
+The lab release command accepts the inspected x,y,z,id, signed dx and dy
+in thousandths of the projected half-width of a voxel (±1000000), turn
+0..3 and depth offset reach −192..192. Blood resolves the screen-plane
+offset, validates clearance and returns x,y,z,id. Read snapshot or inspect
+before stepping to verify zero velocity. Cancel locally before sending
+release. The move operation remains available for explicit placement.
+
+effect kind 5 supplies a 40-tick scene rain field. shower retains the
+eight-column local model. breeze supplies a 120-tick surface wind field.
+wind contains column and elevation pairs. Each field samples at most
+64 stratified columns per tick. stop_effect clears pending weather.

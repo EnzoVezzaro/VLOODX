@@ -106,6 +106,7 @@ fs.mkdirSync("build/controls",{recursive:true});
   await p.mouse.move(box.x+box.width*.45,box.y+box.height*.67);
   await p.mouse.down();await p.mouse.move(box.x+box.width*.55,box.y+box.height*.67,{steps:7});await p.mouse.up();
  };
+ await select("releaseMode","face");
  const carried=await post("move",dragAcross);await pause();
  assert.equal(carried.occupied,work.occupied);assert.notDeepEqual(carried.runs,work.runs);
  await click("pan");const beforePan=events.length;await dragAcross();assert.equal(events.length,beforePan);
