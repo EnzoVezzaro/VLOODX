@@ -27,6 +27,8 @@ python3 scripts/verify-sdk-runtime.py
 python3 scripts/verify-region-runtime.py
 python3 scripts/verify-world-constraints.py
 python3 scripts/verify-cube-checkpoint.py
+python3 scripts/verify-mixed-checkpoint.py
+
 python3 scripts/verify-scientific-properties.py --seeds 16
 
 python3 scripts/verify-effects.py
