@@ -12,10 +12,25 @@ import subprocess
 import sys
 import threading
 import time
+import webbrowser
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 STUDIO = ROOT / "studio"
 RPC_TIMEOUT_SECONDS = 10.0
+PAGES_LAB = "https://enzovezzaro.github.io/vloodx/lab/"
+
+def engine_version():
+    """Version of the engine this adapter starts: release manifest, else source manifest."""
+    manifest = ROOT / "manifest.json"
+    try:
+        if manifest.exists():
+            return str(json.loads(manifest.read_text())["version"])
+        for line in (ROOT / "package.blood").read_text().splitlines():
+            if line.strip().startswith("version:"):
+                return line.split('"')[1]
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    return "unknown"
 
 class NativeLab:
     def __init__(self):
@@ -121,9 +136,11 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--port",type=int,default=4193)
     parser.add_argument("--allow-pages",action="store_true",help="Opt in to paired native Matter Lab access from the official Vloodx GitHub Pages origin")
+    parser.add_argument("--open",action="store_true",help="Open Matter Lab in the default browser once the engine is ready (the hosted lab with --allow-pages)")
     args=parser.parse_args()
     if not (1024<=args.port<=65535): parser.error("port must be 1024..65535")
     lab=NativeLab()
+    version=engine_version()
     token=secrets.token_urlsafe(24)
     hosts={f"127.0.0.1:{args.port}",f"localhost:{args.port}"}
     origins={"http://"+h for h in hosts}
@@ -138,7 +155,7 @@ def main():
             self.send_header("Cache-Control","no-store")
             self.send_header("X-Content-Type-Options","nosniff")
             self.send_header("Referrer-Policy","no-referrer")
-            if args.allow_pages and self.path=="/api/lab" and self.headers.get("Origin")==pages_origin:
+            if args.allow_pages and self.path in ("/api/lab","/api/pair") and self.headers.get("Origin")==pages_origin:
                 self.send_header("Access-Control-Allow-Origin",pages_origin)
                 self.send_header("Vary","Origin")
             self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
@@ -147,6 +164,14 @@ def main():
         def do_GET(self):
             if self.headers.get("Host") not in hosts:
                 return self.reply(403,b"Local host only","text/plain")
+            if self.path=="/api/pair":
+                # Automatic pairing for the hosted lab. Browsers only let the
+                # official Pages origin read this response (CORS), so other
+                # sites still cannot obtain the session token.
+                if not args.allow_pages or self.headers.get("Origin")!=pages_origin:
+                    return self.reply(403,b"Denied","text/plain")
+                body=json.dumps({"token":token,"version":version,"port":args.port},separators=(",",":")).encode()
+                return self.reply(200,body,"application/json")
             if self.path=="/":
                 content=(STUDIO/"index.html").read_text().replace("__SESSION_TOKEN__",token)
                 return self.reply(200,content.encode(),"text/html; charset=utf-8")
@@ -164,13 +189,14 @@ def main():
                 return self.reply(200,(STUDIO/f).read_bytes(),typ)
             self.reply(404,b"Not found","text/plain")
         def do_OPTIONS(self):
-            if not args.allow_pages or self.path!="/api/lab" or self.headers.get("Host") not in hosts or self.headers.get("Origin")!=pages_origin or self.headers.get("Access-Control-Request-Method")!="POST":
+            method={"/api/lab":"POST","/api/pair":"GET"}.get(self.path)
+            if not args.allow_pages or method is None or self.headers.get("Host") not in hosts or self.headers.get("Origin")!=pages_origin or self.headers.get("Access-Control-Request-Method")!=method:
                 return self.reply(403,b"Denied","text/plain")
             requested={v.strip().lower() for v in self.headers.get("Access-Control-Request-Headers","").split(",") if v.strip()}
             if not requested <= {"content-type","x-vloodx-token"}:return self.reply(403,b"Denied","text/plain")
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin",pages_origin)
-            self.send_header("Access-Control-Allow-Methods","POST")
+            self.send_header("Access-Control-Allow-Methods",method)
             self.send_header("Access-Control-Allow-Headers","Content-Type, X-Vloodx-Token")
             self.send_header("Access-Control-Allow-Private-Network","true")
             self.send_header("Vary","Origin")
@@ -197,9 +223,13 @@ def main():
             super().log_message(fmt,*args)
     try:
         with BoundedHTTPServer(("127.0.0.1",args.port),Handler) as server:
-            print(f"Vloodx native studio: http://127.0.0.1:{args.port}",flush=True)
+            print(f"Vloodx {version} native studio: http://127.0.0.1:{args.port}",flush=True)
             if args.allow_pages:
-                print(f"PAIRING TOKEN (paste only into https://enzovezzaro.github.io/vloodx/lab/): {token}",flush=True)
+                print(f"Hosted Matter Lab connects automatically: {PAGES_LAB}",flush=True)
+                print(f"Manual pairing token (only for {PAGES_LAB}): {token}",flush=True)
+            if args.open:
+                target=PAGES_LAB+("" if args.port==4193 else f"?port={args.port}") if args.allow_pages else f"http://127.0.0.1:{args.port}/"
+                threading.Timer(0.3,lambda:webbrowser.open(target)).start()
             server.serve_forever()
     finally: lab.close()
 

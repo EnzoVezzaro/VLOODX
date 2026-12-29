@@ -845,19 +845,44 @@ if(hosted){
  markDisconnected();
  button.onclick=()=>{ $("pairStatus").textContent=""; dialog.showModal(); };
  $("pairCancel").onclick=()=>dialog.close();
- $("pairForm").addEventListener("submit",async e=>{
-  e.preventDefault();
-  const key=$("pairToken").value.trim();const port=Number($("pairPort").value);
-  if(!/^[A-Za-z0-9_-]{24,64}$/.test(key)||!Number.isInteger(port)||port<1024||port>65535){$("pairStatus").textContent="Enter the token printed by the lab and a valid port.";return}
-  token=key;labEndpoint="http://127.0.0.1:"+port+"/api/lab";$("pairConnect").disabled=true;pairing=true;
+ const query=new URLSearchParams(location.search);
+ const autoPort=(()=>{const p=Number(query.get("port")||4193);return Number.isInteger(p)&&p>=1024&&p<=65535?p:4193})();
+ $("pairPort").value=autoPort;
+ // Connect to a native engine with a token; true on success.
+ const connectWith=async(key,port,version)=>{
+  token=key;labEndpoint="http://127.0.0.1:"+port+"/api/lab";pairing=true;
   try{
    await call({op:"snapshot"});
    hostedConnected=true;controls.forEach(el=>el.disabled=false);
    document.body.classList.remove("offline-lab");$("offlinePreview").hidden=true;
-   $("pairToken").value="";dialog.close();button.hidden=true;$("engineState").textContent="Blood 0.0.26 / Native CPU";
+   $("pairToken").value="";if(dialog.open)dialog.close();button.hidden=true;
+   $("engineState").textContent=(version?"Vloodx "+version+" · ":"")+"Blood 0.0.26 / Native CPU";
    status("Connected to your native Blood process");load(scene);
-  }catch(error){token="__PAGES_PAIRING__";$("pairStatus").textContent="Cannot connect: start the local lab with --allow-pages, check the token, and allow local-network access if asked."}
-  finally{$("pairConnect").disabled=false;pairing=false}
+   return true;
+  }catch(error){token="__PAGES_PAIRING__";return false}
+  finally{pairing=false}
+ };
+ // A local engine started with --allow-pages hands its session token only
+ // to this origin, so the lab pairs by itself as soon as the engine runs.
+ const autoPair=async()=>{
+  if(hostedConnected||pairing)return;
+  try{
+   const response=await fetch("http://127.0.0.1:"+autoPort+"/api/pair",{cache:"no-store"});
+   if(!response.ok)return;
+   const info=await response.json();
+   if(typeof info.token==="string"&&/^[A-Za-z0-9_-]{24,64}$/.test(info.token))await connectWith(info.token,autoPort,String(info.version||""));
+  }catch(error){}
+ };
+ const waiting=()=>{if(!hostedConnected){$("engineState").textContent="Waiting for engine";status("Run vloodx-agent lab --allow-pages on this computer; the lab connects by itself.")}};
+ waiting();autoPair();
+ const poll=setInterval(()=>{if(hostedConnected){clearInterval(poll);return}autoPair()},3000);
+ $("pairForm").addEventListener("submit",async e=>{
+  e.preventDefault();
+  const key=$("pairToken").value.trim();const port=Number($("pairPort").value);
+  if(!/^[A-Za-z0-9_-]{24,64}$/.test(key)||!Number.isInteger(port)||port<1024||port>65535){$("pairStatus").textContent="Enter the token printed by the lab and a valid port.";return}
+  $("pairConnect").disabled=true;
+  try{if(!await connectWith(key,port,""))$("pairStatus").textContent="Cannot connect: start the local lab with --allow-pages, check the token, and allow local-network access if asked."}
+  finally{$("pairConnect").disabled=false}
  });
 }else load(scene);
 
