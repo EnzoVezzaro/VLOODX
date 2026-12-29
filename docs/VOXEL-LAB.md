@@ -23,8 +23,8 @@ tool, not an authenticated hosted service.
 
 ## Controls
 
-- Fifteen scenarios: granular sandbox (2D), fluid barrier
-  (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase, gravity and contacts, Caribbean coastal plaza, river highlands, and calibrated cube workshop.
+- Sixteen scenarios: granular sandbox (2D), fluid barrier
+  (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase, gravity and contacts, Caribbean coastal plaza, river highlands, calibrated cube workshop, and tidal archipelago.
 - Play/pause, single-step, reset, 1/2/5 steps per request.
 - Dense reference solver or active-cell optimized solver.
 - WebGL2 batched visible faces or Canvas reference; the optional voxel grid
@@ -67,7 +67,7 @@ exposed faces in a batch; the solver remains native CPU. No GPU physics claim.
 `blood build vloodx.lab.main --release -o build/vloodx-lab`
 runs the native MCP server standalone. It exposes one tool
 `vloodx_lab` with op reset/step/erase/paint/inspect/snapshot/effect/stop_effect/throw. Reset requires
-scenario 0..14; step 1..5; erase radius 0..3; coords bounded by world; material
+scenario 0..15; step 1..5; erase radius 0..3; coords bounded by world; material
 1..12. Changes affect only the ephemeral world, never project files.
 The original read-only `vloodx-mcp` server remains available for isolated
 2D scenario calls.
@@ -165,3 +165,38 @@ Limitations: no continuous rotational rigid-body solver, angular inertia,
 density-dependent 3D impulse exchange, calibrated pairwise friction,
 deformable stress, or continuous fluids. Geometry remains stylized; the
 quarter-meter scale is separate from the projected screen-pixel size.
+
+## Matter Lab 0.5: microscopic material editing, water and weather
+
+- Native sparse material address space: each 25 cm block represents
+  100 × 100 × 100 fine cells of 2.5 mm. Exact individual edits are sparse
+  overrides. This avoids allocating roughly one trillion dense cells for
+  a complete landscape. Opening **Microscope 100×** captures a native
+  coarse-state material snapshot. Click a cell to inspect its 100 × 100
+  horizontal slice at a chosen sublayer, and paint or erase one fine cell.
+  The micro snapshot has independent edits and counts. It does not silently
+  alter the coarse solver; reset the scene to resynchronize.
+- Native water stores signed surface displacement and edge momentum.
+  Conservative pairwise flux, damping, reflecting dry/solid boundaries and
+  same-level basin connectivity produce evolving waves. They are seeded in
+  broad water and can be disturbed using **Ripple water**. Subcell rendering
+  interpolates native surface heights at shared corners. The solver remains
+  a shallow-surface approximation, not a complete 3D fluid simulation.
+- Coastal architecture has varied roofs, balconies, masonry, wooden
+  waterfront structures, paving, planted areas and market details. River
+  highlands has more varied terrain strata, forest, field walls and a
+  smoother river. These are actual occupied native voxels, not textures.
+- The new **Wind gust** and **Rain recirculation** controls transfer existing
+  material through native occupancy rules, not a meteorological solver.
+  **Cut column** is an explicit material edit with normal support settling.
+  **Drop sky prism** is a fictional arcade spectacle with a scripted vertical
+  appearance, not a physical weapon or energy/damage model.
+- **Micro lab** is a separate native 2.5 mm grain workshop. Activated individual grains move through contiguous fine cells under fixed-point gravity at 240 Hz, stop on occupied material, and conserve occupancy; up to 10,000 may be activated in the bounded fine solver. The vertical slice is rendered from native state. It is not linked to coarse-world edits.
+- Tidal archipelago provides broad ocean wave surfaces, rocky islands, beaches, native foliage and a lighthouse.
+- Full-world 100×-finer independent collision, rotation and fracture are
+  not implemented yet. Sparse logical resolution is distinct from active
+  physics and visual detail, so the lab reports them separately.
+
+Validation includes exact one-microcell edits, slice isolation, occupancy
+accounting, time-varying volume-balanced native waves, basin boundaries,
+weather identity conservation and native landscape benchmarks.

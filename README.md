@@ -57,7 +57,7 @@ GitHub Actions runs the same checks on pushes and pull requests. See [the toolch
 
 ## Interactive Matter Lab
 
-Run `./scripts/validate.sh` then `python3 studio/serve.py --port 4193`. Open http://127.0.0.1:4193/. Fifteen live scenarios, pixel-by-pixel edits, support collapse, cinematic prism burst / tornado / fountain, throwable fictional orb, 1-device-pixel view, moving glass and ceramic micro-assemblies, camera controls, native surface extraction and depth-buffer rendering, two fine-grid landscapes, and an explicitly scaled cube workshop. See [technical contract](docs/VOXEL-LAB.md), [physics engine playbook](docs/physics/ENGINE-PLAYBOOK.md), [visual target](docs/VISUAL-TARGET.md) and [measured benchmarks](benchmarks/README.md).
+Run `./scripts/validate.sh` then `python3 studio/serve.py --port 4193`. Open http://127.0.0.1:4193/. Sixteen live scenarios, pixel-by-pixel edits, support collapse, cinematic prism burst / tornado / fountain, throwable fictional orb, 1-device-pixel view, moving glass and ceramic micro-assemblies, camera controls, native surface extraction and depth-buffer rendering, three detailed fine-grid landscapes, conservative native surface waves, wind and rain recirculation, a 100× sparse microcell microscope and local 240 Hz grain physics, and an explicitly scaled cube workshop. See [technical contract](docs/VOXEL-LAB.md), [physics engine playbook](docs/physics/ENGINE-PLAYBOOK.md), [visual target](docs/VISUAL-TARGET.md) and [measured benchmarks](benchmarks/README.md).
 
 ## Inspect a recorded simulation
 

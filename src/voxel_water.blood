@@ -1,0 +1,293 @@
+namespace vloodx.voxel
+
+// Native bounded surface-wave approximation. Each wet column stores a signed,
+// subcell surface displacement and each east/north edge stores flux momentum.
+// The volume transferred by each edge is subtracted and added exactly once;
+// the sum of displacements is therefore conserved, independent of damping.
+// Liquid voxel identities, occupancy, gravity and topology remain authoritative
+// in World. This is a shallow-surface approximation, not Navier-Stokes.
+pub struct WaterField {
+    priv height_q:Vec<i64>
+    priv east_q:Vec<i64>
+    priv north_q:Vec<i64>
+    priv surface:Vec<u64>
+    priv next_surface:Vec<u64>
+    priv seeded:bool
+}
+
+pub fn water_new(width:u64,depth:u64)->WaterField {
+    let n=width*depth
+    WaterField {
+        height_q:Vec.filled(n,0),east_q:Vec.filled(n,0),north_q:Vec.filled(n,0),
+        surface:Vec.filled(n,0),next_surface:Vec.filled(n,0),seeded:false
+    }
+}
+
+priv fn wave_clamp(v:i64,low:i64,high:i64)->i64 {
+    std.num.max(low,std.num.min(high,v))
+}
+
+// Reconcile authored geometry and granular water edits. Zero newly wet/dry
+// columns and erase edge momentum incident on changed surfaces. Restore
+// zero mean independently within each connected basin to account for removed
+// displacement without leaking a wave across a dry barrier.
+priv fn water_refresh(mut w:World)->u64 {
+    let n=w.width*w.depth
+    for i in 0..n { w.water.next_surface[i]=0 }
+    for i in w.dynamic_ix {
+        if w.cells[i].material==3 {
+            let z=i/n
+            if z+1>=w.height || w.cells[i+n].material==0 {
+                let xy=i%n
+                if z+1>w.water.next_surface[xy] {
+                    w.water.next_surface[xy]=z+1
+                }
+            }
+        }
+    }
+    let wet:u64=0
+    let changed:bool=false
+    for i in 0..n {
+        if w.water.next_surface[i]>0 { wet+=1 }
+        if w.water.surface[i]!=w.water.next_surface[i] {
+            changed=true
+            w.water.height_q[i]=0
+            w.water.east_q[i]=0
+            w.water.north_q[i]=0
+            if i%w.width>0 { w.water.east_q[i-1]=0 }
+            if i>=w.width { w.water.north_q[i-w.width]=0 }
+        }
+        w.water.surface[i]=w.water.next_surface[i]
+    }
+    if changed && wet>0 { water_rebalance(mut w.water,w.width,w.depth) }
+    if wet==0 { w.water.seeded=false }
+    wet
+}
+
+priv fn wave_connected(f:WaterField,a:u64,b:u64)->bool {
+    // Equal-level adjacent surfaces represent the same local water layer.
+    // Discontinuous falls, dry banks and solid blockers are reflecting edges.
+    f.surface[a]>0 && f.surface[a]==f.surface[b]
+}
+
+priv fn wave_enqueue(f:WaterField,mut visited:Vec<u8>,mut queue:Vec<u64>,a:u64,b:u64) {
+    if visited[b]==0 && wave_connected(f,a,b) {
+        visited[b]=1
+        queue.push(b)
+    }
+}
+
+// On topology changes only, reconcile the continuous offset against each
+// discrete equal-height wet component independently. All visited cells
+// share one queue, so traversal storage is O(width*depth), not per basin.
+priv fn water_rebalance(mut f:WaterField,width:u64,depth:u64) {
+    let n=width*depth
+    let visited:Vec<u8>=Vec.filled(n,0)
+    let queue:Vec<u64>=[]
+    for start in 0..n {
+        if visited[start]!=0 || f.surface[start]==0 { continue }
+        let first=queue.len()
+        let head=first
+        visited[start]=1
+        queue.push(start)
+        let sum:i64=0
+        while head<queue.len() {
+            let i=queue[head]
+            head+=1
+            sum+=f.height_q[i]
+            let x=i%width
+            let y=i/width
+            if x>0 { wave_enqueue(f,mut visited,mut queue,i,i-1) }
+            if x+1<width { wave_enqueue(f,mut visited,mut queue,i,i+1) }
+            if y>0 { wave_enqueue(f,mut visited,mut queue,i,i-width) }
+            if y+1<depth { wave_enqueue(f,mut visited,mut queue,i,i+width) }
+        }
+        for k in first..queue.len() {
+            if sum==0 { break }
+            let i=queue[k]
+            let h=f.height_q[i]
+            if (sum>0 && h>0) || (sum<0 && h<0) {
+                let correction=if sum>0 { std.num.min(sum,h) } else { std.num.max(sum,h) }
+                f.height_q[i]-=correction
+                sum-=correction
+            }
+        }
+    }
+}
+
+// Positive q is conservative transfer from a to b. The limiter imposes
+// +/- 0.5-cell bounds on BOTH endpoints rather than clipping individual
+// heights (which would silently create/destroy surface volume).
+priv fn wave_transfer(mut f:WaterField,a:u64,b:u64,q:i64)->i64 {
+    let ha=f.height_q[a]
+    let hb=f.height_q[b]
+    let lower=std.num.max(ha-128,-128-hb)
+    let upper=std.num.min(ha+128,128-hb)
+    let moved=wave_clamp(q,lower,upper)
+    f.height_q[a]-=moved
+    f.height_q[b]+=moved
+    moved
+}
+
+priv fn wave_edge(mut f:WaterField,a:u64,b:u64,north:bool) {
+    if !wave_connected(f,a,b) {
+        if north { f.north_q[a]=0 } else { f.east_q[a]=0 }
+        return
+    }
+    let v=if north { f.north_q[a] } else { f.east_q[a] }
+    // Damped edge momentum and pressure gradient; integer fixed-point
+    // timestep. 1/16 gradient coefficient gives a nominal wave speed of
+    // 1/4 cell/tick, and remains well below the 2D stability limit.
+    let desired=wave_clamp(v*248/256 + (f.height_q[a]-f.height_q[b])/16,-32,32)
+    let moved=wave_transfer(mut f,a,b,desired)
+    if north { f.north_q[a]=moved } else { f.east_q[a]=moved }
+}
+
+priv fn ripple_at(mut f:WaterField,x:u64,y:u64,width:u64,depth:u64)->bool {
+    let i=y*width+x
+    if f.surface[i]==0 { return false }
+    let moved:i64=0
+    if x>0 && wave_connected(f,i,i-1) { moved+=wave_transfer(mut f,i-1,i,24) }
+    if x+1<width && wave_connected(f,i,i+1) { moved+=wave_transfer(mut f,i+1,i,24) }
+    if y>0 && wave_connected(f,i,i-width) { moved+=wave_transfer(mut f,i-width,i,24) }
+    if y+1<depth && wave_connected(f,i,i+width) { moved+=wave_transfer(mut f,i+width,i,24) }
+    moved!=0
+}
+
+// Authored surface ripple, e.g. tapping the water. Safe for a closed basin.
+pub fn water_ripple(mut w:World,x:i64,y:i64)->bool {
+    if x<0 || y<0 || x.to_u64()>=w.width || y.to_u64()>=w.depth { return false }
+    let wet=water_refresh(mut w)
+    if wet==0 { return false }
+    ripple_at(mut w.water,x.to_u64(),y.to_u64(),w.width,w.depth)
+}
+
+pub fn water_step(mut w:World) {
+    if w.depth==1 { return }
+    let wet=water_refresh(mut w)
+    if wet==0 { return }
+    // Seed gentle natural waves in broad open water. Zero-sum local
+    // pressure impulses approximate periodic wind stirring, not animation
+    // by the renderer. Small closed pools can be rippled interactively.
+    if wet>=256 && (!w.water.seeded || w.tick%45==1) {
+        let n=w.width*w.depth
+        for i in 0..n {
+            let x=i%w.width
+            let y=i/w.width
+            if (x+7*(w.tick%17))%23==3 && y%17==8 && w.water.surface[i]>0 {
+                let _=ripple_at(mut w.water,x,y,w.width,w.depth)
+            }
+        }
+        w.water.seeded=true
+    }
+    // Alternating forward/backward sweeps avoid persistent directional
+    // bias while retaining exact, deterministic equal-opposite transfers.
+    let n=w.width*w.depth
+    for rank in 0..n {
+        let i=if w.tick%2==0 { rank } else { n-1-rank }
+        let x=i%w.width
+        let y=i/w.width
+        if x+1<w.width { wave_edge(mut w.water,i,i+1,false) }
+        if y+1<w.depth { wave_edge(mut w.water,i,i+w.width,true) }
+    }
+}
+
+// Signed RLE [runCount, displacementQ]. Empty for 2D or still water.
+pub fn water_runs(w:World)->Vec<i64> {
+    let runs:Vec<i64>=[]
+    if w.depth==1 { return move runs }
+    let n=w.width*w.depth
+    let last:i64=0
+    let count:i64=0
+    let active:bool=false
+    for i in 0..n {
+        let q=w.water.height_q[i]
+        if q!=0 { active=true }
+        if count==0 { last=q }
+        if q==last { count+=1 } else {
+            runs.push(count)
+            runs.push(last)
+            count=1
+            last=q
+        }
+    }
+    if active && count>0 {
+        runs.push(count)
+        runs.push(last)
+        return move runs
+    }
+    []
+}
+
+pub fn water_balance(w:World)->i64 {
+    let sum:i64=0
+    for h in w.water.height_q { sum+=h }
+    sum
+}
+
+pub fn water_amplitude(w:World)->i64 {
+    let peak:i64=0
+    for h in w.water.height_q { peak=std.num.max(peak,magnitude(h)) }
+    peak
+}
+
+test "native waves preserve bounded surface volume and liquid occupancy" {
+    let .Some(w)=new(20,20,12) else { assert false
+        return }
+    box_fill(mut w,0,0,0,20,20,1,1)
+    box_fill(mut w,0,0,1,20,20,1,3)
+    let live=w.live
+    assert water_ripple(mut w,10,10)
+    assert water_balance(w)==0 && water_amplitude(w)>0
+    let before=water_runs(w)
+    for _ in 0..180 {
+        step(mut w,true)
+        assert water_balance(w)==0
+        assert water_amplitude(w)<=128
+        assert w.live==live
+    }
+    assert water_runs(w)!=before
+    assert !water_ripple(mut w,-1,10)
+}
+
+test "native wave disturbance cannot cross a dry solid partition" {
+    let .Some(w)=new(11,8,5) else { assert false
+        return }
+    box_fill(mut w,0,0,0,11,8,1,1)
+    box_fill(mut w,0,0,1,5,8,1,3)
+    box_fill(mut w,5,0,1,1,8,2,1)
+    box_fill(mut w,6,0,1,5,8,1,3)
+    assert water_ripple(mut w,2,4)
+    for _ in 0..80 { step(mut w,true) }
+    for y in 0..8 { for x in 6..11 { assert w.water.height_q[y*11+x]==0 } }
+    assert water_balance(w)==0
+    assert water_ripple(mut w,2,4)
+    assert erase(mut w,2,4,1)
+    step(mut w,true)
+    assert water_balance(w)==0
+    for y in 0..8 { for x in 6..11 { assert w.water.height_q[y*11+x]==0 } }
+}
+
+test "native wave surface moves to another column and remains deterministic" {
+    let .Some(a)=new(16,12,5) else { assert false
+        return }
+    let .Some(b)=new(16,12,5) else { assert false
+        return }
+    box_fill(mut a,0,0,0,16,12,1,1)
+    box_fill(mut b,0,0,0,16,12,1,1)
+    box_fill(mut a,0,0,1,16,12,1,3)
+    box_fill(mut b,0,0,1,16,12,1,3)
+    assert water_ripple(mut a,8,6)
+    assert water_ripple(mut b,8,6)
+    let far:u64=6*16+10
+    assert a.water.height_q[far]==0
+    let reached:bool=false
+    for _ in 0..60 {
+        step(mut a,true)
+        step(mut b,false)
+        if a.water.height_q[far]!=0 { reached=true }
+        assert water_runs(a)==water_runs(b)
+        assert water_balance(a)==0
+    }
+    assert reached
+}

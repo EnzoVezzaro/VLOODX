@@ -17,13 +17,92 @@ pub struct Args {
 
 pub struct State {
     pub world: vloodx.voxel.World
+    pub micro:vloodx.microcells.MicroWorld
+    pub micro_demo:vloodx.microcells.MicroWorld
+    pub micro_opened:bool
+    pub micro_x:u64
+    pub micro_y:u64
+    pub micro_z:u64
+}
+
+priv fn micro_slice(state:State,layer:u64)->mcp.Tool.Result {
+    if !state.micro_opened || layer>=100 { return mcp.Tool.Result.error("open microscope first; layer 0..99") }
+    let .Some(slice)=vloodx.microcells.slice(state.micro,state.micro_x,state.micro_y,state.micro_z+layer,100,100) else {
+        return mcp.Tool.Result.error("invalid micro slice")
+    }
+    mcp.Tool.Result.structured(slice) ?? mcp.Tool.Result.error("micro slice encoding failed")
+}
+
+priv fn demo_slice(state:State)->mcp.Tool.Result {
+    let .Some(slice)=vloodx.microcells.vertical_slice(state.micro_demo,0,0,50,100,100) else {
+        return mcp.Tool.Result.error("microgravity slice unavailable")
+    }
+    mcp.Tool.Result.structured(slice) ?? mcp.Tool.Result.error("microgravity encoding failed")
 }
 
 priv fn run(mut state: State, args: Args) -> mcp.Tool.Result {
     match args.op {
         "reset" => {
-            let .Some(w)=vloodx.voxel.scenario(args.scenario) else { return mcp.Tool.Result.error("scenario must be 0..14") }
+            let .Some(w)=vloodx.voxel.scenario(args.scenario) else { return mcp.Tool.Result.error("scenario must be 0..15") }
             state.world = move w
+            let .Some(m)=vloodx.microcells.new(1,1,1,1,1) else { return mcp.Tool.Result.error("micro reset failed") }
+            state.micro=move m
+            state.micro_opened=false
+        },
+        "micro_demo" => {
+            let .Some(world)=vloodx.microcells.new(1,1,1,1,10000) else { return mcp.Tool.Result.error("microgravity allocation failed") }
+            for x in 0..100 {
+                let _=vloodx.microcells.set_cell(mut world,x,50,0,1)
+                if x>=25 && x<45 {
+                    for z in 1..18 { let _=vloodx.microcells.set_cell(mut world,x,50,z,4) }
+                }
+                if x>=65 && x<80 {
+                    for z in 1..30 { let _=vloodx.microcells.set_cell(mut world,x,50,z,12) }
+                }
+            }
+            // Individual ordinary material grains in an isolated drop lab.
+            for x in 12..88 {
+                for z in 70..82 {
+                    if (x+z)%4==0 {
+                        let _=vloodx.microcells.set_cell(mut world,x,50,z,2)
+                        let _=vloodx.microcells.activate(mut world,x,50,z)
+                    }
+                }
+            }
+            state.micro_demo=move world
+            return demo_slice(state)
+        },
+        "micro_demo_step" => {
+            if !vloodx.microcells.step_gravity(mut state.micro_demo,args.steps) { return mcp.Tool.Result.error("microgravity steps must be 1..240") }
+            return demo_slice(state)
+        },
+        "micro_open" => {
+            if vloodx.voxel.at(state.world,args.x,args.y,args.z).is_none() { return mcp.Tool.Result.error("outside coarse world") }
+            if !state.micro_opened {
+                let snap=vloodx.voxel.snapshot(state.world)
+                let .Some(m)=vloodx.microcells.from_runs(snap.width,snap.depth,snap.height,snap.runs,1048576,1048576) else {
+                    return mcp.Tool.Result.error("cannot initialize microcell storage")
+                }
+                state.micro=move m
+                state.micro_opened=true
+            }
+            state.micro_x=args.x.to_u64()*100
+            state.micro_y=args.y.to_u64()*100
+            state.micro_z=args.z.to_u64()*100
+            return micro_slice(state,99)
+        },
+        "micro_slice" => {
+            if args.z<0 { return mcp.Tool.Result.error("micro layer 0..99") }
+            return micro_slice(state,args.z.to_u64())
+        },
+        "micro_set" => {
+            if !state.micro_opened || args.x<0 || args.x>=100 || args.y<0 || args.y>=100 || args.z<0 || args.z>=100 {
+                return mcp.Tool.Result.error("invalid local micro coordinate")
+            }
+            if !vloodx.microcells.set_cell(mut state.micro,state.micro_x+args.x.to_u64(),state.micro_y+args.y.to_u64(),state.micro_z+args.z.to_u64(),args.material) {
+                return mcp.Tool.Result.error("microcell material or allocation quota rejected")
+            }
+            return micro_slice(state,args.z.to_u64())
         },
         "step" => {
             if args.steps < 1 || args.steps > 5 { return mcp.Tool.Result.error("steps must be 1..5") }
@@ -47,6 +126,18 @@ priv fn run(mut state: State, args: Args) -> mcp.Tool.Result {
                 }
             }
         },
+        "cut_column" => {
+            if args.x<0 || args.y<0 || args.z<=0 || args.z>95 || args.x>191 || args.y>127 { return mcp.Tool.Result.error("invalid column") }
+            for z in 1..args.z.to_u64()+1 {
+                let _=vloodx.voxel.erase(mut state.world,args.x,args.y,z.to_i64())
+            }
+        },
+        "ripple" => {
+            if !vloodx.voxel.water_ripple(mut state.world,args.x,args.y) { return mcp.Tool.Result.error("select a wet surface") }
+        },
+        "drop" => {
+            if !vloodx.voxel.drop_orb(mut state.world,args.x,args.y,args.z) { return mcp.Tool.Result.error("sky prism needs an editable 3D scene") }
+        },
         "paint" => {
             if args.material<1 || args.material>12 { return mcp.Tool.Result.error("material must be 1..12") }
             if !vloodx.voxel.put(mut state.world,args.x,args.y,args.z,args.material) {
@@ -58,7 +149,7 @@ priv fn run(mut state: State, args: Args) -> mcp.Tool.Result {
             return mcp.Tool.Result.structured(cell) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
         },
         "effect" => {
-            if !vloodx.voxel.trigger(mut state.world,args.kind) { return mcp.Tool.Result.error("effect needs a 3D world and kind 1..3") }
+            if !vloodx.voxel.trigger(mut state.world,args.kind) { return mcp.Tool.Result.error("effect needs a 3D world and kind 1..5") }
         },
         "stop_effect" => vloodx.voxel.stop_effect(mut state.world),
         "throw" => {
@@ -73,8 +164,10 @@ priv fn run(mut state: State, args: Args) -> mcp.Tool.Result {
 pub fn main() -> u8 needs { std.sys.Stdio } {
     try {
         let .Some(world)=vloodx.voxel.scenario(0) else { return 1 }
-        let state=State { world: move world }
-        let schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["reset","step","erase","paint","inspect","snapshot","effect","stop_effect","throw"]},"scenario":{"type":"integer","minimum":0,"maximum":14},"steps":{"type":"integer","minimum":1,"maximum":5},"cached":{"type":"boolean"},"x":{"type":"integer","minimum":0,"maximum":191},"y":{"type":"integer","minimum":0,"maximum":127},"z":{"type":"integer","minimum":0,"maximum":95},"material":{"type":"integer","minimum":1,"maximum":12},"radius":{"type":"integer","minimum":0,"maximum":3},"kind":{"type":"integer","minimum":1,"maximum":3}},"required":["op"]}"#)?
+        let .Some(micro)=vloodx.microcells.new(1,1,1,1,1) else { return 1 }
+        let .Some(demo)=vloodx.microcells.new(1,1,1,1,1) else { return 1 }
+        let state=State { world: move world,micro:move micro,micro_demo:move demo,micro_opened:false,micro_x:0,micro_y:0,micro_z:0 }
+        let schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["reset","step","erase","paint","inspect","snapshot","effect","stop_effect","throw","drop","ripple","cut_column","micro_open","micro_slice","micro_set","micro_demo","micro_demo_step"]},"scenario":{"type":"integer","minimum":0,"maximum":15},"steps":{"type":"integer","minimum":1,"maximum":240},"cached":{"type":"boolean"},"x":{"type":"integer","minimum":0,"maximum":191},"y":{"type":"integer","minimum":0,"maximum":127},"z":{"type":"integer","minimum":0,"maximum":99},"material":{"type":"integer","minimum":0,"maximum":12},"radius":{"type":"integer","minimum":0,"maximum":3},"kind":{"type":"integer","minimum":1,"maximum":5}},"required":["op"]}"#)?
         let catalog=mcp.Catalog.new(tools:[mcp.Tool.new("vloodx_lab","Operate an isolated in-memory voxel simulation. Reset, step, edit or inspect. No disk access.",move schema)])?
         let session=mcp.Session.new(mcp.Session.Config.new("vloodx-lab","0.1.0"),move catalog)?
         let runner=mcp.stdio.Runner.new()

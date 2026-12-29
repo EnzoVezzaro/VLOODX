@@ -20,12 +20,14 @@ const scenarios=[
  ["13","Caribbean coastal plaza","192 × 128 × 40","Fine native geometry: colonial church, tiled roofs, market stalls, palms, fountain, seawall and pier."],
  ["14","River highlands","144 × 96 × 72","Dense native terrain with layered hills, river, forest, supported bridge and masonry buildings."],
  ["15","Calibrated cube workshop","48 × 36 × 32","Quarter-meter loose cubes, 30 Hz native gravity, controlled drop, slide and stacking."],
+ ["16","Tidal archipelago","160 × 120 × 40","Three tropical islands with broad native wave fields, beaches, rock shelves, foliage and a lighthouse."],
 ];
 const baseColors=["#000000","#667787","#dfab53","#3bb9d4","#c37f59","#d8c0a0","#76b4c4","#4a5560","#647e57","#9b5044","#e2d6bd","#59875c","#8b6b4b"];
 let colors=baseColors;
 const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Grass","Roof","Trim","Leaves","Wood"];
 const shade=(hex,f)=>"#"+[1,3,5].map(i=>Math.round(Math.min(255,parseInt(hex.substring(i,i+2),16)*f)).toString(16).padStart(2,"0")).join("");
 let palette=[],rgb=new Map(),rgbBytes=new Map();
+let waterHeights=null,lastWaterRuns=null;
 const themes={
   6:["#000000","#343957","#ffaa55","#58caff","#d18c72","#bfafd8","#75e8ff","#252941","#425566","#bc66df","#ffd58c","#6084aa","#8d76a0"],
   7:["#000000","#758b9b","#bdcbd2","#559bc8","#aa907b","#d5c8ac","#81b2c8","#3d4854","#51664e","#715557","#d0d2bd","#597b66","#877665"],
@@ -38,8 +40,8 @@ const themes={
 function setPalette(id){
  colors=themes[id]||baseColors;
  palette=colors.map((h,m)=>Array.from({length:4},(_,v)=>{
- const noise=m===3?0:(v-1.5)*.016;
- return m===3?[shade(h,1.02),shade(h,.89),shade(h,.79)]:[shade(h,1.12+noise),shade(h,.84+noise),shade(h,.64+noise)];
+ const noise=(v-1.5)*.016;
+ return m===3?[shade(h,1.04+noise*3),shade(h,.89+noise),shade(h,.79+noise)]:[shade(h,1.12+noise),shade(h,.84+noise),shade(h,.64+noise)];
  }));
  rgbBytes=new Map(palette.flat(2).map(h=>[h,[1,3,5].map(i=>parseInt(h.substring(i,i+2),16))]));
  rgb=new Map(palette.flat(2).map(h=>[h,[1,3,5].map(i=>parseInt(h.substring(i,i+2),16)/255)]));
@@ -116,6 +118,17 @@ function decodeNativeSurfaces(s){
  }
  if(cursor!==capacity)throw Error("Incomplete native surface packet");
 }
+function decodeWater(s){
+ waterHeights=new Int16Array(s.width*s.depth);
+ if(!Array.isArray(s.water_runs))return;
+ let n=0;
+ for(let i=0;i<s.water_runs.length;i+=2){
+   const count=s.water_runs[i],h=s.water_runs[i+1];
+   if(!Number.isInteger(count)||count<1||n+count>waterHeights.length||!Number.isInteger(h))throw Error("Invalid native wave field");
+   waterHeights.fill(h,n,n+count);n+=count;
+ }
+ if(n!==waterHeights.length&&s.water_runs.length)throw Error("Incomplete native wave field");
+}
 function updateStats(result){
  const s=result.state;
  $("occupied").textContent=fmt(s.occupied);$("capacity").textContent=fmt(s.width*s.depth*s.height);
@@ -131,7 +144,7 @@ function updateStats(result){
  $("effectMoves").textContent=s.assembly_state===2?fmt(s.assembly_fragments)+" original fragments":s.assembly_state===1?fmt(s.assembly_moves)+" grouped moves":fmt(s.effect_total||0)+" relocated";
 }
 function apply(result,force=false){
- const s=result.state;const changed=force||!state||state.width!==s.width||state.depth!==s.depth||state.height!==s.height||!lastRuns||lastRuns.length!==s.runs.length||s.runs.some((v,i)=>v!==lastRuns[i]);
+ const s=result.state;const waveChanged=!lastWaterRuns||lastWaterRuns.length!==(s.water_runs||[]).length||(s.water_runs||[]).some((v,i)=>v!==lastWaterRuns[i]);const changed=force||!state||state.width!==s.width||state.depth!==s.depth||state.height!==s.height||!lastRuns||lastRuns.length!==s.runs.length||s.runs.some((v,i)=>v!==lastRuns[i]);
  if(s.effect_age!==state?.effect_age)effectStamp=performance.now();
  if(s.assembly_state===2&&state?.assembly_state===1)breakTick=s.tick;
  if(s.orb_state===1 && (s.orb_age!==state?.orb_age||state?.orb_state!==1)){
@@ -139,7 +152,8 @@ function apply(result,force=false){
   orbTrail.push([s.orb_x,s.orb_y,s.orb_z]);orbTrail=orbTrail.slice(-12)
  }else if(!s.orb_state)orbTrail=[];
  state=s;
- if(changed){grid=decode(s);decodeNativeSurfaces(s);lastRuns=s.runs;render()}
+ if(changed){grid=decode(s);decodeNativeSurfaces(s);lastRuns=s.runs}
+ if(changed||waveChanged){decodeWater(s);lastWaterRuns=s.water_runs||[];render()}
  updateStats(result);refreshAtmosphere();
 }
 async function load(i){
@@ -149,8 +163,9 @@ async function load(i){
   document.querySelectorAll(".scene").forEach(b=>b.classList.toggle("active",Number(b.dataset.scenario)===i));
   $("sceneName").textContent=scenarios[i][1];$("description").textContent=scenarios[i][3];
   $("viewBadge").textContent=result.state.depth===1?"ORTHOGRAPHIC 2D":"ISOMETRIC 3D";$("rotate").disabled=result.state.depth===1;
-  $("effect").hidden=i<6||i>8;$("stopFx").hidden=result.state.depth===1||(i>=9&&i<=11);$("throw").hidden=result.state.depth===1||(i>=9&&i<=11);
-  $("effect").textContent=i===6?"✦ Burst":i===7?"◉ Vortex":"✦ Fountain";
+  $("effect").hidden=result.state.depth===1||result.state.assembly_state!==0;
+  $("weather").hidden=$("effect").hidden;$("stopFx").hidden=result.state.depth===1||(i>=9&&i<=11);$("throw").hidden=result.state.depth===1||(i>=9&&i<=11);
+  $("weather").value=String(i===6?1:i===7?2:i===8?3:4);$("effect").textContent="Run native FX";
   $("inspector").textContent="No selection";apply(result,true);status("Native engine ready · click a voxel to edit");
  }catch(e){status(e.message)}finally{busy=false}
 }
@@ -170,13 +185,13 @@ async function loop(generation=loopToken){
 $("play").onclick=()=>{if(playing)setPlaying(false);else if(!busy){setPlaying(true);loop()}};
 $("step").onclick=()=>{setPlaying(false);advance()};
 $("reset").onclick=()=>load(scene);
-$("effect").onclick=async()=>{if(busy||scene<6||scene>8)return;setPlaying(false);busy=true;
- try{apply(await call({op:"effect",kind:scene-5}),true);status("Native choreography active · all voxel identities preserved")}
+$("effect").onclick=async()=>{if(busy||!state||state.depth===1||state.assembly_state!==0)return;setPlaying(false);busy=true;
+ try{apply(await call({op:"effect",kind:Number($("weather").value)}),true);status("Native choreography active · all voxel identities preserved")}
  catch(e){status(e.message)}finally{busy=false}
  if(state?.effect_running){setPlaying(true);loop()}
 };
 $("stopFx").onclick=async()=>{if(busy)return;setPlaying(false);busy=true;try{apply(await call({op:"stop_effect"}));status("Effect stopped; world preserved")}catch(e){status(e.message)}finally{busy=false}};
-$("throw").onclick=()=>{if(!state||state.depth===1||(scene>=9&&scene<=11))return;mode=mode==="throw"?"erase":"throw";$("throw").setAttribute("aria-pressed",String(mode==="throw"));document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));status(mode==="throw"?"Click a visible voxel to throw the fictional orb":"Tool: erase")};
+$("throw").onclick=()=>{if(!state||state.depth===1||(scene>=9&&scene<=11))return;mode=mode==="drop"?"erase":"drop";$("throw").setAttribute("aria-pressed",String(mode==="drop"));document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));status(mode==="drop"?"Click a visible cell to drop a fictional sky prism":"Tool: erase")};
 $("renderer").onchange=()=>render();
 $("solver").onchange=()=>status($("solver").value==="cached"?"Support cached; only active granular/liquid cells are traversed when structures are grounded.":"Reference full scan; same movement rules.");
 $("tools").onclick=e=>{const b=e.target.closest("button[data-mode]");if(!b)return;mode=b.dataset.mode;$("throw").setAttribute("aria-pressed","false");document.querySelectorAll("[data-mode]").forEach(el=>el.classList.toggle("active",el===b));status("Tool: "+mode)};
@@ -221,6 +236,17 @@ function render2d(){
  for(let z=0;z<state.height;z++)for(let x=0;x<state.width;x++){const m=cell(x,0,z);if(m){ctx.fillStyle=colors[m];ctx.fillRect(ox+x*scale,oy+(state.height-z-1)*scale,scale+.1,scale+.1);if(showGrid){ctx.strokeStyle="#17202c80";ctx.lineWidth=.45;ctx.strokeRect(ox+x*scale,oy+(state.height-z-1)*scale,scale,scale)}}}
  ctx.strokeStyle="#617180";ctx.lineWidth=1;ctx.strokeRect(ox,oy,state.width*scale,state.height*scale);
 }
+function waveCorner(x,y,z,du,dv,axisU,axisV){
+ if(!waterHeights||cell(x,y,z+1)===3)return 0;
+ const sx=du?1:-1,sy=dv?1:-1;
+ let total=0,count=0;
+ for(let a=0;a<=1;a++)for(let b=0;b<=1;b++){
+  const xx=x+a*sx*axisU[0]+b*sy*axisV[0],yy=y+a*sx*axisU[1]+b*sy*axisV[1];
+  if(cell(xx,yy,z)===3&&cell(xx,yy,z+1)!==3){total+=waterHeights[yy*state.width+xx];count++}
+ }
+ // Keep shore vertices fixed when an adjacent same-level surface is absent.
+ return count===4?Math.max(-.45,Math.min(.45,total/(count*256))):0;
+}
 function renderIso(){
  const uw=rotation%2?state.depth:state.width,vd=rotation%2?state.width:state.depth;
  const scale=Math.min((width-50)/(uw+vd+2),(height-60)/((uw+vd)*.49+state.height*.94+2))*zoom;
@@ -237,10 +263,14 @@ function renderIso(){
   const top=(mask&1)!==0,sideU=(mask&uBit)!==0,sideV=(mask&vBit)!==0;
   if(!top&&!sideU&&!sideV)continue;
   const x=index%state.width,y=Math.floor(index/state.width)%state.depth,z=Math.floor(index/(state.width*state.depth));
-  const [u,v]=orient(x,y);const hit={x,y,z};const pal=palette[m][(x*17+y*13+z*7)%4];
-  if(sideU)polygon([P(u+1,v,z),P(u+1,v+1,z),P(u+1,v+1,z+1),P(u+1,v,z+1)],pal[1],{...hit,normal:[...axisU,0]});
-  if(sideV)polygon([P(u,v+1,z),P(u+1,v+1,z),P(u+1,v+1,z+1),P(u,v+1,z+1)],pal[2],{...hit,normal:[...axisV,0]});
-  if(top)polygon([P(u,v,z+1),P(u+1,v,z+1),P(u+1,v+1,z+1),P(u,v+1,z+1)],pal[0],{...hit,normal:[0,0,1]});
+  const [u,v]=orient(x,y);const hit={x,y,z};
+  const wave=m===3&&top&&waterHeights;
+  const level=wave?Math.max(0,Math.min(3,Math.round(1.5+waterHeights[y*state.width+x]/48))):(x*17+y*13+z*7)%4;
+  const pal=palette[m][level];
+  const T=(a,b)=>P(u+a,v+b,z+1+(wave?waveCorner(x,y,z,a,b,axisU,axisV):0));
+  if(sideU)polygon([P(u+1,v,z),P(u+1,v+1,z),T(1,1),T(1,0)],pal[1],{...hit,normal:[...axisU,0]});
+  if(sideV)polygon([P(u,v+1,z),P(u+1,v+1,z),T(1,1),T(0,1)],pal[2],{...hit,normal:[...axisV,0]});
+  if(top)polygon([T(0,0),T(1,0),T(1,1),T(0,1)],pal[0],{...hit,normal:[0,0,1]});
  }
 }
 function render(){
@@ -376,11 +406,12 @@ async function edit(px,py){
   if(mode==="erase")args.radius=Number($("radius").value);
   if(mode==="paint")args.material=Number($("material").value);
   const result=await call(args);
-  if(mode==="inspect")$("inspector").textContent=`(${hit.x},${hit.y},${hit.z}) · ${names[result.state.material]} #${result.state.id} · ${["bonded","assembly","loose"][result.state.mode]||"normal"} · bonds ${result.state.bonds||0} · v(${result.state.vx||0},${result.state.vy||0},${result.state.vz||0})`;
+  if(mode==="micro_open"){microIsDemo=false;setMicroMode();drawMicro(result.state);$("microLayer").value=99;$("microLayerNo").textContent=99;$("microDialog").showModal()}
+  else if(mode==="inspect")$("inspector").textContent=`(${hit.x},${hit.y},${hit.z}) · ${names[result.state.material]} #${result.state.id} · ${["bonded","assembly","loose"][result.state.mode]||"normal"} · bonds ${result.state.bonds||0} · v(${result.state.vx||0},${result.state.vy||0},${result.state.vz||0})`;
   else{apply(result,true);$("inspector").textContent=`(${hit.x},${hit.y},${hit.z}) · ${mode}`}
-  status(mode==="inspect"?"Native cell identity inspected":mode==="erase"?"Native world edited. Press Step or Play to simulate collapse.":mode==="throw"?"Fictional orb launched in the native lab.":"Voxel inserted in native world.")
+  status(mode==="micro_open"?"Native microscope opened":mode==="inspect"?"Native cell identity inspected":mode==="erase"?"Native world edited. Press Step or Play to simulate collapse.":mode==="drop"?"Fictional prism descending from the sky.":mode==="ripple"?"Native water disturbance applied.":mode==="cut_column"?"Column edited. Press Play to settle.":"Voxel inserted in native world.")
  }catch(e){status(e.message)}finally{busy=false}
- if(mode==="throw"&&state?.orb_state===1){setPlaying(true);loop()}
+ if((mode==="drop"&&state?.orb_state===1)||mode==="ripple"){setPlaying(true);loop()}
 }
 canvas.addEventListener("pointerdown",e=>{if(e.shiftKey||e.button===1||e.button===2){drag={x:e.clientX,y:e.clientY,panX,panY};canvas.setPointerCapture(e.pointerId);e.preventDefault()}});
 canvas.addEventListener("pointermove",e=>{if(drag){panX=drag.panX+e.clientX-drag.x;panY=drag.panY+e.clientY-drag.y;render()}});
@@ -394,4 +425,53 @@ $("pixel").onclick=()=>{if(!transform)return;const target=1/(canvas.width/width)
 $("rotate").onclick=()=>{rotation=(rotation+1)%4;render()};
 $("focus").onclick=()=>{const active=document.body.classList.toggle("focus-lab");$("focus").setAttribute("aria-pressed",String(active));resize()};
 $("grid").onclick=()=>{showGrid=!showGrid;$("grid").setAttribute("aria-pressed",String(showGrid));$("grid").classList.toggle("active",showGrid);render()};
+let microBusy=false,microIsDemo=false,microPlaying=false,microRun=0;
+function setMicroMode(){
+ $("microDemoStep").hidden=!microIsDemo;
+ $("microPlay").hidden=!microIsDemo;
+ $("microLayer").disabled=microIsDemo;
+ $("microMaterial").disabled=microIsDemo;
+ $("microDescription").textContent=microIsDemo?"Independent 2.5 mm grains · real native gravity stepping at 240 Hz. This is a local vertical solver, not a full rotating body engine.":"2.5 mm cells · separate native snapshot and edits. Coarse dynamics are not yet coupled to micro edits.";
+}
+function drawMicro(s){
+ const c=$("microView").getContext("2d");
+ const data=c.createImageData(100,100);
+ let n=0;
+ for(let i=0;i<s.runs.length;i+=2){
+  const count=s.runs[i],m=s.runs[i+1],hex=baseColors[m];
+  const r=parseInt(hex.slice(1,3),16),g=parseInt(hex.slice(3,5),16),b=parseInt(hex.slice(5,7),16);
+  for(let j=0;j<count;j++){const at=n++;const q=(microIsDemo?((99-Math.floor(at/100))*100+at%100):at)*4;data.data[q]=m?r:17;data.data[q+1]=m?g:29;data.data[q+2]=m?b:43;data.data[q+3]=255}
+ }
+ if(n!==10000)throw Error("Incomplete native micro slice");
+ c.putImageData(data,0,0);
+ const t=s.stats;
+ $("microStats").textContent=fmt(t.occupied)+" occupied fine cells\n"+fmt(t.logical_capacity)+" logical capacity\n"+fmt(t.allocated_chunks)+" allocated uniform blocks\n"+fmt(t.overrides)+" exact overrides";
+ if(microIsDemo){
+  $("microStats").textContent=fmt(t.active_particles)+" active grains\n"+fmt(t.settled_particles)+" settled\n"+fmt(t.physics_ticks)+" ticks at "+fmt(t.physics_hz)+" Hz\n"+fmt(t.occupied)+" material cells";
+  $("microStatus").textContent="Native gravity workshop · each grain is its own 2.5 mm occupied cell.";
+ }else $("microStatus").textContent="Slice origin "+s.x0+", "+s.y0+", "+s.z+" · click to edit one cell.";
+}
+async function microCommand(args){
+ if(microBusy)return null;microBusy=true;
+ try{const s=(await call(args)).state;drawMicro(s);return s}catch(e){$("microStatus").textContent=e.message;return null}finally{microBusy=false}
+}
+function stopMicro(){microPlaying=false;microRun++;$("microPlay").textContent="Play micro"}
+async function runMicro(run){
+ if(!microPlaying||run!==microRun||!$("microDialog").open)return;
+ const s=await microCommand({op:"micro_demo_step",steps:12});
+ if(!s||s.stats.active_particles===0){stopMicro();return}
+ if(microPlaying&&run===microRun)setTimeout(()=>runMicro(run),50)
+}
+async function openMicroDemo(){
+ setPlaying(false);stopMicro();microIsDemo=true;setMicroMode();if(!$("microDialog").open)$("microDialog").showModal();
+ await microCommand({op:"micro_demo"})
+}
+$("microClose").onclick=()=>{stopMicro();$("microDialog").close()};
+$("microDialog").addEventListener("close",stopMicro);
+$("microDemo").onclick=openMicroDemo;
+$("microDemoOpen").onclick=openMicroDemo;
+$("microDemoStep").onclick=()=>{stopMicro();microCommand({op:"micro_demo_step",steps:12})};
+$("microPlay").onclick=()=>{if(microPlaying){stopMicro();return}microPlaying=true;microRun++;$("microPlay").textContent="Pause micro";runMicro(microRun)};
+$("microLayer").onchange=()=>{const z=Number($("microLayer").value);$("microLayerNo").textContent=z;microCommand({op:"micro_slice",z})};
+$("microView").onclick=e=>{if(microIsDemo)return;const r=e.currentTarget.getBoundingClientRect();const x=Math.min(99,Math.max(0,Math.floor((e.clientX-r.left)/r.width*100))),y=Math.min(99,Math.max(0,Math.floor((e.clientY-r.top)/r.height*100)));microCommand({op:"micro_set",x,y,z:Number($("microLayer").value),material:Number($("microMaterial").value)})};
 load(scene);

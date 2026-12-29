@@ -73,3 +73,15 @@ steps; surface extraction is separately timed. Both conserve every occupied
 cell with zero unexpected released or airborne loose voxels. These are
 stable-terrain workloads, not all voxels actively moving at once.
 [Raw native samples](results/m2-native-landscapes-2026-12-29.json).
+
+## Matter Lab 0.5 microscopic storage and surface waves
+
+Native Blood 0.0.26 on Apple M2. The native microcell benchmark imports the
+actual revised landscape snapshots into sparse storage, then removes 10,000
+individual fine cells in one slice and exports the slice as native RLE.
+A uniform block represents one million 2.5 mm cells without allocating or
+simulating them independently.
+
+[Native microcell measurements](results/m2-microcells-2026-12-29.json).
+[Native landscape/wave measurements](results/m2-landscapes-water-2026-12-29.json).
+Do not interpret logical cell counts as active particles per frame or display FPS.
