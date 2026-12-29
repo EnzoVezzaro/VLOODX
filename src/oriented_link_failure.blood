@@ -1,0 +1,202 @@
+namespace vloodx.cuboid
+
+// A bounded tensile soft connector law, not a general material fracture
+// solver. Limits are declared by the caller; not laboratory material data.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OrientedLinkLimit {
+    pub id:u64
+    pub tensile_strain_limit:f64
+    pub tensile_force_limit_n:f64
+}
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct OrientedLinkFailure {
+    pub id:u64
+    pub first_id:u64
+    pub second_id:u64
+    pub tick:u64
+    pub rest_m:f64
+    pub compliance_m_per_n:f64
+    pub length_m:f64
+    pub tensile_strain:f64
+    pub signed_force_n:f64
+    pub limit:OrientedLinkLimit
+    pub dissipated_elastic_j:f64
+}
+@derive(std.Json)
+pub struct OrientedFailureReport {
+    pub active_limits:Vec<OrientedLinkLimit>
+    pub failures:Vec<OrientedLinkFailure>
+    pub dissipated_elastic_j:f64
+}
+priv fn limit_valid(l:OrientedLinkLimit)->bool {
+    l.id!=0 && l.tensile_strain_limit>=0.000001 && l.tensile_strain_limit<=10.0 &&
+        l.tensile_force_limit_n>=0.000001 && l.tensile_force_limit_n<=1000000000000.0
+}
+priv fn failed_link_id(w:OrientedWorld,id:u64)->bool {
+    for e in w.link_failures {if e.id==id {return true}}
+    false
+}
+priv fn link_limit(w:OrientedWorld,id:u64)->Option<OrientedLinkLimit> {
+    for r in w.link_limits {if r.id==id {return .Some(r)}}
+    .None
+}
+pub fn oriented_link_limit_set(mut w:OrientedWorld,id:u64,tensile_strain_limit:f64,tensile_force_limit_n:f64)->bool {
+    let l=OrientedLinkLimit{id,tensile_strain_limit,tensile_force_limit_n}
+    if !limit_valid(l) || failed_link_id(w,id) || link_limit(w,id).is_some() ||
+        w.link_limits.len()+w.link_failures.len()>=64 {return false}
+    let .Some(s)=oriented_distance(w,id) else {return false}
+    // Hard constraints do not define a finite stored elastic energy.
+    if !(s.compliance_m_per_n>0.0) {return false}
+    w.link_limits.push(l);true
+}
+pub fn oriented_link_limit_clear(mut w:OrientedWorld,id:u64)->bool {
+    if link_limit(w,id).is_none() {return false}
+    let remaining:Vec<OrientedLinkLimit>=[]
+    for r in w.link_limits {if r.id!=id {remaining.push(r)}}
+    w.link_limits=move remaining
+    true
+}
+pub fn oriented_failure_report(w:OrientedWorld)->OrientedFailureReport {
+    let energy=0.0
+    for f in w.link_failures {energy+=f.dissipated_elastic_j}
+    OrientedFailureReport{active_limits:w.link_limits.clone(),failures:w.link_failures.clone(),dissipated_elastic_j:energy}
+}
+priv fn tensile_failure(strain:f64,force:f64,l:OrientedLinkLimit)->bool {
+    // The force sign convention is tensile positive. No compression
+    // failure criterion is implemented.
+    strain>0.0 && (strain>l.tensile_strain_limit || force>l.tensile_force_limit_n)
+}
+priv fn retire_overloaded_links(mut w:OrientedWorld)->bool {
+    if w.link_limits.len()==0 {return true}
+    let survivors:Vec<CenterLink>=[]
+    let did_break=false
+    for l in w.links {
+        if link_limit(w,l.id) is .Some(limit) {
+            let s=link_state(w,l)
+            let strain=s.extension_m/s.rest_m
+            if tensile_failure(strain,s.signed_force_n,limit) {
+                if w.link_failures.len()>=64 || !std.f64.is_finite(strain) || !std.f64.is_finite(s.elastic_energy_j) {return false}
+                w.link_failures.push(OrientedLinkFailure{id:l.id,first_id:s.first_id,second_id:s.second_id,tick:w.tick,
+                    rest_m:s.rest_m,compliance_m_per_n:s.compliance_m_per_n,length_m:s.length_m,tensile_strain:strain,
+                    signed_force_n:s.signed_force_n,limit,dissipated_elastic_j:s.elastic_energy_j})
+                let _=oriented_link_limit_clear(mut w,l.id)
+                did_break=true
+                continue
+            }
+        }
+        survivors.push(l)
+    }
+    if did_break {
+        w.links=move survivors
+        if w.links.len()==0 {reset_oriented_links(mut w)}
+    }
+    true
+}
+
+// Structural validation of historical rows; the live array never retains
+// the broken connector, and immutable body identities remain addressable.
+priv fn valid_link_failure(w:OrientedWorld,f:OrientedLinkFailure)->bool {
+    if !limit_valid(f.limit) || f.limit.id!=f.id || f.tick==0 || f.tick>w.tick ||
+        f.first_id==f.second_id || oriented_index(w,f.first_id).is_none() || oriented_index(w,f.second_id).is_none() ||
+        oriented_distance(w,f.id).is_some() || failed_link_id(w,f.id) ||
+        !(f.rest_m>=0.02 && f.rest_m<=100.0 && f.compliance_m_per_n>=0.000000001 && f.compliance_m_per_n<=1.0) ||
+        !std.f64.is_finite(f.length_m) || !std.f64.is_finite(f.tensile_strain) || !std.f64.is_finite(f.signed_force_n) ||
+        !std.f64.is_finite(f.dissipated_elastic_j) ||
+        !(f.length_m>=0.0 && f.length_m<=1000000.0 && f.dissipated_elastic_j>=0.0) {return false}
+    let extension=f.length_m-f.rest_m
+    f.tensile_strain==extension/f.rest_m &&
+        f.dissipated_elastic_j==extension*extension/(2.0*f.compliance_m_per_n) &&
+        tensile_failure(f.tensile_strain,f.signed_force_n,f.limit)
+}
+
+test "native oriented tensile connector failure matches analytic first hanging tick and preserves body identity" {
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    assert oriented_close_domain(mut w,v(2.0,2.0,2.0))
+    let z=v(0.0,0.0,0.0);let h=v(0.05,0.05,0.05)
+    let .Some(a)=create(v(1.0,1.0,1.5),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(b)=create(v(1.0,1.0,1.0),z,h,1000.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut w,1,a,true,0.3,0.0) && oriented_add(mut w,2,b,false,0.3,0.0)
+    assert oriented_distance_add(mut w,9,1,2,0.5,0.002)
+    assert !oriented_link_limit_set(mut w,9,0.0,0.2) && !oriented_link_limit_set(mut w,99,0.1,0.2)
+    assert oriented_link_limit_set(mut w,9,0.1,0.2)
+    assert !oriented_link_limit_set(mut w,9,0.1,0.2)
+    let .Some(before)=oriented_save_checkpoint(w) else {assert false;return}
+    let .Some(copy)=oriented_load_checkpoint(before) else {assert false;return}
+    assert oriented_save_checkpoint(copy)==oriented_save_checkpoint(w)
+    assert oriented_step(mut w) && oriented_step(mut copy)
+    assert oriented_save_checkpoint(copy)==oriented_save_checkpoint(w)
+    let r=oriented_failure_report(w)
+    assert r.failures.len()==1 && r.active_limits.len()==0
+    let e=r.failures[0]
+    let predicted=9.81*LINK_DT*LINK_DT
+    let lambda= -predicted/(1.0/b.mass+0.002/(LINK_DT*LINK_DT))
+    let force= -lambda/(LINK_DT*LINK_DT)
+    let extension=predicted+lambda/b.mass
+    assert std.f64.abs(e.signed_force_n-force)<0.000000001
+    assert std.f64.abs(e.tensile_strain-extension/0.5)<0.000000001
+    assert std.f64.abs(e.dissipated_elastic_j-extension*extension/0.004)<0.000000001
+    assert e.tick==1 && e.id==9 && e.first_id==1 && e.second_id==2 && r.dissipated_elastic_j==e.dissipated_elastic_j
+    assert oriented_distance(w,9).is_none() && oriented_report(w).bodies==2
+    let .Some(bb)=oriented_body(w,2) else {assert false;return}
+    let .Some(aa)=oriented_body(w,1) else {assert false;return}
+    assert aa.fixed && aa.body.position.z==1.5 && bb.body.position.z<1.0 && bb.body.mass==b.mass
+    assert !oriented_distance_add(mut w,9,1,2,0.5,0.002)
+    let .Some(broken)=oriented_save_checkpoint(w) else {assert false;return}
+    let .Some(restarted)=oriented_load_checkpoint(broken) else {assert false;return}
+    assert oriented_save_checkpoint(restarted)==oriented_save_checkpoint(w)
+    assert oriented_step(mut w) && oriented_step(mut restarted)
+    let .Some(after)=oriented_body(w,2) else {assert false;return}
+    assert std.f64.abs(after.body.velocity.z-(bb.body.velocity.z-9.81*LINK_DT))<0.000000001
+    for _ in 0..120 {assert oriented_step(mut w) && oriented_step(mut restarted);assert oriented_save_checkpoint(w)==oriented_save_checkpoint(restarted)}
+    let env=try {std.json.decode<OrientedEnvelope>(broken)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let p=try {std.json.decode<OrientedFailureSave>(env.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    assert p.version==5
+    p.failures[0].dissipated_elastic_j+=1.0
+    let payload=std.json.encode(p)
+    assert oriented_load_checkpoint(std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload})).is_none()
+}
+test "native oriented tensile connector failure also follows actual local anchor and never fails compression" {
+    let z=v(0.0,0.0,0.0);let h=v(0.1,0.1,0.1)
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    let .Some(a)=create(v(1.1,1.0,2.0),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(b)=create(v(1.0,1.0,1.5),z,h,1000.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut w,1,a,true,0.4,0.0) && oriented_add(mut w,2,b,false,0.4,0.0)
+    assert oriented_anchor_add(mut w,3,1,2,z,v(0.1,0.0,0.0),0.5,0.0001)
+    assert oriented_link_limit_set(mut w,3,0.000001,1000000000.0)
+    assert oriented_step(mut w)
+    let r=oriented_failure_report(w);assert r.failures.len()==1 && r.failures[0].tensile_strain>0.000001
+    let .Some(p)=oriented_body(w,2) else {assert false;return}
+    assert p.body.angular_momentum.y<0.0 && p.body.orientation.y<0.0
+    let .Some(c)=oriented_new(z,false) else {assert false;return}
+    let .Some(p1)=create(v(0.5,0.5,0.5),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(p2)=create(v(1.0,0.5,0.5),z,h,1000.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut c,1,p1,true,0.4,0.0) && oriented_add(mut c,2,p2,false,0.4,0.0)
+    assert oriented_distance_add(mut c,5,1,2,0.51,0.002)
+    let .Some(legacy)=oriented_save_checkpoint(c) else {assert false;return}
+    assert oriented_link_limit_set(mut c,5,0.000001,0.000001)
+    assert oriented_link_limit_clear(mut c,5) && oriented_save_checkpoint(c)==.Some(legacy)
+    assert oriented_link_limit_set(mut c,5,0.000001,0.000001)
+    assert oriented_step(mut c)
+    let .Some(s)=oriented_distance(c,5) else {assert false;return}
+    assert s.extension_m<0.0 && s.signed_force_n<0.0 && oriented_failure_report(c).failures.len()==0
+    assert oriented_distance_remove(mut c,5) && oriented_failure_report(c).active_limits.len()==0
+}
+test "native oriented failure rule retains all state on incompatible rejected hard constraints" {
+    let z=v(0.0,0.0,0.0);let h=v(0.05,0.05,0.05)
+    let .Some(w)=oriented_new(z,false) else {assert false;return}
+    let .Some(a)=create(v(0.4,0.5,0.5),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(b)=create(v(0.9,0.5,0.5),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(c)=create(v(1.4,0.5,0.5),z,h,1000.0,identity(),z) else {assert false;return}
+    let .Some(d)=create(v(0.9,1.0,0.5),z,h,1000.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut w,1,a,true,0.1,0.0) && oriented_add(mut w,2,b,false,0.1,0.0)
+    assert oriented_add(mut w,3,c,true,0.1,0.0) && oriented_add(mut w,4,d,false,0.1,0.0)
+    assert oriented_distance_add(mut w,11,1,2,0.45,0.0) && oriented_distance_add(mut w,12,2,3,0.45,0.0)
+    assert !oriented_link_limit_set(mut w,11,0.01,1.0)
+    assert oriented_distance_add(mut w,13,2,4,0.49,0.002)
+    assert oriented_link_limit_set(mut w,13,0.000001,0.000001)
+    let .Some(before)=oriented_save_checkpoint(w) else {assert false;return}
+    assert !oriented_step(mut w) && oriented_save_checkpoint(w)==.Some(before)
+    let r=oriented_failure_report(w);assert r.active_limits.len()==1 && r.failures.len()==0 && r.dissipated_elastic_j==0.0
+}
