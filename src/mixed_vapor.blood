@@ -1,0 +1,232 @@
+namespace vloodx.mixed_world
+
+// Fixed-atmosphere, ordinary vapor parcel transport: no gas pressure,
+// compressible flow, volume confinement or phase-change impulses.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VaporParcel {
+    id:u64
+    position:vloodx.particle_fluid.Vec3
+    velocity:vloodx.particle_fluid.Vec3
+    energy:f64
+}
+@derive(std.Json)
+pub struct VaporView {
+    pub id:u64
+    pub material:u8
+    pub phase:str
+    pub position:vloodx.particle_fluid.Vec3
+    pub velocity:vloodx.particle_fluid.Vec3
+    pub mass_kg:f64
+    pub enthalpy_j:f64
+    pub temperature_c:f64
+}
+@derive(std.Json)
+pub struct VaporSnapshot {
+    pub parcels:Vec<VaporView>
+    pub mass_kg:f64
+    pub energy_j:f64
+    pub evaporated:u64
+    pub condensed:u64
+    pub ambient_heat_j:f64
+    pub pending_condensation:u64
+}
+priv fn vapor_mass(w:World)->f64 {vloodx.particle_fluid.parcel_mass(w.water)*w.vapor.len().to_f64()}
+priv fn vapor_sample(w:World,i:u64)->ThermalSample {
+    ThermalSample{energy:w.vapor[i].energy,mass:vloodx.particle_fluid.parcel_mass(w.water),cp:1996.0,conductivity:0.025,water:true}
+}
+priv fn vapor_inside(w:World,p:vloodx.particle_fluid.Vec3,r:f64)->bool {
+    p.x>=r && p.y>=r && p.z>=r && p.x<=w.bounds.x-r && p.y<=w.bounds.y-r && p.z<=w.bounds.z-r
+}
+priv fn index_vapor(mut w:World,id:u64,index:u64) {w.identity_slots.insert(id,IdentitySlot{liquid:false,vapor:true,index})}
+
+priv fn vaporize_parcel(mut w:World,i:u64)->bool {
+    let heat=water_sample(w,i)
+    if heat.energy<3009400.0*heat.mass {return false}
+    let .Some(pose)=vloodx.particle_fluid.take_at(mut w.water,i) else {return false}
+    let id=w.water_ids[i]
+    let last=w.water_ids.len()-1
+    w.water_ids[i]=w.water_ids[last]
+    w.water_energy[i]=w.water_energy[last]
+    if i!=last {index_identity(mut w,w.water_ids[i],true,i)}
+    let _=w.water_ids.pop() ?? 0
+    let _=w.water_energy.pop() ?? 0.0
+    let index=w.vapor.len()
+    w.vapor.push(VaporParcel{id,position:pose.position,velocity:pose.velocity,energy:heat.energy})
+    index_vapor(mut w,id,index)
+    if w.vaporized_count<std.u64.MAX {w.vaporized_count+=1}
+    true
+}
+priv fn condense_parcel(mut w:World,i:u64)->bool {
+    let a=w.vapor[i]
+    let sample=vapor_sample(w,i)
+    if sample.energy>752400.0*sample.mass {return false}
+    let radius=nominal_edge(w)*0.35
+    // Never seed condensed liquid into a solid or another coincident parcel.
+    for c in w.solids {if occupied_water(c,a.position,radius) {return false}}
+    if !vloodx.particle_fluid.add(mut w.water,a.position,a.velocity) {return false}
+    let index=w.water_ids.len()
+    w.water_ids.push(a.id);w.water_energy.push(a.energy)
+    index_identity(mut w,a.id,true,index)
+    let last=w.vapor.len()-1
+    w.vapor[i]=w.vapor[last]
+    if i!=last {index_vapor(mut w,w.vapor[i].id,i)}
+    let _=w.vapor.pop() ?? a
+    if w.condensed_count<std.u64.MAX {w.condensed_count+=1}
+    true
+}
+
+// Segment / axis-aligned solid intersection for ordinary point advection.
+// A path starting inside an ordinary collider remains blocked until it moves.
+priv fn segment_hits_cube(a:vloodx.particle_fluid.Vec3,b:vloodx.particle_fluid.Vec3,c:vloodx.contact3d.CubeBody)->bool {
+    let r=c.body.radius
+    let enter=0.0
+    let exit=1.0
+    let p=[a.x,a.y,a.z]
+    let q=[b.x,b.y,b.z]
+    let center=[c.body.position.x,c.body.position.y,c.body.position.z]
+    for k in 0..3 {
+        let d=q[k]-p[k]
+        let lo=center[k]-r
+        let hi=center[k]+r
+        if d==0.0 {
+            if p[k]<=lo || p[k]>=hi {return false}
+        } else {
+            let t0=(lo-p[k])/d
+            let t1=(hi-p[k])/d
+            enter=std.num.max(enter,std.num.min(t0,t1))
+            exit=std.num.min(exit,std.num.max(t0,t1))
+            if enter>=exit {return false}
+        }
+    }
+    enter<exit
+}
+
+priv fn advect_vapor(mut w:World,i:u64) {
+    let dt=1.0/120.0
+    let p=w.vapor[i]
+    let sample=vapor_sample(w,i)
+    let t=temperature(sample)
+    // Dilute thermal plume approximation: buoyant rise relative to stationary
+    // 20 C ambient air, linear drag, bounded speed. No volume or pressure
+    // forces, no artificial geometry or separate renderer state.
+    let buoyancy=9.81*std.num.max(0.0,1.0-293.15/(t+273.15))
+    let v=vloodx.contact3d.v(p.velocity.x*(1.0-dt*2.0),p.velocity.y*(1.0-dt*2.0),p.velocity.z*(1.0-dt*2.0)+buoyancy*dt)
+    let speed=vloodx.contact3d.norm(v)
+    let max_speed=nominal_edge(w)*24.0
+    if speed>max_speed {v=vloodx.contact3d.mul(v,max_speed/speed)}
+    let r=nominal_edge(w)*0.35
+    let old=p.position
+    let pos=vloodx.particle_fluid.Vec3{x:std.num.max(r,std.num.min(w.bounds.x-r,old.x+v.x*dt)),y:std.num.max(r,std.num.min(w.bounds.y-r,old.y+v.y*dt)),z:std.num.max(r,std.num.min(w.bounds.z-r,old.z+v.z*dt))}
+    if pos.x!=old.x+v.x*dt {v.x=0.0}
+    if pos.y!=old.y+v.y*dt {v.y=0.0}
+    if pos.z!=old.z+v.z*dt {v.z=0.0}
+    // Point transport obstruction, not a solid gas collider. Check the
+    // complete segment so heterogeneous collider extents cannot be skipped.
+    let blocked=false
+    for c in w.solids {
+        if segment_hits_cube(old,pos,c) {blocked=true;break}
+    }
+    if blocked {w.vapor[i].velocity=vloodx.particle_fluid.Vec3{x:0.0,y:0.0,z:0.0}}
+    else {w.vapor[i].position=pos;w.vapor[i].velocity=pvec(v)}
+    // Newton cooling into a declared ambient boundary. Latent energy leaves
+    // explicitly through external and ambient ledgers, never vanishes.
+    let loss=std.num.max(0.0,std.num.min(sample.energy-752400.0*sample.mass,20.0*sample.mass*std.num.max(0.0,t-20.0)*dt))
+    w.vapor[i].energy-=loss
+    w.external_heat_j-=loss
+    w.ambient_heat_j-=loss
+}
+priv fn advance_vapor(mut w:World) {
+    for i in 0..w.vapor.len() {advect_vapor(mut w,i)}
+}
+
+pub fn vapor_snapshot(w:World)->VaporSnapshot {
+    let parcels:Vec<VaporView>=[]
+    let stored=0.0
+    let pending:u64=0
+    for i in 0..w.vapor.len() {
+        let p=w.vapor[i]
+        let a=vapor_sample(w,i)
+        if a.energy<=752400.0*a.mass {pending+=1}
+        stored+=a.energy
+        parcels.push(VaporView{id:p.id,material:3,phase:"vapor",position:p.position,velocity:p.velocity,mass_kg:a.mass,enthalpy_j:a.energy,temperature_c:temperature(a)})
+    }
+    VaporSnapshot{parcels:move parcels,mass_kg:vapor_mass(w),energy_j:stored,evaporated:w.vaporized_count,condensed:w.condensed_count,ambient_heat_j:w.ambient_heat_j,pending_condensation:pending}
+}
+
+test "one water identity traverses ice liquid ordinary buoyant vapor and condensed liquid with exact replay" {
+    let .Some(a)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_water(mut a,771,vloodx.contact3d.v(1.0,1.0,0.8),zero)
+    let initial=snapshot(a)
+    let mass=initial.total_water_mass_kg
+    assert apply_heat(mut a,771,-initial.water[0].enthalpy_j)
+    assert step(mut a,1)
+    let ice=snapshot(a)
+    assert ice.solids.len()==1 && ice.solids[0].id==771 && ice.ice_mass_kg>0.0
+    assert apply_heat(mut a,771,400000.0*mass)
+    assert step(mut a,1)
+    let liquid=snapshot(a)
+    assert liquid.water.len()==1 && liquid.water[0].id==771
+    assert apply_heat(mut a,771,3050000.0*mass-liquid.water[0].enthalpy_j)
+    assert step(mut a,1)
+    let gas=vapor_snapshot(a)
+    assert gas.parcels.len()==1 && gas.parcels[0].id==771 && gas.parcels[0].material==3
+    assert gas.parcels[0].phase=="vapor" && gas.evaporated==1 && liquid_count(a)==0 && solid_count(a)==0
+    assert std.f64.abs(gas.mass_kg-mass)<0.000000001
+    assert std.f64.abs(snapshot(a).total_water_mass_kg-mass)<0.000000001
+    let .Some(saved)=save_checkpoint(a) else {assert false;return}
+    let .Some(b)=load_checkpoint(saved) else {assert false;return}
+    assert step(mut a,120) && step(mut b,120)
+    let risen=vapor_snapshot(a)
+    assert risen.parcels[0].position.z>gas.parcels[0].position.z && risen.parcels[0].velocity.z>0.0
+    assert risen.parcels[0].enthalpy_j<gas.parcels[0].enthalpy_j && risen.ambient_heat_j<0.0
+    let cooling=752400.0*mass-risen.parcels[0].enthalpy_j
+    assert apply_heat(mut a,771,cooling) && apply_heat(mut b,771,cooling)
+    assert step(mut a,4) && step(mut b,4)
+    let final=snapshot(a)
+    let phase=vapor_snapshot(a)
+    assert phase.parcels.len()==0 && phase.condensed==1 && final.water.len()==1 && final.water[0].id==771
+    assert std.f64.abs(final.total_water_mass_kg-mass)<0.000000001
+    assert std.f64.abs(final.mass_residual_kg)<0.000000001 && std.f64.abs(final.energy_residual_j)<0.000001
+    let .Some(sa)=save_checkpoint(a) else {assert false;return}
+    let .Some(sb)=save_checkpoint(b) else {assert false;return}
+    assert sa==sb
+    let .Some(c)=load_checkpoint(sa) else {assert false;return}
+    assert vapor_snapshot(c).condensed==1 && snapshot(c).water[0].id==771
+}
+
+test "ordinary vapor condensation defers when current location overlaps a native solid" {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_water(mut w,9,vloodx.contact3d.v(1.0,1.0,0.8),zero)
+    let before=snapshot(w)
+    assert apply_heat(mut w,9,3050000.0*before.total_water_mass_kg-before.water[0].enthalpy_j)
+    assert step(mut w,1)
+    let gas=vapor_snapshot(w)
+    let position=gas.parcels[0].position
+    assert add_solid(mut w,10,4,cv(position),zero,0.2,1800.0)
+    assert apply_heat(mut w,9,752400.0*gas.mass_kg-gas.energy_j)
+    assert step(mut w,1)
+    let current=vapor_snapshot(w)
+    assert current.parcels.len()==1 && current.parcels[0].id==9 && current.pending_condensation==1
+    assert snapshot(w).water.len()==0
+    assert std.f64.abs(snapshot(w).mass_residual_kg)<0.000000001
+}
+
+test "vapor nominal material resize preserves live pose and explicitly reconciles mass and enthalpy" {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_water(mut w,3,vloodx.contact3d.v(1.0,1.0,0.8),zero)
+    let before=snapshot(w)
+    assert apply_heat(mut w,3,3050000.0*before.total_water_mass_kg-before.water[0].enthalpy_j)
+    assert step(mut w,1)
+    let gas=vapor_snapshot(w)
+    assert resize_all(mut w,0.05)
+    let after=vapor_snapshot(w)
+    assert after.parcels[0].id==3 && after.parcels[0].position.x==gas.parcels[0].position.x && after.parcels[0].position.z==gas.parcels[0].position.z
+    assert after.parcels[0].velocity.z==gas.parcels[0].velocity.z
+    assert std.f64.abs(after.mass_kg-gas.mass_kg/8.0)<0.000000001
+    assert std.f64.abs(after.energy_j-gas.energy_j/8.0)<0.000001
+    assert std.f64.abs(snapshot(w).mass_residual_kg)<0.000000001 && std.f64.abs(snapshot(w).energy_residual_j)<0.000001
+}

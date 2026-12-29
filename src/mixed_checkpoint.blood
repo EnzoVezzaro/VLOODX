@@ -37,6 +37,17 @@ priv struct MixedSave {
     solid_contacts:u64
     fluid_contacts:u64
 }
+// Schema 2 adds vapor authority without changing legacy schema 1 bytes.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MixedVaporSave {
+    version:u64
+    base:MixedSave
+    vapor:Vec<VaporParcel>
+    evaporated:u64
+    condensed:u64
+    ambient_heat_j:f64
+}
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct MixedEnvelope {payload:str,sha256:str}
@@ -54,7 +65,12 @@ priv fn capture(w:World)->MixedSave {
        thermal_active:w.thermal_active,placed_energy_j:w.placed_energy_j,external_heat_j:w.external_heat_j,resize_energy_j:w.resize_energy_j,freeze_count:w.freeze_count,thaw_count:w.thaw_count,thermal_contacts:w.thermal_contacts,ticks:w.ticks,edit_mass_kg:w.edit_mass_kg,initial_mass_kg:w.initial_mass_kg,solid_contacts:w.solid_contacts,fluid_contacts:w.fluid_contacts}
 }
 
-priv fn restore(p:MixedSave)->Option<World> {
+priv fn restore(p:MixedSave)->Option<World> {restore_with_vapor(p,[],0,0,0.0)}
+
+priv fn restore_with_vapor(p:MixedSave,gases:Vec<VaporParcel>,evaporated:u64,condensed:u64,ambient:f64)->Option<World> {
+    if gases.len()+p.water_ids.len()>vloodx.particle_fluid.liquid_capacity() ||
+        condensed>evaporated || evaporated-condensed!=gases.len() || evaporated>1000000000000000000 ||
+        !std.f64.is_finite(ambient) || ambient>0.0 || (gases.len()>0 && !p.thermal_active) {return .None}
     if p.version!=1 || p.ticks!=p.fluid.tick || p.water_ids.len()!=p.fluid.positions.len() || p.water_energy.len()!=p.water_ids.len() || p.solids.len()>vloodx.cube_broadphase.solid_capacity() {return .None}
     for x in [p.placed_energy_j,p.external_heat_j,p.resize_energy_j,p.edit_mass_kg,p.initial_mass_kg] {if !std.f64.is_finite(x) {return .None}}
     for n in [p.freeze_count,p.thaw_count,p.thermal_contacts,p.solid_contacts,p.fluid_contacts] {if n>1000000000000000000 {return .None}}
@@ -91,12 +107,25 @@ priv fn restore(p:MixedSave)->Option<World> {
         let (lo,hi)=energy_limits(a)
         if a.energy<lo-0.000001 || a.energy>hi+0.000001 {return .None}
     }
+    for i in 0..gases.len() {
+        let g=gases[i]
+        if contains_id(w,g.id) || !finite_vec(g.position) || !finite_vec(g.velocity) ||
+            !vapor_inside(w,g.position,nominal_edge(w)*0.35) || !std.f64.is_finite(g.energy) ||
+            vloodx.contact3d.norm(cv(g.velocity))>1000000.0 {return .None}
+        let mass=vloodx.particle_fluid.parcel_mass(w.water)
+        if g.energy<752400.0*mass-0.000001 || g.energy>3209000.0*mass+0.000001 {return .None}
+        w.vapor.push(g)
+        index_vapor(mut w,g.id,i)
+    }
+    w.vaporized_count=evaporated
+    w.condensed_count=condensed
+    w.ambient_heat_j=ambient
     w.thermal_active=p.thermal_active
     w.placed_energy_j=p.placed_energy_j;w.external_heat_j=p.external_heat_j;w.resize_energy_j=p.resize_energy_j
     w.freeze_count=p.freeze_count;w.thaw_count=p.thaw_count;w.thermal_contacts=p.thermal_contacts
     w.ticks=p.ticks;w.edit_mass_kg=p.edit_mass_kg;w.initial_mass_kg=p.initial_mass_kg
     w.solid_contacts=p.solid_contacts;w.fluid_contacts=p.fluid_contacts
-    let m=solid_mass(w)+water_mass(w)
+    let m=solid_mass(w)+water_mass(w)+vapor_mass(w)
     let e=energy_total(w)
     if std.f64.abs(m-w.initial_mass_kg-w.edit_mass_kg)>0.000000001*std.num.max(1.0,m) ||
        std.f64.abs(e-w.placed_energy_j-w.external_heat_j-w.resize_energy_j)>0.000000001*std.num.max(1.0,std.f64.abs(e)) {return .None}
@@ -105,8 +134,9 @@ priv fn restore(p:MixedSave)->Option<World> {
 
 pub fn save_checkpoint(w:World)->Option<str> {
     let p=capture(w)
-    if !restore(p).is_some() {return .None}
-    let payload=std.json.encode(p)
+    let has_vapor=w.vaporized_count!=0
+    if !restore_with_vapor(p,w.vapor,w.vaporized_count,w.condensed_count,w.ambient_heat_j).is_some() {return .None}
+    let payload=if has_vapor {std.json.encode(MixedVaporSave{version:2,base:move p,vapor:w.vapor.clone(),evaporated:w.vaporized_count,condensed:w.condensed_count,ambient_heat_j:w.ambient_heat_j})} else {std.json.encode(p)}
     .Some(std.json.encode(MixedEnvelope{sha256:digest(payload),payload:move payload}))
 }
 
@@ -114,7 +144,11 @@ pub fn load_checkpoint(text:str)->Option<World> {
     if std.bytes.of_str(text).len()>4194304 {return .None}
     let e=try {std.json.decode<MixedEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
     if e.sha256!=digest(e.payload) {return .None}
-    let p=try {std.json.decode<MixedSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    let p=try {std.json.decode<MixedSave>(e.payload)?} catch {std.json.Bad{..}=>{
+        let extended=try {std.json.decode<MixedVaporSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+        if extended.version!=2 || extended.evaporated==0 {return .None}
+        return restore_with_vapor(extended.base,extended.vapor,extended.evaporated,extended.condensed,extended.ambient_heat_j)
+    }}
     restore(p)
 }
 

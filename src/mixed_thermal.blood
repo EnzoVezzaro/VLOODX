@@ -3,7 +3,7 @@ namespace vloodx.mixed_world
 // Shared physical enthalpy in joules, coupled to actual SI parcel/body mass
 // and stable IDs. Reference H=0 is ice at 0 C, and sensible solid materials
 // use H=0 at 0 C. The existing phase constants agree with thermal_elements.
-// No combustion, ignition, steam pressure or vapor transport is modeled.
+// Ordinary fixed-atmosphere vapor transport is separate; no combustion or gas pressure.
 
 @derive(Copy)
 priv struct ThermalSample {
@@ -38,7 +38,9 @@ priv fn temperature(a:ThermalSample)->f64 {
     if !a.water {return h/a.cp}
     if h<0.0 {return h/2100.0}
     if h<334000.0 {return 0.0}
-    (h-334000.0)/4184.0
+    if h<752400.0 {return (h-334000.0)/4184.0}
+    if h<3009400.0 {return 100.0}
+    100.0+(h-3009400.0)/1996.0
 }
 
 priv fn ice_fraction(a:ThermalSample)->f64 {
@@ -46,7 +48,7 @@ priv fn ice_fraction(a:ThermalSample)->f64 {
 }
 
 priv fn energy_limits(a:ThermalSample)->(f64,f64) {
-    if a.water {(-84000.0*a.mass,752400.0*a.mass)}
+    if a.water {(-84000.0*a.mass,3209000.0*a.mass)}
     else {(-40.0*a.cp*a.mass,100.0*a.cp*a.mass)}
 }
 
@@ -54,21 +56,21 @@ priv fn energy_total(w:World)->f64 {
     let total=0.0
     for e in w.water_energy {total+=e}
     for e in w.solid_energy {total+=e}
+    for p in w.vapor {total+=p.energy}
     total
 }
 
 // Explicit external temperature boundary input. Scope is ordinary water
-// freezing/melting and sensible heat between -40 and +100 C. Reject heat
-// that would require vapor or unsupported thermochemical material states.
+// ice/liquid phase and fixed-atmosphere vapor up to 200 C.
 pub fn apply_heat(mut w:World,id:u64,delta_j:f64)->bool {
     if !std.f64.is_finite(delta_j) || !std.f64.is_finite(w.external_heat_j+delta_j) {return false}
     let .Some(slot)=identity_slot(w,id) else {return false}
     let i=slot.index
-    let a=if slot.liquid {water_sample(w,i)} else {solid_sample(w,i)}
+    let a=if slot.vapor {vapor_sample(w,i)} else if slot.liquid {water_sample(w,i)} else {solid_sample(w,i)}
     let (lo,hi)=energy_limits(a)
     let next=a.energy+delta_j
-    if next<lo || next>hi {return false}
-    if slot.liquid {w.water_energy[i]=next} else {w.solid_energy[i]=next}
+    if next<lo || next>hi || (slot.vapor && next<752400.0*a.mass-0.000001) {return false}
+    if slot.vapor {w.vapor[i].energy=next} else if slot.liquid {w.water_energy[i]=next} else {w.solid_energy[i]=next}
     w.external_heat_j+=delta_j
     w.thermal_active=true
     true
@@ -210,7 +212,7 @@ priv fn freeze_parcel(mut w:World,i:u64)->bool {
 
 priv fn thaw_cube(mut w:World,i:u64)->bool {
     let c=w.solids[i]
-    if c.material!=3 {return false}
+    if c.material!=3 || w.water_ids.len()+w.vapor.len()>=vloodx.particle_fluid.liquid_capacity() {return false}
     let heat=solid_sample(w,i)
     if heat.energy<334000.0*heat.mass {return false}
     // Reinsert the actual current body pose/velocity. A crowded or too-fast
@@ -238,12 +240,17 @@ priv fn thermal_step(mut w:World,near:vloodx.particle_fluid.NeighborGraph)->bool
     let i:u64=0
     let moved=false
     while i<w.water_ids.len() {
-        if freeze_parcel(mut w,i) {moved=true}
+        if freeze_parcel(mut w,i) || vaporize_parcel(mut w,i) {moved=true}
         else {i+=1}
     }
     i=0
     while i<w.solids.len() {
         if thaw_cube(mut w,i) {moved=true}
+        else {i+=1}
+    }
+    i=0
+    while i<w.vapor.len() {
+        if condense_parcel(mut w,i) {moved=true}
         else {i+=1}
     }
     // Expansion can cause a new boundary or support contact. Resolve
