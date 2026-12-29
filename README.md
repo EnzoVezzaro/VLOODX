@@ -33,7 +33,7 @@ These are foundations, not claims of full engine parity. The [capability matrix 
 
 The architecture learns from Roblox's assemblies, constraints, adaptive timesteps, sleep, streaming and network ownership; Unity's data-oriented storage and job scheduling; Luanti's chunked world/content model; Teardown's object-local volumetric destruction; and Godot Voxel Tools' editable paged terrain, meshers and LOD. Proprietary engines are documentation-only references. Open-source source ports require exact commit and license audits.
 
-Read the [complete engine capability and Blood implementation plan](docs/ENGINE-PLATFORM-PLAN.md), [Roadmap](ROADMAP.md), [physics playbook](docs/physics/ENGINE-PLAYBOOK.md), [material contract](docs/physics/MATERIAL-CONTRACT.md) and [open-source port plan](docs/physics/PORTING-PLAN.md).
+Read the [complete engine capability and Blood implementation plan](docs/ENGINE-PLATFORM-PLAN.md), [non-Blood alternative-engine comparison](docs/ALTERNATIVE-ENGINE-COMPARISON.md), [Roadmap](ROADMAP.md), [physics playbook](docs/physics/ENGINE-PLAYBOOK.md), [material contract](docs/physics/MATERIAL-CONTRACT.md) and [open-source port plan](docs/physics/PORTING-PLAN.md).
 
 ## Build and validate
 
