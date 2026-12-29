@@ -377,12 +377,16 @@ priv fn pressure_reuse(f:Fluid,n:PressureNeighbors)->bool {
     }
     true
 }
-priv fn pressure_rebuild(f:Fluid,mut n:PressureNeighbors,mut g:NeighborGraph) {
+priv fn prepare_pressure_candidates(f:Fluid,mut n:PressureNeighbors) {
     if !pressure_reuse(f,n) {
         n.reference.clear()
         for p in f.positions {n.reference.push(p)}
         rebuild_neighbors_radius(f,mut n.expanded,n.pitch)
     }
+}
+
+priv fn pressure_rebuild(f:Fluid,mut n:PressureNeighbors,mut g:NeighborGraph) {
+    prepare_pressure_candidates(f,mut n)
     g.offsets.clear();g.indices.clear();g.offsets.push(0)
     let h2=f.h*f.h
     for i in 0..f.positions.len() {
@@ -436,35 +440,58 @@ priv fn project(mut f:Fluid) {
     let _=project_from(mut f,near)
 }
 
-// Evaluate the same Poly6 and its analytic derivative from one normalized
-// radius per pair. The first projection also returns its input compression
-// diagnostic, avoiding a second density pass; correction order is unchanged.
-priv fn project_from(mut f:Fluid,near:NeighborGraph)->f64 {
+// For expanded rows, use the same squared distance both to emit each
+// exact CSR row and to compute its Jacobi multiplier. Keep the strict
+// support test before division, including for distances rounding to h².
+// The two callers pass literal flags so direct rows need no second graph.
+@inline(always)
+priv fn project_rows(mut f:Fluid,near:NeighborGraph,filter:bool,mut exact:NeighborGraph)->f64 {
     let n=f.positions.len()
     f.jacobi_lambda.clear();f.jacobi_lambda.reserve(n)
     let h2=f.h*f.h
     let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
     let regular=0.01/h2
+    let self_weight=kernel(f,0.0)
     let compression=0.0
+    if filter {
+        exact.offsets.clear();exact.indices.clear();exact.offsets.push(0)
+    }
     for i in 0..n {
-        let rho=kernel(f,0.0)
+        let p=f.positions[i]
+        let rho=self_weight
         let grad_i=vec(0.0,0.0,0.0)
         let sum_grad=0.0
         for k in near.offsets[i]..near.offsets[i+1] {
             let j=near.indices[k].to_u64()
-            let r=minus(f.positions[i],f.positions[j])
-            let q=1.0-length2(r)/h2
+            let r=minus(p,f.positions[j])
+            let r2=length2(r)
+            if filter {
+                if !(r2<h2) {continue}
+                exact.indices.push(j.to_u16())
+            }
+            let q=1.0-r2/h2
             let contribution=if q<=0.0 {0.0} else {coeff*q*q*q}
             rho+=contribution
             let g=if q<=0.0 {vec(0.0,0.0,0.0)} else {scaled(r,-6.0*coeff*q*q/h2)}
             grad_i=plus(grad_i,g)
             sum_grad+=length2(g)
         }
+        if filter {exact.offsets.push(exact.indices.len())}
         let c=std.num.max(0.0,rho-1.0)
         compression+=c
         let denominator=sum_grad+length2(grad_i)+regular
         f.jacobi_lambda.push(-c/denominator)
     }
+    if filter {
+        exact.high_water=std.num.max(exact.high_water,exact.indices.len())
+        pressure_corrections(mut f,exact,h2,coeff)
+    } else {pressure_corrections(mut f,near,h2,coeff)}
+    if n==0 {0.0} else {compression/n.to_f64()}
+}
+
+// All multipliers must be complete before any correction is evaluated.
+priv fn pressure_corrections(mut f:Fluid,near:NeighborGraph,h2:f64,coeff:f64) {
+    let n=f.positions.len()
     f.jacobi_delta.clear();f.jacobi_delta.reserve(n)
     for i in 0..n {
         let corr=vec(0.0,0.0,0.0)
@@ -484,7 +511,20 @@ priv fn project_from(mut f:Fluid,near:NeighborGraph)->f64 {
         let p=plus(f.positions[i],f.jacobi_delta[i])
         f.positions[i]=bounded(mut f,p)
     }
-    if n==0 {0.0} else {compression/n.to_f64()}
+}
+
+priv fn project_from(mut f:Fluid,near:NeighborGraph)->f64 {
+    let unused=NeighborGraph{offsets:[],indices:[],high_water:0}
+    project_rows(mut f,near,false,mut unused)
+}
+
+priv fn project_pass(mut f:Fluid,mut buffered:PressureNeighbors,mut near:NeighborGraph,use_buffer:bool)->f64 {
+    if !use_buffer {
+        rebuild_neighbors(f,mut near)
+        return project_from(mut f,near)
+    }
+    prepare_pressure_candidates(f,mut buffered)
+    project_rows(mut f,buffered.expanded,true,mut near)
 }
 
 priv fn damp_walls(f:Fluid,p:Vec3,v:Vec3)->Vec3 {
@@ -524,12 +564,9 @@ priv fn tick(mut f:Fluid) {
     buffered.pitch=f.h+skin
     buffered.limit2=margin*margin
     let use_buffer=n>=512
-    if use_buffer {pressure_rebuild(f,mut buffered,mut near)} else {rebuild_neighbors(f,mut near)}
-    f.pressure_before=project_from(mut f,near)
-    for _ in 0..3 {
-        if use_buffer {pressure_rebuild(f,mut buffered,mut near)} else {rebuild_neighbors(f,mut near)}
-        let _=project_from(mut f,near)
-    }
+    let initial=project_pass(mut f,mut buffered,mut near,use_buffer)
+    f.pressure_before=initial
+    for _ in 0..3 {let _=project_pass(mut f,mut buffered,mut near,use_buffer)}
     if use_buffer {pressure_rebuild(f,mut buffered,mut near)} else {rebuild_neighbors(f,mut near)}
     for i in 0..n {
         let v=scaled(minus(f.positions[i],f.previous_scratch[i]),1.0/dt)

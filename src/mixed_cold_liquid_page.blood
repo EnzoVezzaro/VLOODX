@@ -1,0 +1,161 @@
+namespace vloodx.mixed_world
+
+// One bounded detached page of independently invariant floor-resting water.
+// The actual native pressure integrator qualifies the no-op state. No active
+// fluid is frozen and no alternate fluid solver is used.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ColdLiquidPageInfo {
+    pub ids:Vec<u64>
+    pub original_order:Vec<u64>
+    pub mass_kg:f64
+    pub energy_j:f64
+    pub initial_mass_kg:f64
+    pub placed_energy_j:f64
+    pub evicted_tick:u64
+    pub boundary_contacts_per_tick:u64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ColdLiquidRecord {id:u64,position:vloodx.particle_fluid.Vec3,velocity:vloodx.particle_fluid.Vec3,energy:f64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ColdLiquidData {schema_version:u64,info:ColdLiquidPageInfo,records:Vec<ColdLiquidRecord>}
+pub struct ColdLiquidPacket {pub info:ColdLiquidPageInfo,pub text:str}
+priv fn cold_liquid_ids_valid(ids:Vec<u64>,limit:u64)->bool {
+    if ids.len()<1||ids.len()>limit {return false}
+    for i in 0..ids.len() {if ids[i]==0 {return false};for j in 0..i {if ids[i]==ids[j] {return false}}}
+    true
+}
+priv fn same_pose(a:vloodx.particle_fluid.Vec3,b:vloodx.particle_fluid.Vec3)->bool {a.x==b.x&&a.y==b.y&&a.z==b.z}
+priv fn liquid_noop(w:World,r:ColdLiquidRecord)->bool {
+    let spacing=nominal_edge(w)
+    if r.position.z!=spacing*0.35||r.velocity.x!=0.0||r.velocity.y!=0.0||r.velocity.z!=0.0||!std.f64.is_finite(r.energy)||r.energy<=0.0 {return false}
+    let .Some(f)=vloodx.particle_fluid.new(pvec(w.bounds),spacing) else {return false}
+    if !vloodx.particle_fluid.add(mut f,r.position,r.velocity)||!vloodx.particle_fluid.step(mut f,1) {return false}
+    let cp=vloodx.particle_fluid.checkpoint(f)
+    cp.positions.len()==1 && same_pose(cp.positions[0],r.position) && same_pose(cp.velocities[0],r.velocity) &&
+        cp.pressure_before==0.0&&cp.pressure_after==0.0&&cp.contacts==1&&cp.velocity_clamps==0&&cp.tick==1
+}
+// A sufficient per-tick separation invariant. Prediction <=0.4*spacing and
+// four pressure corrections <=0.2*spacing each. To exclude any pair from
+// the 2*spacing support at every substage, require one axis initially >
+// 4.4*spacing + margin. This is intentionally stricter than actual kernel
+// distance, and existing mixed swept guard rejects all solid contacts.
+pub fn cold_liquid_isolated_tick(w:World)->bool {
+    if !sleeping_scope(w)||w.water_ids.len()>128||stream_swept_boxes(w).is_none() {return false}
+    let gap=nominal_edge(w)*4.4+0.000001
+    let p=vloodx.particle_fluid.checkpoint(w.water)
+    for i in 0..p.positions.len() {
+        for j in 0..i {
+            let a=p.positions[i];let b=p.positions[j]
+            if std.f64.abs(a.x-b.x)<=gap&&std.f64.abs(a.y-b.y)<=gap&&std.f64.abs(a.z-b.z)<=gap {return false}
+        }
+    }
+    true
+}
+priv fn cold_liquid_info_valid(i:ColdLiquidPageInfo)->bool {
+    if !cold_liquid_ids_valid(i.ids,32)||!cold_liquid_ids_valid(i.original_order,128)||i.ids.len()>i.original_order.len()||
+        i.boundary_contacts_per_tick!=i.ids.len()||i.evicted_tick>1000000000 {return false}
+    let k=0u64
+    for id in i.original_order {if has_sleep_id(i.ids,id) {if k>=i.ids.len()||i.ids[k]!=id {return false};k+=1}}
+    k==i.ids.len()&&std.f64.is_finite(i.mass_kg)&&i.mass_kg>0.0&&std.f64.is_finite(i.energy_j)&&i.energy_j>0.0&&
+        std.f64.is_finite(i.initial_mass_kg)&&i.initial_mass_kg>=i.mass_kg&&std.f64.is_finite(i.placed_energy_j)
+}
+pub fn cold_liquid_receipt_matches(w:World,i:ColdLiquidPageInfo)->bool {
+    if !sleeping_scope(w)||!cold_liquid_info_valid(i)||i.evicted_tick>w.ticks||w.water_ids.len()+i.ids.len()!=i.original_order.len()||
+        w.initial_mass_kg!=i.initial_mass_kg-i.mass_kg||w.placed_energy_j!=i.placed_energy_j-i.energy_j {return false}
+    let k=0u64
+    for id in i.original_order {
+        if has_sleep_id(i.ids,id) {if contains_id(w,id) {return false};continue}
+        if k>=w.water_ids.len()||w.water_ids[k]!=id {return false}
+        k+=1
+    }
+    let cp=vloodx.particle_fluid.checkpoint(w.water)
+    let missing=(w.ticks-i.evicted_tick)*i.boundary_contacts_per_tick
+    if cp.contacts>1000000000000000000-missing {return false}
+    if w.ticks>i.evicted_tick && (cp.pressure_before!=0.0||cp.pressure_after!=0.0) {return false}
+    k==w.water_ids.len()
+}
+pub fn prepare_cold_liquid_page(w:World,ids:Vec<u64>)->Option<ColdLiquidPacket> {
+    if !cold_liquid_isolated_tick(w)||!cold_liquid_ids_valid(ids,32)||ids.len()>=entity_count(w) {return .None}
+    let p=capture(w);let records:Vec<ColdLiquidRecord>=[];let selected:Vec<u64>=[];let mass=0.0;let energy=0.0
+    for j in 0..p.water_ids.len() {
+        let id=p.water_ids[j]
+        if !has_sleep_id(ids,id) {continue}
+        let r=ColdLiquidRecord{id,position:p.fluid.positions[j],velocity:p.fluid.velocities[j],energy:p.water_energy[j]}
+        if !liquid_noop(w,r) {return .None}
+        records.push(r);selected.push(id)
+        mass+=vloodx.particle_fluid.parcel_mass(w.water);energy+=p.water_energy[j]
+    }
+    if selected.len()!=ids.len() {return .None}
+    let info=ColdLiquidPageInfo{ids:move selected,original_order:w.water_ids.clone(),mass_kg:mass,energy_j:energy,
+        initial_mass_kg:w.initial_mass_kg,placed_energy_j:w.placed_energy_j,evicted_tick:w.ticks,boundary_contacts_per_tick:records.len()}
+    if !cold_liquid_info_valid(info) {return .None}
+    let payload=std.json.encode(ColdLiquidData{schema_version:1,info:info.clone(),records:move records})
+    let text=std.json.encode(SleepPageEnvelope{sha256:digest(payload),payload:move payload})
+    if std.bytes.of_str(text).len()>65536 {return .None}
+    .Some(ColdLiquidPacket{info:move info,text:move text})
+}
+priv fn decode_cold_liquid(w:World,text:str)->Option<ColdLiquidData> {
+    if std.bytes.of_str(text).len()>65536 {return .None}
+    let e=try {std.json.decode<SleepPageEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if digest(e.payload)!=e.sha256 {return .None}
+    let p=try {std.json.decode<ColdLiquidData>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    if p.schema_version!=1||!cold_liquid_info_valid(p.info)||p.records.len()!=p.info.ids.len() {return .None}
+    let mass=0.0;let energy=0.0
+    for j in 0..p.records.len() {
+        let r=p.records[j]
+        if r.id!=p.info.ids[j]||!liquid_noop(w,r) {return .None}
+        mass+=vloodx.particle_fluid.parcel_mass(w.water);energy+=r.energy
+    }
+    if mass!=p.info.mass_kg||energy!=p.info.energy_j {return .None}
+    .Some(move p)
+}
+priv fn build_cold_liquid_removal(w:World,ids:Vec<u64>,packet:str)->Option<World> {
+    let .Some(plan)=prepare_cold_liquid_page(w,ids) else {return .None}
+    if plan.text!=packet {return .None}
+    let p=capture(w);let kept:Vec<u64>=[];let energy:Vec<f64>=[];let pos:Vec<vloodx.particle_fluid.Vec3>=[];let vel:Vec<vloodx.particle_fluid.Vec3>=[]
+    for j in 0..p.water_ids.len() {
+        if has_sleep_id(plan.info.ids,p.water_ids[j]) {continue}
+        kept.push(p.water_ids[j]);energy.push(p.water_energy[j]);pos.push(p.fluid.positions[j]);vel.push(p.fluid.velocities[j])
+    }
+    p.water_ids=move kept;p.water_energy=move energy;p.fluid.positions=move pos;p.fluid.velocities=move vel
+    p.initial_mass_kg=plan.info.initial_mass_kg-plan.info.mass_kg;p.placed_energy_j=plan.info.placed_energy_j-plan.info.energy_j
+    let .Some(out)=restore(p) else {return .None}
+    if !cold_liquid_receipt_matches(out,plan.info) {return .None}
+    .Some(move out)
+}
+priv fn build_cold_liquid_restore(w:World,packet:str,info:ColdLiquidPageInfo)->Option<World> {
+    if !cold_liquid_receipt_matches(w,info) {return .None}
+    let .Some(page)=decode_cold_liquid(w,packet) else {return .None}
+    if std.json.encode(page.info)!=std.json.encode(info) {return .None}
+    let p=capture(w);let all:Vec<u64>=[];let energy:Vec<f64>=[];let pos:Vec<vloodx.particle_fluid.Vec3>=[];let vel:Vec<vloodx.particle_fluid.Vec3>=[]
+    let live=0u64;let detached=0u64
+    for id in info.original_order {
+        all.push(id)
+        if has_sleep_id(info.ids,id) {
+            let r=page.records[detached]
+            if r.id!=id {return .None}
+            energy.push(r.energy);pos.push(r.position);vel.push(r.velocity);detached+=1
+        } else {
+            if p.water_ids[live]!=id {return .None}
+            energy.push(p.water_energy[live]);pos.push(p.fluid.positions[live]);vel.push(p.fluid.velocities[live]);live+=1
+        }
+    }
+    p.water_ids=move all;p.water_energy=move energy;p.fluid.positions=move pos;p.fluid.velocities=move vel
+    // These are exact known diagnostic events, not simulated parked motion:
+    // the actual isolated no-op native step proves one wall clamp per parcel
+    // per committed tick, zero compression and zero velocity clamps.
+    p.fluid.contacts+=(w.ticks-info.evicted_tick)*info.boundary_contacts_per_tick
+    p.initial_mass_kg=info.initial_mass_kg;p.placed_energy_j=info.placed_energy_j
+    restore(p)
+}
+pub fn consume_cold_liquid_removal(move w:World,ids:Vec<u64>,packet:str)->Result<World,World> {
+    let .Some(out)=build_cold_liquid_removal(w,ids,packet) else {return .Err(move w)}
+    .Ok(move out)
+}
+pub fn consume_cold_liquid_restore(move w:World,packet:str,info:ColdLiquidPageInfo)->Result<World,World> {
+    let .Some(out)=build_cold_liquid_restore(w,packet,info) else {return .Err(move w)}
+    .Ok(move out)
+}

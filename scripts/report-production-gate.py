@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 import statistics
 import subprocess
@@ -73,6 +74,30 @@ try:
            note="Shrunk geometry reduces real visible load; tiny-cube results cannot establish a matched dense-world speedup.")
 except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:
     record("native_landscape_resize_evidence", "unverified", "Complete valid raw target-hardware artifact.", error=str(exc))
+
+# Repeated wet-strip native candidate; raw fixed-quality step+raster timings.
+try:
+    path=root/"benchmarks/results/m2-native-wet-strips-2026-12-29.log"
+    raw=path.read_bytes()
+    rows=[dict(re.findall(r"(\w+)=([^ ]+)",line)) for line in raw.decode().splitlines()]
+    assert len(rows)==24
+    runs=[rows[i:i+6] for i in range(0,24,6)]
+    scenes={8,12,13,15,17,18}
+    assert all({int(r["scene"]) for r in run}==scenes for run in runs)
+    assert all(r["actual_LOD"]=="8" and int(r["tick"])==61 and int(r["min_visible"])>0 and "1920x1080" in line for r,line in zip(rows,raw.decode().splitlines()))
+    for scene in scenes:
+        matched=[r for r in rows if int(r["scene"])==scene]
+        assert len({(r["occupied_rgb_sum"],r["count"],r["min_visible"]) for r in matched})==1
+    candidate=runs[1]+runs[2]
+    assert all(finite_nonnegative(float(r["p95_ms"])) for r in candidate)
+    record("native_wet_landscape_matched_repeats","failed" if any(float(r["p95_ms"])>BUDGET_60 for r in candidate) else "partial",
+           "All six native fixed-quality scenes, 60 actual measured transactions per repeat; longer traces and actual delivery still required.",
+           path=str(path.relative_to(root)),sha256=hashlib.sha256(raw).hexdigest(),
+           maximum_p95_ms=max(float(r["p95_ms"]) for r in candidate),
+           misses_120=[int(r["scene"]) for r in candidate if float(r["p95_ms"])>BUDGET_120],
+           note="Historical ABBA raw native step+raster runs, not displayed FPS.")
+except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:
+    record("native_wet_landscape_matched_repeats","unverified","Complete matched actual raster artifact.",error=str(exc))
 
 try:
     data, ev = artifact("m2-native-fluid-bitset-2026-12-29.json")
@@ -190,8 +215,18 @@ for file in ("linux-native-resource-lifecycle-3eeeb58-2026-12-29.json","m2-nativ
         record("resource_lifecycle_"+file,"unverified","Valid native resource artifact.",error=str(exc))
 
 try:
-    data,ev=artifact("m2-native-dense-600-tick-2026-12-29.json")
-    rows=data["runs"]
+    # Most recent matched traces; still historical, never exact-head certification.
+    newest = root / "benchmarks/results/m2-native-astra-liquid-final-pass-600.json"
+    if newest.is_file():
+        data,ev=artifact(newest.name)
+        rows=data["unprofiled"]["after"]
+        before=data["unprofiled"]["before"]
+        assert len(before)==3
+        assert len({r["final_checkpoint_sha256"] for r in before+rows})==1
+        assert len({r["final_state_sha256"] for r in before+rows})==1
+    else:
+        data,ev=artifact("m2-native-dense-600-tick-2026-12-29.json")
+        rows=data["runs"]
     assert len(rows)==3 and len({r["final_checkpoint_sha256"] for r in rows})==1
     for r in rows:
         a=sorted(r["samples_ns"])
@@ -233,10 +268,10 @@ except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:
 # creating a filename or editing a boolean is not certification.
 record("unified_streamed_native_authority", "open",
        "One owning streamed world with live mixed solid/liquid/thermal/retained matter across loaded/unloaded seams, correct identities, physical clocks and durable continued mixed state.",
-       source_review="NATIVE-SPARSE-MIXED-BRIDGE.md: consuming fully-resident, stationary stone/soil/water subset only; no pages/moisture, physical mass assigned at conversion.")
+       source_review="NATIVE-SPARSE-MIXED-BRIDGE.md and NATIVE-MIXED-COLD-LIQUID-PAGE.md: consuming stationary bridge and bounded isolated cold liquid/stone paging; no arbitrary active mixed streaming.")
 record("integrated_orientation_constraints", "open",
        "Ordinary oriented contacts, support and elastic links within the same mixed streamed authority, no parallel active owner; bounded residual and checkpoint parity.",
-       source_review="NATIVE-OWNING-ORIENTED.md and NATIVE-ORIENTED-CENTER-LINKS.md: owning dry OBB, 32 bodies/64 center distance constraints; linked wet/mixed/streamed authority and angular-anchor joints remain unqualified.")
+       source_review="NATIVE-ORIENTED-ANGULAR-CONE.md: owning dry OBB angular cone and anchors tested; linked wet/mixed/streamed authority and general joints remain unqualified.")
 try:
     path=root/"benchmarks/results/cloud-hydrostatic-qualification-2026-12-29.jsonl"
     raw=path.read_bytes()
