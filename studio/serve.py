@@ -98,8 +98,7 @@ def main():
                 "/brand-motion.mp4": (ROOT / "docs/brand/crimson-native.mp4", "video/mp4"),
             })
             for index in range(18):
-                if index != 16:
-                    files[f"/thumbnails/{index:02}.webp"] = (f"thumbnails/{index:02}.webp", "image/webp")
+                files[f"/thumbnails/{index:02}.webp"] = (f"thumbnails/{index:02}.webp", "image/webp")
             if self.path in files:
                 f,typ=files[self.path]
                 return self.reply(200,(STUDIO/f).read_bytes(),typ)

@@ -11,9 +11,6 @@ lab=NativeLab()
 records=[]
 try:
  for i in range(18):
-  # Planar rigid workshop has a separate legacy presentation; use a
-  # distinct text card in the UI instead of mislabeling it native.
-  if i==16:continue
   state=lab.command({"op":"reset","scenario":i,"divisions":4})["state"]
   f=lab.command({"op":"frame","fw":256,"fh":144,"zoom":1000,"detail":4,"base":0})["state"]
   assert f["tick"]==0 and not f["delta"] and f["width"]==256 and f["height"]==144

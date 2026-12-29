@@ -3,12 +3,10 @@
 A working browser front end for the **native Blood** voxel solver. It is not a
 JavaScript simulation or a pre-rendered sequence. Every edit and step passes
 to a persistent native executable through the official MCP stdio package.
-The default voxel view uses the Blood CPU rasterizer. Blood selects mesh
+All live views use the Blood CPU rasterizer. Blood selects mesh
 faces, projects the camera, shades surfaces, tests depth and sends the
 finished RGB buffer and face tags. The browser decodes runs, presents
-the buffer, and sends input. The WebGL2 and JavaScript triangle views
-remain labeled legacy references. The planar disk workshop and the
-separate microscope slice still use browser presentation.
+the buffer, and sends input. The planar disk workshop is also rasterized in Blood, and the microscope returns final native RGB pixels. No WebGL2 or JavaScript scene renderer is loaded by Matter Lab.
 
 ## Start
 
@@ -33,7 +31,7 @@ tool, not an authenticated hosted service.
 - Dense reference solver or active-cell optimized solver.
 - The Blood CPU view has a depth-tested grid option, rotation, fit, zoom,
   pan and focus. The 1 px control targets a projected base cell one buffer
-  pixel wide. Legacy browser renderers are available for comparison.
+  pixel wide. Camera motion uses a lower-resolution native raster, then restores the selected full quality when motion ends. Automatic settling pauses after native activity stops; explicit Play continues.
 - Erase exactly one cell by default, or select a bounded spherical brush.
   Paint adjacent cells of any supported material. Inspect stable identity.
 
