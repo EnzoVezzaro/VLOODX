@@ -132,6 +132,27 @@ static void check_sparse_native_host(void) {
     assert(vloodx_sparse_stats(h,world,12)==12 && world[6]==UINT64_C(1280000000000) && world[3]==3);
     uint64_t halo[4]={0};
     assert(vloodx_sparse_halo_sample(h,0,0,0,16,2,2,halo,4)==1 && halo[0]==3 && halo[1]==2 && halo[2]==5);
+    uint8_t guard=51;
+    assert(vloodx_sparse_evict_chunk(h,1,0,0,&guard,1)==1048576 && guard==51);
+    assert(vloodx_sparse_is_paged(h,16,2,2)==0);
+    uint8_t *page=malloc(1048576);
+    assert(page);
+    const uint64_t page_n=vloodx_sparse_evict_chunk(h,1,0,0,page,1048576);
+    assert(page_n && page_n<=1048576 && vloodx_sparse_is_paged(h,16,2,2)==1);
+    assert(vloodx_sparse_halo_sample(h,0,0,0,16,2,2,halo,4)==1 && halo[0]==1);
+    uint64_t stream[6]={0};
+    assert(vloodx_sparse_stream_stats(h,stream,6)==6 && stream[1]==1 && stream[4]==3);
+    assert(vloodx_sparse_inspect(h,16,2,2,c,3)==0 && vloodx_sparse_restore_chunk(h,(const uint8_t*)"bad",3)==0);
+    uint64_t manifest_n=vloodx_sparse_save_checkpoint(h,NULL,0);
+    uint8_t *manifest=malloc((size_t)manifest_n);
+    assert(manifest_n && manifest && vloodx_sparse_save_checkpoint(h,manifest,(size_t)manifest_n)==manifest_n);
+    uint64_t reopened=vloodx_sparse_load_checkpoint(manifest,(size_t)manifest_n);
+    assert(reopened && vloodx_sparse_is_paged(reopened,16,2,2)==1);
+    assert(vloodx_sparse_restore_chunk(reopened,page,(size_t)page_n)==1 && vloodx_sparse_restore_chunk(reopened,page,(size_t)page_n)==0);
+    assert(vloodx_sparse_inspect(reopened,16,2,2,c,3)==1 && c[0]==2);
+    assert(vloodx_sparse_restore_chunk(h,page,(size_t)page_n)==1);
+    assert(vloodx_sparse_destroy(reopened)==1);
+    free(page);free(manifest);
     assert(vloodx_sparse_move(h,15,2,2,17,2,2,999)==0 && vloodx_sparse_move(h,15,2,2,17,2,2,1)==1);
     assert(vloodx_sparse_put(h,20,2,6,2)==1 && vloodx_sparse_step(h,5)==1);
     assert(vloodx_sparse_inspect(h,20,2,1,c,3)==1 && c[0]==4);
@@ -152,7 +173,7 @@ static void check_sparse_native_host(void) {
 int main(int argc,char **argv) {
     assert(blood_thread_enter() == 0);
     assert(vloodx_sdk_version() == 1);
-    assert((vloodx_sdk_capabilities()&63)==63);
+    assert((vloodx_sdk_capabilities()&127)==127);
     uint64_t world = vloodx_world_create(8,8,8);
     assert(world != 0);
     for (int x=0; x<8; x++) for (int y=0; y<8; y++)

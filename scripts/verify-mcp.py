@@ -183,6 +183,16 @@ requests = [
     chunks(347,"checkpoint"),
     chunks(348,"restore_checkpoint",text="not a valid save"),
     chunks(349,"checkpoint"),
+    chunks(360,"evict_chunk",cx=1,cy=0,cz=0),
+    chunks(361,"stream_stats"),
+    chunks(362,"is_paged",x=16,y=2,z=2),
+    chunks(363,"halo_sample",cx=0,cy=0,cz=0,lx=16,ly=2,lz=2),
+    chunks(364,"inspect",x=16,y=2,z=2),
+    chunks(365,"put",x=19,y=2,z=1,material=1),
+    chunks(366,"checkpoint"),
+    chunks(367,"restore_chunk",text="wrong packet"),
+    chunks(368,"checkpoint"),
+
 
 
 
@@ -302,6 +312,22 @@ p=subprocess.run([server],input="\n".join(map(json.dumps,extra))+"\n",capture_ou
 ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in (350,351,352)}
 assert ret[351]==result(347) and ret[352]["id"]==4
 print("PASS: native sparse world allocates only used chunks in a trillion-cell logical domain, stable IDs across seam, exact halo, sleep/wake, fixed schedule and fresh-process checkpoint.")
+assert result(361)["resident_chunks"]==1 and result(361)["paged_chunks"]==1 and result(361)["logical_cells"]==4
+assert result(362)["paged"] and result(363)["inside_world"] and not result(363)["available"]
+assert all(replies[i]["result"]["isError"] for i in (364,365,367))
+assert result(366)==result(368)
+# Host retains both checkpoint manifest and actual evicted data. A new
+# process reconstructs reservation and only reopens seam after exact page.
+extra=requests[:2]+[chunks(370,"restore_checkpoint",text=result(366)["text"]),
+    chunks(371,"is_paged",x=16,y=2,z=2),
+    chunks(372,"restore_chunk",text=result(360)["text"]),
+    chunks(373,"restore_chunk",text=result(360)["text"]),
+    chunks(374,"inspect",x=16,y=2,z=2),chunks(375,"stream_stats")]
+p=subprocess.run([server],input="\n".join(map(json.dumps,extra))+"\n",capture_output=True,text=True,check=True,timeout=30)
+ret={r["id"]:r["result"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id") in range(370,376)}
+assert ret[371]["structuredContent"]["paged"] and ret[373]["isError"]
+assert ret[374]["structuredContent"]["id"]==2 and ret[375]["structuredContent"]["paged_chunks"]==0 and ret[375]["structuredContent"]["logical_cells"]==4
+print("PASS: native streamed chunk reservation, unavailable border, unchanged failed restore, exact host-owned page restored across new MCP process.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")
