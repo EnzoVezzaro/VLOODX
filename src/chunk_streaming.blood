@@ -63,10 +63,15 @@ priv fn local_coordinates(w:World,key:u64,index:u64)->(u64,u64,u64) {
     (cx*16+index%16,(yz%w.chunks_y)*16+index/16%16,(yz/w.chunks_y)*16+index/256)
 }
 
-// Commit eviction only after constructing the complete bounded packet.
-pub fn evict_chunk(mut w:World,coord:ChunkCoord)->Option<str> {
-    let .Some(key)=coord_key(w,coord) else {return .None}
-    if w.paged.len()>=MAX_PAGES || w.dirty_version>=9223372036854775807 {return .None}
+priv struct PreparedEviction {
+    key:u64
+    state:u8
+    packet:str
+    meta:PageMeta
+    active:Vec<u64>
+}
+
+priv fn prepare_eviction(w:World,key:u64,version:u64)->Option<PreparedEviction> {
     let .Some(chunk)=w.chunks.get_view(key) else {return .None}
     let occupied:Vec<CellRecord>=[]
     let active:Vec<u64>=[]
@@ -85,25 +90,38 @@ pub fn evict_chunk(mut w:World,coord:ChunkCoord)->Option<str> {
     let occupied_count=chunk.occupied
     let state=chunk.state
     let payload=std.json.encode(PagePayload{version:PAGE_SCHEMA,width:w.width,depth:w.depth,height:w.height,key,
-        evicted_version:w.dirty_version+1,evicted_tick:w.tick,chunk:move record,active:active.clone()})
+        evicted_version:version,evicted_tick:w.tick,chunk:move record,active:active.clone()})
     let digest=checkpoint_digest(payload)
     let encoded=std.json.encode(CheckpointEnvelope{sha256:digest.clone(),payload:move payload})
     if std.bytes.of_str(encoded).len()>MAX_PAGE_BYTES {return .None}
+    .Some(PreparedEviction{key,state,packet:move encoded,meta:PageMeta{sha256:move digest,occupied:occupied_count,heat_mj,moisture_mg},active:move active})
+}
+
+priv fn commit_eviction(mut w:World,move p:PreparedEviction)->str {
+    let key=p.key
     let _=w.chunks.remove(key)
-    for i in active {
+    for i in p.active {
         let (x,y,z)=local_coordinates(w,key,i)
         deactivate_cell(mut w,linear_key(w,x,y,z))
     }
-    if state==1 {w.active_chunks-=1;remove_active(mut w,key)}
-    w.occupied-=occupied_count
-    w.paged_occupied+=occupied_count
-    w.heat_resident_mj-=heat_mj
-    w.heat_paged_mj+=heat_mj
-    w.moisture_resident_mg-=moisture_mg
-    w.moisture_paged_mg+=moisture_mg
-    w.paged.insert(key,PageMeta{sha256:move digest,occupied:occupied_count,heat_mj,moisture_mg})
+    if p.state==1 {w.active_chunks-=1;remove_active(mut w,key)}
+    w.occupied-=p.meta.occupied
+    w.paged_occupied+=p.meta.occupied
+    w.heat_resident_mj-=p.meta.heat_mj
+    w.heat_paged_mj+=p.meta.heat_mj
+    w.moisture_resident_mg-=p.meta.moisture_mg
+    w.moisture_paged_mg+=p.meta.moisture_mg
+    w.paged.insert(key,move p.meta)
     w.dirty_version+=1
-    .Some(move encoded)
+    move p.packet
+}
+
+// Commit eviction only after constructing the complete bounded packet.
+pub fn evict_chunk(mut w:World,coord:ChunkCoord)->Option<str> {
+    let .Some(key)=coord_key(w,coord) else {return .None}
+    if w.paged.len()>=MAX_PAGES || w.dirty_version>=9223372036854775807 {return .None}
+    let .Some(p)=prepare_eviction(w,key,w.dirty_version+1) else {return .None}
+    .Some(commit_eviction(mut w,move p))
 }
 
 // Reopen seam neighborhoods on both sides of the page boundary. Rebuild
@@ -128,14 +146,22 @@ priv fn activate_page_seam(mut w:World,key:u64) {
     }}}
 }
 
-pub fn restore_chunk(mut w:World,text:str)->bool {
-    if std.bytes.of_str(text).len()>MAX_PAGE_BYTES || w.chunks.len()>=w.max_chunks || w.dirty_version>=9223372036854775807 {return false}
-    let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..} => return false}
-    if checkpoint_digest(env.payload)!=env.sha256 {return false}
-    let p=try {std.json.decode<PagePayload>(env.payload)?} catch {std.json.Bad{..} => return false}
-    if (p.version!=1 && p.version!=PAGE_SCHEMA) || p.width!=w.width || p.depth!=w.depth || p.height!=w.height || p.key>=w.chunks_x*w.chunks_y*w.chunks_z || p.evicted_version==0 || p.evicted_version>w.dirty_version || p.evicted_tick>w.tick || w.chunks.contains(p.key) {return false}
-    let .Some(meta)=w.paged.get_view(p.key) else {return false}
-    if env.sha256!=meta.sha256 || p.chunk.key!=p.key || p.chunk.occupied.len()!=meta.occupied || p.chunk.occupied.len()==0 || p.chunk.occupied.len()>CHUNK_CELLS || p.chunk.state>1 || p.chunk.dirty==0 || p.chunk.dirty>=p.evicted_version || p.chunk.last_active>p.evicted_tick || p.active.len()>p.chunk.occupied.len() {return false}
+priv struct PreparedRestore {
+    key:u64
+    chunk:Chunk
+    active:Vec<u64>
+    heat_mj:i64
+    moisture_mg:u64
+}
+
+priv fn prepare_restore(w:World,text:str)->Option<PreparedRestore> {
+    if std.bytes.of_str(text).len()>MAX_PAGE_BYTES {return .None}
+    let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..} => return .None}
+    if checkpoint_digest(env.payload)!=env.sha256 {return .None}
+    let p=try {std.json.decode<PagePayload>(env.payload)?} catch {std.json.Bad{..} => return .None}
+    if (p.version!=1 && p.version!=PAGE_SCHEMA) || p.width!=w.width || p.depth!=w.depth || p.height!=w.height || p.key>=w.chunks_x*w.chunks_y*w.chunks_z || p.evicted_version==0 || p.evicted_version>w.dirty_version || p.evicted_tick>w.tick || w.chunks.contains(p.key) {return .None}
+    let .Some(meta)=w.paged.get_view(p.key) else {return .None}
+    if env.sha256!=meta.sha256 || p.chunk.key!=p.key || p.chunk.occupied.len()!=meta.occupied || p.chunk.occupied.len()==0 || p.chunk.occupied.len()>CHUNK_CELLS || p.chunk.state>1 || p.chunk.dirty==0 || p.chunk.dirty>=p.evicted_version || p.chunk.last_active>p.evicted_tick || p.active.len()>p.chunk.occupied.len() {return .None}
     let chunk=empty_chunk()
     let table=parcel_table()
     let ids:Map<u64,bool>=Map.new()
@@ -145,31 +171,38 @@ pub fn restore_chunk(mut w:World,text:str)->bool {
     let first=true
     for r in p.chunk.occupied {
         let c=r.cell
-        if (!first && r.index<=previous) || r.index>=CHUNK_CELLS || c.material<1 || c.material>12 || c.id==0 || c.id>=w.next_id || c.moved_tick>p.evicted_tick || ids.contains(c.id) || !valid_thermal_cell(c,table) || (p.version==1 && (c.heat_mj!=0 || c.moisture_mg!=0)) {return false}
+        if (!first && r.index<=previous) || r.index>=CHUNK_CELLS || c.material<1 || c.material>12 || c.id==0 || c.id>=w.next_id || c.moved_tick>p.evicted_tick || ids.contains(c.id) || !valid_thermal_cell(c,table) || (p.version==1 && (c.heat_mj!=0 || c.moisture_mg!=0)) {return .None}
         first=false;previous=r.index
         let (x,y,z)=local_coordinates(w,p.key,r.index)
-        if !in_bounds(w,x,y,z) {return false}
+        if !in_bounds(w,x,y,z) {return .None}
         ids.insert(c.id,true)
         chunk.cells[r.index]=c
         chunk.occupied+=1
         heat_mj+=c.heat_mj
         moisture_mg+=c.moisture_mg.to_u64()
     }
-    if heat_mj!=meta.heat_mj || moisture_mg!=meta.moisture_mg {return false}
+    if heat_mj!=meta.heat_mj || moisture_mg!=meta.moisture_mg {return .None}
     // Defense in depth for an externally reconstructed manifest: the packet
     // must not create a second resident stable ID.
     for key in w.chunks.keys() {
-        let .Some(other)=w.chunks.get_view(key) else {return false}
-        for c in other.cells {if c.id!=0 && ids.contains(c.id) {return false}}
+        let .Some(other)=w.chunks.get_view(key) else {return .None}
+        for c in other.cells {if c.id!=0 && ids.contains(c.id) {return .None}}
     }
     let recent:u64=0
     let first_active=true
     for i in p.active {
-        if i>=CHUNK_CELLS || (!first_active && i<=recent) || chunk.cells[i].material!=2 {return false}
+        if i>=CHUNK_CELLS || (!first_active && i<=recent) || chunk.cells[i].material!=2 {return .None}
         first_active=false;recent=i
     }
     chunk.state=p.chunk.state
     chunk.last_active_tick=p.chunk.last_active
+    .Some(PreparedRestore{key:p.key,chunk:move chunk,active:move p.active,heat_mj,moisture_mg})
+}
+
+priv fn commit_restore(mut w:World,move p:PreparedRestore) {
+    let chunk=move p.chunk
+    let heat_mj=p.heat_mj
+    let moisture_mg=p.moisture_mg
     w.dirty_version+=1
     chunk.dirty_version=w.dirty_version
     w.occupied+=chunk.occupied
@@ -186,6 +219,13 @@ pub fn restore_chunk(mut w:World,text:str)->bool {
         activate_cell(mut w,x,y,z)
     }
     activate_page_seam(mut w,p.key)
+}
+
+pub fn restore_chunk(mut w:World,text:str)->bool {
+    if w.chunks.len()>=w.max_chunks || w.dirty_version>=9223372036854775807 {return false}
+    let .Some(p)=prepare_restore(w,text) else {return false}
+    if !inside_current_region(w,p.key) {return false}
+    commit_restore(mut w,move p)
     true
 }
 

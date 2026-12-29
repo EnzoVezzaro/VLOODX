@@ -1,0 +1,268 @@
+namespace vloodx.chunks
+
+// Bounded synchronous page transactions for a production caller-owned
+// storage layer. There is one sparse World; incoming pages are validated
+// and staged before any authoritative cells or reservations are changed.
+pub const MAX_REGION_TRANSFERS:u64=32
+pub const MAX_REGION_RESIDENT:u64=256
+
+@derive(Copy,std.Json,std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct RegionBounds {
+    pub x0:u64
+    pub y0:u64
+    pub z0:u64
+    pub x1:u64
+    pub y1:u64
+    pub z1:u64
+}
+
+@derive(std.Json)
+pub struct RegionPage {
+    pub coord:ChunkCoord
+    pub packet:str
+}
+
+@derive(std.Json)
+pub struct RegionPlan {
+    pub bounds:RegionBounds
+    pub world_version:u64
+    pub tick:u64
+    pub token:str
+    pub incoming:Vec<ChunkCoord>
+    pub outgoing:Vec<RegionPage>
+}
+
+@derive(std.Json)
+pub struct RegionResult {
+    pub bounds:RegionBounds
+    pub world_version:u64
+    pub tick:u64
+    pub state:PageStats
+    pub outgoing:Vec<RegionPage>
+}
+
+@derive(std.Json)
+priv struct RegionToken {
+    bounds:RegionBounds
+    version:u64
+    tick:u64
+    thermal_steps:u64
+    thermal_elapsed_ms:u64
+    incoming:Vec<str>
+    outgoing:Vec<str>
+}
+
+priv struct RegionKeys {
+    incoming:Vec<u64>
+    outgoing:Vec<u64>
+}
+
+priv fn valid_region(w:World,b:RegionBounds)->bool {
+    if b.x0>b.x1 || b.y0>b.y1 || b.z0>b.z1 || b.x1>=w.chunks_x || b.y1>=w.chunks_y || b.z1>=w.chunks_z {return false}
+    let volume=(b.x1-b.x0+1)*(b.y1-b.y0+1)*(b.z1-b.z0+1)
+    volume<=w.max_chunks && volume<=MAX_REGION_RESIDENT
+}
+
+priv fn key_in_region(w:World,key:u64,b:RegionBounds)->bool {
+    let x=key%w.chunks_x
+    let yz=key/w.chunks_x
+    let y=yz%w.chunks_y
+    let z=yz/w.chunks_y
+    x>=b.x0 && x<=b.x1 && y>=b.y0 && y<=b.y1 && z>=b.z0 && z<=b.z1
+}
+
+priv fn inside_current_region(w:World,key:u64)->bool {
+    if w.window is .Some(b) {return key_in_region(w,key,b)}
+    true
+}
+
+pub fn current_region(w:World)->Option<RegionBounds> {w.window}
+
+pub fn in_logical_bounds(w:World,x:u64,y:u64,z:u64)->bool {in_bounds(w,x,y,z)}
+
+pub fn available(w:World,x:u64,y:u64,z:u64)->bool {
+    if !in_bounds(w,x,y,z) {return false}
+    let key=chunk_key(w,x,y,z)
+    inside_current_region(w,key) && !w.paged.contains(key)
+}
+
+priv fn region_keys(w:World,b:RegionBounds)->Option<RegionKeys> {
+    if !valid_region(w,b) || w.chunks.len()>MAX_REGION_RESIDENT {return .None}
+    let incoming:Vec<u64>=[]
+    let outgoing:Vec<u64>=[]
+    for key in w.chunks.keys() {
+        if !key_in_region(w,key,b) {outgoing.push(key)}
+        if outgoing.len()>MAX_REGION_TRANSFERS {return .None}
+    }
+    for key in w.paged.keys() {
+        if key_in_region(w,key,b) {incoming.push(key)}
+        if incoming.len()+outgoing.len()>MAX_REGION_TRANSFERS {return .None}
+    }
+    let final_count=w.chunks.len()-outgoing.len()+incoming.len()
+    if final_count>w.max_chunks || final_count>MAX_REGION_RESIDENT || w.paged.len()+outgoing.len()>MAX_PAGES ||
+        w.dirty_version>9223372036854775807-incoming.len()-outgoing.len()-1 {return .None}
+    incoming.sort();outgoing.sort()
+    .Some(RegionKeys{incoming:move incoming,outgoing:move outgoing})
+}
+
+priv fn coordinate_for_key(w:World,key:u64)->ChunkCoord {
+    let yz=key/w.chunks_x
+    ChunkCoord{x:key%w.chunks_x,y:yz%w.chunks_y,z:yz/w.chunks_y}
+}
+
+priv fn plan_token(w:World,b:RegionBounds,keys:RegionKeys,outgoing:Vec<str>)->Option<str> {
+    let incoming:Vec<str>=[]
+    for key in keys.incoming {
+        let .Some(meta)=w.paged.get_view(key) else {return .None}
+        incoming.push(meta.sha256.clone())
+    }
+    let raw=std.json.encode(RegionToken{bounds:b,version:w.dirty_version,tick:w.tick,thermal_steps:w.thermal_steps,thermal_elapsed_ms:w.thermal_elapsed_ms,incoming:move incoming,outgoing:outgoing.clone()})
+    .Some(checkpoint_digest(raw))
+}
+
+// The caller can durably store these exact outgoing bytes before committing.
+// Nothing is evicted, activated or edited by this preview.
+pub fn prepare_region(w:World,b:RegionBounds)->Option<RegionPlan> {
+    let .Some(keys)=region_keys(w,b) else {return .None}
+    let outgoing:Vec<RegionPage>=[]
+    let incoming:Vec<ChunkCoord>=[]
+    let hashes:Vec<str>=[]
+    for i in 0..keys.outgoing.len() {
+        let key=keys.outgoing[i]
+        let .Some(p)=prepare_eviction(w,key,w.dirty_version+i+1) else {return .None}
+        hashes.push(p.meta.sha256.clone())
+        outgoing.push(RegionPage{coord:coordinate_for_key(w,key),packet:move p.packet})
+    }
+    for key in keys.incoming {incoming.push(coordinate_for_key(w,key))}
+    let .Some(token)=plan_token(w,b,keys,hashes) else {return .None}
+    .Some(RegionPlan{bounds:b,world_version:w.dirty_version,tick:w.tick,token:move token,incoming:move incoming,outgoing:move outgoing})
+}
+
+// Apply a previously prepared region. Incoming pages must correspond to the
+// plan's sorted coordinates; every packet and allocation is validated before
+// the first eviction. The epoch and tick protect the durable preview bytes.
+pub fn switch_region(mut w:World,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>)->Option<RegionResult> {
+    if expected_version!=w.dirty_version || expected_tick!=w.tick {return .None}
+    let .Some(keys)=region_keys(w,b) else {return .None}
+    if packets.len()!=keys.incoming.len() {return .None}
+    let restores:Vec<PreparedRestore>=[]
+    let incoming_ids:Map<u64,bool>=Map.new()
+    for i in 0..packets.len() {
+        let .Some(p)=prepare_restore(w,packets[i]) else {return .None}
+        if p.key!=keys.incoming[i] {return .None}
+        for c in p.chunk.cells {
+            if c.id==0 {continue}
+            if incoming_ids.contains(c.id) {return .None}
+            incoming_ids.insert(c.id,true)
+        }
+        restores.push(move p)
+    }
+    let evictions:Vec<PreparedEviction>=[]
+    let hashes:Vec<str>=[]
+    for i in 0..keys.outgoing.len() {
+        let .Some(p)=prepare_eviction(w,keys.outgoing[i],w.dirty_version+i+1) else {return .None}
+        hashes.push(p.meta.sha256.clone())
+        evictions.push(move p)
+    }
+    let .Some(actual)=plan_token(w,b,keys,hashes) else {return .None}
+    if actual!=token {return .None}
+    let outgoing:Vec<RegionPage>=[]
+    // All remaining actions consume prevalidated staged records only.
+    for p in move evictions {
+        let coord=coordinate_for_key(w,p.key)
+        let packet=commit_eviction(mut w,move p)
+        outgoing.push(RegionPage{coord,packet:move packet})
+    }
+    w.window=.Some(b)
+    for p in move restores {commit_restore(mut w,move p)}
+    // Reopen edges even where the newly available neighboring chunk was
+    // known empty and thus no packet needed loading.
+    let resident=w.chunks.keys()
+    resident.sort()
+    for key in resident {activate_page_seam(mut w,key)}
+    w.dirty_version+=1
+    .Some(RegionResult{bounds:b,world_version:w.dirty_version,tick:w.tick,state:stream_stats(w),outgoing:move outgoing})
+}
+
+test "native region switch prewrites exact pages, rejects bad input atomically and resumes checkpoint" {
+    let .Some(a)=new(64,16,16,2) else {assert false;return}
+    assert put(mut a,1,1,1,8) && put(mut a,17,1,1,4)
+    assert add_heat(mut a,1,1,1,8000) && add_moisture(mut a,1,1,1,100)
+    let .Some(initial_page)=evict_chunk(mut a,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    assert put(mut a,33,1,1,4)
+    let target=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(plan)=prepare_region(a,target) else {assert false;return}
+    assert plan.incoming.len()==1 && plan.incoming[0].x==0 && plan.outgoing.len()==1 && plan.outgoing[0].coord.x==2
+    let .Some(before)=save_checkpoint(a) else {assert false;return}
+    assert switch_region(mut a,target,plan.world_version,plan.tick,plan.token,[]).is_none()
+    assert switch_region(mut a,target,plan.world_version,plan.tick,plan.token,["bad"]).is_none()
+    assert switch_region(mut a,target,plan.world_version+1,plan.tick,plan.token,[initial_page.clone()]).is_none()
+    assert save_checkpoint(a)==.Some(before)
+    let .Some(result)=switch_region(mut a,target,plan.world_version,plan.tick,plan.token,[initial_page]) else {assert false;return}
+    assert result.outgoing[0].packet==plan.outgoing[0].packet
+    assert result.state.logical_cells==3 && result.state.resident_chunks==2
+    assert thermal_stats(a).total_heat_mj==8000 && thermal_stats(a).residual_heat_mj==0
+    assert thermal_stats(a).total_moisture_mg==100 && thermal_stats(a).residual_moisture_mg==0
+    assert !available(a,48,1,1) && !is_paged(a,48,1,1) && !put(mut a,48,1,1,4)
+    let .Some(saved)=save_checkpoint(a) else {assert false;return}
+    let .Some(b)=load_checkpoint(saved) else {assert false;return}
+    assert current_region(b)==.Some(target) && save_checkpoint(b)==.Some(saved)
+    let next=RegionBounds{x0:1,y0:0,z0:0,x1:2,y1:0,z1:0}
+    let .Some(plan_a)=prepare_region(a,next) else {assert false;return}
+    let .Some(plan_b)=prepare_region(b,next) else {assert false;return}
+    assert plan_a.outgoing[0].packet==plan_b.outgoing[0].packet
+    let .Some(ra)=switch_region(mut a,next,plan_a.world_version,plan_a.tick,plan_a.token,[result.outgoing[0].packet.clone()]) else {assert false;return}
+    let .Some(rb)=switch_region(mut b,next,plan_b.world_version,plan_b.tick,plan_b.token,[result.outgoing[0].packet.clone()]) else {assert false;return}
+    assert ra.outgoing[0].packet==rb.outgoing[0].packet
+    assert save_checkpoint(a)==save_checkpoint(b)
+    assert thermal_stats(b).paged_heat_mj==8000 && thermal_stats(b).residual_heat_mj==0
+}
+
+test "native region window keeps known empty boundary closed until next coherent switch" {
+    let .Some(w)=new(16,16,32,4) else {assert false;return}
+    assert put(mut w,4,4,16,2)
+    let .Some(grain)=get(w,4,4,16) else {assert false;return}
+    let upper=RegionBounds{x0:0,y0:0,z0:1,x1:0,y1:0,z1:1}
+    let .Some(p)=prepare_region(w,upper) else {assert false;return}
+    assert switch_region(mut w,upper,p.world_version,p.tick,p.token,[]).is_some()
+    assert !available(w,4,4,15) && in_logical_bounds(w,4,4,15)
+    assert step_granular(mut w)
+    assert get(w,4,4,16)==.Some(grain) && stats(w).active_cells==0
+    let both=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:1}
+    let .Some(q)=prepare_region(w,both) else {assert false;return}
+    assert switch_region(mut w,both,q.world_version,q.tick,q.token,[]).is_some()
+    assert step_granular(mut w)
+    let .Some(after)=get(w,4,4,15) else {assert false;return}
+    assert after.id==grain.id && stream_stats(w).logical_cells==1
+}
+
+test "native region multi-page commit rejects a partial or stale prepared batch" {
+    let .Some(w)=new(80,16,16,3) else {assert false;return}
+    assert put(mut w,1,1,1,8) && put(mut w,17,1,1,4) && put(mut w,33,1,1,4)
+    assert add_heat(mut w,1,1,1,8000)
+    let .Some(a)=evict_chunk(mut w,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    let .Some(b)=evict_chunk(mut w,ChunkCoord{x:1,y:0,z:0}) else {assert false;return}
+    assert put(mut w,49,1,1,4) && put(mut w,65,1,1,4)
+    assert prepare_region(w,RegionBounds{x0:0,y0:0,z0:0,x1:4,y1:0,z1:0}).is_none()
+    let target=RegionBounds{x0:0,y0:0,z0:0,x1:2,y1:0,z1:0}
+    let .Some(p)=prepare_region(w,target) else {assert false;return}
+    assert p.incoming.len()==2 && p.outgoing.len()==2
+    let .Some(before)=save_checkpoint(w) else {assert false;return}
+    // Valid first packet and broken second packet must not evict either block.
+    assert switch_region(mut w,target,p.world_version,p.tick,p.token,[a.clone(),"broken"]).is_none()
+    assert switch_region(mut w,target,p.world_version,p.tick,p.token,[b.clone(),a.clone()]).is_none()
+    assert save_checkpoint(w)==.Some(before)
+    // Sleep changes serialized outgoing state without advancing the cell epoch.
+    // The exact preview token still rejects the stale durable packet.
+    assert sleep(mut w,49,1,1)
+    let .Some(sleeping)=save_checkpoint(w) else {assert false;return}
+    assert switch_region(mut w,target,p.world_version,p.tick,p.token,[a.clone(),b.clone()]).is_none()
+    assert save_checkpoint(w)==.Some(sleeping)
+    let .Some(q)=prepare_region(w,target) else {assert false;return}
+    assert q.token!=p.token
+    let .Some(after)=switch_region(mut w,target,q.world_version,q.tick,q.token,[a,b]) else {assert false;return}
+    assert after.outgoing.len()==2 && after.outgoing[0].packet==q.outgoing[0].packet && after.outgoing[1].packet==q.outgoing[1].packet
+    assert stream_stats(w).logical_cells==5 && thermal_stats(w).total_heat_mj==8000 && thermal_stats(w).residual_heat_mj==0
+    assert get(w,1,1,1).is_some() && get(w,17,1,1).is_some() && get(w,49,1,1).is_none()
+}

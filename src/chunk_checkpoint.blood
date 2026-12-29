@@ -3,7 +3,7 @@ namespace vloodx.chunks
 // Portable checkpoint for the bounded standalone sparse storage backend.
 // Coordinates and cells are canonical; active indexes are rebuilt, not saved
 // as implementation-specific slots. Host applications store the returned JSON.
-pub const CHECKPOINT_SCHEMA:u64=3
+pub const CHECKPOINT_SCHEMA:u64=4
 pub const CHECKPOINT_CHUNKS:u64=256
 pub const CHECKPOINT_CELLS:u64=65536
 pub const CHECKPOINT_BYTES:u64=16777216
@@ -55,6 +55,7 @@ priv struct Checkpoint {
     thermal_steps:u64=0
     thermal_pairs:u64=0
     thermal_elapsed_ms:u64=0
+    window:Option<RegionBounds>=.None
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -90,7 +91,7 @@ pub fn save_checkpoint(w:World)->Option<str> {
     }
     let payload=std.json.encode(Checkpoint{version:CHECKPOINT_SCHEMA,width:w.width,depth:w.depth,height:w.height,max_chunks:w.max_chunks,dirty:w.dirty_version,tick:w.tick,next_id:w.next_id,last_moves:w.last_moves,scanned:w.scanned,active_cells:move active,chunks:move records,pages:move pages,
         heat_input_mj:w.heat_input_mj,heat_removed_mj:w.heat_removed_mj,moisture_added_mg:w.moisture_added_mg,
-        moisture_removed_mg:w.moisture_removed_mg,thermal_steps:w.thermal_steps,thermal_pairs:w.thermal_pairs,thermal_elapsed_ms:w.thermal_elapsed_ms})
+        moisture_removed_mg:w.moisture_removed_mg,thermal_steps:w.thermal_steps,thermal_pairs:w.thermal_pairs,thermal_elapsed_ms:w.thermal_elapsed_ms,window:w.window})
     let encoded=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
     if std.bytes.of_str(encoded).len()>CHECKPOINT_BYTES {return .None}
     .Some(move encoded)
@@ -101,11 +102,14 @@ pub fn load_checkpoint(text:str)->Option<World> {
     let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..} => return .None}
     if checkpoint_digest(env.payload)!=env.sha256 {return .None}
     let p=try {std.json.decode<Checkpoint>(env.payload)?} catch {std.json.Bad{..} => return .None}
-    if (p.version!=1 && p.version!=2 && p.version!=CHECKPOINT_SCHEMA) || (p.version==1 && p.pages.len()!=0) || p.pages.len()>MAX_PAGES || p.chunks.len()>CHECKPOINT_CHUNKS || p.chunks.len()>p.max_chunks || p.active_cells.len()>CHECKPOINT_CELLS || p.next_id<1 || p.dirty>9223372036854775807 || p.last_moves>p.scanned {return .None}
+    if (p.version!=1 && p.version!=2 && p.version!=3 && p.version!=CHECKPOINT_SCHEMA) || (p.version==1 && p.pages.len()!=0) || p.pages.len()>MAX_PAGES || p.chunks.len()>CHECKPOINT_CHUNKS || p.chunks.len()>p.max_chunks || p.active_cells.len()>CHECKPOINT_CELLS || p.next_id<1 || p.dirty>9223372036854775807 || p.last_moves>p.scanned {return .None}
     if p.heat_input_mj< -THERMAL_LEDGER_LIMIT || p.heat_input_mj>THERMAL_LEDGER_LIMIT || p.heat_removed_mj< -THERMAL_LEDGER_LIMIT || p.heat_removed_mj>THERMAL_LEDGER_LIMIT ||
         p.moisture_added_mg>THERMAL_LEDGER_LIMIT.to_u64() || p.moisture_removed_mg>p.moisture_added_mg || p.thermal_steps>THERMAL_LEDGER_LIMIT.to_u64() || p.thermal_elapsed_ms>THERMAL_LEDGER_LIMIT.to_u64() || p.thermal_pairs>3*CHUNK_CELLS*THERMAL_MAX_RESIDENT_CHUNKS {return .None}
     if p.version<3 && (p.heat_input_mj!=0 || p.heat_removed_mj!=0 || p.moisture_added_mg!=0 || p.moisture_removed_mg!=0 || p.thermal_steps!=0 || p.thermal_pairs!=0 || p.thermal_elapsed_ms!=0) {return .None}
     let .Some(w)=new(p.width,p.depth,p.height,p.max_chunks) else {return .None}
+    if p.version<4 && p.window.is_some() {return .None}
+    if p.window is .Some(b) {if !valid_region(w,b) {return .None}}
+    w.window=p.window
     let table=parcel_table()
     let resident_heat:i64=0
     let resident_moisture:u64=0
@@ -114,7 +118,7 @@ pub fn load_checkpoint(text:str)->Option<World> {
     let previous:u64=0
     let first=true
     for record in p.chunks {
-        if (!first && record.key<=previous) || record.key>=w.chunks_x*w.chunks_y*w.chunks_z || record.state>1 || record.dirty==0 || record.dirty>p.dirty || record.last_active>p.tick || record.occupied.len()==0 || record.occupied.len()>CHUNK_CELLS || total+record.occupied.len()>CHECKPOINT_CELLS {return .None}
+        if (!first && record.key<=previous) || record.key>=w.chunks_x*w.chunks_y*w.chunks_z || !inside_current_region(w,record.key) || record.state>1 || record.dirty==0 || record.dirty>p.dirty || record.last_active>p.tick || record.occupied.len()==0 || record.occupied.len()>CHUNK_CELLS || total+record.occupied.len()>CHECKPOINT_CELLS {return .None}
         first=false
         previous=record.key
         let chunk=empty_chunk()
