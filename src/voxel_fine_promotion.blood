@@ -1,0 +1,224 @@
+namespace vloodx.voxel
+
+// Whole-domain consuming migration, not a second concurrent collision
+// representation. Bounded until heterogeneous coarse/fine contacts and
+// thermal state can be transferred without loss. Every retained fine
+// material sample becomes a real same-size native dry cube.
+@derive(Copy,std.Json)
+pub struct FinePhysicalChild {
+    pub source_parent_id:u64
+    pub source_owner:u64
+    pub id:u64
+    pub x:u64
+    pub y:u64
+    pub z:u64
+    pub material:u8
+}
+
+@derive(std.Json)
+pub struct FinePhysicalPromotion {
+    pub edge_dmm:u64
+    pub source_occupied:u64
+    pub erased_cells:u64
+    pub erased_mass_kg:f64
+    pub erased_potential_j:f64
+    pub native_bodies:u64
+    pub source_mass_kg:f64
+    pub native_mass_kg:f64
+    pub source_potential_j:f64
+    pub native_potential_j:f64
+    pub ambient_reference_enthalpy_j:f64
+    pub children:Vec<FinePhysicalChild>
+}
+
+priv fn fine_promotion_eligible(w:World,edit:bool)->bool {
+    if !w.linked || !w.physical || !host_grid_active(w) || w.tick!=0 || w.depth<2 ||
+       w.dynamic!=0 || w.assembly_state!=0 || w.effect_running || w.effect_kind!=0 ||
+       w.env.report.weather_ticks!=0 || w.env.report.supply_nl!=0 || w.env.report.flow ||
+       w.env.fronts.len()!=0 || w.env.zones.len()!=0 || w.env.breeze!=0 ||
+       w.water.wet_count!=0 || w.water.open_sea || w.water.basin || w.water.entries.len()!=0 ||
+       w.drops.len()!=0 || w.orb_state!=0 {return false}
+    for f in w.fields {if f!=0 {return false}}
+    let info=vloodx.microcells.stats(w.fine)
+    let n=info.cells_per_axis
+    if n<2 || n>16 || w.edge_dmm%n!=0 || w.edge_dmm/n<1 ||
+       info.occupied==0 || info.occupied>4096 || (!edit && info.edited_chunks==0) ||
+       info.active_particles!=0 || info.settled_particles!=0 || info.physics_ticks!=0 ||
+       info.allocated_chunks*n*n*n>32768 || info.width>192 || info.depth>128 || info.height>96 ||
+       info.logical_capacity>1048576 || info.occupied>=std.u64.MAX-w.next_id {return false}
+    for c in w.cells {
+        if c.material!=0 && (!solid(c.material) || c.mode!=0 || c.bonds!=0 || c.moisture!=0 ||
+          c.heat!=ambient_heat(c.material) || c.vx!=0 || c.vy!=0 || c.vz!=0 || c.rx!=0 || c.ry!=0 || c.rz!=0) {return false}
+    }
+    true
+}
+
+// All fallible work takes place on a fresh authoritative body world. On
+// rejection, the source lattice, fine occupancy, IDs and clock are intact.
+// The receipt persists a deterministic source-parent+fine-address → new
+// native body ID mapping; callers can retain it alongside a native checkpoint.
+pub fn promote_linked_fine_dry(mut w:World)->Option<FinePhysicalPromotion> {
+    promote_linked_fine_inner(mut w,.None)
+}
+
+// Ordinary material edit is one atomic operation: remove exactly one
+// occupied fine cell while changing the admitted scene to the independent
+// native body authority. Unsupported scenes reject, not an invisible
+// fallback to their original full coarse collision envelope.
+pub fn erase_linked_fine_to_native(mut w:World,x:u64,y:u64,z:u64)->Option<FinePhysicalPromotion> {
+    if (vloodx.microcells.material_at(w.fine,x,y,z) ?? 0)==0 {return .None}
+    promote_linked_fine_inner(mut w,.Some((x,y,z)))
+}
+
+priv fn promote_linked_fine_inner(mut w:World,erase:Option<(u64,u64,u64)>)->Option<FinePhysicalPromotion> {
+    if !fine_promotion_eligible(w,erase.is_some()) || (erase.is_some() && w.removed==std.u64.MAX) {return .None}
+    let info=vloodx.microcells.stats(w.fine)
+    let n=info.cells_per_axis
+    let edge_dmm=w.edge_dmm/n
+    let edge=edge_dmm.to_f64()/10000.0
+    let .Some(next)=new_body_storage(info.width,info.depth,info.height) else {return .None}
+    next.physical=true
+    next.edge_dmm=edge_dmm
+    next.cube_edge_dmm=edge_dmm
+    next.gravity_mm=w.gravity_mm
+    next.author=w.author
+    next.cube_mode=true
+    next.next_id=w.next_id
+    next.removed=w.removed
+    let children:Vec<FinePhysicalChild>=[]
+    let source_mass=0.0
+    let native_mass=0.0
+    let source_potential=0.0
+    let native_potential=0.0
+    let reference_enthalpy=0.0
+    let erased_mass=0.0
+    let erased_potential=0.0
+    let erased_cells:u64=0
+    let g=w.gravity_mm.to_f64()/1000.0
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    for z in 0..info.height {
+        for y in 0..info.depth {
+            for x in 0..info.width {
+                let m=vloodx.microcells.material_at(w.fine,x,y,z) ?? 0
+                if m==0 {continue}
+                if !solid(m) || !vloodx.materials.grid_supported(m.to_u32()) || m>12 {return .None}
+                let parent=w.cells[ix(w,(x/n).to_i64(),(y/n).to_i64(),(z/n).to_i64())]
+                let center=vloodx.contact3d.v((x.to_f64()+0.5)*edge,(y.to_f64()+0.5)*edge,(z.to_f64()+0.5)*edge)
+                let density=solid_density(m)
+                let mass=density*edge*edge*edge
+                if erase==.Some((x,y,z)) {
+                    erased_cells+=1
+                    erased_mass+=mass
+                    erased_potential+=mass*g*center.z
+                    continue
+                }
+                let id=next.next_id
+                let .Some(body)=vloodx.contact3d.dry_cube_body(id,m,center,zero,edge,density) else {return .None}
+                let realized=1.0/body.body.inv_mass
+                source_mass+=mass
+                native_mass+=realized
+                source_potential+=mass*g*center.z
+                native_potential+=realized*g*body.body.position.z
+                reference_enthalpy+=mass*ambient_heat(m).to_f64()
+                next.cube_bodies.push(move body)
+                children.push(FinePhysicalChild{source_parent_id:parent.id,source_owner:parent.owner,id,x,y,z,material:m})
+                next.next_id+=1
+            }
+        }
+    }
+    next.live=next.cube_bodies.len()
+    if next.live+erased_cells!=info.occupied || erased_cells!=(if erase.is_some() {1u64} else {0u64}) || !can_checkpoint_cubes(next) ||
+      std.f64.abs(source_mass-native_mass)>1e-10*std.num.max(1.0,source_mass) ||
+      std.f64.abs(source_potential-native_potential)>1e-10*std.num.max(1.0,source_potential) {return .None}
+    next.removed+=erased_cells
+    let report=FinePhysicalPromotion{edge_dmm,source_occupied:info.occupied-erased_cells,erased_cells,erased_mass_kg:erased_mass,erased_potential_j:erased_potential,native_bodies:next.live,source_mass_kg:source_mass,native_mass_kg:native_mass,
+        source_potential_j:source_potential,native_potential_j:native_potential,ambient_reference_enthalpy_j:reference_enthalpy,children:move children}
+    w=move next
+    .Some(move report)
+}
+
+test "bounded ordinary fine promotion retires carved envelope and falling cube reaches actual floor" {
+    let .Some(w)=new(3,3,5) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    assert put(mut w,1,1,0,4)
+    assert put(mut w,1,1,2,4)
+    let floor_id=w.cells[ix(w,1,1,0)].id
+    let upper_id=w.cells[ix(w,1,1,2)].id
+    assert refine_at(mut w,2)
+    for z in 4..6 {assert vloodx.microcells.set_cell(mut w.fine,2,2,z,0)}
+    assert vloodx.microcells.set_cell(mut w.fine,2,2,8,6)
+    let .Some(report)=promote_linked_fine_dry(mut w) else {assert false;return}
+    assert report.native_bodies==15 && report.source_occupied==15 && report.edge_dmm==1250
+    assert std.f64.abs(report.source_mass_kg-report.native_mass_kg)<1e-10
+    assert std.f64.abs(report.source_potential_j-report.native_potential_j)<1e-10
+    assert independent_cubes(w) && !w.linked && w.cells.len()==0 && vloodx.microcells.stats(w.fine).occupied==0
+    assert w.width==6 && w.depth==6 && w.height==10 && w.edge_dmm==1250 && w.tick==0
+    let grain:u64=0
+    let floors:u64=0
+    let uppers:u64=0
+    for child in report.children {
+        if child.source_parent_id==floor_id {floors+=1}
+        if child.source_parent_id==upper_id {uppers+=1}
+        if child.source_parent_id==0 {grain=child.id}
+    }
+    assert floors==8 && uppers==6 && grain>0
+    let .Some(before)=save_world(w) else {assert false;return}
+    let .Some(restored)=load_world(before) else {assert false;return}
+    for _ in 0..120 {step(mut w,true);step(mut restored,true)}
+    assert save_world(w)==save_world(restored)
+    let settled=false
+    for c in w.cube_bodies {
+        if c.id==grain {
+            assert std.f64.abs(c.body.position.x-0.3125)<1e-10
+            assert std.f64.abs(c.body.position.y-0.3125)<1e-10
+            assert std.f64.abs(c.body.position.z-0.3125)<1e-9
+            assert std.f64.abs(c.body.velocity.z)<1e-9
+            settled=true
+        }
+    }
+    assert settled
+}
+
+test "bounded ordinary fine promotion refuses unsupported state without mutating material or IDs" {
+    let .Some(w)=new(3,3,5) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    assert put(mut w,1,1,0,4) && put(mut w,1,1,1,4)
+    assert refine_at(mut w,2)
+    assert vloodx.microcells.set_cell(mut w.fine,2,2,3,0)
+    let prior=snapshot(w)
+    prior.surface_ns=0
+    let prior_json=std.json.encode(prior)
+    let revision=vloodx.microcells.revision(w.fine)
+    let next=w.next_id
+    // Bonded coarse bodies are intentionally not silently reinterpreted.
+    assert promote_linked_fine_dry(mut w).is_none()
+    let after=snapshot(w)
+    after.surface_ns=0
+    assert std.json.encode(after)==prior_json
+    assert erase_linked_fine_to_native(mut w,2,2,2).is_none()
+    assert vloodx.microcells.material_at(w.fine,2,2,2)==.Some(4)
+    assert vloodx.microcells.revision(w.fine)==revision && w.next_id==next
+    assert vloodx.microcells.material_at(w.fine,2,2,3)==.Some(0)
+    assert w.linked && !w.cube_mode
+}
+
+
+test "ordinary atomic fine erase promotes fresh scene and accounts exactly removed material" {
+    let .Some(w)=new(3,3,3) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    assert put(mut w,1,1,0,4)
+    let parent=w.cells[ix(w,1,1,0)].id
+    assert refine_at(mut w,2)
+    let .Some(report)=erase_linked_fine_to_native(mut w,2,2,1) else {assert false;return}
+    assert report.erased_cells==1 && report.source_occupied==7 && report.native_bodies==7
+    assert std.f64.abs(report.erased_mass_kg+report.native_mass_kg-solid_density(4)*0.25*0.25*0.25)<1e-10
+    assert report.erased_potential_j>0.0
+    for child in report.children {
+        assert child.source_parent_id==parent
+        assert !(child.x==2 && child.y==2 && child.z==1)
+    }
+    assert independent_cubes(w) && !w.linked && w.cells.len()==0 && w.removed==1
+    let .Some(h)=geometry_query(w,vloodx.contact3d.v(0.3125,0.3125,0.5),vloodx.contact3d.v(0.0,0.0,-1.0),0.5) else {assert false;return}
+    assert std.f64.abs(h.z_m-0.125)<1e-9
+    assert erase_linked_fine_to_native(mut w,2,2,0).is_none()
+}
