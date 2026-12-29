@@ -23,7 +23,8 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 - [x] Monotonic stable pixel IDs and lookup by ID.
 - [x] Basic world inspection and pixel count.
 - [ ] Chunk addressing and sparse allocation.
-- [ ] Material registry and compact material identifiers.
+- [x] Per-world material registry with validated density and restitution.
+- [ ] Compact material identifiers and material schema/version policy.
 - [ ] Safe removal, compaction, and documented ID lifetime semantics.
 - [ ] Snapshot/restore and deterministic command application.
 - [ ] Structured diagnostics and memory accounting.
@@ -37,9 +38,11 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 - [x] Uniform-grid broadphase over one-unit cells and neighboring buckets.
 - [x] AABB contact resolution for free, equal-mass, unit-square pixels.
 - [x] Separate overlapping pixels and exchange normal velocity for closing contacts.
+- [x] Density-weighted contact separation and restitution-aware normal impulse.
 - [ ] Improve dense-cell worst-case behavior and add measured broadphase benchmarks.
 - [ ] World boundaries and static obstacles.
-- [ ] Material-dependent mass, restitution, and friction.
+- [x] Material-dependent mass and restitution.
+- [ ] Material-dependent friction.
 - [ ] Robust contact iteration and resting/stability behavior.
 - [ ] Continuous collision handling for fast-moving pixels.
 - [ ] Deterministic reference scenarios across mixed scenes.

@@ -1,4 +1,4 @@
-/// The first executable Vloodx physics and world-storage primitives.
+/// Scalar physical-pixel state, world storage, materials, and reference solvers.
 namespace vloodx.physics
 
 /// A two-dimensional vector in world units.
@@ -17,10 +17,28 @@ pub enum PixelMode {
     Sleeping
 }
 
+/// Material parameters used by the initial mechanical solver.
+@derive(Copy)
+pub struct Material {
+    pub id: u16
+    /// Mass per unit pixel area. Pixel area is currently one world-unit squared.
+    pub density: f64
+    /// Normal coefficient of restitution in the inclusive range [0, 1].
+    pub restitution: f64
+}
+
+/// Errors returned by material and world operations.
+@derive(Copy, std.Eq)
+pub enum PhysicsError {
+    InvalidMaterial
+    DuplicateMaterial
+    UnknownMaterial
+}
+
 /// A physical pixel's minimal authoritative simulation state.
 ///
 /// Position and velocity are measured in world units and world units per
-/// second. Material identity is an opaque registry key at this stage.
+/// second. Material identity refers to the owning world's material registry.
 @derive(Copy)
 pub struct PhysicalPixel {
     pub id: u64
@@ -33,7 +51,7 @@ pub struct PhysicalPixel {
 /// A dense structure-of-arrays store for physical pixels.
 ///
 /// This is the first world-storage prototype. It deliberately has no removal,
-/// chunking, spatial index, or material registry yet.
+/// chunking, or persistent spatial index yet.
 pub struct World {
     priv ids: Vec<u64>
     priv material_ids: Vec<u16>
@@ -42,6 +60,7 @@ pub struct World {
     priv velocity_x: Vec<f64>
     priv velocity_y: Vec<f64>
     priv modes: Vec<PixelMode>
+    priv materials: Map<u16, Material>
     priv next_id: u64
 }
 
@@ -98,6 +117,7 @@ pub fn World.new() -> World {
         velocity_x: []
         velocity_y: []
         modes: []
+        materials: Map.new()
         next_id: 1
     }
 }
@@ -107,16 +127,45 @@ pub fn World.count(world: World) -> u64 {
     world.ids.len()
 }
 
+/// Number of registered materials.
+pub fn World.material_count(world: World) -> u64 {
+    world.materials.len()
+}
+
+/// Register a material definition.
+///
+/// ID zero is reserved for empty/uninitialized storage. Density must be
+/// positive and restitution must be between zero and one.
+pub fn World.register_material(mut world: World, material: Material) fails { PhysicsError } {
+    if material.id == 0 || material.density <= 0.0
+        || material.restitution < 0.0 || material.restitution > 1.0 {
+        fail .InvalidMaterial
+    }
+    if world.materials.contains(material.id) {
+        fail .DuplicateMaterial
+    }
+    world.materials.insert(material.id, material)
+}
+
+/// Read a registered material by ID.
+pub fn World.get_material(world: World, id: u16) -> Option<Material> {
+    world.materials.lookup(id)
+}
+
 /// Append a physical pixel and return its stable ID.
 ///
-/// IDs are monotonic and are not derived from storage indices.
+/// The material must already exist in this world's registry. IDs are monotonic
+/// and are not derived from storage indices.
 pub fn World.add_pixel(
     mut world: World,
     material_id: u16,
     position: Vec2,
     velocity: Vec2,
     mode: PixelMode,
-) -> u64 {
+) -> u64 fails { PhysicsError } {
+    if !world.materials.contains(material_id) {
+        fail .UnknownMaterial
+    }
     let id = world.next_id
     world.next_id += 1
     world.ids.push(id)
@@ -151,7 +200,13 @@ pub fn World.get_pixel_by_id(world: World, id: u64) -> Option<PhysicalPixel> {
 }
 
 /// Resolve one overlapping pair of free unit-square pixels.
-priv fn resolve_free_pair(mut world: World, i: u64, j: u64) fails { std.NotFound } {
+priv fn resolve_free_pair(mut world: World, i: u64, j: u64) fails { std.NotFound, PhysicsError } {
+    let .Some(material_i) = world.materials.lookup(world.material_ids[i]) else { fail .UnknownMaterial }
+    let .Some(material_j) = world.materials.lookup(world.material_ids[j]) else { fail .UnknownMaterial }
+    let mass_i = material_i.density
+    let mass_j = material_j.density
+    let total_mass = mass_i + mass_j
+    let restitution = std.num.min(material_i.restitution, material_j.restitution)
     let dx = world.position_x[j] - world.position_x[i]
     let dy = world.position_y[j] - world.position_y[i]
     let abs_dx = abs_f64(dx)
@@ -161,41 +216,49 @@ priv fn resolve_free_pair(mut world: World, i: u64, j: u64) fails { std.NotFound
         let overlap_y = 1.0 - abs_dy
         if overlap_x <= overlap_y {
             let direction = if dx < 0.0 { -1.0 } else { 1.0 }
-            let correction = overlap_x * 0.5
-            world.position_x.set(i, world.position_x[i] - direction * correction)?
-            world.position_x.set(j, world.position_x[j] + direction * correction)?
-            let relative_velocity = world.velocity_x[j] - world.velocity_x[i]
+            let correction_i = overlap_x * mass_j / total_mass
+            let correction_j = overlap_x * mass_i / total_mass
+            world.position_x.set(i, world.position_x[i] - direction * correction_i)?
+            world.position_x.set(j, world.position_x[j] + direction * correction_j)?
+            let velocity_i = world.velocity_x[i]
+            let velocity_j = world.velocity_x[j]
+            let relative_velocity = velocity_j - velocity_i
             if relative_velocity * direction < 0.0 {
-                let velocity_i = world.velocity_x[i]
-                let velocity_j = world.velocity_x[j]
-                world.velocity_x.set(i, velocity_j)?
-                world.velocity_x.set(j, velocity_i)?
+                let next_i = ((mass_i - restitution * mass_j) * velocity_i
+                    + (1.0 + restitution) * mass_j * velocity_j) / total_mass
+                let next_j = ((mass_j - restitution * mass_i) * velocity_j
+                    + (1.0 + restitution) * mass_i * velocity_i) / total_mass
+                world.velocity_x.set(i, next_i)?
+                world.velocity_x.set(j, next_j)?
             }
         } else {
             let direction = if dy < 0.0 { -1.0 } else { 1.0 }
-            let correction = overlap_y * 0.5
-            world.position_y.set(i, world.position_y[i] - direction * correction)?
-            world.position_y.set(j, world.position_y[j] + direction * correction)?
-            let relative_velocity = world.velocity_y[j] - world.velocity_y[i]
+            let correction_i = overlap_y * mass_j / total_mass
+            let correction_j = overlap_y * mass_i / total_mass
+            world.position_y.set(i, world.position_y[i] - direction * correction_i)?
+            world.position_y.set(j, world.position_y[j] + direction * correction_j)?
+            let velocity_i = world.velocity_y[i]
+            let velocity_j = world.velocity_y[j]
+            let relative_velocity = velocity_j - velocity_i
             if relative_velocity * direction < 0.0 {
-                let velocity_i = world.velocity_y[i]
-                let velocity_j = world.velocity_y[j]
-                world.velocity_y.set(i, velocity_j)?
-                world.velocity_y.set(j, velocity_i)?
+                let next_i = ((mass_i - restitution * mass_j) * velocity_i
+                    + (1.0 + restitution) * mass_j * velocity_j) / total_mass
+                let next_j = ((mass_j - restitution * mass_i) * velocity_j
+                    + (1.0 + restitution) * mass_i * velocity_i) / total_mass
+                world.velocity_y.set(i, next_i)?
+                world.velocity_y.set(j, next_j)?
             }
         }
     }
 }
 
-/// Resolve overlaps between free unit-square pixels using a uniform-grid broadphase.
+/// Resolve free/free contacts using a one-unit uniform-grid broadphase.
 ///
-/// Grid cells are one world unit wide. Candidate pairs are gathered from the
-/// pixel's cell and its eight neighbors. The narrow phase assumes equal mass
-/// and perfectly elastic axis-aligned contacts. It separates overlapping
-/// squares along their least-penetration axis and exchanges normal velocity
-/// only when the pair is closing. The grid is rebuilt for four deterministic
-/// solver passes; worst-case dense-cell behavior is still quadratic.
-pub fn World.resolve_free_collisions(mut world: World) fails { std.NotFound } {
+/// Candidate pairs come from the current cell and eight neighbors. The
+/// narrow phase models unit-square pixels with density-derived mass and the
+/// minimum restitution of the pair. Four deterministic passes rebuild the
+/// grid. Dense-cell worst cases remain quadratic.
+pub fn World.resolve_free_collisions(mut world: World) fails { std.NotFound, PhysicsError } {
     let count = world.ids.len()
     loop (pass: u64 = 0) {
         if pass >= 4 { break }
@@ -230,12 +293,12 @@ pub fn World.resolve_free_collisions(mut world: World) fails { std.NotFound } {
         continue(pass + 1)
     }
 }
- 
+
 /// Advance free pixels, then resolve free/free unit-square contacts.
 ///
 /// Connected, deformable, and sleeping pixels are retained unchanged until
 /// their corresponding simulation systems are implemented.
-pub fn World.step_free(mut world: World, gravity: Vec2, dt: f64) fails { std.NotFound } {
+pub fn World.step_free(mut world: World, gravity: Vec2, dt: f64) fails { std.NotFound, PhysicsError } {
     for index in 0..world.ids.len() {
         let pixel = world_pixel_at(world, index)
         let next = advance_free_pixel(pixel, gravity, dt)

@@ -6,7 +6,7 @@ It treats pixels as physical matter: independently addressable elements that can
 
 Vloodx is an engine, not a game and not a falling-sand toy. It is infrastructure for developers building games, interactive worlds, and physical simulations.
 
-> Project status: early implementation. Vloodx has a Blood-based scalar physics kernel, append-only structure-of-arrays world storage, and a uniform-grid broadphase and collision reference solver. It is not yet a complete world simulation: chunking, spatial broadphase, boundaries, material registry, structural solvers, fluids, rendering, SDK, and MCP are still missing.
+> Project status: early implementation. Vloodx has a Blood-based scalar physics kernel, append-only structure-of-arrays world storage, and a uniform-grid broadphase and material-aware collision reference solver. It is not yet a complete world simulation: chunking, boundaries, connected/static collision, friction, structural solvers, fluids, rendering, SDK, and MCP are still missing.
 
 ## Principles
 
@@ -23,13 +23,14 @@ The initial Blood package includes:
 
 - Vec2 arithmetic and a physical-pixel state record with stable ID, material ID, position, velocity, and simulation mode.
 - Dense structure-of-arrays storage for pixel IDs, material IDs, positions, velocities, and modes.
+- A per-world material registry with validated density and restitution values; pixels cannot be created with unknown material IDs.
 - Monotonic pixel ID allocation and lookup by stable ID.
 - Semi-implicit Euler integration for free pixels under uniform acceleration.
 - A scalar world-step operation that advances free pixels and then resolves free/free contacts.
-- A first axis-aligned unit-square collision reference pass for equal-mass pixels, including overlap separation and elastic normal-velocity exchange for closing pairs.
+- A uniform-grid broadphase for free-pixel contacts, with a unit-square narrow phase, density-weighted overlap separation, and restitution-aware normal impulses.
 - Deterministic tests for vector math, integration, storage, ID lookup, mode gating, collision separation, and non-closing contacts.
 
-The collision solver uses a one-unit uniform-grid broadphase, checking the current cell and eight neighbors, followed by an equal-mass unit-square narrow phase. Four deterministic passes rebuild the grid. Worst-case dense-cell behavior remains quadratic. Collision currently handles free/free equal-mass unit squares only; it does not implement boundaries, static/connected obstacles, material-dependent mass or restitution, friction, rotation, or continuous collision detection.
+The collision solver uses a one-unit uniform-grid broadphase, checking the current cell and eight neighbors, followed by a material-aware unit-square narrow phase. Four deterministic passes rebuild the grid. Worst-case dense-cell behavior remains quadratic. Collision currently handles free/free axis-aligned unit squares only; it does not implement boundaries, static/connected obstacles, friction, rotation, or continuous collision detection.
 
 The dense store is also a prototype: there is no deletion/compaction, chunk addressing, spatial index, or material registry. These are not final layout commitments.
 
