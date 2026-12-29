@@ -17,13 +17,17 @@ pub struct MicroWorld {
     priv max_overrides:u64
     priv particles:Vec<Grain>
     priv active:Map<u64,bool>
-    priv settled:u64
+    priv sleepers:Vec<Grain>
+    priv next_id:u64
+    priv check_support:bool
+    priv linked:bool
     priv physics_ticks:u64
     priv quota_stalls:u64
 }
 
 @derive(Copy)
 priv struct Grain {
+    priv id:u64
     priv x:u64
     priv y:u64
     priv z:u64
@@ -86,7 +90,7 @@ pub fn new(width:u64,depth:u64,height:u64,max_chunks:u64,max_overrides:u64)->Opt
     if capacity>1048576 || max_chunks>1048576 || max_overrides>1048576 { return .None }
     .Some(MicroWorld { width,depth,height,chunks:Map.new(),occupied:0,overrides:0,edited_chunks:0,
         max_chunks:std.num.min(max_chunks,capacity),max_overrides,particles:[],active:Map.new(),
-        settled:0,physics_ticks:0,quota_stalls:0 })
+        sleepers:[],next_id:1,check_support:false,linked:false,physics_ticks:0,quota_stalls:0 })
 }
 
 priv fn block_bounds(world:MicroWorld,x:u64,y:u64,z:u64)->bool {
@@ -118,13 +122,16 @@ pub fn stats(world:MicroWorld)->MicroStats {
         cell_um:2500,cells_per_axis:100,logical_capacity:world.width*world.depth*world.height*1000000,
         occupied:world.occupied,allocated_chunks:world.chunks.len(),edited_chunks:world.edited_chunks,
         overrides:world.overrides,max_chunks:world.max_chunks,max_overrides:world.max_overrides,
-        active_particles:world.particles.len(),settled_particles:world.settled,physics_ticks:world.physics_ticks,
+        active_particles:world.particles.len(),settled_particles:world.sleepers.len(),physics_ticks:world.physics_ticks,
         physics_hz:240,quota_stalls:world.quota_stalls }
 }
 
 // Set one complete coarse block, discarding exceptions inside only that block.
 pub fn set_block(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
     if !block_bounds(world,x,y,z) || material>12 { return false }
+    for p in world.sleepers {
+        if p.x/100==x && p.y/100==y && p.z/100==z { return false }
+    }
     for p in world.particles {
         if p.x/100==x && p.y/100==y && p.z/100==z { return false }
     }
@@ -132,6 +139,7 @@ pub fn set_block(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
     if material!=0 && !world.chunks.contains(key) && world.chunks.len()>=world.max_chunks {
         return false
     }
+    world.check_support=true
     if world.chunks.remove(key) is .Some(old) {
         world.occupied-=old.occupied
         world.overrides-=old.edits.len()
@@ -160,6 +168,10 @@ pub fn set_cell(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
     if world.active.contains(fine_key(world,x,y,z)) {
         return material_at(world,x,y,z)==.Some(material)
     }
+    for p in world.sleepers {
+        if p.x==x && p.y==y && p.z==z { return material_at(world,x,y,z)==.Some(material) }
+    }
+    if material==0 { world.check_support=true }
     set_cell_raw(mut world,x,y,z,material)
 }
 
@@ -255,17 +267,22 @@ pub fn slice(world:MicroWorld,x0:u64,y0:u64,z:u64,width:u64,height:u64)->Option<
 // Activate one existing material cell. Its occupied address remains in the
 // sparse store; the active table tracks only bounded local dynamic state.
 pub fn activate(mut world:MicroWorld,x:u64,y:u64,z:u64)->bool {
-    if !cell_bounds(world,x,y,z) || world.particles.len()>=10000 { return false }
+    if !cell_bounds(world,x,y,z) || world.particles.len()+world.sleepers.len()>=10000 || world.next_id==std.u64.MAX { return false }
     if material_at(world,x,y,z)==.Some(0) { return false }
     let key=fine_key(world,x,y,z)
     if world.active.contains(key) { return false }
+    if world.linked && coarse_solid(world,x,y,z) { return false }
+    for p in world.sleepers {
+        if p.x==x && p.y==y && p.z==z { return false }
+    }
     world.active.insert(key,true)
-    world.particles.push(Grain { x,y,z,velocity_q:0,position_q:0,gravity_r:0 })
+    world.particles.push(Grain { id:world.next_id,x,y,z,velocity_q:0,position_q:0,gravity_r:0 })
+    world.next_id+=1
     true
 }
 
 priv fn reset_velocity(g:Grain)->Grain {
-    Grain { x:g.x,y:g.y,z:g.z,velocity_q:0,position_q:0,gravity_r:0 }
+    Grain { id:g.id,x:g.x,y:g.y,z:g.z,velocity_q:0,position_q:0,gravity_r:0 }
 }
 
 // Inelastic contact. Grains waiting on another active grain remain active;
@@ -277,16 +294,16 @@ priv fn rest_contact(world:MicroWorld,g:Grain)->GrainAdvance {
 
 priv fn advance_grain(mut world:MicroWorld,p:Grain)->GrainAdvance {
     if p.z==0 { return rest_contact(world,p) }
-    if material_at(world,p.x,p.y,p.z-1)!=.Some(0) { return rest_contact(world,p) }
+    if blocked_below(world,p) { return rest_contact(world,p) }
     // 9.81 / (0.0025 m * 240^2) * 256 = 17.44 Q8 velocity
     // units per tick. Explicit fractional remainder makes this deterministic.
     let remainder=p.gravity_r+11
     let velocity=std.num.min(8192,p.velocity_q+17+remainder/25)
     let pos=p.position_q+velocity
-    let g=Grain { x:p.x,y:p.y,z:p.z,velocity_q:velocity,position_q:pos%256,gravity_r:remainder%25 }
+    let g=Grain { id:p.id,x:p.x,y:p.y,z:p.z,velocity_q:velocity,position_q:pos%256,gravity_r:remainder%25 }
     let target=p.z
     for _ in 0..pos/256 {
-        if target==0 || material_at(world,p.x,p.y,target-1)!=.Some(0) { break }
+        if target==0 || blocked(world,p.x,p.y,target-1) { break }
         target-=1
     }
     if target!=p.z {
@@ -303,11 +320,12 @@ priv fn advance_grain(mut world:MicroWorld,p:Grain)->GrainAdvance {
             world.quota_stalls+=1
             return GrainAdvance { grain:reset_velocity(p),resting:false }
         }
+        world.check_support=true
         let _=world.active.remove(fine_key(world,p.x,p.y,p.z))
         world.active.insert(fine_key(world,p.x,p.y,target),true)
         g.z=target
     }
-    if g.z==0 || material_at(world,g.x,g.y,g.z-1)!=.Some(0) { return rest_contact(world,g) }
+    if g.z==0 || blocked_below(world,g) { return rest_contact(world,g) }
     GrainAdvance { grain:g,resting:false }
 }
 
@@ -317,6 +335,7 @@ priv fn advance_grain(mut world:MicroWorld,p:Grain)->GrainAdvance {
 pub fn step_gravity(mut world:MicroWorld,steps:u64)->bool {
     if steps<1 || steps>240 || world.physics_ticks>std.u64.MAX-steps { return false }
     for _ in 0..steps {
+        if world.check_support { wake(mut world) }
         let i:u64=0
         while i<world.particles.len() {
             let grain=world.particles[i]
@@ -326,7 +345,7 @@ pub fn step_gravity(mut world:MicroWorld,steps:u64)->bool {
                 let _=world.active.remove(fine_key(world,g.x,g.y,g.z))
                 let last=world.particles.pop() ?? g
                 if i<world.particles.len() { world.particles[i]=last }
-                world.settled+=1
+                world.sleepers.push(g)
             } else {
                 world.particles[i]=progress.grain
                 i+=1
@@ -554,6 +573,17 @@ priv fn measure(id:u64)->Option<Measurement> {
 }
 
 pub fn main()->u8 needs { std.sys.Stdio } {
+    let .Some(testbed)=new(1,1,4,4,4096) else { return 1 }
+    for n in 0..1024 {
+        if !set_cell(mut testbed,n%32,n/32,350,2) || !activate(mut testbed,n%32,n/32,350) { return 1 }
+    }
+    let start=std.perf.now_ns()
+    if !step_gravity(mut testbed,120) || stats(testbed).settled_particles!=1024 { return 1 }
+    let elapsed=std.perf.now_ns()-start
+    let idle=std.perf.now_ns()
+    if !step_gravity(mut testbed,120) || stats(testbed).occupied!=1024 { return 1 }
+    let sleep_ns=std.perf.now_ns()-idle
+    std.sys.Stdio.write_out("1024 grains 120 ticks drop_ns=$elapsed sleeping_ns=$sleep_ns\n") ?? ()
     let results:Vec<Measurement>=[]
     for id in 12..14 {
         let .Some(m)=measure(id) else { return 1 }
@@ -561,5 +591,54 @@ pub fn main()->u8 needs { std.sys.Stdio } {
     }
     let output=std.json.encode(results)
     std.sys.Stdio.write_out("$output\n") ?? ()
+    0
+}
+
+// A linked coarse body owns its entire collision envelope, including carved
+// details. Independent grains occupy air chunks and obstruct coarse entry.
+priv fn coarse_solid(w:MicroWorld,x:u64,y:u64,z:u64)->bool {
+    if w.chunks.get_view(block_key(w,x/100,y/100,z/100)) is .Some(c) { return c.base!=0 }
+    false
+}
+
+priv fn blocked(w:MicroWorld,x:u64,y:u64,z:u64)->bool {
+    material_at(w,x,y,z)!=.Some(0) || (w.linked && coarse_solid(w,x,y,z))
+}
+
+priv fn blocked_below(w:MicroWorld,g:Grain)->bool {
+    g.z==0 || blocked(w,g.x,g.y,g.z-1)
+}
+
+priv fn wake(mut w:MicroWorld) {
+    w.check_support=false
+    let i:u64=0
+    while i<w.sleepers.len() {
+        let g=w.sleepers[i]
+        if blocked_below(w,g) { i+=1; continue }
+        let last=w.sleepers.pop() ?? g
+        if i<w.sleepers.len() { w.sleepers[i]=last }
+        w.active.insert(fine_key(w,g.x,g.y,g.z),true)
+        w.particles.push(g)
+    }
+}
+
+pub fn link(mut w:MicroWorld) { w.linked=true }
+
+pub fn reserved(w:MicroWorld,key:u64)->bool { w.chunks.contains(key) }
+
+pub fn relocate(mut w:MicroWorld,src:u64,dst:u64)->bool {
+    if !w.linked || dst>=w.width*w.depth*w.height || w.chunks.contains(dst) { return false }
+    if w.chunks.get_view(src) is .Some(c) {
+        if c.base==0 { return false }
+    }
+    let .Some(chunk)=w.chunks.remove(src) else { return false }
+    w.chunks.insert(dst,move chunk)
+    w.check_support=true
+    true
+}
+
+pub fn grain_id(w:MicroWorld,x:u64,y:u64,z:u64)->u64 {
+    for g in w.particles { if g.x==x && g.y==y && g.z==z { return g.id } }
+    for g in w.sleepers { if g.x==x && g.y==y && g.z==z { return g.id } }
     0
 }

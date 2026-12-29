@@ -19,7 +19,7 @@ try:
     assert sum(edited["runs"][::2])==10000
     assert cmd(op="micro_slice",z=98)["runs"]==[10000,1]
     assert cmd(op="micro_set",x=50,y=50,z=99,material=1)["stats"]["occupied"]==count
-    # A storage snapshot is independent of the coarse simulation.
+    # A single override preserves the coarse envelope.
     assert cmd(op="snapshot")["occupied"]==initial["occupied"]
     s=cmd(op="reset",scenario=12)
     assert s["water_balance_q"]==0

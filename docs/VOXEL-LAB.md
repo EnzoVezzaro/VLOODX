@@ -174,8 +174,8 @@ quarter-meter scale is separate from the projected screen-pixel size.
   a complete landscape. Opening **Microscope 100×** captures a native
   coarse-state material snapshot. Click a cell to inspect its 100 × 100
   horizontal slice at a chosen sublayer, and paint or erase one fine cell.
-  The micro snapshot has independent edits and counts. It does not silently
-  alter the coarse solver; reset the scene to resynchronize.
+  The microscope tracks sparse overrides in the live world. See linked
+  refinement below.
 - Native water stores signed surface displacement and edge momentum.
   Conservative pairwise flux, damping, reflecting dry/solid boundaries and
   same-level basin connectivity produce evolving waves. They are seeded in
@@ -200,3 +200,15 @@ quarter-meter scale is separate from the projected screen-pixel size.
 Validation includes exact one-microcell edits, slice isolation, occupancy
 accounting, time-varying volume-balanced native waves, basin boundaries,
 weather identity conservation and native landscape benchmarks.
+
+### Linked refinement
+
+Opening the microscope now links sparse detail to the current world until reset.
+Coarse transfers carry local overrides, erasures discard the selected block,
+and an air block containing fine material rejects whole-block insertion.
+Partial carvings retain the coarse collision envelope. The main view shows
+coarse geometry only. Use Shift-click on a face to open adjacent air, paint,
+then Alt-click the painted cell to activate vertical gravity. Close and step.
+Each coarse tick advances eight fine ticks. Sleeping grains retain their IDs
+and recheck support on changes. Reset clears all IDs. The separate workshop
+still runs independently. The 10,000 grain budget includes sleepers.

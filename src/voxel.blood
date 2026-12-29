@@ -16,6 +16,8 @@ pub struct Voxel {
 }
 
 pub struct World {
+    pub fine:vloodx.microcells.MicroWorld
+    priv linked:bool
     priv physical: bool
     priv width: u64
     priv depth: u64
@@ -73,7 +75,8 @@ pub fn new(width: u64, depth: u64, height: u64) -> Option<World> {
     }
     let size = width * depth * height
     if size>1048576 { return .None }
-    .Some(World {
+    let .Some(fine)=vloodx.microcells.new(width,depth,height,size,1048576) else { return .None }
+    .Some(World { fine:move fine,linked:false,
         physical:false, width, depth, height,
         cells: Vec.filled(size, empty()), supported: Vec.filled(size, 0),
         dynamic_ix: [], dynamic_slots: Vec.filled(size, 0),
@@ -108,6 +111,7 @@ pub fn put(mut w: World, x: i64, y: i64, z: i64, material: u8) -> bool {
     if !in_bounds(w,x,y,z) || material == 0 || material > 12 || w.next_id == std.u64.MAX { return false }
     let i = ix(w,x,y,z)
     if w.cells[i].material != 0 { return false }
+    if w.linked && (vloodx.microcells.reserved(w.fine,i) || !vloodx.microcells.set_block(mut w.fine,x.to_u64(),y.to_u64(),z.to_u64(),material)) { return false }
     w.cells[i] = Voxel { id: w.next_id, material, moved: w.tick, mode: 0, bonds:0, vx:0,vy:0,vz:0,rx:0,ry:0,rz:0 }
     w.next_id += 1
     w.live += 1
@@ -124,6 +128,7 @@ pub fn erase(mut w: World, x: i64, y: i64, z: i64) -> bool {
     let i = ix(w,x,y,z)
     let material = w.cells[i].material
     if material == 0 { return false }
+    if w.linked && !vloodx.microcells.set_block(mut w.fine,x.to_u64(),y.to_u64(),z.to_u64(),0) { return false }
     if w.cells[i].mode==1 { fracture_assembly(mut w) }
     let was_structural=structural(w.cells[i])
     if was_structural { clear_bonds(mut w,i) }
@@ -146,6 +151,7 @@ priv fn transfer(mut w: World, i: u64, x: i64, y: i64, z: i64) -> bool {
     if !in_bounds(w,x,y,z) { return false }
     let dst = ix(w,x,y,z)
     if w.cells[dst].material != 0 { return false }
+    if w.linked && !vloodx.microcells.relocate(mut w.fine,i,dst) { return false }
     // A structural voxel moved by an authored edit/event is no longer a welded
     // member. Contact at its destination must not recreate its original bonds.
     if authored(w.cells[i]) { release_cell(mut w,i,0,0,0) }
@@ -239,6 +245,7 @@ pub fn step(mut w: World, cached: bool) {
         w.scanned=w.dynamic
     }
     water_step(mut w)
+    if w.linked { let _=vloodx.microcells.step_gravity(mut w.fine,8) }
     w.step_ns = std.perf.now_ns() - begin
 }
 
@@ -337,4 +344,45 @@ pub fn box_fill(mut w: World, x0:u64, y0:u64, z0:u64, sx:u64, sy:u64, sz:u64, ma
             }
         }
     }
+}
+
+pub fn refine(mut w:World)->bool {
+    if w.linked { return true }
+    let packet=snapshot(w)
+    let .Some(fine)=vloodx.microcells.from_runs(w.width,w.depth,w.height,packet.runs,w.cells.len(),1048576) else { return false }
+    vloodx.microcells.link(mut fine)
+    w.fine=move fine
+    w.linked=true
+    true
+}
+
+test "coarse support loss wakes fine stack across regions with original IDs" {
+    let .Some(w)=new(1,1,4) else { assert false }
+    assert put(mut w,0,0,0,1)
+    assert refine(mut w)
+    for z in 300..302 {
+        assert vloodx.microcells.set_cell(mut w.fine,5,6,z,2)
+        assert vloodx.microcells.activate(mut w.fine,5,6,z)
+    }
+    for _ in 0..16 { step(mut w,true) }
+    assert vloodx.microcells.grain_id(w.fine,5,6,100)==1
+    assert vloodx.microcells.stats(w.fine).settled_particles==2
+    assert !put(mut w,0,0,1,4)
+    assert erase(mut w,0,0,0)
+    for _ in 0..16 { step(mut w,false) }
+    assert vloodx.microcells.grain_id(w.fine,5,6,0)==1
+    assert vloodx.microcells.grain_id(w.fine,5,6,1)==2
+    assert vloodx.microcells.stats(w.fine).occupied==2
+    assert vloodx.microcells.stats(w.fine).allocated_chunks==1
+}
+
+test "coarse movement carries sparse detail and leaves empty source" {
+    let .Some(w)=new(1,1,3) else { assert false }
+    assert put(mut w,0,0,2,2)
+    assert refine(mut w)
+    assert vloodx.microcells.set_cell(mut w.fine,1,2,203,6)
+    step(mut w,true)
+    assert vloodx.microcells.material_at(w.fine,1,2,103)==.Some(6)
+    assert vloodx.microcells.material_at(w.fine,1,2,203)==.Some(0)
+    assert vloodx.microcells.stats(w.fine).occupied==1000000
 }

@@ -394,11 +394,11 @@ function pick(px,py){
  if(transform.flat){let x=Math.floor((px-transform.ox)/transform.scale),z=state.height-1-Math.floor((py-transform.oy)/transform.scale);if(x>=0&&x<state.width&&z>=0&&z<state.height)return{x,y:0,z,normal:[0,0,1]};return null}
  return nearestFace(faces,px,py)
 }
-async function edit(px,py){
+async function edit(px,py,openAir=false){
  if(busy||!state)return;
  const hit=pick(px,py);if(!hit){status("No voxel selected");return}
  const m=cell(hit.x,hit.y,hit.z);
- if(mode==="paint"&&m){hit.x+=hit.normal[0];hit.y+=hit.normal[1];hit.z+=hit.normal[2]}
+ if((mode==="paint"||mode==="micro_open"&&openAir)&&m){hit.x+=hit.normal[0];hit.y+=hit.normal[1];hit.z+=hit.normal[2]}
  // Pause for precise edits; stepping resumes only on Play.
  setPlaying(false);busy=true;
  try{
@@ -413,9 +413,9 @@ async function edit(px,py){
  }catch(e){status(e.message)}finally{busy=false}
  if((mode==="drop"&&state?.orb_state===1)||mode==="ripple"){setPlaying(true);loop()}
 }
-canvas.addEventListener("pointerdown",e=>{if(e.shiftKey||e.button===1||e.button===2){drag={x:e.clientX,y:e.clientY,panX,panY};canvas.setPointerCapture(e.pointerId);e.preventDefault()}});
+canvas.addEventListener("pointerdown",e=>{if((e.shiftKey&&mode!=="micro_open")||e.button===1||e.button===2){drag={x:e.clientX,y:e.clientY,panX,panY};canvas.setPointerCapture(e.pointerId);e.preventDefault()}});
 canvas.addEventListener("pointermove",e=>{if(drag){panX=drag.panX+e.clientX-drag.x;panY=drag.panY+e.clientY-drag.y;render()}});
-canvas.addEventListener("pointerup",e=>{if(drag){drag=null;return}if(e.button===0){let r=canvas.getBoundingClientRect();edit(e.clientX-r.left,e.clientY-r.top)}});
+canvas.addEventListener("pointerup",e=>{if(drag){drag=null;return}if(e.button===0){let r=canvas.getBoundingClientRect();edit(e.clientX-r.left,e.clientY-r.top,e.shiftKey)}});
 canvas.addEventListener("contextmenu",e=>e.preventDefault());
 canvas.addEventListener("wheel",e=>{e.preventDefault();zoom=Math.min(5,Math.max(.02,zoom*Math.exp(-e.deltaY*.001)));render()},{passive:false});
 $("zoomIn").onclick=()=>{zoom=Math.min(5,zoom*1.23);render()};
@@ -431,7 +431,7 @@ function setMicroMode(){
  $("microPlay").hidden=!microIsDemo;
  $("microLayer").disabled=microIsDemo;
  $("microMaterial").disabled=microIsDemo;
- $("microDescription").textContent=microIsDemo?"Independent 2.5 mm grains · real native gravity stepping at 240 Hz. This is a local vertical solver, not a full rotating body engine.":"2.5 mm cells · separate native snapshot and edits. Coarse dynamics are not yet coupled to micro edits.";
+ $("microDescription").textContent=microIsDemo?"Independent 2.5 mm grains · real native gravity stepping at 240 Hz. This is a local vertical solver, not a full rotating body engine.":"Live world · Shift-click a face to open adjacent air. Paint a cell, then Alt-click it to release. Close and step to advance.";
 }
 function drawMicro(s){
  const c=$("microView").getContext("2d");
@@ -445,7 +445,7 @@ function drawMicro(s){
  if(n!==10000)throw Error("Incomplete native micro slice");
  c.putImageData(data,0,0);
  const t=s.stats;
- $("microStats").textContent=fmt(t.occupied)+" occupied fine cells\n"+fmt(t.logical_capacity)+" logical capacity\n"+fmt(t.allocated_chunks)+" allocated uniform blocks\n"+fmt(t.overrides)+" exact overrides";
+ $("microStats").textContent=fmt(t.active_particles)+" active · "+fmt(t.settled_particles)+" sleeping\n"+fmt(t.occupied)+" occupied fine cells\n"+fmt(t.logical_capacity)+" logical capacity\n"+fmt(t.allocated_chunks)+" allocated uniform blocks\n"+fmt(t.overrides)+" exact overrides";
  if(microIsDemo){
   $("microStats").textContent=fmt(t.active_particles)+" active grains\n"+fmt(t.settled_particles)+" settled\n"+fmt(t.physics_ticks)+" ticks at "+fmt(t.physics_hz)+" Hz\n"+fmt(t.occupied)+" material cells";
   $("microStatus").textContent="Native gravity workshop · each grain is its own 2.5 mm occupied cell.";
@@ -473,5 +473,5 @@ $("microDemoOpen").onclick=openMicroDemo;
 $("microDemoStep").onclick=()=>{stopMicro();microCommand({op:"micro_demo_step",steps:12})};
 $("microPlay").onclick=()=>{if(microPlaying){stopMicro();return}microPlaying=true;microRun++;$("microPlay").textContent="Pause micro";runMicro(microRun)};
 $("microLayer").onchange=()=>{const z=Number($("microLayer").value);$("microLayerNo").textContent=z;microCommand({op:"micro_slice",z})};
-$("microView").onclick=e=>{if(microIsDemo)return;const r=e.currentTarget.getBoundingClientRect();const x=Math.min(99,Math.max(0,Math.floor((e.clientX-r.left)/r.width*100))),y=Math.min(99,Math.max(0,Math.floor((e.clientY-r.top)/r.height*100)));microCommand({op:"micro_set",x,y,z:Number($("microLayer").value),material:Number($("microMaterial").value)})};
+$("microView").onclick=e=>{if(microIsDemo)return;const r=e.currentTarget.getBoundingClientRect();const x=Math.min(99,Math.max(0,Math.floor((e.clientX-r.left)/r.width*100))),y=Math.min(99,Math.max(0,Math.floor((e.clientY-r.top)/r.height*100)));microCommand({op:e.altKey?"micro_activate":"micro_set",x,y,z:Number($("microLayer").value),material:Number($("microMaterial").value)})};
 load(scene);

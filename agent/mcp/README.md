@@ -91,3 +91,8 @@ The transport handshake and tools are tested over real stdio using
 Project mutation, persisted worlds, custom materials and profiling tools remain
 future work. The server bounds each scenario but does not implement interruptible
 mid-step cancellation or concurrent session scheduling yet.
+
+In the ephemeral lab, micro_open links fine storage to the world. Use micro_set
+in an empty coarse block followed by micro_activate with the same local x,y,z
+(0..99). Step the world and read micro_slice. Activation is bounded to 10,000
+tracked grains including sleepers. Coarse reset destroys the refinement.
