@@ -51,6 +51,9 @@ priv struct OrientedAnchorSave {id:u64,first_id:u64,second_id:u64,rest_m:f64,com
 priv struct OrientedAnchoredSave {version:u64,base:OrientedSave,bounds:Option<OrientedSaveVec>,links:Vec<OrientedAnchorSave>,iterations:u64,work_j:f64}
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct OrientedFailureSave {version:u64,base:str,active_limits:Vec<OrientedLinkLimit>,failures:Vec<OrientedLinkFailure>}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct OrientedEnvelope {payload:str,sha256:str}
 priv fn oriented_digest(s:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))}
 priv fn osv(a:vloodx.contact3d.Vec3)->OrientedSaveVec {OrientedSaveVec{x:a.x,y:a.y,z:a.z}}
@@ -136,7 +139,7 @@ priv fn restore_anchored(p:OrientedAnchoredSave)->Option<OrientedWorld> {
     if !has_anchor_links(w) || (p.iterations!=0 && !oriented_links_valid(w)) {return .None}
     .Some(move w)
 }
-pub fn oriented_save_checkpoint(w:OrientedWorld)->Option<str> {
+priv fn oriented_save_base(w:OrientedWorld)->Option<str> {
     let p=oriented_capture(w)
     let payload=if has_anchor_links(w) {
         let links:Vec<OrientedAnchorSave>=[]
@@ -169,7 +172,7 @@ pub fn oriented_save_checkpoint(w:OrientedWorld)->Option<str> {
     if std.bytes.of_str(text).len()>262144 {return .None}
     .Some(move text)
 }
-pub fn oriented_load_checkpoint(text:str)->Option<OrientedWorld> {
+priv fn oriented_load_base(text:str)->Option<OrientedWorld> {
     if std.bytes.of_str(text).len()>262144 {return .None}
     let e=try {std.json.decode<OrientedEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
     if e.sha256!=oriented_digest(e.payload) {return .None}
@@ -185,6 +188,39 @@ pub fn oriented_load_checkpoint(text:str)->Option<OrientedWorld> {
         return restore_closed(closed.base,os_vec(closed.bounds))
     }}
     oriented_restore(p)
+}
+// Schema 5 is an optional wrapper. If no rules or historical failures
+// exist, the exact existing schema 1..4 checkpoint bytes are returned.
+priv fn restore_failure_save(p:OrientedFailureSave)->Option<OrientedWorld> {
+    if p.version!=5 || p.active_limits.len()+p.failures.len()==0 || p.active_limits.len()+p.failures.len()>64 {return .None}
+    let .Some(w)=oriented_load_base(p.base) else {return .None}
+    let previous_tick:u64=0
+    for f in p.failures {
+        if f.tick<previous_tick || !valid_link_failure(w,f) {return .None}
+        previous_tick=f.tick
+        w.link_failures.push(f)
+    }
+    for l in p.active_limits {
+        if !oriented_link_limit_set(mut w,l.id,l.tensile_strain_limit,l.tensile_force_limit_n) {return .None}
+    }
+    .Some(move w)
+}
+pub fn oriented_save_checkpoint(w:OrientedWorld)->Option<str> {
+    let .Some(base)=oriented_save_base(w) else {return .None}
+    if w.link_limits.len()+w.link_failures.len()==0 {return .Some(move base)}
+    let data=OrientedFailureSave{version:5,base:move base,active_limits:w.link_limits.clone(),failures:w.link_failures.clone()}
+    if !restore_failure_save(data).is_some() {return .None}
+    let payload=std.json.encode(data)
+    let text=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload})
+    if std.bytes.of_str(text).len()>262144 {return .None}
+    .Some(move text)
+}
+pub fn oriented_load_checkpoint(text:str)->Option<OrientedWorld> {
+    if std.bytes.of_str(text).len()>262144 {return .None}
+    let e=try {std.json.decode<OrientedEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if e.sha256!=oriented_digest(e.payload) {return .None}
+    let p=try {std.json.decode<OrientedFailureSave>(e.payload)?} catch {std.json.Bad{..}=>return oriented_load_base(text)}
+    restore_failure_save(p)
 }
 test "oriented checkpoint exact rotating stack and pin continuation" {
     let .Some(a)=stack_fixture() else {assert false;return}
