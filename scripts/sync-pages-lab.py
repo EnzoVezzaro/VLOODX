@@ -17,6 +17,7 @@ dialog="""<dialog id="pairDialog" aria-labelledby="pairTitle">
 <h2 id="pairTitle">Connect your Blood engine.</h2>
 <p>Matter Lab is a testing interface, not the Vloodx SDK. It runs the real native engine on your computer and displays its frames. No JavaScript physics fallback.</p>
 <pre>vloodx-agent lab --allow-pages</pre>
+<p>The command updates your installed engine to the latest published Vloodx release before it starts.</p>
 <p>Start a disposable local test session using the <a href="../index.html#install">developer package</a>. Copy the pairing token printed in your terminal. Allow local-network access if your browser asks. Commands stay on loopback.</p>
 <form id="pairForm"><label>Local port<input id="pairPort" type="number" value="4193" min="1024" max="65535" required></label><label>Pairing token<input id="pairToken" type="password" autocomplete="off" spellcheck="false" required></label><button id="pairConnect">Connect to native engine</button><button id="pairCancel" type="button">Cancel</button></form>
 <p id="pairStatus" role="status"></p><p><a href="../index.html">← Back to Vloodx</a></p></dialog>"""

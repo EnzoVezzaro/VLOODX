@@ -1,0 +1,84 @@
+name: Vloodx release
+
+# Pushing a vX.Y.Z tag builds and validates both supported targets, then
+# publishes them with a combined checksum manifest and the installer.
+# Pull requests that touch the packaging run the same build without publishing.
+on:
+  push:
+    tags: ["v*.*.*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/package-release.sh"
+      - "scripts/install.sh"
+      - "scripts/vloodx-agent"
+      - "package.blood"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x64
+          - os: macos-15
+            target: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
+        with:
+          version: "0.0.26"
+      - name: Check tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          ver=$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' package.blood | head -1)
+          test "v$ver" = "$GITHUB_REF_NAME"
+      - name: Build and validate package
+        env:
+          BLOOD_JOBS: "2"
+        run: ./scripts/package-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vloodx-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Combine checksums and publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          notes="docs/release/notes/$TAG.md"
+          test -f "$notes"
+          cd dist
+          for target in linux-x64 macos-arm64; do
+            sha256sum -c "vloodx-$TAG-$target.tar.gz.sha256"
+          done
+          cat "vloodx-$TAG-linux-x64.tar.gz.sha256" "vloodx-$TAG-macos-arm64.tar.gz.sha256" > "vloodx-$TAG-SHA256SUMS.txt"
+          cp ../scripts/install.sh install.sh
+          title=$(head -1 "../$notes" | sed 's/^# //')
+          tail -n +3 "../$notes" > notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "$title" --notes-file notes.md \
+            install.sh "vloodx-$TAG-linux-x64.tar.gz" "vloodx-$TAG-macos-arm64.tar.gz" "vloodx-$TAG-SHA256SUMS.txt"

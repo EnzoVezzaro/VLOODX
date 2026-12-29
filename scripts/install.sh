@@ -2,13 +2,22 @@
 # Fetch only official versioned release assets, verify checksum, stage and
 # validate the packaged native runtime before changing user-local links.
 set -euo pipefail
-version="${VLOODX_VERSION:-v0.7.4}"
+repo="https://github.com/EnzoVezzaro/vloodx"
+version="${VLOODX_VERSION:-latest}"
+if [[ "$version" == latest ]]; then
+ # Vloodx publishes pre-releases, which GitHub's /releases/latest skips.
+ # Pick the highest published vX.Y.Z tag instead.
+ version=$(curl --proto '=https' -fsSL --max-time 20 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/EnzoVezzaro/vloodx/releases?per_page=20" | python3 -c 'import json,re,sys
+tags=[r["tag_name"] for r in json.load(sys.stdin) if not r.get("draft") and re.fullmatch(r"v\d+\.\d+\.\d+",r.get("tag_name",""))]
+if not tags: sys.exit(1)
+print(max(tags,key=lambda t:tuple(int(p) for p in t[1:].split("."))))') || { echo "Could not resolve the latest release; set VLOODX_VERSION=vX.Y.Z." >&2; exit 1; }
+fi
 [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version" >&2; exit 2; }
 prefix="${VLOODX_PREFIX:-$HOME/.local}"
 command -v python3 >/dev/null || { echo "Python 3 is required for verified archive extraction." >&2; exit 2; }
 case "$(uname -s)-$(uname -m)" in Darwin-arm64) target=macos-arm64;; Linux-x86_64) target=linux-x64;; *) echo "No verified binary for this platform; build from source." >&2; exit 2;; esac
 archive="vloodx-$version-$target.tar.gz"; sums="vloodx-$version-SHA256SUMS.txt"
-url="https://github.com/EnzoVezzaro/vloodx/releases/download/$version"
+url="$repo/releases/download/$version"
 tmp="$(mktemp -d)"
 stage="" lock="" dest="" published=0 success=0 changed=0
 entries=(vloodx vloodx-mcp vloodx-agent)
@@ -50,6 +59,11 @@ done
 lock="$prefix/share/vloodx/.install-lock"
 if ! mkdir "$lock"; then lock=""; echo "Another install is active (or a stale lock exists)." >&2; exit 1; fi
 dest="$prefix/share/vloodx/$version"
+if [[ -d "$dest" && ! -L "$dest" && -L "$prefix/bin/vloodx" && "$(readlink "$prefix/bin/vloodx")" == "$dest/bin/vloodx" ]]; then
+ success=1
+ printf 'Vloodx %s is already installed and active in %s.\n' "$version" "$dest"
+ exit 0
+fi
 [[ ! -e "$dest" && ! -L "$dest" ]] || { echo "Version already exists: $dest" >&2; exit 1; }
 for i in "${!entries[@]}"; do
  entry="${entries[i]}"

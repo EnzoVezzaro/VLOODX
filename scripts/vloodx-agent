@@ -5,6 +5,28 @@ root="$(cd "$(dirname "$self")/.." && pwd)"
 server="$root/bin/vloodx-mcp"
 if [[ ! -x "$server" && -x "$root/build/vloodx-mcp" ]]; then server="$root/build/vloodx-mcp"; fi
 cli="$root/bin/vloodx"; [[ -x "$cli" ]] || cli="$root/build/vloodx"
+repo="https://github.com/EnzoVezzaro/vloodx"
+# Installed releases live in PREFIX/share/vloodx/vX.Y.Z; a source checkout does not.
+installed_prefix() { case "$root" in */share/vloodx/v[0-9]*.[0-9]*.[0-9]*) (cd "$root/../../.." && pwd -P);; *) return 1;; esac; }
+current_version() { "$cli" doctor 2>/dev/null | python3 -c 'import json,sys; print("v"+json.load(sys.stdin)["version"])'; }
+# Highest published vX.Y.Z release, pre-releases included (all Vloodx
+# releases are pre-releases, which GitHub's /releases/latest skips).
+latest_version() {
+  curl --proto '=https' -fsSL --max-time 8 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/EnzoVezzaro/vloodx/releases?per_page=20" | python3 -c 'import json,re,sys
+tags=[r["tag_name"] for r in json.load(sys.stdin) if not r.get("draft") and re.fullmatch(r"v\d+\.\d+\.\d+",r.get("tag_name",""))]
+if not tags: sys.exit(1)
+print(max(tags,key=lambda t:tuple(int(p) for p in t[1:].split("."))))'
+}
+is_newer() { python3 -c 'import sys; a,b=(tuple(int(p) for p in v[1:].split(".")) for v in sys.argv[1:]); sys.exit(0 if b>a else 1)' "$1" "$2"; }
+# Run the checksum-verifying installer published with that exact release.
+install_release() {
+  local prefix="$1" version="$2" tmp status=0
+  tmp="$(mktemp -d)"
+  curl --proto '=https' -fsSL --retry 2 "$repo/releases/download/$version/install.sh" -o "$tmp/install.sh" || status=$?
+  [[ $status -eq 0 ]] && { VLOODX_VERSION="$version" VLOODX_PREFIX="$prefix" bash "$tmp/install.sh" || status=$?; }
+  rm -rf "$tmp"
+  return $status
+}
 case "${1:-help}" in
  doctor) "$cli" doctor; test -x "$server"; printf 'MCP: %s\n' "$server" ;;
  config) python3 - "$server" <<'PY'
@@ -18,6 +40,30 @@ PY
   [[ -f "$helper" ]] || helper="$root/scripts/vloodx-agent-config.py"
   exec python3 "$helper" "$1" "$2" "$server" "$root/agent/skills/vloodx-integrate"
  ;;
- lab) shift; exec python3 "$root/studio/serve.py" "$@" ;;
- *) printf 'Vloodx agent companion\n  doctor                   check bundled CLI and MCP\n  config                   show MCP JSON for any client\n  setup codex|claude        explicitly register server and install skill\n  teardown codex|claude     remove only unchanged owned registration\n  lab [--allow-pages]       optional testing interface\n' ;;
+ update)
+  prefix=$(installed_prefix) || { echo "This copy runs from a source checkout; update it with git pull and rebuild." >&2; exit 2; }
+  current=$(current_version) || { echo "Could not read the installed version." >&2; exit 1; }
+  latest=$(latest_version) || { echo "Could not reach GitHub to find the latest release." >&2; exit 1; }
+  if is_newer "$current" "$latest"; then install_release "$prefix" "$latest"
+  else printf 'Vloodx %s is the latest release.\n' "$current"; fi
+ ;;
+ lab)
+  shift
+  # Matter Lab always starts the newest published engine unless told not to.
+  skip="${VLOODX_NO_UPDATE:-0}"; args=()
+  for arg in "$@"; do if [[ "$arg" == --no-update ]]; then skip=1; else args+=("$arg"); fi; done
+  if [[ "$skip" != 1 ]] && prefix=$(installed_prefix) && current=$(current_version); then
+    if latest=$(latest_version); then
+      if is_newer "$current" "$latest"; then
+        printf 'Updating Vloodx %s -> %s before starting Matter Lab...\n' "$current" "$latest"
+        if install_release "$prefix" "$latest"; then exec "$prefix/bin/vloodx-agent" lab --no-update ${args[@]+"${args[@]}"}; fi
+        printf 'Update failed; starting the installed %s.\n' "$current" >&2
+      fi
+    else
+      printf 'Could not check for a newer Vloodx release; starting the installed %s.\n' "$current" >&2
+    fi
+  fi
+  exec python3 "$root/studio/serve.py" ${args[@]+"${args[@]}"}
+ ;;
+ *) printf 'Vloodx agent companion\n  doctor                   check bundled CLI and MCP\n  config                   show MCP JSON for any client\n  setup codex|claude        explicitly register server and install skill\n  teardown codex|claude     remove only unchanged owned registration\n  update                   install the latest published release\n  lab [--allow-pages]       optional testing interface; updates to the latest release first\n                           (skip with --no-update or VLOODX_NO_UPDATE=1)\n' ;;
 esac

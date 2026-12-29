@@ -15,16 +15,16 @@ Download the matching **versioned** archive and SHA-256 checksums from [Releases
 - `agent/skills/`: agent workflows and executable example; `examples/sdk/native_consumer.c`.
 - Optional test tools: `build/vloodx-lab`, `studio/`. No need to run these to consume the SDK.
 
-For a user-local install, inspect the version-pinned installer first, then run it:
+For a user-local install, inspect the installer first, then run it. It installs the newest published release by default; set `VLOODX_VERSION=vX.Y.Z` to pin one:
 
 ```sh
-curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.7.4/install.sh
+curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.7.5/install.sh
 bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 vloodx doctor
 ```
 
-The installer downloads only the named platform archive, compares its SHA-256 against the release manifest, validates safe regular-file/directory extraction, stages the native CLI and verifies its reported version before publishing into `~/.local/share/vloodx/v0.7.4`, then adds the three executable links to `~/.local/bin`. It refuses to replace unrelated files. Set `VLOODX_PREFIX` to choose another user-owned location. It does not modify shell startup files, register MCP, install dependencies or start a server. macOS binaries are unsigned developer builds. The binary archive does not require the Blood compiler to run; Python 3 is required by the verified installer and optional configuration/lab helper; Codex automatic registration requires Python 3.11+ for its TOML configuration guard.
+The installer downloads only the named platform archive, compares its SHA-256 against the release manifest, validates safe regular-file/directory extraction, stages the native CLI and verifies its reported version before publishing into `~/.local/share/vloodx/vX.Y.Z`, then adds the three executable links to `~/.local/bin`. It refuses to replace unrelated files. Later, `vloodx-agent update` installs a newer published release the same way, and `vloodx-agent lab` does so automatically before starting Matter Lab (skip with `--no-update` or `VLOODX_NO_UPDATE=1`). Set `VLOODX_PREFIX` to choose another user-owned location. It does not modify shell startup files, register MCP, install dependencies or start a server. macOS binaries are unsigned developer builds. The binary archive does not require the Blood compiler to run; Python 3 is required by the verified installer and optional configuration/lab helper; Codex automatic registration requires Python 3.11+ for its TOML configuration guard.
 
 ## 2. Make an agent ready
 

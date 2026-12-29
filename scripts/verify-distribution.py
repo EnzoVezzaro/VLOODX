@@ -114,8 +114,10 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     rpath="@loader_path/lib" if target=="macos-arm64" else "$ORIGIN/lib"
     run([os.environ.get("CC","cc"),"-std=c11","-I"+str(dest/"include"),dest/"examples/sdk/native_consumer.c","-L"+str(dest/"lib"),"-lvloodx","-Wl,-rpath,"+rpath,"-o",consumer])
     run([consumer])
-    run(["bash",repo/"scripts/install.sh"],ok=False)  # existing version untouched
-    assert cli.is_symlink() and dest.exists()
+    # Re-running for the active version is an idempotent no-op that leaves it untouched.
+    before=sorted(str(p.relative_to(dest)) for p in dest.rglob("*"))
+    assert "already installed" in run(["bash",repo/"scripts/install.sh"])
+    assert cli.is_symlink() and dest.exists() and sorted(str(p.relative_to(dest)) for p in dest.rglob("*"))==before
     # The actual available Codex CLI can be tested safely using a temporary
     # HOME/CODEX_HOME and no messages/model/network use. Never touch user config.
     if shutil.which("codex"):
@@ -141,4 +143,4 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
         print("PASS installed native Codex MCP opt-in registration and receipt-owned teardown (isolated HOME).")
     else:
         print("SKIP real Codex CLI registration: client not installed; native stdio lifecycle passed.")
-    print("PASS verified package checksum/manifest, unrelated-file preservation, bad checksum and traversal rejection, native staged install, actual CLI/MCP/linked SDK, duplicate install refusal.")
+    print("PASS verified package checksum/manifest, unrelated-file preservation, bad checksum and traversal rejection, native staged install, actual CLI/MCP/linked SDK, idempotent reinstall.")
