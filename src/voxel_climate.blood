@@ -162,14 +162,14 @@ priv fn surface_top(w:World,col:u64)->u64 {
     z
 }
 
-priv fn deliver(mut w:World,x:u64,y:u64,amount:u64) {
+priv fn deliver_mode(mut w:World,x:u64,y:u64,amount:u64,precipitation_marker:bool) {
     let col=y*w.width+x
     let volume=parcel_nl(w)
     w.env.store[col]+=amount
     w.env.report.retained_nl+=amount
     let z=surface_top(w,col)
     let plane=w.width*w.depth
-    if amount>0 {
+    if amount>0 && precipitation_marker {
         w.env.rain_hits.push(col)
         w.env.rain_hits.push(z)
         w.env.rain_hits.push(amount)
@@ -194,6 +194,8 @@ priv fn deliver(mut w:World,x:u64,y:u64,amount:u64) {
     }
 }
 
+priv fn deliver(mut w:World,x:u64,y:u64,amount:u64) {deliver_mode(mut w,x,y,amount,true)}
+
 @derive(Copy)
 priv struct RunoffTransfer {
     source:u64
@@ -208,7 +210,7 @@ priv struct RunoffTransfer {
 // This is a conservative storage/terrain runoff approximation, not 3D CFD.
 priv fn route_runoff(mut w:World) {
     w.env.report.runoff_moves=0
-    if w.env.report.retained_nl==0 || w.env.store.len()==0 || w.depth<2 { return }
+    if weather_zero_gravity(w) || w.env.report.retained_nl==0 || w.env.store.len()==0 || w.depth<2 { return }
     let columns=w.width*w.depth
     let limit=std.num.min(columns,128)
     let scanned:u64=0
@@ -401,29 +403,91 @@ pub fn breeze(mut w:World)->bool {
 
 // Scene-wide atmospheric controls use ten seconds of the native clock.
 // The existing precipitation ledger and surface wind coupling remain authoritative.
+pub const WEATHER_MODE_COUNT:u64=13
+
+priv fn weather_zero_gravity(w:World)->bool {
+    w.env.report.weather_mode==12 && w.env.report.weather_gravity_previous_mm>0
+}
+priv fn restore_weather_gravity(mut w:World) {
+    if w.env.report.weather_gravity_previous_mm>0 {
+        w.gravity_mm=w.env.report.weather_gravity_previous_mm
+        w.env.report.weather_gravity_previous_mm=0
+        w.resting=false
+    }
+}
+// Called after the native motion/surface tick so the last model step
+// experiences the same boundary as the first, then restores exactly.
+priv fn finish_weather_tick(mut w:World) {
+    if weather_zero_gravity(w) && w.env.report.weather_ticks==0 {
+        restore_weather_gravity(mut w)
+        w.env.report.weather_mode=0
+    }
+}
+
 pub fn start_weather(mut w:World,mode:u64)->bool {
     if w.oriented_mode || w.mixed_mode || w.cube_mode {return false}
-    if w.depth<2 || w.cube_mode || rigid_scene(w) || mode<1 || mode>5 { return false }
-    if mode==4 || mode==5 {
-        let eligible=false
+    if w.depth<2 || rigid_scene(w) || mode<1 || mode>WEATHER_MODE_COUNT {return false}
+    if mode==4 || mode==5 || mode==6 || mode==9 || mode==10 || mode==11 {
+        let eligible=mode==9 && w.env.report.retained_nl>0
         for c in w.cells {
-            if (mode==4 && liquid_cell(c)) || (mode==5 && (liquid_cell(c)||soil(c.material))) { eligible=true; break }
+            if (mode==4 && liquid_cell(c)) ||
+                (mode==5 && (liquid_cell(c)||soil(c.material))) ||
+                ((mode==6 || mode==9 || mode==11) && (c.material==3 || soil(c.material))) ||
+                (mode==10 && (liquid_cell(c) || (c.material==2 && c.moisture==0))) {
+                eligible=true
+                break
+            }
         }
-        if !eligible { return false }
+        if !eligible {return false}
+    }
+    if mode==12 && w.linked {return false}
+    if mode==13 {
+        if w.height<3 || w.linked {return false}
+        let plane=w.width*w.depth
+        let available=false
+        for col in 0..plane {
+            if w.cells[(w.height-1)*plane+col].material==0 && w.cells[(w.height-2)*plane+col].material==0 {available=true;break}
+        }
+        if !available {return false}
     }
     let hz=model_hz(w)
+    restore_weather_gravity(mut w)
+    // A new condition replaces the timed boundary, never overlays a
+    // second hidden clock. Actual previous mass, phase, heat and momentum
+    // remain in the world, including stored atmospheric vapor.
     w.env.report.weather_mode=mode
     w.env.report.weather_heat_mj=0
     w.env.report.weather_wave_steps=0
+    w.env.report.weather_cooling_mj=0
+    w.env.report.weather_evaporated_nl=0
+    w.env.report.weather_condensed_nl=0
+    w.env.report.weather_snow_cells=0
+    w.env.report.weather_wind_transfers=0
+    w.env.report.weather_wind_momentum_q=0
+    w.env.report.weather_samples=0
+    w.env.report.weather_affected=0
+    w.env.report.weather_wave_transfers=0
+    w.env.report.weather_gravity_steps=0
+    w.env.report.weather_ember_cells=0
+    w.env.report.weather_ember_heat_mj=0
+    if mode==12 {
+        w.env.report.weather_gravity_previous_mm=w.gravity_mm
+        w.gravity_mm=0
+        w.resting=false
+    }
     w.env.report.weather_hz=hz
     w.env.report.weather_ticks=10*hz
-    w.env.report.rain_ticks=if mode==1 || mode==3 { 10*hz } else { 0 }
+    w.env.report.rain_ticks=if mode==1 || mode==3 {10*hz} else {0}
     w.env.breeze=0
     w.fields[5]=0
+    w.env.rain_hits=[]
+    w.env.wind=[]
+    w.env.heat_hits=[]
     true
 }
 
 pub fn stop_weather(mut w:World) {
+    restore_weather_gravity(mut w)
     w.env.report.weather_ticks=0
     w.env.report.weather_mode=0
     w.env.report.rain_ticks=0
@@ -434,66 +498,252 @@ pub fn stop_weather(mut w:World) {
     w.env.heat_hits=[]
 }
 
+// Native boundary energy is measured in the existing grid's specific
+// enthalpy units (mJ per representative gram), not whole-scene joules.
+priv fn weather_heat_cell(mut w:World,i:u64,cap:i64,amount:i64,cooling:bool)->bool {
+    let c=w.cells[i]
+    if c.material!=3 && !soil(c.material) {return false}
+    let before=c.heat
+    let after=if cooling {std.num.max(cap,before-amount)} else {std.num.min(cap,before+amount)}
+    if (cooling && after>=before) || (!cooling && after<=before) {return false}
+    w.cells[i].heat=after
+    if cooling {w.env.report.weather_cooling_mj+=(before-after).to_u64()}
+    else {w.env.report.weather_heat_mj+=(after-before).to_u64()}
+    phase_update(mut w,i)
+    true
+}
+
+priv fn weather_cold_column(mut w:World,col:u64,hz:u64)->bool {
+    let z=surface_top(w,col)
+    if z==0 {return false}
+    let i=(z-1)*w.width*w.depth+col
+    let cap:i64=if w.cells[i].material==3 {-42000} else {-32000}
+    weather_heat_cell(mut w,i,cap,2400000/hz.to_i64(),true)
+}
+
+priv fn weather_warm_column(mut w:World,col:u64,hz:u64,strong:bool)->bool {
+    let z=surface_top(w,col)
+    if z==0 {return false}
+    let i=(z-1)*w.width*w.depth+col
+    // Moderate heat stays below the native boiling threshold; the older
+    // accelerated heating mode retains its established enthalpy input.
+    let cap:i64=if strong {if w.cells[i].material==3 {3209000} else {160000}}
+        else {if w.cells[i].material==3 {522200} else {40000}}
+    let rate:i64=if strong {3200000} else {120000}
+    let changed=weather_heat_cell(mut w,i,cap,rate/hz.to_i64(),false)
+    if strong && (w.cells[i].material==3 || soil(w.cells[i].material)) {
+        w.env.heat_hits.push(col)
+        w.env.heat_hits.push(z+1)
+    }
+    changed
+}
+
+priv fn weather_supply(mut w:World,col:u64,amount:u64,marker:bool)->bool {
+    if amount==0 || w.env.report.supply_nl>std.u64.MAX-amount {return false}
+    w.env.report.supply_nl+=amount
+    deliver_mode(mut w,col%w.width,col/w.width,amount,marker)
+    true
+}
+
+// Snowfall is admitted water matter, not a cosmetic falling particle:
+// cold precipitation accumulates under the same water ledger. When a
+// full parcel is created, transfer its specific enthalpy to ice.
+priv fn weather_snow(mut w:World,col:u64,hz:u64,dose:u64)->bool {
+    let changed=weather_cold_column(mut w,col,hz)
+    let z=surface_top(w,col)
+    let prior=w.env.report.runoff_cells
+    if !weather_supply(mut w,col,dose,false) {return changed}
+    if z<w.height && w.env.report.runoff_cells>prior {
+        let i=z*w.width*w.depth+col
+        if w.cells[i].material==3 {
+            let _=weather_heat_cell(mut w,i,-42000,460000,true)
+            if w.cells[i].mode==3 {w.env.report.weather_snow_cells+=1}
+        }
+    }
+    true
+}
+
+// Drought moves existing tracked liquid storage and soil moisture into
+// persistent atmospheric vapor. It does not silently lose water or count
+// existing reservoir mass as new external precipitation.
+priv fn weather_dry_column(mut w:World,col:u64,hz:u64,dose:u64)->bool {
+    let changed=weather_warm_column(mut w,col,hz,false)
+    let stored:u64=if w.env.store.len()>0 {std.num.min(dose,w.env.store[col])} else {0}
+    let remaining=dose-stored
+    let z=surface_top(w,col)
+    let absorbed:u64=0
+    let i:u64=0
+    if z>0 {
+        i=(z-1)*w.width*w.depth+col
+        if soil(w.cells[i].material) {absorbed=std.num.min(remaining,w.cells[i].moisture)}
+    }
+    let amount=stored+absorbed
+    if amount==0 || w.env.report.air_nl>std.u64.MAX-amount {return changed}
+    if stored>0 {
+        w.env.store[col]-=stored
+        w.env.report.retained_nl-=stored
+    }
+    if absorbed>0 {
+        invalidate_packet(mut w)
+        w.cells[i].moisture-=absorbed
+        w.env.report.soil_nl-=absorbed
+    }
+    w.env.report.air_nl+=amount
+    w.env.report.weather_vapor_nl+=amount
+    w.env.report.weather_evaporated_nl+=amount
+    true
+}
+
+// Condensation is a separate slow deposition boundary. Reuse the actual
+// stored scene vapor first, then account only newly admitted ambient vapor
+// as an external supply. No artificial rain streaks are added for dew.
+priv fn weather_dew(mut w:World,col:u64,dose:u64)->bool {
+    let existing=std.num.min(dose,w.env.report.weather_vapor_nl)
+    let imported=dose-existing
+    if dose==0 || w.env.report.supply_nl>std.u64.MAX-imported {return false}
+    w.env.report.weather_vapor_nl-=existing
+    w.env.report.air_nl-=existing
+    w.env.report.supply_nl+=imported
+    w.env.report.weather_condensed_nl+=dose
+    deliver_mode(mut w,col%w.width,col/w.width,dose,false)
+    true
+}
+
+priv fn weather_wind(mut w:World,col:u64,strong:bool,measure:bool)->bool {
+    let z=surface_top(w,col)
+    w.env.wind.push(col)
+    w.env.wind.push(z+1)
+    if z==0 || col%w.width+1>=w.width {return false}
+    let i=(z-1)*w.width*w.depth+col
+    if liquid_cell(w.cells[i]) {
+        let force:i64=(if w.water.open_sea {384} else {2})*(if strong {4} else {1})
+        let before=w.water.east_q[col]
+        let after=wave_clamp(before+force,-16*force,16*force)
+        w.water.east_q[col]=after
+        let diff=magnitude(after-before).to_u64()
+        if measure {w.env.report.weather_wind_momentum_q+=diff}
+        return diff>0
+    }
+    // Bounded ordinary dry-sand surface creep. Actual native material and
+    // stable identity move under the existing lattice/gravity authority.
+    // No structural solid or protected/anchored material is affected.
+    if w.cells[i].material==2 && w.cells[i].moisture==0 && w.cells[i].mode==0 &&
+        (strong || w.tick%4==0) {
+        if transfer(mut w,i,(col%w.width+1).to_i64(),(col/w.width).to_i64(),(z-1).to_i64()) {
+            if measure {w.env.report.weather_wind_transfers+=1}
+            return true
+        }
+    }
+    false
+}
+
+// A fictional warm-mineral drizzle, not an impact, blast or combustion
+// model. New ordinary sand parcels start at a modest 60 C equivalent
+// temperature and fall under the already-existing native material motion.
+// The external grain count and specific enthalpy input are measured.
+priv fn weather_ember(mut w:World,col:u64)->bool {
+    if w.env.ember_tracks.len()>=128 {return false}
+    let volume=parcel_nl(w)
+    if w.env.report.ember_volume_nl_total>std.u64.MAX-volume || w.env.report.ember_cells_total==std.u64.MAX ||
+        w.env.report.ember_heat_mj_total>std.u64.MAX-32000 {return false}
+    let plane=w.width*w.depth
+    let i=(w.height-1)*plane+col
+    if w.cells[i].material!=0 || w.cells[i-plane].material!=0 {return false}
+    if !put(mut w,(col%w.width).to_i64(),(col/w.width).to_i64(),(w.height-1).to_i64(),2) {return false}
+    w.cells[i].heat=ambient_heat(2)+32000
+    w.env.ember_tracks.insert(w.cells[i].id,i)
+    w.env.report.weather_ember_cells+=1
+    w.env.report.weather_ember_heat_mj+=32000
+    w.env.report.ember_cells_total+=1
+    w.env.report.ember_volume_nl_total+=volume
+    w.env.report.ember_heat_mj_total+=32000
+    true
+}
+
+// Track only the bounded newly admitted ordinary grains. Native transfer
+// updates their exact stable-ID location. At actual supported contact the
+// established pair heat exchange conserves enthalpy, never damages
+// structural geometry or creates an impact effect. Residual grain heat
+// remains in material after contact, stop, or replacement.
+priv fn ember_contact_step(mut w:World) {
+    if w.env.ember_tracks.len()==0 {return}
+    let plane=w.width*w.depth
+    for id in w.env.ember_tracks.keys() {
+        let .Some(i)=w.env.ember_tracks.get_view(id) else {continue}
+        if i>=w.cells.len() || w.cells[i].id!=id || w.cells[i].material!=2 {
+            let _=w.env.ember_tracks.remove(id)
+            continue
+        }
+        if i<plane {let _=w.env.ember_tracks.remove(id);continue}
+        let below=i-plane
+        if w.cells[below].material==0 {continue}
+        let before=w.cells[i].heat
+        heat_pair(mut w,i,below)
+        let after=w.cells[i].heat
+        if after!=before {
+            w.env.report.ember_contacts_total+=1
+            w.env.report.ember_contact_mj_total+=magnitude(after-before).to_u64()
+        }
+        let _=w.env.ember_tracks.remove(id)
+    }
+}
 priv fn scene_weather(mut w:World) {
     w.env.wind=[]
     w.env.heat_hits=[]
     let timed=w.env.report.weather_ticks>0
     let mode=w.env.report.weather_mode
+    if timed && mode==12 {
+        w.env.report.weather_gravity_steps+=1
+        w.env.report.weather_ticks-=1
+        return
+    }
     let rain=w.fields[5]>0 || (timed && (mode==1 || mode==3))
-    let wind=w.env.breeze>0 || (timed && (mode==2 || mode==3))
+    let wind=w.env.breeze>0 || (timed && (mode==2 || mode==3 || mode==10))
     let surge=timed && mode==4
     let heat=timed && mode==5
-    if !rain && !wind && !surge && !heat { return }
+    let frost=timed && mode==6
+    let snow=timed && mode==7
+    let dew=timed && mode==8
+    let drought=timed && mode==9
+    let warming=timed && mode==11
+    let embers=timed && mode==13
+    if !rain && !wind && !surge && !heat && !frost && !snow && !dew && !drought && !warming && !embers {return}
     if surge && w.env.report.weather_ticks%3==0 {
+        let before=w.effect_moves
         forcing(mut w,9)
         w.env.report.weather_wave_steps+=1
+        w.env.report.weather_wave_transfers+=w.effect_moves-before
     }
     let nx=std.num.min(w.width,8)
     let ny=std.num.min(w.depth,8)
-    // Accelerated external precipitation, distinct from the local warm
-    // rain model. Only accepted water enters the supply ledger.
-    let dose=std.num.max(1,parcel_nl(w)/4)
-    if rain && w.env.store.len()==0 { w.env.store=Vec.filled(w.width*w.depth,0) }
-    if rain { w.env.report.rain_ticks=if timed { w.env.report.weather_ticks-1 } else { w.fields[5]-1 } }
+    let volume=parcel_nl(w)
+    // Keep original rain dose. Snow, dew and drought are separately
+    // bounded real mass-transfer boundaries, never screen-scale effects.
+    let dose=std.num.max(1,volume/4)
+    let snow_dose=std.num.max(1,volume/8)
+    let dew_dose=std.num.max(1,volume/256)
+    let dry_dose=std.num.max(1,volume/64)
+    if (rain || snow || dew) && w.env.store.len()==0 {w.env.store=Vec.filled(w.width*w.depth,0)}
+    if rain {w.env.report.rain_ticks=if timed {w.env.report.weather_ticks-1} else {w.fields[5]-1}}
+    let hz=if timed {w.env.report.weather_hz} else {model_hz(w)}
     for k in 0..nx*ny {
         let col=sample_column(w,k,nx,ny)
-        if rain && w.env.report.supply_nl<=std.u64.MAX-dose {
-            w.env.report.supply_nl+=dose
-            deliver(mut w,col%w.width,col/w.width,dose)
-        }
-        if heat {
-            // Bounded elevated environmental heat input on exposed parcels.
-            // This is an enthalpy/phase model, not a combustion or impact solver.
-            let z=w.height
-            while z>0 && w.cells[(z-1)*w.width*w.depth+col].material==0 { z-=1 }
-            if z>0 {
-                let i=(z-1)*w.width*w.depth+col
-                if liquid_cell(w.cells[i]) || soil(w.cells[i].material) {
-                    let before=w.cells[i].heat
-                    let cap:i64=if w.cells[i].material==3 {3209000} else {160000}
-                    let after=std.num.min(cap,before+3200000/w.env.report.weather_hz.to_i64())
-                    if after>before {
-                        w.cells[i].heat=after
-                        w.env.report.weather_heat_mj+=(after-before).to_u64()
-                        phase_update(mut w,i)
-                    }
-                    w.env.heat_hits.push(col)
-                    w.env.heat_hits.push(z+1)
-                }
-            }
-        }
-        if wind {
-            let z=w.height
-            while z>0 && w.cells[(z-1)*w.width*w.depth+col].material==0 { z-=1 }
-            w.env.wind.push(col)
-            w.env.wind.push(z+1)
-            if z>0 && liquid_cell(w.cells[(z-1)*w.width*w.depth+col]) && col%w.width+1<w.width {
-                let force:i64=if w.water.open_sea { 384 } else { 2 }
-                w.water.east_q[col]=wave_clamp(w.water.east_q[col]+force,-16*force,16*force)
-            }
+        let changed=false
+        if rain && weather_supply(mut w,col,dose,true) {changed=true}
+        if heat && weather_warm_column(mut w,col,hz,true) {changed=true}
+        if frost && weather_cold_column(mut w,col,hz) {changed=true}
+        if snow && weather_snow(mut w,col,hz,snow_dose) {changed=true}
+        if dew && weather_dew(mut w,col,dew_dose) {changed=true}
+        if drought && weather_dry_column(mut w,col,hz,dry_dose) {changed=true}
+        if warming && weather_warm_column(mut w,col,hz,false) {changed=true}
+        if embers && (k+w.tick%16)%16==0 && weather_ember(mut w,col) {changed=true}
+        if wind && weather_wind(mut w,col,timed && mode==10,timed) {changed=true}
+        if timed {
+            w.env.report.weather_samples+=1
+            if changed {w.env.report.weather_affected+=1}
         }
     }
-    if w.env.breeze>0 { w.env.breeze-=1 }
+    if w.env.breeze>0 {w.env.breeze-=1}
     if timed {
         w.env.report.weather_ticks-=1
         if w.env.report.weather_ticks==0 {
@@ -616,4 +866,184 @@ test "surface runoff reads old storage and advances at most one terrain edge eac
     step(mut w,true)
     assert w.env.store[low]>0
     assert w.env.report.retained_nl==dose && w.env.report.supply_nl==dose
+}
+
+priv fn weather_ledger_exact(w:World)->bool {
+    let r=w.env.report
+    r.supply_nl==r.air_nl+r.soil_nl+r.retained_nl+r.removed_soil_nl+r.runoff_cells*parcel_nl(w) &&
+        r.weather_vapor_nl<=r.air_nl && water_balance(w)==0
+}
+
+test "twelve native environmental conditions change measured matter or boundary and expire at ten model seconds" {
+    for mode in 1..13 {
+        let .Some(w)=new(12,8,10) else {assert false;return}
+        assert configure(mut w,250,9810)
+        floor(mut w,1)
+        box_fill(mut w,0,0,1,6,8,2,3)
+        box_fill(mut w,6,0,1,6,4,1,8)
+        for y in 4..8 {assert put(mut w,6,y.to_i64(),1,2)}
+        // Pre-existing tracked water for the drought accounting.
+        let volume=parcel_nl(w)
+        w.env.store=Vec.filled(w.width*w.depth,0)
+        w.env.report.supply_nl=volume/4
+        deliver(mut w,7,1,volume/4)
+        let before=w.env.report.supply_nl
+        let initial_moisture=w.env.report.soil_nl
+        assert start_host_weather(mut w,mode)
+        assert w.env.report.weather_mode==mode && w.env.report.weather_hz==30 && w.env.report.weather_ticks==300
+        for tick in 0..300 {
+            step(mut w,true)
+            assert weather_ledger_exact(w)
+            assert w.env.report.weather_ticks==299-tick
+            if tick<299 {
+                assert w.env.report.weather_mode==mode
+                if mode==12 {assert w.gravity_mm==0}
+            }
+        }
+        let r=w.env.report
+        assert r.weather_mode==0 && r.weather_ticks==0 && r.rain_ticks==0
+        assert w.env.rain_hits.len()==0 && w.env.wind.len()==0 && w.env.heat_hits.len()==0
+        if mode==12 {assert r.weather_gravity_steps==300 && w.gravity_mm==9810}
+        else {assert r.weather_samples==300*64 && r.weather_affected<=r.weather_samples}
+        if mode==1 || mode==3 {assert r.supply_nl>before && r.weather_affected>0}
+        if mode==2 || mode==3 || mode==10 {assert r.weather_wind_momentum_q+r.weather_wind_transfers>0}
+        if mode==4 {assert r.weather_wave_steps==100 && r.weather_wave_transfers>0}
+        if mode==5 || mode==11 {assert r.weather_heat_mj>0 && r.weather_affected>0}
+        if mode==6 || mode==7 {assert r.weather_cooling_mj>0 && r.weather_affected>0}
+        if mode==7 {assert r.weather_snow_cells>0 && r.supply_nl>before}
+        if mode==8 {assert r.weather_condensed_nl>0 && r.supply_nl>before}
+        if mode==9 {assert r.weather_evaporated_nl>0 && r.weather_vapor_nl>0 && r.soil_nl<initial_moisture && r.supply_nl==before}
+        let final_supply=r.supply_nl
+        let final_heat=r.weather_heat_mj
+        let final_cool=r.weather_cooling_mj
+        let final_vapor=r.weather_vapor_nl
+        let final_samples=r.weather_samples
+        step(mut w,true)
+        assert w.env.report.supply_nl==final_supply && w.env.report.weather_heat_mj==final_heat &&
+            w.env.report.weather_cooling_mj==final_cool && w.env.report.weather_vapor_nl==final_vapor &&
+            w.env.report.weather_samples==final_samples && weather_ledger_exact(w)
+    }
+}
+
+test "drought vapor survives checkpoint and condenses without duplicate external water on replacement" {
+    let .Some(w)=new(8,8,6) else {assert false;return}
+    floor(mut w,1)
+    box_fill(mut w,0,0,1,8,8,1,8)
+    let amount=parcel_nl(w)/4
+    w.env.store=Vec.filled(w.width*w.depth,0)
+    for col in 0..64 {
+        w.env.report.supply_nl+=amount
+        deliver(mut w,col%w.width,col/w.width,amount)
+    }
+    let before=w.env.report.supply_nl
+    assert start_weather(mut w,9)
+    for _ in 0..60 {step(mut w,true)}
+    assert w.env.report.weather_vapor_nl>0 && weather_ledger_exact(w)
+    stop_weather(mut w)
+    let vapor=w.env.report.weather_vapor_nl
+    let .Some(saved)=save_world(w) else {assert false;return}
+    let .Some(restored)=load_world(saved) else {assert false;return}
+    assert restored.env.report.weather_vapor_nl==vapor && weather_ledger_exact(restored)
+    assert start_weather(mut restored,8)
+    step(mut restored,true)
+    assert restored.env.report.supply_nl==before && restored.env.report.weather_vapor_nl<vapor &&
+        restored.env.report.weather_condensed_nl==vapor-restored.env.report.weather_vapor_nl && weather_ledger_exact(restored)
+    // Invalid replacement is atomic: the current weather clock stays live.
+    let ticks=restored.env.report.weather_ticks
+    assert !start_weather(mut restored,14) && restored.env.report.weather_ticks==ticks
+    assert start_weather(mut restored,7) && restored.env.report.weather_ticks==600
+    assert restored.env.report.weather_mode==7 && weather_ledger_exact(restored)
+}
+
+test "native zero gravity preserves existing momentum and restores the prior field on exact expiry and replacement" {
+    let .Some(w)=new(12,8,12) else {assert false;return}
+    assert configure(mut w,250,7000)
+    floor(mut w,1)
+    assert put(mut w,3,4,7,4)
+    let i=ix(w,3,4,7)
+    let id=w.cells[i].id
+    release_cell(mut w,i,64,0,0)
+    assert put(mut w,9,6,8,3)
+    let water_id=w.cells[ix(w,9,6,8)].id
+    assert start_weather(mut w,12) && w.gravity_mm==0
+    for _ in 0..4 {step(mut w,true)}
+    let body:u64=0
+    for k in 0..w.cells.len() {if w.cells[k].id==id {body=k;break}}
+    assert body%w.width>3 && body/(w.width*w.depth)==7
+    assert w.cells[ix(w,9,6,8)].id==water_id
+    for _ in 0..296 {step(mut w,true)}
+    assert w.env.report.weather_gravity_steps==300 && w.env.report.weather_mode==0 && w.gravity_mm==7000
+    assert w.cells[ix(w,9,6,8)].id==water_id
+    step(mut w,true)
+    assert w.cells[ix(w,9,6,7)].id==water_id
+    assert start_weather(mut w,12) && w.gravity_mm==0
+    assert !start_weather(mut w,14) && w.gravity_mm==0 && w.env.report.weather_ticks==300
+    assert start_weather(mut w,1) && w.gravity_mm==7000 && w.env.report.weather_mode==1
+    assert start_weather(mut w,12) && w.gravity_mm==0
+    stop_weather(mut w)
+    assert w.gravity_mm==7000 && w.env.report.weather_mode==0
+    let .Some(fine)=new(8,8,8) else {assert false;return}
+    floor(mut fine,1)
+    assert refine_at(mut fine,1000)
+    assert !start_weather(mut fine,12)
+}
+
+test "zero gravity water pressure does not flatten a still gradient but conserves existing advective momentum" {
+    let f=water_new(4,2)
+    f.surface=Vec.filled(8,1)
+    f.height_q[0]=64
+    f.height_q[1]= -64
+    wave_edge(mut f,0,1,false,false)
+    assert f.height_q[0]==64 && f.height_q[1]== -64 && f.east_q[0]==0
+    f.east_q[0]=16
+    wave_edge(mut f,0,1,false,false)
+    assert f.height_q[0]<64 && f.height_q[0]+f.height_q[1]==0
+}
+
+priv fn grid_enthalpy(w:World)->i64 {
+    let total:i64=0
+    for c in w.cells {total+=c.heat}
+    total
+}
+
+test "fictional warm mineral shower adds only ordinary native falling grains and conserves contact energy" {
+    let .Some(w)=new(16,16,12) else {assert false;return}
+    assert configure(mut w,250,9810)
+    floor(mut w,8)
+    let initial=w.live
+    let original_heat=grid_enthalpy(w)
+    let initial_supply=w.env.report.supply_nl
+    assert start_host_weather(mut w,13)
+    step(mut w,true)
+    let first=w.env.report.ember_cells_total
+    assert first>0
+    let id=w.env.ember_tracks.keys()[0]
+    let .Some(i)=w.env.ember_tracks.get_view(id) else {assert false;return}
+    assert i/(w.width*w.depth)==11 && w.cells[i].material==2 && w.cells[i].heat==48000
+    step(mut w,true)
+    let .Some(moved)=w.env.ember_tracks.get_view(id) else {assert false;return}
+    assert moved/(w.width*w.depth)<11 && w.cells[moved].id==id
+    for _ in 0..298 {
+        step(mut w,true)
+        let r=w.env.report
+        assert r.ember_volume_nl_total==r.ember_cells_total*parcel_nl(w)
+        assert r.ember_heat_mj_total==r.ember_cells_total*32000
+        assert w.live==initial+r.ember_cells_total
+        assert grid_enthalpy(w)==original_heat+(r.ember_cells_total*48000).to_i64()
+        assert r.supply_nl==initial_supply && weather_ledger_exact(w)
+    }
+    let r=w.env.report
+    assert r.weather_ticks==0 && r.weather_mode==0 && r.weather_ember_cells>first
+    assert r.weather_ember_cells==r.ember_cells_total && r.ember_contacts_total>0 && r.ember_contact_mj_total>0
+    let admitted=r.ember_cells_total
+    for _ in 0..16 {step(mut w,true)}
+    assert w.env.report.ember_cells_total==admitted && w.live==initial+admitted
+    assert grid_enthalpy(w)==original_heat+(admitted*48000).to_i64()
+    assert start_weather(mut w,13) && w.env.report.ember_cells_total==admitted && w.env.report.weather_ticks==300
+    step(mut w,true)
+    let after=w.env.report.ember_cells_total
+    assert after>admitted
+    assert start_weather(mut w,1) && w.env.report.ember_cells_total==after
+    step(mut w,true)
+    assert w.env.report.ember_cells_total==after
 }

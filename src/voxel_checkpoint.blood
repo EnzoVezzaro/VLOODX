@@ -84,7 +84,7 @@ pub fn can_checkpoint_world(w:World)->bool {
     if w.oriented_mode {return can_checkpoint_oriented(w)}
     if w.mixed_mode {return can_checkpoint_mixed(w)}
     if w.cube_mode {return can_checkpoint_cubes(w)}
-    if w.cells.len()>WORLD_CHECKPOINT_CELLS || w.cube_mode || w.mixed_mode || w.linked || rigid_scene(w) || w.assembly_state!=0 || w.env.fronts.len()!=0 || w.effect_kind!=0 || w.drops.len()!=0 || w.orb_state!=0 || w.env.report.weather_mode>3 || w.env.heat_hits.len()!=0 {return false}
+    if w.cells.len()>WORLD_CHECKPOINT_CELLS || w.cube_mode || w.mixed_mode || w.linked || rigid_scene(w) || w.assembly_state!=0 || w.env.fronts.len()!=0 || w.env.ember_tracks.len()!=0 || w.effect_kind!=0 || w.drops.len()!=0 || w.orb_state!=0 || w.env.report.weather_mode>3 || w.env.heat_hits.len()!=0 {return false}
     for value in w.fields {if value!=0 {return false}}
     true
 }
@@ -162,17 +162,26 @@ priv fn grid_env_valid(e:GridEnvironmentSave,p:GridCheckpoint,soil_sum:u64)->boo
     for i in 0..e.rain_hits.len()/3 {if e.rain_hits[i*3]>=n || e.rain_hits[i*3+1]>p.height || e.rain_hits[i*3+2]>COUNTER_LIMIT {return false}}
     let retained:u64=0
     for amount in e.store {if amount>COUNTER_LIMIT-retained {return false}; retained+=amount}
-    if retained!=r.retained_nl || soil_sum!=r.soil_nl || r.air_nl!=0 || r.supply_nl>COUNTER_LIMIT || r.removed_soil_nl>COUNTER_LIMIT {return false}
+    if retained!=r.retained_nl || soil_sum!=r.soil_nl || r.air_nl!=r.weather_vapor_nl || r.weather_vapor_nl>COUNTER_LIMIT || r.supply_nl>COUNTER_LIMIT || r.removed_soil_nl>COUNTER_LIMIT {return false}
     let volume=p.edge_dmm*p.edge_dmm*p.edge_dmm
-    if r.runoff_cells>COUNTER_LIMIT/volume || r.supply_nl!=retained+soil_sum+r.removed_soil_nl+r.runoff_cells*volume {return false}
-    for counter in [r.hydro_steps,r.flux_q,r.cfd_steps,r.weather_heat_mj,r.weather_wave_steps,r.runoff_transport_nl,r.runoff_moves,r.eroded,r.thermal_contacts] {if counter>COUNTER_LIMIT {return false}}
+    if r.runoff_cells>COUNTER_LIMIT/volume || r.supply_nl!=r.air_nl+retained+soil_sum+r.removed_soil_nl+r.runoff_cells*volume {return false}
+    for counter in [r.hydro_steps,r.flux_q,r.cfd_steps,r.weather_heat_mj,r.weather_wave_steps,r.weather_cooling_mj,r.weather_evaporated_nl,r.weather_condensed_nl,r.weather_snow_cells,r.weather_wind_transfers,r.weather_wind_momentum_q,r.weather_samples,r.weather_affected,r.weather_wave_transfers,r.weather_gravity_steps,r.weather_ember_cells,r.weather_ember_heat_mj,r.ember_cells_total,r.ember_volume_nl_total,r.ember_heat_mj_total,r.ember_contacts_total,r.ember_contact_mj_total,r.runoff_transport_nl,r.runoff_moves,r.eroded,r.thermal_contacts] {if counter>COUNTER_LIMIT {return false}}
+    if r.weather_affected>r.weather_samples || r.weather_gravity_previous_mm!=0 || r.weather_ember_cells>r.ember_cells_total ||
+        r.ember_cells_total>COUNTER_LIMIT/volume || r.ember_volume_nl_total!=r.ember_cells_total*volume ||
+        r.ember_cells_total>COUNTER_LIMIT/32000 || r.ember_heat_mj_total!=r.ember_cells_total*32000 ||
+        r.weather_ember_heat_mj!=r.weather_ember_cells*32000 || r.ember_contacts_total>r.ember_cells_total {return false}
     true
 }
 
-priv fn grid_validate(p:GridCheckpoint)->bool {
+priv fn grid_validate(p:GridCheckpoint)->bool {grid_validate_limit(p,WORLD_CHECKPOINT_CELLS)}
+
+// Shared validated reconstruction gate; segmented native ordinary grids use
+// the actual World allocation bound, while legacy monolithic packets keep
+// their existing smaller public limit and exact schema.
+priv fn grid_validate_limit(p:GridCheckpoint,cell_limit:u64)->bool {
     if p.version!=WORLD_CHECKPOINT_SCHEMA || p.width<1 || p.width>192 || p.depth<1 || p.depth>128 || p.height<1 || p.height>96 || p.edge_dmm<1 || p.edge_dmm>10000 || p.gravity_mm<1000 || p.gravity_mm>25000 || p.tick>1000000000 || p.next_id<1 || p.next_id>1000000000000 || p.author>=p.next_id || p.contact_id>=p.next_id {return false}
     let size=p.width*p.depth*p.height
-    if size>WORLD_CHECKPOINT_CELLS || p.cells.len()!=size || p.supported.len()!=size || p.dynamic_ix.len()>size || p.scanned>size || p.unsupported>size || p.live>size {return false}
+    if size>cell_limit || p.cells.len()!=size || p.supported.len()!=size || p.dynamic_ix.len()>size || p.scanned>size || p.unsupported>size || p.live>size {return false}
     for value in [p.released_total,p.released_step,p.contacts,p.removed,p.last_moves] {if value>COUNTER_LIMIT {return false}}
     let ids:Map<u64,bool>=Map.new()
     let dyn:Map<u64,bool>=Map.new()
@@ -208,6 +217,10 @@ pub fn load_world(text:str)->Option<World> {
         return load_oriented_owning(envelope.payload)
     }}
     if !grid_validate(p) {return .None}
+    restore_validated_grid(move p)
+}
+
+priv fn restore_validated_grid(move p:GridCheckpoint)->Option<World> {
     let .Some(w)=new(p.width,p.depth,p.height) else {return .None}
     w.physical=p.physical; w.edge_dmm=p.edge_dmm; w.gravity_mm=p.gravity_mm
     w.author=p.author; w.dirty=p.dirty; w.unsupported=p.unsupported
@@ -221,7 +234,7 @@ pub fn load_world(text:str)->Option<World> {
     let e=move p.env
     let zones:Vec<HeatZone>=[]
     for z in e.zones {zones.push(HeatZone{center:z.center,ticks:z.ticks})}
-    w.env=Environment{report:move e.report,u:move e.u,v:move e.v,breeze:e.breeze,wind:move e.wind,fronts:[],zones:move zones,rain_hits:move e.rain_hits,heat_hits:[],store:move e.store,runoff_cursor:e.runoff_cursor}
+    w.env=Environment{report:move e.report,u:move e.u,v:move e.v,breeze:e.breeze,wind:move e.wind,fronts:[],zones:move zones,rain_hits:move e.rain_hits,heat_hits:[],store:move e.store,runoff_cursor:e.runoff_cursor,ember_tracks:Map.new()}
     // Fresh mesh caches are intentionally derived lazily by the renderer.
     .Some(move w)
 }

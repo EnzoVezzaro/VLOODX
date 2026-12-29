@@ -16,6 +16,9 @@ pub struct Model {
     priv mass:f64
     priv inertia:f64
     priv water:f64
+    priv water_cells:Vec<f64>
+    priv vertical_guide:bool
+    priv swept_jz:Vec<f64>
     priv active:u64
 }
 @derive(std.Json)
@@ -68,6 +71,10 @@ priv fn row(g:vloodx.vof_cube_cutcell.Geometry,c:vloodx.vof_cube_cutcell.CellCut
 // initial interface. Face mass is first-order open-area*dx*mean density.
 // Reject tiny cut cells; moving occupancy and better dual geometry pending.
 pub fn new(n:u64,cube:vloodx.vof_cube_cutcell.Cube,solid_density:f64,height:f64)->Option<Model> {
+    new_phase(n,cube,solid_density,height,[],false)
+}
+
+priv fn new_phase(n:u64,cube:vloodx.vof_cube_cutcell.Cube,solid_density:f64,height:f64,phase:Vec<f64>,vertical_guide:bool)->Option<Model> {
     if n<4 || n>48 || n%2!=0 || !finite(solid_density) || solid_density<10.0 || solid_density>20000.0 || !finite(height) || height<=0.0 || height>=0.6 { return .None }
     let dx=0.4/n.to_f64()
     let nz=3*n/2
@@ -75,6 +82,8 @@ pub fn new(n:u64,cube:vloodx.vof_cube_cutcell.Cube,solid_density:f64,height:f64)
     let count=n*n*nz
     let area=dx*dx
     let vol=area*dx
+    if phase.len()!=0 && phase.len()!=count { return .None }
+    let water_cells:Vec<f64>=Vec.filled(count,0.0)
     let volume:Vec<f64>=Vec.filled(count,vol)
     let density:Vec<f64>=Vec.filled(count,0.0)
     let rows:Vec<Row>=Vec.filled(count,.{ t:zero(),r:zero() })
@@ -85,7 +94,8 @@ pub fn new(n:u64,cube:vloodx.vof_cube_cutcell.Cube,solid_density:f64,height:f64)
     for c in g.cells {
         let covered=low.x<=c.x.to_f64()*dx && high.x>=(c.x+1).to_f64()*dx && low.y<=c.y.to_f64()*dx && high.y>=(c.y+1).to_f64()*dx && low.z<=c.z.to_f64()*dx && high.z>=(c.z+1).to_f64()*dx
         volume[c.index]=if covered { 0.0 } else { c.available_m3 }
-        rows[c.index]=row(g,c)
+        let full=row(g,c)
+        rows[c.index]=if vertical_guide { .{ t:v(0.0,0.0,full.t.z),r:zero() } } else { full }
         closed[c.index]=c.closed_area_m2
         if volume[c.index]>0.0 && volume[c.index]<1e-8*vol { return .None }
         if volume[c.index]==0.0 && c.patches.len()>0 { return .None }
@@ -93,7 +103,8 @@ pub fn new(n:u64,cube:vloodx.vof_cube_cutcell.Cube,solid_density:f64,height:f64)
     let water:f64=0.0
     let active:u64=0
     for i in 0..count {
-        if volume[i]<=0.0 { continue }
+        if volume[i]<=0.0 { if phase.len()!=0 && phase[i]!=0.0 { return .None }
+            continue }
         active+=1
         let x=i%n
         let y=(i/n)%n
@@ -106,7 +117,9 @@ pub fn new(n:u64,cube:vloodx.vof_cube_cutcell.Cube,solid_density:f64,height:f64)
         let zh=(z+1).to_f64()*dx
         let wet=max(0.0,min(zh,height)-zl)
         let cut=overlap(xl,xh,low.x,high.x)*overlap(yl,yh,low.y,high.y)*overlap(zl,min(zh,height),low.z,high.z)
-        let actual=max(0.0,min(volume[i],area*wet-cut))
+        let actual=if phase.len()!=0 { phase[i] } else { max(0.0,min(volume[i],area*wet-cut)) }
+        if !finite(actual) || actual<0.0 || actual>volume[i] { return .None }
+        water_cells[i]=actual
         water+=actual
         density[i]=1.2+(1000.0-1.2)*actual/volume[i]
     }
@@ -136,7 +149,7 @@ pub fn new(n:u64,cube:vloodx.vof_cube_cutcell.Cube,solid_density:f64,height:f64)
         diagonal[i]+=dot(rows[i].t,rows[i].t)/mass+dot(rows[i].r,rows[i].r)/inertia
         if diagonal[i]<=0.0 || !finite(diagonal[i]) { return .None }
     }
-    .Some(Model { geo:move g,volume:move volume,rows:move rows,faces:move faces,diagonal:move diagonal,mass,inertia,water,active })
+    .Some(Model { geo:move g,volume:move volume,rows:move rows,faces:move faces,diagonal:move diagonal,mass,inertia,water,water_cells:move water_cells,vertical_guide,swept_jz:[],active })
 }
 pub fn face_count(m:Model)->u64 { m.faces.len() }
 pub fn faces(m:Model)->Vec<Face> { m.faces.clone() }
@@ -177,6 +190,7 @@ priv fn kinetic(m:Model,u:Vec<f64>,q:vloodx.vof_cube_cutcell.Generalized)->f64 {
 }
 pub fn project(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generalized,dt:f64)->Option<Projection> {
     if predicted.len()!=m.faces.len() || !valid(body.translation) || !valid(body.rotation) || !finite(dt) || dt<=0.0 || dt>0.02 { return .None }
+    if m.vertical_guide && (body.translation.x!=0.0 || body.translation.y!=0.0 || norm(body.rotation)!=0.0) { return .None }
     for speed in predicted { if !finite(speed) { return .None } }
     let count=m.rows.len()
     let before=flux(m,predicted,body)
@@ -255,9 +269,21 @@ pub fn project(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generaliz
     let quadratic:f64=0.0
     for i in 0..count { quadratic+=p[i]*ap[i] }
     let energy_error=abs(eb-ea-0.5*dt*dt*quadratic)
-    let .Some(reaction)=vloodx.vof_cube_cutcell.reaction(m.geo,p,next) else { return .None }
-    if norm(minus(reaction.force_n,f.translation))+norm(minus(reaction.torque_nm,f.rotation))>1e-10 { return .None }
-    .Some(Projection { pressure_pa:move p,face_velocity_ms:move u,body:next,pressure_force_n:f.translation,pressure_torque_nm:f.rotation,impulse_error_kg_ms:norm(minus(scale(minus(next.translation,body.translation),m.mass),scale(f.translation,dt))),angular_impulse_error_kg_m2_s:norm(minus(scale(minus(next.rotation,body.rotation),m.inertia),scale(f.rotation,dt))),pressure_work_after_w:work,adjoint_error_w:reaction.adjoint_residual_w,kinetic_before_j:eb,kinetic_after_j:ea,energy_projection_error_j:energy_error,divergence_before_s1:std.f64.sqrt(db/m.active.to_f64()),divergence_after_s1:std.f64.sqrt(da/m.active.to_f64()),divergence_max_s1:dmax,global_flux_m3_s:global,iterations:it })
+    let adjoint_error:f64=0.0
+    if m.swept_jz.len()>0 {
+        let work:f64=0.0
+        let force:f64=0.0
+        for i in 0..count { force+=p[i]*m.swept_jz[i]
+            work+=p[i]*(m.swept_jz[i]*next.translation.z) }
+        if abs(force-f.translation.z)>1e-10 { return .None }
+        adjoint_error=abs(work-force*next.translation.z)
+    } else {
+        let .Some(reaction)=vloodx.vof_cube_cutcell.reaction(m.geo,p,next) else { return .None }
+        if m.vertical_guide { if abs(reaction.force_n.z-f.translation.z)>1e-10 { return .None } }
+        else if norm(minus(reaction.force_n,f.translation))+norm(minus(reaction.torque_nm,f.rotation))>1e-10 { return .None }
+        adjoint_error=reaction.adjoint_residual_w
+    }
+    .Some(Projection { pressure_pa:move p,face_velocity_ms:move u,body:next,pressure_force_n:f.translation,pressure_torque_nm:f.rotation,impulse_error_kg_ms:norm(minus(scale(minus(next.translation,body.translation),m.mass),scale(f.translation,dt))),angular_impulse_error_kg_m2_s:norm(minus(scale(minus(next.rotation,body.rotation),m.inertia),scale(f.rotation,dt))),pressure_work_after_w:work,adjoint_error_w:adjoint_error,kinetic_before_j:eb,kinetic_after_j:ea,energy_projection_error_j:energy_error,divergence_before_s1:std.f64.sqrt(db/m.active.to_f64()),divergence_after_s1:std.f64.sqrt(da/m.active.to_f64()),divergence_max_s1:dmax,global_flux_m3_s:global,iterations:it })
 }
 
 pub fn gravity_predictor(m:Model,dt:f64)->Option<Projection> {

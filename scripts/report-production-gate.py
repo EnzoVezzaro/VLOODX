@@ -216,11 +216,13 @@ for file in ("linux-native-resource-lifecycle-3eeeb58-2026-12-29.json","m2-nativ
 
 try:
     # Most recent matched traces; still historical, never exact-head certification.
-    newest = root / "benchmarks/results/m2-native-astra-liquid-final-pass-600.json"
-    if newest.is_file():
-        data,ev=artifact(newest.name)
-        rows=data["unprofiled"]["after"]
-        before=data["unprofiled"]["before"]
+    newest = root / "benchmarks/results/m2-native-astra-jacobi-filter-600.json"
+    prior = root / "benchmarks/results/m2-native-astra-liquid-final-pass-600.json"
+    if newest.is_file() or prior.is_file():
+        data,ev=artifact((newest if newest.is_file() else prior).name)
+        matched=data["runs"] if "runs" in data else data["unprofiled"]
+        rows=matched["after"]
+        before=matched["before"]
         assert len(before)==3
         assert len({r["final_checkpoint_sha256"] for r in before+rows})==1
         assert len({r["final_state_sha256"] for r in before+rows})==1

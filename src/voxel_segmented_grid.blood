@@ -1,0 +1,229 @@
+namespace vloodx.voxel
+
+// Segmented native ordinary grid checkpoint. Same dense World authority,
+// exact raw physical records and hydrology; no mixed solver or resize is
+// performed. This removes the small monolithic JSON checkpoint bottleneck
+// as a prerequisite to a future consuming scalable mixed import.
+pub const SEGMENTED_GRID_CELLS:u64=1048576
+pub const GRID_CELL_SEGMENT_SLOTS:u64=2048
+pub const GRID_DYNAMIC_SEGMENT_ITEMS:u64=16384
+pub const GRID_SEGMENT_BYTES:u64=1048576
+pub const GRID_SIDECAR_BYTES:u64=16777216
+pub const GRID_SEGMENT_TOTAL_BYTES:u64=268435456
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GridSegmentHeader {
+    width:u64,depth:u64,height:u64,physical:bool,edge_dmm:u64,gravity_mm:u64,author:u64,
+    dirty:bool,unsupported:u64,released_total:u64,released_step:u64,contacts:u64,contact_id:u64,
+    live:u64,next_id:u64,tick:u64,removed:u64,last_moves:u64,resting:bool,scanned:u64,dynamic_count:u64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GridSegmentDescriptor {
+    pub kind:u8 // 1 raw lattice+support; 2 ordered dynamic indices; 3 water; 4 environment
+    pub offset:u64
+    pub count:u64
+    pub bytes:u64
+    pub sha256:str
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GridSegmentPayload {version:u64,header:GridSegmentHeader,segments:Vec<GridSegmentDescriptor>,total_bytes:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GridCellSegment {offset:u64,cells:Vec<Voxel>,supported:Vec<u8>}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GridDynamicSegment {offset:u64,indices:Vec<u64>}
+pub struct GridSegmentPlan {pub manifest:str,pub segments:Vec<GridSegmentDescriptor>,pub total_bytes:u64,priv header:GridSegmentHeader}
+
+priv fn segmented_ordinary_grid(w:World)->bool {
+    if w.cells.len()==0||w.cells.len()>SEGMENTED_GRID_CELLS||w.cells.len()!=w.width*w.depth*w.height||w.supported.len()!=w.cells.len()||w.dynamic_ix.len()>w.cells.len()||
+        w.cube_mode||w.mixed_mode||w.oriented_mode||w.linked||rigid_scene(w)||w.assembly_state!=0||w.env.fronts.len()!=0||w.effect_kind!=0||w.drops.len()!=0||w.orb_state!=0||w.env.report.weather_mode>3||w.env.heat_hits.len()!=0 {return false}
+    for value in w.fields {if value!=0 {return false}}
+    true
+}
+priv fn grid_segment_header(w:World)->GridSegmentHeader {
+    GridSegmentHeader{width:w.width,depth:w.depth,height:w.height,physical:w.physical,edge_dmm:w.edge_dmm,gravity_mm:w.gravity_mm,author:w.author,
+        dirty:w.dirty,unsupported:w.unsupported,released_total:w.released_total,released_step:w.released_step,contacts:w.contacts,contact_id:w.contact_id,
+        live:w.live,next_id:w.next_id,tick:w.tick,removed:w.removed,last_moves:w.last_moves,resting:w.resting,scanned:w.scanned,dynamic_count:w.dynamic_ix.len()}
+}
+priv fn grid_segment_text(w:World,kind:u8,offset:u64,count:u64)->Option<str> {
+    let text:str=""
+    if kind==1 {
+        if count<1||count>GRID_CELL_SEGMENT_SLOTS||offset>=w.cells.len()||count>w.cells.len()-offset {return .None}
+        let cells:Vec<Voxel>=[];let supported:Vec<u8>=[]
+        for i in offset..offset+count {cells.push(w.cells[i]);supported.push(w.supported[i])}
+        text=std.json.encode(GridCellSegment{offset,cells:move cells,supported:move supported})
+    } else if kind==2 {
+        if count<1||count>GRID_DYNAMIC_SEGMENT_ITEMS||offset>=w.dynamic_ix.len()||count>w.dynamic_ix.len()-offset {return .None}
+        let indices:Vec<u64>=[]
+        for i in offset..offset+count {indices.push(w.dynamic_ix[i])}
+        text=std.json.encode(GridDynamicSegment{offset,indices:move indices})
+    } else if kind==3 {
+        if offset!=0||count!=w.width*w.depth {return .None}
+        text=std.json.encode(checkpoint_water(w.water))
+    } else if kind==4 {
+        if offset!=0||count!=1 {return .None}
+        text=std.json.encode(checkpoint_environment(w.env))
+    } else {return .None}
+    let n=std.bytes.of_str(text).len()
+    if n==0||n>(if kind<=2 {GRID_SEGMENT_BYTES}else{GRID_SIDECAR_BYTES}) {return .None}
+    .Some(move text)
+}
+priv fn grid_segment_desc(w:World,kind:u8,offset:u64,count:u64)->Option<GridSegmentDescriptor> {
+    let .Some(text)=grid_segment_text(w,kind,offset,count) else {return .None}
+    .Some(GridSegmentDescriptor{kind,offset,count,bytes:std.bytes.of_str(text).len(),sha256:grid_digest(text)})
+}
+priv fn grid_segment_header_valid(h:GridSegmentHeader)->bool {
+    h.width>=1&&h.width<=192&&h.depth>=1&&h.depth<=128&&h.height>=1&&h.height<=96&&
+        h.width*h.depth*h.height<=SEGMENTED_GRID_CELLS&&h.dynamic_count<=h.width*h.depth*h.height&&h.live<=h.width*h.depth*h.height
+}
+priv fn grid_segment_payload_valid(p:GridSegmentPayload)->bool {
+    if p.version!=1||!grid_segment_header_valid(p.header)||p.segments.len()<3||p.segments.len()>578||p.total_bytes>GRID_SEGMENT_TOTAL_BYTES {return false}
+    let size=p.header.width*p.header.depth*p.header.height
+    let cells=0u64;let dynamic=0u64;let water=false;let env=false;let total=0u64;let last_kind=1u8
+    for d in p.segments {
+        if d.kind<last_kind||d.kind>4||d.bytes<1||d.bytes>(if d.kind<=2 {GRID_SEGMENT_BYTES}else{GRID_SIDECAR_BYTES})||
+            std.bytes.of_str(d.sha256).len()!=64||!std.enc.is_lower_hex(d.sha256)||d.bytes>GRID_SEGMENT_TOTAL_BYTES-total {return false}
+        last_kind=d.kind;total+=d.bytes
+        if d.kind==1 {
+            if d.offset!=cells||cells>=size||d.count!=std.num.min(GRID_CELL_SEGMENT_SLOTS,size-cells) {return false};cells+=d.count
+        } else if d.kind==2 {
+            if cells!=size||d.offset!=dynamic||dynamic>=p.header.dynamic_count||d.count!=std.num.min(GRID_DYNAMIC_SEGMENT_ITEMS,p.header.dynamic_count-dynamic) {return false};dynamic+=d.count
+        } else if d.kind==3 {
+            if cells!=size||dynamic!=p.header.dynamic_count||water||d.offset!=0||d.count!=p.header.width*p.header.depth {return false};water=true
+        } else {
+            if !water||env||d.offset!=0||d.count!=1 {return false};env=true
+        }
+    }
+    cells==size&&dynamic==p.header.dynamic_count&&water&&env&&total==p.total_bytes
+}
+pub fn prepare_segmented_grid(w:World)->Option<GridSegmentPlan> {
+    if !segmented_ordinary_grid(w) {return .None}
+    let header=grid_segment_header(w)
+    let segments:Vec<GridSegmentDescriptor>=[];let total=0u64;let offset=0u64
+    while offset<w.cells.len() {
+        let count=std.num.min(GRID_CELL_SEGMENT_SLOTS,w.cells.len()-offset)
+        let .Some(d)=grid_segment_desc(w,1,offset,count) else {return .None}
+        total+=d.bytes;segments.push(move d);offset+=count
+    }
+    offset=0
+    while offset<w.dynamic_ix.len() {
+        let count=std.num.min(GRID_DYNAMIC_SEGMENT_ITEMS,w.dynamic_ix.len()-offset)
+        let .Some(d)=grid_segment_desc(w,2,offset,count) else {return .None}
+        total+=d.bytes;segments.push(move d);offset+=count
+    }
+    let .Some(water)=grid_segment_desc(w,3,0,w.width*w.depth) else {return .None}
+    let .Some(env)=grid_segment_desc(w,4,0,1) else {return .None}
+    total+=water.bytes+env.bytes;segments.push(move water);segments.push(move env)
+    let payload=GridSegmentPayload{version:1,header:header.clone(),segments:segments.clone(),total_bytes:total}
+    if !grid_segment_payload_valid(payload) {return .None}
+    let raw=std.json.encode(payload)
+    let manifest=std.json.encode(GridEnvelope{sha256:grid_digest(raw),payload:move raw})
+    if std.bytes.of_str(manifest).len()>GRID_SEGMENT_BYTES {return .None}
+    .Some(GridSegmentPlan{manifest:move manifest,segments:move segments,total_bytes:total,header:move header})
+}
+pub fn read_segmented_grid(w:World,plan:GridSegmentPlan,index:u64)->Option<str> {
+    if index>=plan.segments.len()||!segmented_ordinary_grid(w)||std.json.encode(grid_segment_header(w))!=std.json.encode(plan.header) {return .None}
+    let d=plan.segments[index]
+    let .Some(text)=grid_segment_text(w,d.kind,d.offset,d.count) else {return .None}
+    if std.bytes.of_str(text).len()!=d.bytes||grid_digest(text)!=d.sha256 {return .None}
+    .Some(move text)
+}
+// Mandatory final source verification if host streamed multiple reads.
+// Detects same-tick changes even in a region not yet read.
+pub fn verify_segmented_grid(w:World,plan:GridSegmentPlan)->bool {
+    let .Some(current)=prepare_segmented_grid(w) else {return false}
+    current.manifest==plan.manifest
+}
+// One actual ordinary World reconstruction. Caller owns the external manifest
+// and ordered packets. Validate all bytes and the same complete native grid
+// invariants as monolithic load, increasing only the bounded lattice capacity.
+pub fn load_segmented_grid(manifest:str,packets:Vec<str>)->Option<World> {
+    if std.bytes.of_str(manifest).len()>GRID_SEGMENT_BYTES||packets.len()>578 {return .None}
+    let e=try {std.json.decode<GridEnvelope>(manifest)?} catch {std.json.Bad{..}=>return .None}
+    if grid_digest(e.payload)!=e.sha256 {return .None}
+    let p=try {std.json.decode<GridSegmentPayload>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    if !grid_segment_payload_valid(p)||p.segments.len()!=packets.len() {return .None}
+    let cells:Vec<Voxel>=[];let support:Vec<u8>=[];let indices:Vec<u64>=[]
+    let water:Option<GridWaterSave>=.None;let env:Option<GridEnvironmentSave>=.None
+    for i in 0..packets.len() {
+        let d=p.segments[i];let text=packets[i]
+        if std.bytes.of_str(text).len()!=d.bytes||grid_digest(text)!=d.sha256 {return .None}
+        if d.kind==1 {
+            let q=try {std.json.decode<GridCellSegment>(text)?} catch {std.json.Bad{..}=>return .None}
+            if q.offset!=d.offset||q.cells.len()!=d.count||q.supported.len()!=d.count {return .None}
+            for c in q.cells {cells.push(c)};for n in q.supported {support.push(n)}
+        } else if d.kind==2 {
+            let q=try {std.json.decode<GridDynamicSegment>(text)?} catch {std.json.Bad{..}=>return .None}
+            if q.offset!=d.offset||q.indices.len()!=d.count {return .None}
+            for n in q.indices {indices.push(n)}
+        } else if d.kind==3 {
+            let q=try {std.json.decode<GridWaterSave>(text)?} catch {std.json.Bad{..}=>return .None}
+            water=.Some(move q)
+        } else {
+            let q=try {std.json.decode<GridEnvironmentSave>(text)?} catch {std.json.Bad{..}=>return .None}
+            env=.Some(move q)
+        }
+    }
+    let .Some(water)=move water else {return .None};let .Some(env)=move env else {return .None}
+    let h=p.header
+    let q=GridCheckpoint{version:WORLD_CHECKPOINT_SCHEMA,width:h.width,depth:h.depth,height:h.height,physical:h.physical,edge_dmm:h.edge_dmm,gravity_mm:h.gravity_mm,author:h.author,
+        cells:move cells,supported:move support,dynamic_ix:move indices,dirty:h.dirty,unsupported:h.unsupported,released_total:h.released_total,released_step:h.released_step,contacts:h.contacts,contact_id:h.contact_id,
+        live:h.live,next_id:h.next_id,tick:h.tick,removed:h.removed,last_moves:h.last_moves,resting:h.resting,scanned:h.scanned,water:move water,env:move env}
+    if !grid_validate_limit(q,SEGMENTED_GRID_CELLS) {return .None}
+    restore_validated_grid(move q)
+}
+
+test "native segmented grid exact checkpoint preserves large coastal water authority and continuation" {
+    let .Some(a)=scenario(12) else {assert false;return}
+    let .Some(inventory)=wet_resize_inventory(a) else {assert false;return}
+    assert inventory.slots==983040 && inventory.matter==146353 && inventory.solid_cells==136351 && inventory.liquid_cells==10002
+    assert inventory.open_sea && inventory.hydro_focus && !inventory.resize_admitted && !can_checkpoint_world(a)
+    let .Some(plan)=prepare_segmented_grid(a) else {assert false;return}
+    assert plan.segments.len()>480&&plan.total_bytes>WORLD_CHECKPOINT_BYTES
+    let packets:Vec<str>=[]
+    for i in 0..plan.segments.len() {
+        let .Some(packet)=read_segmented_grid(a,plan,i) else {assert false;return}
+        packets.push(move packet)
+    }
+    assert verify_segmented_grid(a,plan)
+    let .Some(b)=load_segmented_grid(plan.manifest,packets) else {assert false;return}
+    assert b.tick==a.tick&&b.live==a.live&&b.next_id==a.next_id&&b.edge_dmm==a.edge_dmm&&b.water.open_sea&&b.env.report.flow
+    assert verify_segmented_grid(b,plan)
+    // Actual native grid continuation includes current shallow surface and
+    // hydro focus, not a particle approximation or regenerated scenario.
+    step(mut a,true);step(mut b,true)
+    let .Some(next)=prepare_segmented_grid(a) else {assert false;return}
+    assert a.tick==1&&b.tick==1&&verify_segmented_grid(b,next)
+}
+
+test "native segmented grid detects same tick stale packet and rehashed duplicate ID" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,250,9810)&&put(mut w,2,2,1,1)&&put(mut w,4,4,2,3)
+    let .Some(plan)=prepare_segmented_grid(w) else {assert false;return}
+    let packets:Vec<str>=[]
+    for i in 0..plan.segments.len() {let .Some(t)=read_segmented_grid(w,plan,i) else {assert false;return};packets.push(move t)}
+    w.cells[ix(w,2,2,1)].heat+=1
+    assert !verify_segmented_grid(w,plan)&&read_segmented_grid(w,plan,0).is_none()
+    w.cells[ix(w,2,2,1)].heat-=1
+    assert verify_segmented_grid(w,plan)
+    let .Some(r)=load_segmented_grid(plan.manifest,packets) else {assert false;return}
+    assert save_world(w)==save_world(r)
+    let corrupted=packets.clone();corrupted[0]="${corrupted[0]}x"
+    assert load_segmented_grid(plan.manifest,corrupted).is_none()
+    // Checksums are not authentication; native global invariants also need
+    // to reject semantically invalid but correctly recomputed packet hashes.
+    let env=try {std.json.decode<GridEnvelope>(plan.manifest)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let payload=try {std.json.decode<GridSegmentPayload>(env.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let q=try {std.json.decode<GridCellSegment>(packets[0])?} catch {std.json.Bad{..}=>{assert false;return}}
+    q.cells[ix(w,4,4,2)].id=q.cells[ix(w,2,2,1)].id
+    let text=std.json.encode(q)
+    payload.total_bytes=payload.total_bytes-payload.segments[0].bytes+std.bytes.of_str(text).len()
+    payload.segments[0].bytes=std.bytes.of_str(text).len();payload.segments[0].sha256=grid_digest(text)
+    let raw=std.json.encode(payload);let forged=std.json.encode(GridEnvelope{sha256:grid_digest(raw),payload:move raw})
+    let bad=packets.clone();bad[0]=text
+    assert load_segmented_grid(forged,bad).is_none()
+    assert save_world(w)==save_world(r)
+}

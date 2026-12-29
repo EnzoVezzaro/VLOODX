@@ -83,3 +83,34 @@ gravity with stable body/material registry. General continuum solids,
 true material anisotropy, cross-section deformation, plasticity,
 buckling, nonlinear behavior, temperature dependence and fracture
 remain unimplemented.
+
+## C SDK and local MCP
+
+Global SDK capability bit 35 and owning per-world operation bit 20.
+The owning bit is advertised only on actual oriented authority; a
+particular bar still requires matching qualified endpoint materials.
+
+Read native declared coefficients via C
+`vloodx_material_axial_elastic_profile(material_id,output,capacity)` or
+local MCP `vloodx_materials` operation `axial_elastic_profile` with the
+material `id`; unsupported materials return no profile.
+
+C exports `vloodx_oriented_elastic_bar_add(handle,id,first,second,material,area_m2,rest_m)`
+and `vloodx_world_owned_oriented_elastic_bar_add(handle,id,first,second,area_m2,rest_m)`.
+The owning API derives material; the standalone connector explicitly
+declares its own. The suffixes `elastic_bar_remove`, `elastic_bar_inspect`,
+`elastic_bar_report` support both authorities, and only the dedicated
+remove operation fails on a non-bar generic distance link. The existing
+distance removal still removes bar metadata automatically. Reports use
+caller-owned JSON sizing/copy buffers; invalid handles/IDs return zero,
+short buffers are untouched and return required size.
+
+Local MCP `vloodx_oriented` operations `elastic_bar_add`,
+`elastic_bar_remove`, `elastic_bar_inspect`, `elastic_bar_report`.
+Owning `vloodx_world` operations have the `owned_oriented_` prefix.
+Creation explicitly supplies link `id`, `first_id`, `second_id`,
+`area_m2`, `rest_m`; standalone also supplies `material`.
+No generic material parameter is applied to owning endpoints.
+`scripts/verify-oriented-elastic-bars.py` qualifies actual native
+release C/MCP profile parity, atomic high-strain step rejection, material
+and geometry guards, stress/force/energy, and exact fresh-process restart.

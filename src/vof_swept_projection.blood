@@ -1,0 +1,195 @@
+namespace vloodx.vof_coupled_projection
+
+// Fully flooded single-phase water tank, one axis-aligned vertically guided
+// cube with initially stationary fluid. Actual space-time geometry enters
+// one monolithic pressure equation C=[D_avg,J_secant]. The body displacement
+// is solved nonlinearly; no separately applied pressure or buoyancy. This
+// qualifies one topology-crossing impulse/transport step, not an ongoing
+// general two-phase moving-dual momentum trajectory.
+priv fn swept_model(g:SpaceTimeGeometry,solid_density:f64)->Option<Model> {
+    if !finite(solid_density) || solid_density<10.0 || solid_density>20000.0 { return .None }
+    let .Some(geo)=vloodx.vof_cube_cutcell.build(g.nx,g.ny,g.nz,g.dx_m,g.old_cube) else { return .None }
+    let volume=g.average_volume_m3.clone()
+    let count=volume.len()
+    let rows:Vec<Row>=Vec.filled(count,.{ t:zero(),r:zero() })
+    let diagonal:Vec<f64>=Vec.filled(count,0.0)
+    let faces:Vec<Face>=[]
+    let mass=solid_density*g.old_cube.edge_m*g.old_cube.edge_m*g.old_cube.edge_m
+    let inertia=mass*sq(g.old_cube.edge_m)/6.0
+    let water:f64=0.0
+    let active:u64=0
+    for i in 0..count {
+        if volume[i]<=0.0 { if g.secant_jz_m2[i]!=0.0 { return .None }
+            continue }
+        // Do not hide true or numerical near-zero space-time slivers.
+        if volume[i]<1e-12*g.dx_m*g.dx_m*g.dx_m { return .None }
+        active+=1
+        water+=volume[i]
+        rows[i]=.{ t:v(0.0,0.0,g.secant_jz_m2[i]),r:zero() }
+        diagonal[i]=sq(g.secant_jz_m2[i])/mass
+    }
+    for f in g.faces {
+        let fm=1000.0*f.area_m2*g.dx_m
+        if fm<=0.0 || !finite(fm) { return .None }
+        faces.push(Face { low:f.low,high:f.high,axis:f.axis,area:f.area_m2,mass:fm })
+        let coef=sq(f.area_m2)/fm
+        diagonal[f.low]+=coef
+        diagonal[f.high]+=coef
+    }
+    for i in 0..count { if volume[i]>0.0 && diagonal[i]<=0.0 { return .None } }
+    .Some(Model { geo:move geo,volume:volume.clone(),rows:move rows,faces:move faces,diagonal:move diagonal,mass,inertia,water,water_cells:move volume,vertical_guide:true,swept_jz:g.secant_jz_m2.clone(),active })
+}
+priv struct Attempt { geom:SpaceTimeGeometry,p:Projection }
+priv fn attempt(n:u64,cube:vloodx.vof_cube_cutcell.Cube,density:f64,dz:f64,initial_velocity:f64,dt:f64)->Option<Attempt> {
+    let .Some(g)=space_time_geometry(n,cube,dz) else { return .None }
+    let .Some(m)=swept_model(g,density) else { return .None }
+    let .Some(p)=project(m,Vec.filled(m.faces.len(),0.0),vloodx.vof_cube_cutcell.Generalized { translation:v(0.0,0.0,initial_velocity),rotation:zero() },dt) else { return .None }
+    .Some(Attempt { geom:move g,p:move p })
+}
+@derive(std.Json)
+pub struct Crossing {
+    pub n:u64
+    pub old_center_z_m:f64
+    pub new_center_z_m:f64
+    pub initial_z_ms:f64
+    pub final_z_ms:f64
+    pub displacement_m:f64
+    pub displacement_residual_m:f64
+    pub events:u64
+    pub appearing_cells:u64
+    pub disappearing_cells:u64
+    pub pressure_force_z_n:f64
+    pub max_fluid_face_speed_ms:f64
+    pub pressure_work_w:f64
+    pub pressure_energy_projection_residual_j:f64
+    pub pressure_stage_kinetic_before_j:f64
+    pub pressure_stage_kinetic_after_j:f64
+    pub body_impulse_residual_kg_ms:f64
+    pub pressure_divergence_max_s1:f64
+    pub initial_water_m3:f64
+    pub final_water_m3:f64
+    pub water_volume_drift_m3:f64
+    pub air_volume_drift_m3:f64
+    pub phase_mass_drift_kg:f64
+    pub max_gcl_residual_m3:f64
+    pub phase_balance_residual_m3:f64
+    pub water_in_appearing_cells_m3:f64
+    pub water_from_disappearing_cells_m3:f64
+    pub max_outflow_to_old_volume:f64
+    pub nonlinear_iterations:u64
+    pub phase_iterations:u64
+    pub pressure_pa:Vec<f64>
+    pub face_velocity_ms:Vec<f64>
+    pub final_water_cells_m3:Vec<f64>
+    pub actual_mass_flux_kg:Vec<f64>
+}
+
+// Initial fluid exactly at rest and completely water; prescribed initial
+// vertical body velocity, no external force during this impulse step. Solve
+// displacement consistency h=dt*q_new, not arbitrary prescribed body path.
+// The accepted candidate uses one actual pressure field; nonlinear trial
+// fields are discarded and never modify fluid/body state.
+pub fn crossing(n:u64,cube:vloodx.vof_cube_cutcell.Cube,density:f64,initial_velocity:f64,dt:f64)->Option<Crossing> {
+    if n<4 || n>48 || n%2!=0 || !finite(initial_velocity) || initial_velocity==0.0 || !finite(dt) || dt<=0.0 || dt>0.02 || abs(initial_velocity*dt)>0.4/n.to_f64() { return .None }
+    let lo=min(0.0,initial_velocity*dt)
+    let hi=max(0.0,initial_velocity*dt)
+    let .Some(a)=attempt(n,cube,density,lo,initial_velocity,dt) else { return .None }
+    let .Some(b)=attempt(n,cube,density,hi,initial_velocity,dt) else { return .None }
+    let f0=lo-a.p.body.translation.z*dt
+    let f1=hi-b.p.body.translation.z*dt
+    if f0>0.0 || f1<0.0 { return .None }
+    let accepted:Option<Attempt>=.None
+    let iterations:u64=0
+    let residual:f64=1.0
+    while iterations<48 {
+        let mid=0.5*(lo+hi)
+        let .Some(c)=attempt(n,cube,density,mid,initial_velocity,dt) else { return .None }
+        let err=mid-c.p.body.translation.z*dt
+        iterations+=1
+        if abs(err)<1e-14 { residual=abs(err)
+            accepted=.Some(move c)
+            break }
+        if err<0.0 { lo=mid } else { hi=mid }
+    }
+    let .Some(a)=move accepted else { return .None }
+    let fluxes:Vec<f64>=[]
+    let maxspeed:f64=0.0
+    for j in 0..a.geom.faces.len() {
+        let speed=a.p.face_velocity_ms[j]
+        fluxes.push(a.geom.faces[j].area_m2*speed*dt)
+        maxspeed=max(maxspeed,abs(speed))
+    }
+    // All initially available volume is real water, including exact zero
+    // in old solid cells. Appearing cells get no seeded phase: the implicit
+    // transport derives their mass from the solved pressure-driven flux.
+    let .Some(phase)=swept_phase(a.geom,a.geom.old_volume_m3,fluxes) else { return .None }
+    .Some(Crossing { n,old_center_z_m:cube.center.z,new_center_z_m:a.geom.new_cube.center.z,initial_z_ms:initial_velocity,final_z_ms:a.p.body.translation.z,displacement_m:a.geom.displacement_m,displacement_residual_m:residual,events:a.geom.events.len(),appearing_cells:a.geom.appearing_cells,disappearing_cells:a.geom.disappearing_cells,pressure_force_z_n:a.p.pressure_force_n.z,max_fluid_face_speed_ms:maxspeed,pressure_work_w:a.p.pressure_work_after_w,pressure_energy_projection_residual_j:a.p.energy_projection_error_j,pressure_stage_kinetic_before_j:a.p.kinetic_before_j,pressure_stage_kinetic_after_j:a.p.kinetic_after_j,body_impulse_residual_kg_ms:a.p.impulse_error_kg_ms,pressure_divergence_max_s1:a.p.divergence_max_s1,initial_water_m3:phase.old_water_m3,final_water_m3:phase.new_water_m3,water_volume_drift_m3:abs(phase.new_water_m3-phase.old_water_m3),air_volume_drift_m3:abs(phase.new_air_m3-phase.old_air_m3),phase_mass_drift_kg:abs(1000.0*(phase.new_water_m3-phase.old_water_m3)+1.2*(phase.new_air_m3-phase.old_air_m3)),max_gcl_residual_m3:phase.max_geometric_residual_m3,phase_balance_residual_m3:phase.max_water_balance_residual_m3,water_in_appearing_cells_m3:phase.appearing_water_m3,water_from_disappearing_cells_m3:phase.disappearing_water_m3,max_outflow_to_old_volume:phase.max_outflow_to_old_volume,nonlinear_iterations:iterations,phase_iterations:phase.iterations,pressure_pa:move a.p.pressure_pa,face_velocity_ms:move a.p.face_velocity_ms,final_water_cells_m3:move phase.water_m3,actual_mass_flux_kg:move phase.mass_face_flux_kg })
+}
+
+test "space-time crossing actual cube passes seam with coupled pressure and conservative fluid phase" {
+    let cube=vloodx.vof_cube_cutcell.Cube { center:v(0.2,0.2,0.3499),edge_m:0.1 }
+    let .Some(a)=crossing(8,cube,600.0,0.3,1.0/120.0) else { assert false
+        return }
+    assert a.new_center_z_m>0.35 && a.events>=3 && a.displacement_residual_m<1e-13
+    assert a.appearing_cells>0 && a.disappearing_cells>0
+    assert a.water_in_appearing_cells_m3>0.0 && a.water_from_disappearing_cells_m3>0.0
+    assert a.final_z_ms>0.0 && a.final_z_ms<a.initial_z_ms && a.pressure_force_z_n<0.0
+    assert a.max_fluid_face_speed_ms>0.0 && a.water_volume_drift_m3<1e-10
+    assert a.max_gcl_residual_m3<1e-12 && a.phase_balance_residual_m3<1e-12
+    assert a.pressure_energy_projection_residual_j<1e-9 && a.body_impulse_residual_kg_ms<1e-12 && a.pressure_divergence_max_s1<1e-6
+}
+
+pub fn sweep_measure(n:u64,up:bool)->Option<Crossing> {
+    // Off-grid horizontal placement avoids numerical zero-width slivers;
+    // z faces still cross their actual grid planes at all three spacings.
+    let seam=0.35
+    let cube=vloodx.vof_cube_cutcell.Cube { center:v(0.197,0.183,seam+(if up { -0.0001 } else { 0.0001 })),edge_m:0.1 }
+    crossing(n,cube,600.0,if up { 0.3 } else { -0.3 },1.0/120.0)
+}
+
+test "space-time crossing implicit two-phase transport uses actual geometric flux and rejects fabricated flux" {
+    let cube=vloodx.vof_cube_cutcell.Cube { center:v(0.2,0.2,0.3499),edge_m:0.1 }
+    let .Some(r)=crossing(8,cube,600.0,0.3,1.0/120.0) else { assert false
+        return }
+    let .Some(g)=space_time_geometry(8,cube,r.displacement_m) else { assert false
+        return }
+    let .Some(m)=new_phase(8,cube,600.0,0.35,[],true) else { assert false
+        return }
+    let fluxes:Vec<f64>=[]
+    for i in 0..g.faces.len() { fluxes.push(g.faces[i].area_m2*r.face_velocity_ms[i]/120.0) }
+    let .Some(a)=swept_phase(g,m.water_cells,fluxes) else { assert false
+        return }
+    let .Some(b)=swept_phase(g,m.water_cells,fluxes) else { assert false
+        return }
+    assert a.water_m3==b.water_m3 && a.mass_face_flux_kg==b.mass_face_flux_kg
+    assert abs(a.old_water_m3-a.new_water_m3)<1e-10 && abs(a.old_air_m3-a.new_air_m3)<1e-10
+    assert a.max_water_balance_residual_m3<1e-12 && a.max_air_balance_residual_m3<1e-12
+    assert a.appearing_water_m3>0.0
+    assert swept_phase(g,m.water_cells,Vec.filled(g.faces.len(),0.0)).is_none()
+}
+
+// Keep the exactly centered horizontal comparison explicit; at n=24 its
+// decimal grid produces near-zero slivers and is not qualified.
+pub fn sweep_centered(n:u64,up:bool)->Option<Crossing> {
+    let cube=vloodx.vof_cube_cutcell.Cube { center:v(0.2,0.2,0.35+(if up { -0.0001 } else { 0.0001 })),edge_m:0.1 }
+    crossing(n,cube,600.0,if up { 0.3 } else { -0.3 },1.0/120.0)
+}
+
+pub fn centered_minimum_fraction(n:u64,dz:f64)->Option<f64> {
+    let cube=vloodx.vof_cube_cutcell.Cube { center:v(0.2,0.2,0.3499),edge_m:0.1 }
+    let .Some(g)=space_time_geometry(n,cube,dz) else { return .None }
+    let smallest=1.0
+    for volume in g.average_volume_m3 { if volume>0.0 { smallest=min(smallest,volume/(g.dx_m*g.dx_m*g.dx_m)) } }
+    .Some(smallest)
+}
+
+test "space-time crossing deterministic actual pressure and phase arrays" {
+    let .Some(a)=sweep_measure(8,true) else { assert false
+        return }
+    let .Some(b)=sweep_measure(8,true) else { assert false
+        return }
+    assert a.pressure_pa==b.pressure_pa && a.face_velocity_ms==b.face_velocity_ms
+    assert a.final_water_cells_m3==b.final_water_cells_m3 && a.actual_mass_flux_kg==b.actual_mass_flux_kg
+    assert a.new_center_z_m==b.new_center_z_m && a.final_z_ms==b.final_z_ms
+    assert a.phase_mass_drift_kg<1e-9
+}

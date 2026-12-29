@@ -1,0 +1,317 @@
+namespace vloodx.vof_coupled_projection
+
+// Exact finite-volume remap for one axis-aligned vertical translation
+// segment which crosses no cell plane. Same-pressure projected face volume
+// flux is used once; no second pressure or extra body impulse. Geometry
+// change equals J_z*dt exactly on such a segment. A seam requires a future
+// topology-aware swept remap and is an explicit atomic stop.
+@derive(std.Json)
+pub struct Remap {
+    pub new_water_m3:Vec<f64>
+    pub geometry_volume_before_m3:f64
+    pub geometry_volume_after_m3:f64
+    pub water_before_m3:f64
+    pub water_after_m3:f64
+    pub air_before_m3:f64
+    pub air_after_m3:f64
+    pub max_local_geometric_residual_m3:f64
+    pub max_local_phase_volume_residual_m3:f64
+    pub max_outgoing_fraction:f64
+    pub water_roundoff_m3:f64
+    pub signed_swept_volume_m3:f64
+}
+priv fn crosses_plane(old:f64,next:f64,dx:f64,n:u64)->bool {
+    if old==next { return false }
+    let lo=min(old,next)
+    let hi=max(old,next)
+    for j in 1..n {
+        let grid=j.to_f64()*dx
+        if lo<=grid && hi>=grid { return true }
+    }
+    false
+}
+priv fn same_segment(m:Model,cube:vloodx.vof_cube_cutcell.Cube)->bool {
+    let old=m.geo.cube
+    if old.center.x!=cube.center.x || old.center.y!=cube.center.y || old.edge_m!=cube.edge_m || !valid(cube.center) { return false }
+    let half=0.5*old.edge_m
+    !crosses_plane(old.center.z-half,cube.center.z-half,m.geo.dx_m,m.geo.nz) && !crosses_plane(old.center.z+half,cube.center.z+half,m.geo.dx_m,m.geo.nz)
+}
+priv fn geometry_volume(g:vloodx.vof_cube_cutcell.Geometry)->Vec<f64> {
+    let dx=g.dx_m
+    let out:Vec<f64>=Vec.filled(g.nx*g.ny*g.nz,dx*dx*dx)
+    let half=0.5*g.cube.edge_m
+    let low=minus(g.cube.center,v(half,half,half))
+    let high=plus(g.cube.center,v(half,half,half))
+    for c in g.cells {
+        let covered=low.x<=c.x.to_f64()*dx && high.x>=(c.x+1).to_f64()*dx && low.y<=c.y.to_f64()*dx && high.y>=(c.y+1).to_f64()*dx && low.z<=c.z.to_f64()*dx && high.z>=(c.z+1).to_f64()*dx
+        out[c.index]=if covered { 0.0 } else { c.available_m3 }
+    }
+    move out
+}
+// Conservative donor phase transport using actual integrated face volume
+// flux f=A_old*u*dt, shared once. Advect water and complement air separately.
+// Same-cell available volume changes supplied by exact new geometry. No
+// redistributed residual or seeded water. Roundoff clipping is recorded.
+pub fn remap_segment(m:Model,next:vloodx.vof_cube_cutcell.Geometry,u:Vec<f64>,dt:f64)->Option<Remap> {
+    if !finite(dt) || dt<=0.0 || dt>0.02 || u.len()!=m.faces.len() || next.nx!=m.geo.nx || next.ny!=m.geo.ny || next.nz!=m.geo.nz || next.dx_m!=m.geo.dx_m || !same_segment(m,next.cube) { return .None }
+    let count=m.volume.len()
+    let nextv=geometry_volume(next)
+    let w=m.water_cells.clone()
+    let air:Vec<f64>=Vec.filled(count,0.0)
+    let net:Vec<f64>=Vec.filled(count,0.0)
+    let outgoing:Vec<f64>=Vec.filled(count,0.0)
+    let gv0:f64=0.0
+    let gv1:f64=0.0
+    let w0:f64=0.0
+    let a0:f64=0.0
+    for i in 0..count {
+        if (m.volume[i]==0.0)!=(nextv[i]==0.0) { return .None }
+        air[i]=m.volume[i]-w[i]
+        gv0+=m.volume[i]
+        gv1+=nextv[i]
+        w0+=w[i]
+        a0+=air[i]
+    }
+    for i in 0..m.faces.len() {
+        let f=m.faces[i]
+        if !finite(u[i]) { return .None }
+        let transport=f.area*u[i]*dt
+        let donor=if transport>=0.0 { f.low } else { f.high }
+        if m.volume[donor]<=0.0 { return .None }
+        let alpha=m.water_cells[donor]/m.volume[donor]
+        let wf=transport*alpha
+        let af=transport-wf
+        w[f.low]-=wf
+        w[f.high]+=wf
+        air[f.low]-=af
+        air[f.high]+=af
+        net[f.low]-=transport
+        net[f.high]+=transport
+        outgoing[donor]+=abs(transport)
+    }
+    let max_geo:f64=0.0
+    let max_phase:f64=0.0
+    let cfl:f64=0.0
+    let w1:f64=0.0
+    let a1:f64=0.0
+    let clip:f64=0.0
+    let swept:f64=0.0
+    let tolerance=1e-9*m.geo.dx_m*m.geo.dx_m*m.geo.dx_m
+    for i in 0..count {
+        let delta=nextv[i]-m.volume[i]
+        swept+=delta
+        max_geo=max(max_geo,abs(delta-net[i]))
+        max_phase=max(max_phase,abs(w[i]+air[i]-nextv[i]))
+        if m.volume[i]>0.0 { cfl=max(cfl,outgoing[i]/m.volume[i]) }
+        if !finite(w[i]) || !finite(air[i]) || w[i]<-tolerance || air[i]<-tolerance || w[i]>nextv[i]+tolerance || air[i]>nextv[i]+tolerance { return .None }
+        let bounded=max(0.0,min(nextv[i],w[i]))
+        clip+=bounded-w[i]
+        w[i]=bounded
+        w1+=w[i]
+        // Physical state owns water volume and complement available air.
+        // Any discrepancy from independently transported air is measured.
+        a1+=nextv[i]-w[i]
+    }
+    if cfl>0.5 || max_geo>tolerance || max_phase>tolerance { return .None }
+    .Some(Remap { new_water_m3:move w,geometry_volume_before_m3:gv0,geometry_volume_after_m3:gv1,water_before_m3:w0,water_after_m3:w1,air_before_m3:a0,air_after_m3:a1,max_local_geometric_residual_m3:max_geo,max_local_phase_volume_residual_m3:max_phase,max_outgoing_fraction:cfl,water_roundoff_m3:clip,signed_swept_volume_m3:swept })
+}
+
+pub struct MovingSegment {
+    priv model:Model
+    priv body_id:u64
+    priv faces_ms:Vec<f64>
+    priv body_z_ms:f64
+    priv solid_density:f64
+    priv time_s:f64
+    priv water_initial_m3:f64
+}
+@derive(std.Json)
+pub struct MovingReport {
+    pub time_s:f64
+    pub body_id:u64
+    pub center_z_m:f64
+    pub body_z_ms:f64
+    pub pressure_force_z_n:f64
+    pub water_volume_m3:f64
+    pub water_initial_m3:f64
+    pub air_volume_m3:f64
+    pub total_available_fluid_m3:f64
+    pub geometric_error_m3:f64
+    pub phase_error_m3:f64
+    pub water_roundoff_m3:f64
+    pub projection_energy_error_j:f64
+    pub transport_kinetic_change_j:f64
+    pub pressure_work_w:f64
+    pub faces:u64
+}
+pub fn moving_new(n:u64,cube:vloodx.vof_cube_cutcell.Cube,density:f64,height:f64)->Option<MovingSegment> { moving_new_id(n,cube,density,height,1) }
+
+pub fn moving_new_id(n:u64,cube:vloodx.vof_cube_cutcell.Cube,density:f64,height:f64,body_id:u64)->Option<MovingSegment> {
+    if body_id==0 { return .None }
+    let .Some(m)=new_phase(n,cube,density,height,[],true) else { return .None }
+    let water=m.water
+    let u:Vec<f64>=Vec.filled(m.faces.len(),0.0)
+    .Some(MovingSegment { model:move m,body_id,faces_ms:move u,body_z_ms:0.0,solid_density:density,time_s:0.0,water_initial_m3:water })
+}
+// Physical pressure/velocity substep + conservative remap in a vertical
+// guide (lateral and angular constraints explicit). This is deliberately
+// a local moving segment, NOT full nonlinear momentum transport. Advection
+// of velocity across moving dual volumes remains future; same face-key
+// velocities retained and actual kinetic change from changing mass logged.
+// Any failure leaves the entire moving authority unchanged.
+pub fn moving_step(mut s:MovingSegment,dt:f64)->Option<MovingReport> {
+    if !finite(dt) || dt<=0.0 || dt>0.02 { return .None }
+    let predicted=s.faces_ms.clone()
+    for i in 0..s.model.faces.len() { if s.model.faces[i].axis==2 { predicted[i]-=9.81*dt } }
+    let body=vloodx.vof_cube_cutcell.Generalized { translation:v(0.0,0.0,s.body_z_ms-9.81*dt),rotation:zero() }
+    let .Some(p)=project(s.model,predicted,body,dt) else { return .None }
+    let old=s.model.geo.cube
+    let cube=vloodx.vof_cube_cutcell.Cube { center:plus(old.center,v(0.0,0.0,p.body.translation.z*dt)),edge_m:old.edge_m }
+    let n=s.model.geo.nx
+    let .Some(g)=vloodx.vof_cube_cutcell.build(n,n,s.model.geo.nz,s.model.geo.dx_m,cube) else { return .None }
+    let .Some(r)=remap_segment(s.model,g,p.face_velocity_ms,dt) else { return .None }
+    let .Some(next)=new_phase(n,cube,s.solid_density,0.3,r.new_water_m3,true) else { return .None }
+    if next.faces.len()!=s.model.faces.len() { return .None }
+    for i in 0..next.faces.len() {
+        let a=s.model.faces[i]
+        let b=next.faces[i]
+        if a.low!=b.low || a.high!=b.high || a.axis!=b.axis { return .None }
+    }
+    let transport_delta=kinetic(next,p.face_velocity_ms,p.body)-p.kinetic_after_j
+    let force=p.pressure_force_n.z
+    let energy=p.energy_projection_error_j
+    let work=p.pressure_work_after_w
+    let speed=p.body.translation.z
+    s.model=move next
+    s.faces_ms=move p.face_velocity_ms
+    s.body_z_ms=speed
+    s.time_s+=dt
+    .Some(MovingReport { time_s:s.time_s,body_id:s.body_id,center_z_m:cube.center.z,body_z_ms:speed,pressure_force_z_n:force,water_volume_m3:s.model.water,water_initial_m3:s.water_initial_m3,air_volume_m3:r.air_after_m3,total_available_fluid_m3:r.geometry_volume_after_m3,geometric_error_m3:r.max_local_geometric_residual_m3,phase_error_m3:r.max_local_phase_volume_residual_m3,water_roundoff_m3:r.water_roundoff_m3,projection_energy_error_j:energy,transport_kinetic_change_j:transport_delta,pressure_work_w:work,faces:s.model.faces.len() })
+}
+
+@derive(std.Json)
+pub struct MovingMeasure {
+    pub n:u64
+    pub density_kg_m3:f64
+    pub requested_steps:u64
+    pub accepted_steps:u64
+    pub seam_stop:bool
+    pub stop_reason:str
+    pub adaptive:bool
+    pub min_accepted_dt_s:f64
+    pub body_id:u64
+    pub time_s:f64
+    pub initial_z_m:f64
+    pub final_z_m:f64
+    pub final_velocity_ms:f64
+    pub max_water_drift_m3:f64
+    pub max_geometric_error_m3:f64
+    pub max_phase_error_m3:f64
+    pub max_projection_energy_error_j:f64
+    pub max_pressure_work_w:f64
+    pub cumulative_transport_kinetic_change_j:f64
+    pub cumulative_water_roundoff_m3:f64
+    pub final_water_m3:f64
+}
+// Diagnose without modifying authoritative state. Does not synthesize a
+// recovery step or suppress a real rejection.
+priv fn rejection(s:MovingSegment,dt:f64)->str {
+    let u=s.faces_ms.clone()
+    for i in 0..s.model.faces.len() { if s.model.faces[i].axis==2 { u[i]-=9.81*dt } }
+    let .Some(p)=project(s.model,u,vloodx.vof_cube_cutcell.Generalized { translation:v(0.0,0.0,s.body_z_ms-9.81*dt),rotation:zero() },dt) else { return "pressure_rejected" }
+    let old=s.model.geo.cube
+    let cube=vloodx.vof_cube_cutcell.Cube { center:plus(old.center,v(0.0,0.0,p.body.translation.z*dt)),edge_m:old.edge_m }
+    if !same_segment(s.model,cube) { return "seam_requires_topology_remap" }
+    let .Some(g)=vloodx.vof_cube_cutcell.build(s.model.geo.nx,s.model.geo.ny,s.model.geo.nz,s.model.geo.dx_m,cube) else { return "geometry_rejected" }
+    let outgoing:Vec<f64>=Vec.filled(s.model.volume.len(),0.0)
+    for i in 0..s.model.faces.len() {
+        let f=s.model.faces[i]
+        let flux=f.area*p.face_velocity_ms[i]*dt
+        outgoing[if flux>=0.0 { f.low } else { f.high }]+=abs(flux)
+    }
+    for i in 0..outgoing.len() { if s.model.volume[i]>0.0 && outgoing[i]/s.model.volume[i]>0.5 { return "cut_cell_cfl" } }
+    let .Some(r)=remap_segment(s.model,g,p.face_velocity_ms,dt) else { return "phase_or_geometric_residual" }
+    let .Some(next)=new_phase(s.model.geo.nx,cube,s.solid_density,0.3,r.new_water_m3,true) else { return "next_cut_cell_admission" }
+    if next.faces.len()!=s.model.faces.len() { return "face_topology_changed" }
+    "face_key_or_unknown"
+}
+pub fn moving_measure(n:u64,density:f64,steps:u64,dt:f64)->Option<MovingMeasure> { moving_measure_mode(n,density,steps,dt,false) }
+
+pub fn moving_measure_mode(n:u64,density:f64,steps:u64,dt:f64,adaptive:bool)->Option<MovingMeasure> {
+    let cube=vloodx.vof_cube_cutcell.Cube { center:v(0.197,0.183,0.311),edge_m:0.1 }
+    let .Some(s)=moving_new(n,cube,density,0.3) else { return .None }
+    let accepted:u64=0
+    let water:f64=0.0
+    let geo:f64=0.0
+    let phase:f64=0.0
+    let energy:f64=0.0
+    let work:f64=0.0
+    let kinetic:f64=0.0
+    let roundoff:f64=0.0
+    let reason:str="requested_steps_complete"
+    let mindt=dt
+    for _ in 0..steps {
+        let local=dt
+        let attempt=moving_step(mut s,local)
+        if adaptive {
+            for _ in 0..7 {
+                if attempt.is_some() { break }
+                local*=0.5
+                attempt=moving_step(mut s,local)
+            }
+        }
+        let .Some(r)=move attempt else { reason=rejection(s,local)
+            break }
+        mindt=min(mindt,local)
+        accepted+=1
+        water=max(water,abs(r.water_volume_m3-r.water_initial_m3))
+        geo=max(geo,r.geometric_error_m3)
+        phase=max(phase,r.phase_error_m3)
+        energy=max(energy,r.projection_energy_error_j)
+        work=max(work,abs(r.pressure_work_w))
+        kinetic+=r.transport_kinetic_change_j
+        roundoff+=r.water_roundoff_m3
+    }
+    .Some(MovingMeasure { n,density_kg_m3:density,requested_steps:steps,accepted_steps:accepted,seam_stop:reason=="seam_requires_topology_remap",stop_reason:move reason,adaptive,min_accepted_dt_s:mindt,body_id:s.body_id,time_s:s.time_s,initial_z_m:cube.center.z,final_z_m:s.model.geo.cube.center.z,final_velocity_ms:s.body_z_ms,max_water_drift_m3:water,max_geometric_error_m3:geo,max_phase_error_m3:phase,max_projection_energy_error_j:energy,max_pressure_work_w:work,cumulative_transport_kinetic_change_j:kinetic,cumulative_water_roundoff_m3:roundoff,final_water_m3:s.model.water })
+}
+
+pub fn moving_snapshot(s:MovingSegment)->(f64,f64,f64,Vec<f64>,Vec<f64>) { (s.time_s,s.model.geo.cube.center.z,s.body_z_ms,s.model.water_cells.clone(),s.faces_ms.clone()) }
+
+test "moving cube segment rejects invented volume flux and crossing seam" {
+    let cube=vloodx.vof_cube_cutcell.Cube { center:v(0.197,0.183,0.311),edge_m:0.1 }
+    let .Some(m)=new_phase(8,cube,100.0,0.3,[],true) else { assert false
+        return }
+    let .Some(g)=vloodx.vof_cube_cutcell.build(8,8,12,0.05,vloodx.vof_cube_cutcell.Cube { center:plus(cube.center,v(0.0,0.0,0.001)),edge_m:cube.edge_m }) else { assert false
+        return }
+    assert remap_segment(m,g,Vec.filled(m.faces.len(),0.0),1.0/120.0).is_none()
+    let .Some(seam)=vloodx.vof_cube_cutcell.build(8,8,12,0.05,vloodx.vof_cube_cutcell.Cube { center:plus(cube.center,v(0.0,0.0,0.04)),edge_m:cube.edge_m }) else { assert false
+        return }
+    assert !same_segment(m,seam.cube)
+    assert remap_segment(m,seam,Vec.filled(m.faces.len(),0.0),1.0/120.0).is_none()
+}
+
+test "moving cube segment same-pressure actual phase remap exact replay and atomic rejection" {
+    let cube=vloodx.vof_cube_cutcell.Cube { center:v(0.197,0.183,0.311),edge_m:0.1 }
+    let .Some(a)=moving_new_id(8,cube,100.0,0.3,9001) else { assert false
+        return }
+    let .Some(b)=moving_new_id(8,cube,100.0,0.3,9001) else { assert false
+        return }
+    let initial=moving_snapshot(a)
+    assert moving_step(mut a,-0.01).is_none()
+    let unchanged=moving_snapshot(a)
+    assert initial.0==unchanged.0 && initial.1==unchanged.1 && initial.2==unchanged.2 && initial.3==unchanged.3 && initial.4==unchanged.4
+    for _ in 0..5 {
+        let .Some(ra)=moving_step(mut a,1.0/120.0) else { assert false
+            return }
+        let .Some(rb)=moving_step(mut b,1.0/120.0) else { assert false
+            return }
+        assert ra.body_id==9001 && rb.body_id==9001 && ra.center_z_m==rb.center_z_m
+        assert ra.geometric_error_m3<1e-12 && ra.phase_error_m3<1e-12
+        assert abs(ra.water_volume_m3-ra.water_initial_m3)<1e-10 && ra.projection_energy_error_j<1e-10
+        assert ra.body_z_ms>0.0
+    }
+    let sa=moving_snapshot(a)
+    let sb=moving_snapshot(b)
+    assert sa.0==sb.0 && sa.1==sb.1 && sa.2==sb.2 && sa.3==sb.3 && sa.4==sb.4
+    assert sa.1>initial.1 && sa.3!=initial.3
+}
