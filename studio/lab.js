@@ -31,6 +31,7 @@ const shade=(hex,f)=>"#"+[1,3,5].map(i=>Math.round(Math.min(255,parseInt(hex.sub
 let palette=[],rgb=new Map(),rgbBytes=new Map();
 let staticFaces=0,staticFloats=0,waterSurfaces=[],landSurfaces=[];
 let shadows=null,shadeLookup=new Map();
+let phaseMarks=new Map();
 let waterHeights=null,lastWaterRuns=null;
 const themes={
   6:["#000000","#343957","#ffaa55","#58caff","#d18c72","#bfafd8","#75e8ff","#252941","#425566","#bc66df","#ffd58c","#6084aa","#8d76a0"],
@@ -43,7 +44,7 @@ const themes={
 };
 function setPalette(id){
  colors=themes[id]||baseColors;
- palette=colors.map((h,m)=>Array.from({length:4},(_,v)=>{
+ palette=[...colors,"#afe8fc","#e9e9f4","#59472f"].map((h,m)=>Array.from({length:4},(_,v)=>{
  const noise=(v-1.5)*(m===11||m===9?.055:.025);
  return m===3?[shade(h,1.04+noise*3),shade(h,.89+noise),shade(h,.79+noise)]:[shade(h,1.12+noise),shade(h,.84+noise),shade(h,.64+noise)];
  }));
@@ -256,6 +257,16 @@ function decodeWater(s){
 }
 function updateStats(result){
  const s=result.state;
+ const env=s.environment;
+ $("environment").hidden=s.depth===1||!env;
+ if(env){
+  const flow=env.projected?"CFD · 8 × 8":env.detailed?"CFD waiting for open water":env.flow?"Shallow water · 8 × 8":"";
+  const lines=[];
+  if(flow)lines.push(flow,"Origin "+env.x0+", "+env.y0+" · "+env.wet+"/64 wet","Hydro "+fmt(env.hydro_steps)+" · CFD "+fmt(env.cfd_steps));
+  if(env.supply_mm3)lines.push("Rain · "+env.rain_ticks+" ticks left","Runoff "+fmt(env.runoff_cells)+" cells · Soil "+(env.soil_mm3/1e6).toFixed(2)+" L","Stored "+(env.retained_mm3/1e6).toFixed(2)+" L · Eroded "+fmt(env.eroded));
+  if(env.thermal_contacts)lines.push("Heat exchanges "+fmt(env.thermal_contacts));
+  $("climateReport").textContent=lines.join("\n");
+ }
  $("viscosity").value=String(s.water_resistance||0);
  $("viscosity").disabled=!!s.bodies?.length;
  $("tiles").textContent=fmt(s.mesh_tiles||0);
@@ -278,7 +289,14 @@ function updateStats(result){
  $("effectMoves").textContent=s.assembly_state===2?fmt(s.assembly_fragments)+" original fragments":s.assembly_state===1?fmt(s.assembly_moves)+" grouped moves":fmt(s.effect_total||0)+" relocated";
 }
 function apply(result,force=false){
- const s=result.state;const waveChanged=!lastWaterRuns||lastWaterRuns.length!==(s.water_runs||[]).length||(s.water_runs||[]).some((v,i)=>v!==lastWaterRuns[i]);const changed=force||!state||state.width!==s.width||state.depth!==s.depth||state.height!==s.height||!lastRuns||lastRuns.length!==s.runs.length||s.runs.some((v,i)=>v!==lastRuns[i]);
+ const s=result.state;
+ const marks=s.phase_marks||[],previous=state?.phase_marks||[];
+ const phaseChanged=marks.length!==previous.length||marks.some((v,i)=>v!==previous[i]);
+ if(force||phaseChanged){
+  phaseMarks=new Map();
+  for(let i=0;i<marks.length;i+=2)phaseMarks.set(marks[i],marks[i+1]);
+ }
+ const waveChanged=!lastWaterRuns||lastWaterRuns.length!==(s.water_runs||[]).length||(s.water_runs||[]).some((v,i)=>v!==lastWaterRuns[i]);const changed=force||phaseChanged||!state||state.width!==s.width||state.depth!==s.depth||state.height!==s.height||!lastRuns||lastRuns.length!==s.runs.length||s.runs.some((v,i)=>v!==lastRuns[i]);
  if(s.effect_age!==state?.effect_age)effectStamp=performance.now();
  if(s.assembly_state===2&&state?.assembly_state===1)breakTick=s.tick;
  if(s.orb_state===1 && (s.orb_age!==state?.orb_age||state?.orb_state!==1)){
@@ -306,8 +324,18 @@ function action(fn){
 function resume(){
  if(!playing&&pending<=1){setPlaying(true);loop()}
 }
+const climateTips={
+ hydro:"Click water to center the flow solver.",
+ cfd:"Click open water. CFD needs 8 × 8 connected wet columns at one level.",
+ shower:"Click terrain to supply a 40-tick rain front.",
+ freeze:"Click water to freeze it or soil to cool it.",
+ melt:"Click ice to melt it or soil to warm it.",
+ evaporate:"Click water to create a rising vapor parcel.",
+ condense:"Click a vapor parcel to return it to liquid."
+};
 function tool(next){
- mode=next;
+ $("climateHint").textContent=climateTips[next]||"Choose a tool and click the landscape.";
+ mode=next;refreshAtmosphere();
  const aiming=mode==="drop";
  $("throw").setAttribute("aria-pressed",String(aiming));
  $("throw").title=aiming?"Cancel aiming (Esc)":"Select a target in the world";
@@ -335,7 +363,7 @@ async function resetScene(i){
  for(const id of ["rotate","renderer"])$(id).disabled=flat;
  for(const id of ["solver","grid","radius","material"])$(id).disabled=rigid;
  for(const button of document.querySelectorAll("[data-mode]")){
-  button.disabled=rigid||(flat&&button.dataset.mode==="ripple");
+  button.disabled=rigid||(flat&&(button.dataset.mode==="ripple"||Object.hasOwn(climateTips,button.dataset.mode)));
  }
  for(const id of ["effect","weather","stopFx","throw","bomb"])$(id).hidden=flat||s.assembly_state!==0;
  document.querySelector(".powers").hidden=flat||s.assembly_state!==0;
@@ -402,7 +430,7 @@ $("renderer").onchange=()=>{
  render()
 };
 $("solver").onchange=()=>status($("solver").value==="cached"?"Active-cell traversal enabled":"Dense reference traversal enabled");
-$("tools").onclick=e=>{
+for(const id of ["tools","climateTools"])$(id).onclick=e=>{
  const b=e.target.closest("button[data-mode]");if(!b||b.disabled)return;
  tool(b.dataset.mode);status("Tool · "+b.textContent);
 };
@@ -549,7 +577,8 @@ function renderIso(reuse){
   if(!top&&!sideU&&!sideV)continue;
   const x=index%state.width,y=Math.floor(index/state.width)%state.depth,z=Math.floor(index/(state.width*state.depth));
   const [u,v]=orient(x,y);const hit={x,y,z,material:m};
-  const wave=m===3&&top&&waterHeights;
+  const phase=phaseMarks.get(index);
+  const wave=m===3&&!phase&&top&&waterHeights;
   let level=(x*17+y*13+z*7)%4;
   if(wave){
    const shore=(x>0&&cell(x-1,y,z)!==3)||(x+1<state.width&&cell(x+1,y,z)!==3)||
@@ -558,7 +587,7 @@ function renderIso(reuse){
    const slope=waterHeights[y*state.width+x]-(x?waterHeights[y*state.width+x-1]:0);
    level=Math.max(0,Math.min(3,base+Math.round(slope/16)));
   }
-  const pal=palette[m][level];
+  const pal=palette[phase?phase+10:m][level];
   const tone=face=>shadows[index]?shadeLookup.get(pal[face]):pal[face];
   const T=(a,b)=>P(u+a,v+b,z+1+(wave?waveCorner(x,y,z,a,b,axisU,axisV):0));
   if(sideU)polygon([P(u+1,v,z),P(u+1,v+1,z),T(1,1),T(1,0)],tone(1),{...hit,normal:[...axisU,0]});
@@ -673,9 +702,34 @@ function fountainAtmosphere(progress,age){
  fx.restore()
 }
 let fxFrame=0;
+function drawEnvironment(){
+ if(transform.flat)return;
+ fx.save();
+ if(mode==="hydro"||mode==="cfd"){
+  fx.lineWidth=1.3;
+  fx.strokeStyle=state.environment?.projected?"#ffda88":"#90fff4";
+  for(const {x,y,z,u,v} of state.flow_samples||[]){
+   const [a,b]=worldPoint(x,y,z);
+   const [c,d]=worldPoint(x+u,y+v,z);
+   const scale=Math.min(12,1/Math.max(.01,Math.hypot(u,v)));
+   fx.beginPath();fx.moveTo(a,b);fx.lineTo(a+(c-a)*scale,b+(d-b)*scale);fx.stroke();
+   fx.fillStyle=fx.strokeStyle;fx.fillRect(a-1,b-1,2,2);
+  }
+ }
+ const hits=state.rain_hits||[];
+ fx.strokeStyle="#a1deff";fx.lineWidth=1.5;
+ for(let i=0;i<hits.length;i+=3){
+  const col=hits[i],z=hits[i+1],amount=hits[i+2];
+  const [x,y]=worldPoint(col%state.width,Math.floor(col/state.width),z);
+  fx.globalAlpha=Math.min(.9,.35+amount/5000000);
+  fx.beginPath();fx.moveTo(x,y);fx.lineTo(x,y-Math.min(42,Math.log1p(amount)*2));fx.stroke();
+ }
+ fx.restore();
+}
 function drawAtmosphere(now){
  fxFrame=0;fx.clearRect(0,0,width,height);if(!state||!transform)return;
  const active=state.effect_running??(state.effect_kind&&state.effect_age<state.effect_duration);
+ drawEnvironment();
  if(state.orb_state===1){
   fx.save();fx.globalCompositeOperation="screen";const s=transform.scale;
   for(let i=1;i<orbTrail.length;i++){
@@ -733,12 +787,17 @@ function editHit(hit,op,openAir=false){
    status("Native microscope opened");return;
   }
   if(op==="inspect"){
-   $("inspector").textContent=`(${args.x},${args.y},${args.z}) · ${names[s.material]} #${s.id} · ${["bonded","assembly","loose"][s.mode]||"normal"} · bonds ${s.bonds||0} · v(${s.vx||0},${s.vy||0},${s.vz||0})`;
+   $("inspector").textContent=`(${args.x},${args.y},${args.z}) · ${names[s.material]} #${s.id} · ${["bonded","assembly","loose","ice","vapor"][s.mode]||"normal"} · moisture ${s.moisture||0} mm³ · bonds ${s.bonds||0} · v(${s.vx||0},${s.vy||0},${s.vz||0})`;
    status("Native cell inspected");return;
   }
   const before=state.occupied;
   apply(result,true);
   $("inspector").textContent=`(${args.x},${args.y},${args.z}) · ${op}`;
+  if(Object.hasOwn(climateTips,op)){
+   status("Native "+op+" · "+args.x+", "+args.y+", "+args.z);
+   if(prefs.auto)resume();
+   return;
+  }
   if(op==="drop"){status("Arcade prism descending");resume();return}
   if(op==="ripple"){status("Water disturbed");resume();return}
   if(before===s.occupied){status("No editable matter selected");return}

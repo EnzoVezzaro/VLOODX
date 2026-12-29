@@ -115,3 +115,10 @@ default 9810) for voxel scenes. Omit both for scene defaults. A custom gravity
 requires a metric edge. Scenario 16 has fixed SI geometry. Invalid profiles
 leave the current world intact. The drop operation sweeps the selected
 column to its first native contact, even when the selected material moves.
+
+In vloodx_lab use hydro or cfd with wet x,y, shower with x,y, and freeze,
+melt, evaporate or condense with x,y,z. Inspect environment, phase_marks
+(index and mode pairs, 3 ice, 4 vapor, 5 moist soil), flow_samples and
+rain_hits (column, height, deposited mm³). Rain budget equals air plus
+retained plus soil plus removed soil plus cumulative runoff times cell volume.
+Runoff is a transfer counter, never add it again to world occupancy.

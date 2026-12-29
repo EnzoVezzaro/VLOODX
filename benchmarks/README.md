@@ -116,3 +116,8 @@ A sampled CPU draw took 24.8 ms and a GPU timer sample took 1.22 ms. The
 asynchronous samples need not be from the same frame. Neither is total
 frame latency. The cached and full coast screenshot crops (1230×525 at
 300,255) differed by zero pixels in this run.
+
+The validation script also runs vloodx.environment_benchmark.main. The
+32 × 16 × 16 fixture times 40 native ticks including local hydro and CFD,
+a storm, bank failure, heat exchange and linked 1000× material detail.
+Construction, snapshots, drawing and transport are outside the timer.

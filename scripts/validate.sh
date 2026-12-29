@@ -26,3 +26,5 @@ blood build vloodx.microcells.main --release -o build/vloodx-microcells
 ./build/vloodx-microcells
 blood build vloodx.rigid.main --release -o build/vloodx-rigid
 ./build/vloodx-rigid
+blood build vloodx.environment_benchmark.main --release -o build/vloodx-environment
+./build/vloodx-environment

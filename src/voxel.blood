@@ -2,6 +2,8 @@ namespace vloodx.voxel
 
 @derive(Copy, std.Json)
 pub struct Voxel {
+    pub heat:i64
+    pub moisture:u64
     pub owner:u64
     pub id: u64
     pub material: u8
@@ -74,7 +76,7 @@ pub struct World {
     priv orb_hit_id:u64
 }
 
-priv fn empty() -> Voxel { Voxel { owner:0,id: 0, material: 0, moved: 0, mode: 0, bonds:0, vx:0,vy:0,vz:0,rx:0,ry:0,rz:0 } }
+priv fn empty() -> Voxel { Voxel { heat:0,moisture:0,owner:0,id: 0, material: 0, moved: 0, mode: 0, bonds:0, vx:0,vy:0,vz:0,rx:0,ry:0,rz:0 } }
 
 pub fn new(width: u64, depth: u64, height: u64) -> Option<World> {
     if width < 1 || depth < 1 || height < 1 || width > 192 || depth > 128 || height > 96 {
@@ -120,7 +122,7 @@ pub fn put(mut w: World, x: i64, y: i64, z: i64, material: u8) -> bool {
     if w.cells[i].material != 0 { return false }
     if w.linked && (vloodx.microcells.reserved(w.fine,i) || !vloodx.microcells.set_block(mut w.fine,x.to_u64(),y.to_u64(),z.to_u64(),material)) { return false }
     invalidate(mut w,i)
-    w.cells[i] = Voxel { owner:w.author,id: w.next_id, material, moved: w.tick, mode: 0, bonds:0, vx:0,vy:0,vz:0,rx:0,ry:0,rz:0 }
+    w.cells[i] = Voxel { heat:ambient_heat(material),moisture:0,owner:w.author,id: w.next_id, material, moved: w.tick, mode: 0, bonds:0, vx:0,vy:0,vz:0,rx:0,ry:0,rz:0 }
     w.next_id += 1
     w.live += 1
     if solid(material) { link_neighbors(mut w,i); w.dirty = true } else {
@@ -141,6 +143,10 @@ pub fn erase(mut w: World, x: i64, y: i64, z: i64) -> bool {
     let was_structural=structural(w.cells[i])
     if was_structural { clear_bonds(mut w,i) }
     invalidate(mut w,i)
+    if w.cells[i].moisture>0 {
+        w.env.report.soil_mm3-=w.cells[i].moisture
+        w.env.report.removed_soil_mm3+=w.cells[i].moisture
+    }
     w.cells[i] = empty()
     w.live -= 1
     w.removed += 1
@@ -166,8 +172,8 @@ priv fn transfer(mut w: World, i: u64, x: i64, y: i64, z: i64) -> bool {
     if authored(w.cells[i]) { release_cell(mut w,i,0,0,0) }
     let c = w.cells[i]
     invalidate(mut w,dst)
-    w.cells[dst] = Voxel { owner:c.owner,id: c.id, material: c.material, moved: w.tick, mode:c.mode,bonds:c.bonds,
-        vx:c.vx,vy:c.vy,vz:c.vz,rx:c.rx,ry:c.ry,rz:c.rz }
+    w.cells[dst]=c
+    w.cells[dst].moved=w.tick
     invalidate(mut w,i)
     w.cells[i] = empty()
     w.last_moves += 1
@@ -185,6 +191,11 @@ priv fn liquid_side_open(w:World,x:i64,y:i64,z:i64)->bool {
 }
 
 priv fn dynamic_move(mut w: World, i: u64, x: i64, y: i64, z: i64, sign: i64, liquid: bool) {
+    if liquid && w.cells[i].mode>=3 {
+        let dz:i64=if w.cells[i].mode==4 { 1 } else { -1 }
+        let _=transfer(mut w,i,x,y,z+dz)
+        return
+    }
     if w.cells[i].mode==2 { integrate_loose(mut w,i,sign); return }
     if liquid && w.water.resistance>0 { hydraulic_move(mut w,i,x,y,z,sign); return }
     if transfer(mut w,i,x,y,z-1) { return }
@@ -195,7 +206,7 @@ priv fn dynamic_move(mut w: World, i: u64, x: i64, y: i64, z: i64, sign: i64, li
     // Whole-cell liquid pressure proxy: only a loaded column flows sideways
     // on level ground. Gravity still moves water into lower empty cells.
     // A flat one-cell layer no longer oscillates forever on alternating scans.
-    if liquid && in_bounds(w,x,y,z+1) && w.cells[ix(w,x,y,z+1)].material==3 {
+    if liquid && in_bounds(w,x,y,z+1) && liquid_cell(w.cells[ix(w,x,y,z+1)]) {
         if transfer(mut w,i,x+sign,y,z) { return }
         if transfer(mut w,i,x-sign,y,z) { return }
         if transfer(mut w,i,x,y+sign,z) { return }
@@ -216,6 +227,7 @@ pub fn step(mut w: World, cached: bool) {
         w.step_ns=std.perf.now_ns()-begin
         return
     }
+    environment_step(mut w)
     advance_assembly(mut w)
     advance_orb(mut w)
     affect(mut w)
@@ -270,6 +282,9 @@ pub fn step(mut w: World, cached: bool) {
 @derive(std.Json)
 pub struct Snapshot {
     pub environment:EnvironmentReport
+    pub phase_marks:Vec<u64>
+    pub flow_samples:Vec<FlowSample>
+    pub rain_hits:Vec<u64>
     pub bodies:Vec<vloodx.rigid.Body>
     pub planes:Vec<vloodx.rigid.Plane>
     pub rigid_ticks:u64
@@ -329,11 +344,18 @@ priv fn pack_snapshot(w:World,cached:bool)->Snapshot {
     let runs: Vec<u64> = []
     let material: u8 = w.cells[0].material
     let n: u64 = 0
+    let hits:Vec<u64>=[]
+    for hit in w.env.rain_hits { hits.push(hit) }
+    let marks:Vec<u64>=[]
     let loose_cells:u64=0
     let airborne_loose:u64=0
     let plane=w.width*w.depth
     for i in 0..w.cells.len() {
         let c=w.cells[i]
+        if c.mode>=3 || c.moisture>0 {
+            marks.push(i)
+            marks.push(if c.moisture>0 { 5 } else { c.mode.to_u64() })
+        }
         if c.mode==2 {
             loose_cells+=1
             if i>=plane && w.cells[i-plane].material==0 { airborne_loose+=1 }
@@ -355,7 +377,8 @@ priv fn pack_snapshot(w:World,cached:bool)->Snapshot {
     for body in w.rigid.bodies { bodies.push(vloodx.rigid.copy_body(body)) }
     for p in w.rigid.planes { planes.push(p) }
     Snapshot {
-        environment:w.env.report,water_transfers:w.water.transfers,water_resistance:w.water.resistance,
+        flow_samples:flow_samples(w),rain_hits:move hits,
+        environment:report_environment(w.env.report),phase_marks:move marks,water_transfers:w.water.transfers,water_resistance:w.water.resistance,
         bodies:move bodies,planes:move planes,rigid_ticks:w.rigid.ticks,
         physical:w.physical,gravity_mm:if w.physical { w.gravity_mm } else { 0 },cell_mm:if w.physical { w.cell_mm } else { 0 },physics_hz:if w.physical { 30 } else { 0 },
         width: w.width, depth: w.depth, height: w.height, tick: w.tick,

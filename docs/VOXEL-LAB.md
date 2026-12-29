@@ -270,3 +270,26 @@ separate reference lab. Both reset ephemeral worlds. The controls test
 delays one step and verifies that drop, stop and reset still arrive in order.
 
 [Settings screenshot](evidence/settings.png) · [Native prism impact](evidence/impact.png)
+
+### Environment tools
+
+Flow centers an 8 × 8 native hydro patch. The plaza and river start with
+one patch each. CFD projects velocities on a fully wet, level patch using
+periodic boundaries. A dry or stepped patch keeps shallow flow. The hydro
+predictor uses CFL-limited time and feeds conservative Q8 surface transfers.
+Existing parcel transport handles falls and wetting. This is a local coupling
+approximation with separate solver clocks. The indicator shows actual steps.
+
+Rain supplies an accelerated 40-step weather front across eight columns.
+The atmosphere starts saturated. Deposits enter column storage, soil pores
+and then whole water parcels. Moisture follows soil identity and reduces
+effective friction under bank shear. A released voxel uses grid contacts.
+This is a granular contact approximation. The full sphere solver remains
+available in the reference lab.
+
+Freeze, Thaw, Vaporize and Condense impose local enthalpy conditions.
+Water retains its identity. Ice falls vertically, vapor rises and liquid
+resumes transport. The last brush location exchanges heat with nearby soil
+and water for 120 steps using representative equal-mass samples. This
+does not model steam pressure, expansion or vapor mixing with the weather
+front. Storm inventory and thermal parcel phases are tracked separately.
