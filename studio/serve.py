@@ -14,6 +14,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 STUDIO = ROOT / "studio"
+RPC_TIMEOUT_SECONDS = 10.0
 
 class NativeLab:
     def __init__(self):
@@ -31,7 +32,7 @@ class NativeLab:
     def rpc(self,method,params):
         self.n += 1
         self.send({"jsonrpc":"2.0","id":self.n,"method":method,"params":params})
-        deadline=time.monotonic()+10.0
+        deadline=time.monotonic()+RPC_TIMEOUT_SECONDS
         limit=64*1024*1024
         while True:
             end=self.output.find(b"\n")
