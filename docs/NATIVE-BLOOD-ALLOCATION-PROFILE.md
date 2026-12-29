@@ -1,0 +1,19 @@
+# Pinned Blood native allocation profile and bounded scratch
+
+The installed Blood 0.0.26 guide perf directs use of native line/allocation/heap-live profiling, explicit ownership/views and reusable Vec capacity, with release overflow checks retained. Line sampling on this Linux cloud host explicitly refused because perf is absent; function sampling also explicitly refused because neither perf nor libprof.so is installed. The native official `blood profile vloodx.mixed_dense_benchmark.main --release --alloc --heap-live --no-checksum --runs 2 --limit 25` did succeed at b132c38 plus exact pressure buffer. It reported 209.1K allocations, 375.4MiB allocated, six buffer copies, live-at-exit zero and peak 5.5MiB. Host RSS probe unavailable; do not interpret profiler harness RSS as engine process. Largest runtime sites included dense-neighbor result/candidate arrays, Jacobi delta 45MiB/2640 and lambda 15MiB/2640, sparse cube candidate temporary 9.4MiB/131186 and sparse bin insertion 2.6MiB/41942. These measurements selected the changes; no speculative SIMD, fastmath, removed overflow checks or alternate solver.
+
+The same native Fluid now retains bounded Jacobi lambda and delta scratch arrays (one entry per parcel), clears and reserves their capacity, and recomputes all entries from exactly the original Jacobi input. The scratch has no physical or checkpoint authority. Warm projection at stable parcel count has verified zero additional allocations, bytes and buffer copies. The sparse cube index uses one direct linked list of original body indices per hash bucket, and one bounded reusable bit mask to emit exactly the old sorted candidate row. It retains exact candidate spans, live bucket/pitch validation, current bounding guards, the same all-pairs physical checks and traversal order.
+
+Actual Blood intrinsics around exactly 60 ordinary native physics ticks of the unchanged 5,120-element dense world, b132c38 + pressure buffer base `30e8ce77d4bcbee6d85c40b68d45723d288ba27d`. Nine balanced native Linux x86_64 runs, same CPU affinity3. Counter values are identical across each variant's three runs:
+
+| Variant | Heap allocs | Heap bytes | Buffer copies |
+|---|---:|---:|---:|
+| Base | 186389 | 366374274 | 0 |
+| Jacobi scratch only | 181111 | 303573522 | 0 |
+| Combined | 8188 | 290080682 | 0 |
+
+Combined reduced 95.6% of allocation count and 20.8% allocated bytes in the measured physics interval, without fewer physics operations. Median p50/p95 (ms) across three runs: base 15.491/23.467, Jacobi-only 15.005/22.904, combined 14.830/22.812. Shared-cloud tail timing is variable and gains are small, so this is strong allocation evidence but not a claim of substantial target M2 throughput. Raw p50/p95 ns: base 20415353/52202010,14961770/21640660,15490828/23466573; Jacobi 18142811/29034922,14385064/22903714,15004664/20902945; combined 15414874/22940511,14829724/22448238,14726663/22812051.
+
+All nine runs preserved exact snapshot SHA256 `203b29010962cf1c7f67850b5734cc12a85a6fc8a525481b584b614717479890` and complete checkpoint SHA256 `9f97129b3b592bed234425ef78736eef77acdb77fded316d925b668d0be13eda`, zero mass residual, energy residual 5.233287811279297e-5 J, 215440 thermal contacts and 449308 fluid contacts. Nine targeted native regression cases passed, including warm allocation-free Jacobi, exact buffered pressure rows, sparse/direct candidate span and live bucket parity, ordinary water/cube, porous soil and water/ice/vapor continuation.
+
+Target M2 three sequential matched pairs on c522d78: native dense p50 8.977→8.951 ms (essentially unchanged), p95 13.667→13.203 ms; exact legacy full state/checkpoint, mass, energy and contact ledgers for every run. Keep the bounded allocation reduction for stability/memory; it does not meet 120 Hz. [Raw M2 measurements](../benchmarks/results/m2-native-allocation-scratch-2026-12-29.json).

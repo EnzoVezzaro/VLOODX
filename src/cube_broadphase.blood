@@ -31,7 +31,9 @@ priv fn dense_empty()->DenseIndex {DenseIndex{lx:0,ly:0,lz:0,nx:0,ny:0,nz:0,head
 
 pub struct Index {
     priv pitch:f64
-    priv bins:Map<(i64,i64,i64),Vec<u64>>
+    priv bins:Map<(i64,i64,i64),u64>
+    priv sparse_next:Vec<u64>
+    priv sparse_bits:Vec<u64>
     priv cache:Map<(i64,i64,i64),CandidateSpan>
     priv indices:Vec<u64>
     priv keys:Vec<(i64,i64,i64)>
@@ -87,23 +89,27 @@ priv fn geometry(cubes:Vec<vloodx.contact3d.CubeBody>,query_radius:f64,tolerance
     (pitch,low,high)
 }
 pub fn empty_index()->Index {
-    Index{pitch:0.0,bins:Map.new(),cache:Map.new(),indices:[],keys:[],dense:dense_empty(),
+    Index{pitch:0.0,bins:Map.new(),sparse_next:[],sparse_bits:[],cache:Map.new(),indices:[],keys:[],dense:dense_empty(),
         low:vloodx.contact3d.v(0.0,0.0,0.0),high:vloodx.contact3d.v(0.0,0.0,0.0),count:0}
 }
 priv fn build_at(cubes:Vec<vloodx.contact3d.CubeBody>,pitch:f64,low:vloodx.contact3d.Vec3,high:vloodx.contact3d.Vec3)->Index {
     let keys:Vec<(i64,i64,i64)>=Vec.with_capacity(cubes.len())
     for c in cubes {keys.push(key(c.body.position,pitch))}
     let dense=dense_build(keys,pitch,low,high)
-    let bins:Map<(i64,i64,i64),Vec<u64>>=Map.new()
+    let bins:Map<(i64,i64,i64),u64>=Map.new()
+    let sparse_next:Vec<u64>=[]
+    let sparse_bits:Vec<u64>=[]
     if dense.head.len()==0 {
+        sparse_next.reserve(keys.len())
         for i in 0..keys.len() {
             let k=keys[i]
-            let ids=bins.remove(k) ?? []
-            ids.push(i)
-            bins.insert(k,move ids)
+            let previous=if bins.get_view(k) is .Some(prior) {prior} else {keys.len()}
+            sparse_next.push(previous)
+            bins.insert(k,i)
         }
+        for _ in 0..(keys.len()+63)/64 {sparse_bits.push(0)}
     }
-    Index {pitch,bins:move bins,cache:Map.new(),indices:Vec.with_capacity(cubes.len()*27),keys:move keys,dense:move dense,low,high,count:cubes.len()}
+    Index {pitch,bins:move bins,sparse_next:move sparse_next,sparse_bits:move sparse_bits,cache:Map.new(),indices:Vec.with_capacity(cubes.len()*27),keys:move keys,dense:move dense,low,high,count:cubes.len()}
 }
 pub fn build(cubes:Vec<vloodx.contact3d.CubeBody>,query_radius:f64,tolerance:f64)->Index {
     let (pitch,low,high)=geometry(cubes,query_radius,tolerance)
@@ -169,16 +175,25 @@ pub fn candidate_span(mut index:Index,center:vloodx.contact3d.Vec3)->CandidateSp
     let k0=key(center,pitch)
     if index.dense.head.len()>0 {return dense_span(mut index,k0)}
     if index.cache.get_view(k0) is .Some(prior) {return CandidateSpan{start:prior.start,end:prior.end}}
-    let out:Vec<u64>=[]
     let (x,y,z)=k0
     for dz in 0..3 {for dy in 0..3 {for dx in 0..3 {
         let k=(x+dx.to_i64()-1,y+dy.to_i64()-1,z+dz.to_i64()-1)
-        let .Some(ids)=index.bins.get_view(k) else {continue}
-        for i in ids {out.push(i)}
+        let .Some(head)=index.bins.get_view(k) else {continue}
+        let j=head
+        while j!=index.count {
+            index.sparse_bits[j/64]=index.sparse_bits[j/64]|(1u64<<(j%64))
+            j=index.sparse_next[j]
+        }
     }}}
-    out.sort()
     let first=index.indices.len()
-    for j in out {index.indices.push(j)}
+    for word in 0..index.sparse_bits.len() {
+        let mask=index.sparse_bits[word]
+        while mask!=0 {
+            index.indices.push(word*64+mask.trailing_zeros())
+            mask=mask&(mask-1)
+        }
+        index.sparse_bits[word]=0
+    }
     let span=CandidateSpan{start:first,end:index.indices.len()}
     index.cache.insert(k0,span)
     span

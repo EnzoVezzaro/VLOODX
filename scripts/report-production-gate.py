@@ -157,6 +157,39 @@ except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:
     record("dense_mixed_live_bucket_matched_repeats", "unverified", "Valid exact native dense repeat evidence.", error=str(exc))
 
 try:
+    data, ev = artifact("m2-native-pressure-neighbor-buffer-2026-12-29.json")
+    b,c = data["runs"]["default"],data["runs"]["buffer"]
+    assert len(b)==len(c)==3 and len({r["complete_checkpoint_sha256"] for r in b+c})==1
+    assert len({r["state_sha256"] for r in b+c})==1
+    assert all(float(r["mass_residual_kg"])==0 and math.isfinite(float(r["energy_residual_j"])) for r in b+c)
+    times=[int(r["p95_ns"])/1e6 for r in c]
+    record("dense_mixed_pressure_buffer_matched_repeats", "failed" if any(x>BUDGET_120 for x in times) else "partial",
+           "Native 120Hz 5,120-element dense physics model, exact checkpoint/contact/conservation.",
+           **ev, exact_head_unproven=True, candidate_median_p95_ms=statistics.median(times),
+           candidate_run_p95_ms=times, sampled_60_p95_pass=all(x<=BUDGET_60 for x in times))
+except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:
+    record("dense_mixed_pressure_buffer_matched_repeats", "unverified", "Valid exact dense repeat evidence.", error=str(exc))
+
+for file in ("linux-native-resource-lifecycle-3eeeb58-2026-12-29.json","m2-native-resource-lifecycle-b132c38-2026-12-29.json"):
+    try:
+        data,ev=artifact(file)
+        sdk,mcp=data["sdk"],data["mcp"]
+        assert len(sdk["cycles"])==64 and len(mcp["cycles"])==32
+        assert sdk["foreign_calls_overlapping_render"]>0 and mcp["independent_process_teardown"]
+        samples={}
+        for name,w in (("sdk",sdk),("mcp",mcp)):
+            r=w["cycles"]
+            peak=max(x["high_water"] for x in r)
+            growth=statistics.median(x["after_rss"] for x in r[-4:])-statistics.median(x["after_rss"] for x in r[4:8])
+            assert peak==w["peak_bytes"] and int(growth)==w["tail_growth_bytes"]
+            samples[name]=dict(peak_bytes=peak,tail_growth_bytes=growth,bounded_budget=peak<=w["peak_limit_bytes"] and growth<=w["steady_growth_limit_bytes"])
+        record("resource_lifecycle_"+data["machine"], "partial" if all(v["bounded_budget"] for v in samples.values()) else "failed",
+               "Extended supported-host resource lifecycle; exact head and fault/memory pressure still required.",
+               **ev,source=data["source_commit"],exact_head=same_source(data["source_commit"]),samples=samples,note=data["scope"])
+    except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:
+        record("resource_lifecycle_"+file,"unverified","Valid native resource artifact.",error=str(exc))
+
+try:
     data, ev = artifact("m2-native-external-contract-d351-2026-12-29.json")
     cap = data["hardware_capture"]
     assert cap["input"] == [1920,1080] and cap["scaling"] is False and cap["duration_s"] > 0
@@ -186,6 +219,18 @@ record("unified_streamed_native_authority", "open",
 record("integrated_orientation_constraints", "open",
        "Ordinary oriented contacts, support and elastic links within the same mixed streamed authority, no parallel active owner; bounded residual and checkpoint parity.",
        source_review="NATIVE-OWNING-ORIENTED.md and NATIVE-ORIENTED-CENTER-LINKS.md: owning dry OBB, 32 bodies/64 center distance constraints; linked wet/mixed/streamed authority and angular-anchor joints remain unqualified.")
+try:
+    path=root/"benchmarks/results/cloud-hydrostatic-qualification-2026-12-29.jsonl"
+    raw=path.read_bytes()
+    result=subprocess.run([sys.executable,str(root/"scripts/verify-hydrostatic-qualification.py"),"--report",str(path)],text=True,capture_output=True)
+    assert result.returncode in (0,1) and "Hydrostatic physical qualification:" in result.stdout
+    record("native_hydrostatic_float_sink","failed" if result.returncode==1 else "partial",
+           "Actual native water-only fill, float and sink equilibrium across three physical spacings; validated measured pressure and momentum still required.",
+           path=str(path.relative_to(root)),sha256=hashlib.sha256(raw).hexdigest(),computed_gate=result.stdout.strip().splitlines()[-1],
+           note="Actual native measurement/conservation is not proof of hydrostatics; a failed qualification remains a release blocker.")
+except (OSError, ValueError, KeyError, TypeError, AssertionError) as exc:
+    record("native_hydrostatic_float_sink","unverified","Valid actual native tank report.",error=str(exc))
+
 record("scientific_material_validation", "open",
        "Declared operating regimes, independent analytic/convergence tests across spacing/timestep, mass/enthalpy ledgers with absolute and scale-aware relative tolerances, ordinary pressure/phase/soil exchanges.",
        source_review="NATIVE-LOCAL-VAPOR-THERMAL.md: local bounded vapor heat, not equilibrium humidity PDE or compressible gas CFD.")
