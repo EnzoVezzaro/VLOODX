@@ -65,6 +65,10 @@ priv fn abs_f64(value: f64) -> f64 {
     if value < 0.0 { -value } else { value }
 }
 
+priv fn collision_cell(value: f64) -> i64 {
+    value.floor().to_i64()
+}
+
 /// Advance a free pixel using semi-implicit Euler integration.
 ///
 /// dt is a non-negative timestep in seconds. Gravity is expressed in
@@ -146,56 +150,85 @@ pub fn World.get_pixel_by_id(world: World, id: u64) -> Option<PhysicalPixel> {
     .None
 }
 
-/// Resolve overlaps between free unit-square pixels using a scalar reference pass.
-///
-/// This first narrow-phase prototype assumes equal mass and perfectly elastic
-/// axis-aligned contacts. It separates overlapping squares along their least
-/// penetration axis and exchanges normal velocity only when the pair is closing.
-/// The O(n^2) pair scan is a correctness baseline; a spatial broadphase is
-/// required before this is suitable for large worlds.
-pub fn World.resolve_free_collisions(mut world: World) fails { std.NotFound } {
-    let count = world.ids.len()
-    for i in 0..count {
-        for j in 0..count {
-            if j > i && world.modes[i] is .Free && world.modes[j] is .Free {
-                let dx = world.position_x[j] - world.position_x[i]
-                let dy = world.position_y[j] - world.position_y[i]
-                let abs_dx = abs_f64(dx)
-                let abs_dy = abs_f64(dy)
-                if abs_dx < 1.0 && abs_dy < 1.0 {
-                    let overlap_x = 1.0 - abs_dx
-                    let overlap_y = 1.0 - abs_dy
-                    if overlap_x <= overlap_y {
-                        let direction = if dx < 0.0 { -1.0 } else { 1.0 }
-                        let correction = overlap_x * 0.5
-                        world.position_x.set(i, world.position_x[i] - direction * correction)?
-                        world.position_x.set(j, world.position_x[j] + direction * correction)?
-                        let relative_velocity = world.velocity_x[j] - world.velocity_x[i]
-                        if relative_velocity * direction < 0.0 {
-                            let velocity_i = world.velocity_x[i]
-                            let velocity_j = world.velocity_x[j]
-                            world.velocity_x.set(i, velocity_j)?
-                            world.velocity_x.set(j, velocity_i)?
-                        }
-                    } else {
-                        let direction = if dy < 0.0 { -1.0 } else { 1.0 }
-                        let correction = overlap_y * 0.5
-                        world.position_y.set(i, world.position_y[i] - direction * correction)?
-                        world.position_y.set(j, world.position_y[j] + direction * correction)?
-                        let relative_velocity = world.velocity_y[j] - world.velocity_y[i]
-                        if relative_velocity * direction < 0.0 {
-                            let velocity_i = world.velocity_y[i]
-                            let velocity_j = world.velocity_y[j]
-                            world.velocity_y.set(i, velocity_j)?
-                            world.velocity_y.set(j, velocity_i)?
-                        }
-                    }
-                }
+/// Resolve one overlapping pair of free unit-square pixels.
+priv fn resolve_free_pair(mut world: World, i: u64, j: u64) fails { std.NotFound } {
+    let dx = world.position_x[j] - world.position_x[i]
+    let dy = world.position_y[j] - world.position_y[i]
+    let abs_dx = abs_f64(dx)
+    let abs_dy = abs_f64(dy)
+    if abs_dx < 1.0 && abs_dy < 1.0 {
+        let overlap_x = 1.0 - abs_dx
+        let overlap_y = 1.0 - abs_dy
+        if overlap_x <= overlap_y {
+            let direction = if dx < 0.0 { -1.0 } else { 1.0 }
+            let correction = overlap_x * 0.5
+            world.position_x.set(i, world.position_x[i] - direction * correction)?
+            world.position_x.set(j, world.position_x[j] + direction * correction)?
+            let relative_velocity = world.velocity_x[j] - world.velocity_x[i]
+            if relative_velocity * direction < 0.0 {
+                let velocity_i = world.velocity_x[i]
+                let velocity_j = world.velocity_x[j]
+                world.velocity_x.set(i, velocity_j)?
+                world.velocity_x.set(j, velocity_i)?
+            }
+        } else {
+            let direction = if dy < 0.0 { -1.0 } else { 1.0 }
+            let correction = overlap_y * 0.5
+            world.position_y.set(i, world.position_y[i] - direction * correction)?
+            world.position_y.set(j, world.position_y[j] + direction * correction)?
+            let relative_velocity = world.velocity_y[j] - world.velocity_y[i]
+            if relative_velocity * direction < 0.0 {
+                let velocity_i = world.velocity_y[i]
+                let velocity_j = world.velocity_y[j]
+                world.velocity_y.set(i, velocity_j)?
+                world.velocity_y.set(j, velocity_i)?
             }
         }
     }
 }
 
+/// Resolve overlaps between free unit-square pixels using a uniform-grid broadphase.
+///
+/// Grid cells are one world unit wide. Candidate pairs are gathered from the
+/// pixel's cell and its eight neighbors. The narrow phase assumes equal mass
+/// and perfectly elastic axis-aligned contacts. It separates overlapping
+/// squares along their least-penetration axis and exchanges normal velocity
+/// only when the pair is closing. The grid is rebuilt for four deterministic
+/// solver passes; worst-case dense-cell behavior is still quadratic.
+pub fn World.resolve_free_collisions(mut world: World) fails { std.NotFound } {
+    let count = world.ids.len()
+    loop (pass: u64 = 0) {
+        if pass >= 4 { break }
+        let buckets: Map<(i64, i64), Vec<u64>> = Map.new()
+        for index in 0..count {
+            if world.modes[index] is .Free {
+                let cell = (collision_cell(world.position_x[index]), collision_cell(world.position_y[index]))
+                let bucket: Vec<u64> = buckets.remove(cell) ?? []
+                bucket.push(index)
+                buckets.insert(cell, move bucket)
+            }
+        }
+        for i in 0..count {
+            if world.modes[i] is .Free {
+                let cell_x = collision_cell(world.position_x[i])
+                let cell_y = collision_cell(world.position_y[i])
+                for offset_x in -1..=1 {
+                    for offset_y in -1..=1 {
+                        let key = (cell_x + offset_x, cell_y + offset_y)
+                        let .Some(bucket) = buckets.get_view(key) else { continue }
+                        for j in bucket {
+                            if j > i {
+                                resolve_free_pair(mut world, i, j)?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        continue(pass + 1)
+    }
+}
+ 
 /// Advance free pixels, then resolve free/free unit-square contacts.
 ///
 /// Connected, deformable, and sleeping pixels are retained unchanged until

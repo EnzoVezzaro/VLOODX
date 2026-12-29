@@ -34,9 +34,10 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 
 - [x] Semi-implicit Euler integration for free pixels.
 - [x] Scalar world-step operation for free pixels under uniform acceleration.
-- [x] Pairwise AABB contact resolution for free, equal-mass, unit-square pixels.
+- [x] Uniform-grid broadphase over one-unit cells and neighboring buckets.
+- [x] AABB contact resolution for free, equal-mass, unit-square pixels.
 - [x] Separate overlapping pixels and exchange normal velocity for closing contacts.
-- [ ] Spatial broadphase (replace O(n²) pair scan).
+- [ ] Improve dense-cell worst-case behavior and add measured broadphase benchmarks.
 - [ ] World boundaries and static obstacles.
 - [ ] Material-dependent mass, restitution, and friction.
 - [ ] Robust contact iteration and resting/stability behavior.

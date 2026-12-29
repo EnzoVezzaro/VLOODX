@@ -66,7 +66,7 @@ Measure memory overhead, iteration cost, mutation cost, cache behavior, and wors
 
 The scalar world step currently advances free pixels under a uniform acceleration vector using semi-implicit Euler integration, then runs a pairwise free/free collision pass. The collision prototype treats each pixel as an axis-aligned unit square with equal mass. It resolves overlap along the least-penetration axis and exchanges normal velocity only for closing contacts.
 
-The pair scan is O(n²), handles only free/free contacts, and is a correctness oracle rather than a scalable broadphase. It does not yet model boundaries, connected obstacles, mass differences, friction, rotation, or continuous collision detection. Replace it with a measured spatial broadphase before targeting large scenes.
+The broadphase uses a one-unit uniform grid keyed by signed cell coordinates. Each free pixel checks its own cell and eight neighbors; candidate pairs are processed once in stable storage-index order. The grid is rebuilt for four deterministic passes. Dense-cell worst cases remain quadratic, so benchmarks and additional strategies (including hierarchical grids or chunk-local broadphases) are still needed before targeting large scenes. The narrow phase handles only free/free equal-mass contacts and does not yet model boundaries, connected obstacles, mass differences, friction, rotation, or continuous collision detection.
 
 The runtime should expose an explicit step boundary. A future step pipeline may include command application, broad-phase updates, motion, collision, constraints, material interactions, structural updates, and event publication. Exact ordering must be specified by tests because order affects behavior and determinism.
 
