@@ -1,0 +1,130 @@
+namespace vloodx.voxel
+
+// Verify every presently admitted dry material using actual owning-world
+// physical state, separately from display palette and metadata claims.
+@derive(std.Json)
+pub struct DryMaterialGravityEvidence {
+    materials:u64
+    rejected_catalogue_entries:u64
+    native_hz:u64
+    gravity_mm:u64
+    ticks_free:u64
+    max_position_error_m:f64
+    max_velocity_error_mps:f64
+    max_mass_error_kg:f64
+    max_inertia_error_kg_m2:f64
+    max_floor_error_m:f64
+    original_mass_kg:f64
+    resized_mass_kg:f64
+    external_edit_mass_delta_kg:f64
+    free_checkpoint_sha256:str
+    final_checkpoint_sha256:str
+}
+priv fn dry_near(a:f64,b:f64,tol:f64)->bool {std.f64.is_finite(a) && std.f64.abs(a-b)<=tol}
+pub fn qualify_dry_material_gravity(gravity_mm:u64)->Option<DryMaterialGravityEvidence> {
+    let .Some(w)=new(16,16,8) else {return .None}
+    if !configure_edge(mut w,2500,gravity_mm) {return .None}
+    let profiles=vloodx.materials.builtin_views()
+    let ids:Vec<u64>=[]
+    let material_ids:Vec<u8>=[]
+    let densities:Vec<f64>=[]
+    let rejected:u64=0
+    for m in profiles.materials {
+        if m.dry_cube {
+            let i=material_ids.len()
+            let x=(2+(i%4)*3).to_i64()
+            let y=(2+(i/4)*3).to_i64()
+            if !put(mut w,x,y,6,m.id.to_u8()) {return .None}
+            let .Some(cell)=at(w,x,y,6) else {return .None}
+            ids.push(cell.id);material_ids.push(cell.material);densities.push(m.dry_bulk_density_kg_m3)
+        } else if !m.grid_edit {
+            if put(mut w,0,0,0,m.id.to_u8()) {return .None}
+            rejected+=1
+        }
+    }
+    if material_ids.len()!=16 || rejected!=11 || w.live!=16 {return .None}
+    // The dry qualification deliberately excludes water. The separate wet
+    // resize tests validate eligible mixed migration and rejected hydrology.
+    if !put(mut w,0,0,0,3) {return .None}
+    let .Some(wet)=save_world(w) else {return .None}
+    let .Some(wet_probe)=load_world(wet) else {return .None}
+    if resize_blocks(mut wet_probe,1000) && !mixed_authority(wet_probe) {return .None}
+    if independent_cubes(wet_probe) || save_world(w)!=.Some(wet) || !erase(mut w,0,0,0) {return .None}
+    if !resize_blocks(mut w,1000) || model_hz(w)!=60 {return .None}
+    let initial:Vec<f64>=[]
+    let mass_error:f64=0.0
+    let inertia_error:f64=0.0
+    let total_mass:f64=0.0
+    for i in 0..16 {
+        let .Some(c)=inspect_cube(w,i) else {return .None}
+        if c.id!=ids[i] || c.material!=material_ids[i] || c.density_kg_m3!=densities[i] || c.edge_mm!=100.0 {return .None}
+        let mass=densities[i]*0.1*0.1*0.1
+        let inertia=mass*0.1*0.1/6.0
+        mass_error=std.num.max(mass_error,std.f64.abs(c.mass_kg-mass))
+        inertia_error=std.num.max(inertia_error,std.f64.abs(c.inertia_kg_m2-inertia))
+        total_mass+=c.mass_kg
+        initial.push(c.z_mm/1000.0)
+    }
+    let dt=1.0/120.0
+    let g=gravity_mm.to_f64()/1000.0
+    let ticks:u64=4
+    let position_error:f64=0.0
+    let velocity_error:f64=0.0
+    for i in 1..ticks+1 {
+        step(mut w,true)
+        let n=(i*2).to_f64()
+        let displacement=g*dt*dt*n*(n+1.0)*0.5
+        for j in 0..16 {
+            let .Some(c)=inspect_cube(w,j) else {return .None}
+            if c.id!=ids[j] || c.material!=material_ids[j] || c.vx_mps!=0.0 || c.vy_mps!=0.0 {return .None}
+            position_error=std.num.max(position_error,std.f64.abs(c.z_mm/1000.0-(initial[j]-displacement)))
+            velocity_error=std.num.max(velocity_error,std.f64.abs(c.vz_mps+g*dt*n))
+        }
+    }
+    if position_error>0.0000000001 || velocity_error>0.0000000001 || mass_error>0.000000001 || inertia_error>0.000000001 {return .None}
+    let .Some(free)=save_world(w) else {return .None}
+    let .Some(restored)=load_world(free) else {return .None}
+    let free_sha=grid_digest(free)
+    if save_world(restored)!=.Some(free) {return .None}
+    // Independently resume the actual native dry world through benign gravity
+    // and stationary floor support, then density-preserving external resize.
+    for _ in 0..150 {step(mut w,true);step(mut restored,true)}
+    if save_world(w)!=save_world(restored) {return .None}
+    let floor_error:f64=0.0
+    for i in 0..16 {
+        let .Some(c)=inspect_cube(w,i) else {return .None}
+        floor_error=std.num.max(floor_error,std.f64.abs(c.z_mm/1000.0-0.05))
+        if c.id!=ids[i] || c.material!=material_ids[i] || c.vz_mps!=0.0 {return .None}
+    }
+    let original:Vec<CubeSelection>=[]
+    for i in 0..16 {
+        let .Some(c)=inspect_cube(w,i) else {return .None}
+        original.push(move c)
+    }
+    let .Some(before)=save_world(w) else {return .None}
+    if resize_blocks(mut w,0) || resize_blocks(mut w,10001) || save_world(w)!=.Some(before) {return .None}
+    if !resize_blocks(mut w,500) || !resize_blocks(mut restored,500) {return .None}
+    let smaller_mass:f64=0.0
+    for i in 0..16 {
+        let .Some(c)=inspect_cube(w,i) else {return .None}
+        let b=original[i]
+        if c.id!=b.id || c.material!=b.material || c.density_kg_m3!=b.density_kg_m3 || c.x_mm!=b.x_mm || c.y_mm!=b.y_mm || c.z_mm!=b.z_mm || c.edge_mm!=50.0 {return .None}
+        if !dry_near(c.mass_kg,b.mass_kg/8.0,0.000000001) || !dry_near(c.inertia_kg_m2,b.inertia_kg_m2/32.0,0.000000001) {return .None}
+        smaller_mass+=c.mass_kg
+    }
+    if !dry_near(smaller_mass,total_mass/8.0,0.000000001) {return .None}
+    for _ in 0..30 {step(mut w,true);step(mut restored,true)}
+    if save_world(w)!=save_world(restored) {return .None}
+    for i in 0..16 {
+        let .Some(c)=inspect_cube(w,i) else {return .None}
+        floor_error=std.num.max(floor_error,std.f64.abs(c.z_mm/1000.0-0.025))
+        if c.id!=ids[i] || c.material!=material_ids[i] || c.vz_mps!=0.0 {return .None}
+    }
+    if floor_error>0.000000001 || w.tick!=184 {return .None}
+    let .Some(final)=save_world(w) else {return .None}
+    .Some(DryMaterialGravityEvidence{materials:16,rejected_catalogue_entries:rejected,native_hz:model_hz(w),gravity_mm,ticks_free:ticks,max_position_error_m:position_error,max_velocity_error_mps:velocity_error,max_mass_error_kg:mass_error,max_inertia_error_kg_m2:inertia_error,max_floor_error_m:floor_error,original_mass_kg:total_mass,resized_mass_kg:smaller_mass,external_edit_mass_delta_kg:smaller_mass-total_mass,free_checkpoint_sha256:free_sha,final_checkpoint_sha256:grid_digest(final)})
+}
+
+test "all admitted dry materials obey mass independent metric gravity and deterministic resize restart" {
+    for gravity in [1000u64,9810u64,25000u64] {assert qualify_dry_material_gravity(gravity).is_some()}
+}

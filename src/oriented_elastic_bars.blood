@@ -1,0 +1,154 @@
+namespace vloodx.cuboid
+
+// A straight massless axial connector. Native distance XPBD is the single
+// mechanical authority. Metadata supplies physically dimensioned compliance
+// and stress; there is no duplicate body or spring integration.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ElasticBarRow {
+    id:u64
+    material:u8
+    profile_version:u64
+    area_m2:f64
+}
+@derive(std.Json)
+pub struct OrientedElasticBarState {
+    pub distance:OrientedDistanceState
+    pub material:u8
+    pub profile_version:u64
+    pub young_pa:f64
+    pub area_m2:f64
+    pub rest_volume_m3:f64
+    pub stiffness_n_per_m:f64
+    pub axial_strain:f64
+    pub axial_stress_pa:f64
+    pub axial_force_n:f64
+    pub elastic_energy_j:f64
+    pub maximum_abs_strain:f64
+}
+@derive(std.Json)
+pub struct OrientedElasticBarReport {
+    pub bars:Vec<OrientedElasticBarState>
+    pub elastic_energy_j:f64
+    pub maximum_abs_strain:f64
+}
+priv fn elastic_bar_row(w:OrientedWorld,id:u64)->Option<ElasticBarRow> {
+    for b in w.elastic_bars {if b.id==id {return .Some(b)}}
+    .None
+}
+priv fn remove_elastic_bar_metadata(mut w:OrientedWorld,id:u64) {
+    if elastic_bar_row(w,id).is_none() {return}
+    let remaining:Vec<ElasticBarRow>=[]
+    for b in w.elastic_bars {if b.id!=id {remaining.push(b)}}
+    w.elastic_bars=move remaining
+}
+priv fn elastic_geometry(w:OrientedWorld,first:u64,second:u64,area:f64,rest:f64,profile:vloodx.materials.AxialElasticProfile)->Option<f64> {
+    let .Some(a)=oriented_index(w,first) else {return .None}
+    let .Some(b)=oriented_index(w,second) else {return .None}
+    let radius=std.num.min(min_half(w.bodies[a].body),min_half(w.bodies[b].body))
+    // Cross section is explicit and no larger than the inscribed circular
+    // central section common to both real endpoint cuboids.
+    if !(area>=0.00000001 && area<=3.141592653589793*radius*radius && rest>=0.02 && rest<=100.0) {return .None}
+    let c=rest/(profile.young_pa*area)
+    if !(c>=0.000000001 && c<=1.0) {return .None}
+    .Some(c)
+}
+priv fn bar_state(w:OrientedWorld,row:ElasticBarRow)->Option<OrientedElasticBarState> {
+    let .Some(s)=oriented_distance(w,row.id) else {return .None}
+    let .Some(p)=vloodx.materials.axial_elastic_profile(row.material) else {return .None}
+    let .Some(c)=elastic_geometry(w,s.first_id,s.second_id,row.area_m2,s.rest_m,p) else {return .None}
+    if p.version!=row.profile_version || c!=s.compliance_m_per_n || link_limit(w,row.id).is_some() {return .None}
+    for l in w.links {if l.id==row.id && offset_link(l) {return .None}}
+    let strain=s.extension_m/s.rest_m
+    let stress=p.young_pa*strain
+    let force=row.area_m2*stress
+    let volume=row.area_m2*s.rest_m
+    let energy=0.5*stress*strain*volume
+    if !std.f64.is_finite(energy) || !std.f64.is_finite(force) || !(std.f64.abs(strain)<=p.maximum_abs_strain+0.000000000001) {return .None}
+    .Some(OrientedElasticBarState{distance:move s,material:row.material,profile_version:row.profile_version,young_pa:p.young_pa,area_m2:row.area_m2,
+        rest_volume_m3:volume,stiffness_n_per_m:1.0/c,axial_strain:strain,axial_stress_pa:stress,axial_force_n:force,elastic_energy_j:energy,maximum_abs_strain:p.maximum_abs_strain})
+}
+pub fn oriented_elastic_bar_add(mut w:OrientedWorld,id:u64,first_id:u64,second_id:u64,material:u8,area_m2:f64,rest_m:f64)->bool {
+    let .Some(p)=vloodx.materials.axial_elastic_profile(material) else {return false}
+    let .Some(c)=elastic_geometry(w,first_id,second_id,area_m2,rest_m,p) else {return false}
+    let .Some(a)=oriented_index(w,first_id) else {return false}
+    let .Some(b)=oriented_index(w,second_id) else {return false}
+    let length=norm(sub(w.bodies[b].body.position,w.bodies[a].body.position))
+    if !(std.f64.abs((length-rest_m)/rest_m)<=p.maximum_abs_strain) {return false}
+    if !oriented_distance_add(mut w,id,first_id,second_id,rest_m,c) {return false}
+    w.elastic_bars.push(ElasticBarRow{id,material,profile_version:p.version,area_m2});true
+}
+pub fn oriented_elastic_bar(w:OrientedWorld,id:u64)->Option<OrientedElasticBarState> {
+    let .Some(row)=elastic_bar_row(w,id) else {return .None}
+    bar_state(w,row)
+}
+pub fn oriented_elastic_bar_report(w:OrientedWorld)->OrientedElasticBarReport {
+    let bars:Vec<OrientedElasticBarState>=[]
+    let energy=0.0;let strain=0.0
+    for row in w.elastic_bars {
+        let .Some(s)=bar_state(w,row) else {continue}
+        energy+=s.elastic_energy_j;strain=std.num.max(strain,std.f64.abs(s.axial_strain));bars.push(move s)
+    }
+    OrientedElasticBarReport{bars:move bars,elastic_energy_j:energy,maximum_abs_strain:strain}
+}
+priv fn elastic_bars_valid(w:OrientedWorld)->bool {
+    for row in w.elastic_bars {if bar_state(w,row).is_none() {return false}}
+    true
+}
+
+test "native oriented elastic bars four materials match analytical small strain force and stored energy" {
+    let materials:[u8;4]=[1,12,20,25]
+    let young:[f64;4]=[50000000000.0,10000000000.0,200000000000.0,70000000000.0]
+    let z=v(0.0,0.0,0.0);let h=v(0.05,0.05,0.05);let area=0.000001;let rest=0.5
+    for i in 0..4 {
+        let .Some(w)=oriented_new(z,false) else {assert false;return}
+        let .Some(material)=vloodx.materials.Catalog.get(vloodx.materials.defaults(),materials[i].to_u16()) else {assert false;return}
+        let density=material.density_g_m3.to_f64()/1000.0
+        let .Some(a)=create(v(0.5,0.5,1.0),z,h,density,identity(),z) else {assert false;return}
+        // Small tensile/compressive perturbations of the actual connector.
+        let dx=if i%2==0 {0.00001} else {-0.00001}
+        let .Some(b)=create(v(0.5+rest+dx,0.5,1.0),z,h,density,identity(),z) else {assert false;return}
+        assert oriented_add(mut w,1,a,false,0.3,0.0) && oriented_add(mut w,2,b,false,0.3,0.0)
+        let e=young[i];let c=rest/(e*area)
+        assert oriented_elastic_bar_add(mut w,9,1,2,materials[i],area,rest)
+        assert !oriented_link_limit_set(mut w,9,0.001,1.0)
+        let .Some(initial)=oriented_save_checkpoint(w) else {assert false;return}
+        let .Some(copy)=oriented_load_checkpoint(initial) else {assert false;return}
+        assert oriented_step(mut w) && oriented_step(mut copy)
+        assert oriented_save_checkpoint(w)==oriented_save_checkpoint(copy)
+        let expected_lambda= -dx/(2.0/a.mass+c/(LINK_DT*LINK_DT))
+        let extension=dx+expected_lambda*2.0/a.mass
+        let expected_stress=e*extension/rest
+        let .Some(s)=oriented_elastic_bar(w,9) else {assert false;return}
+        assert s.young_pa==e && s.distance.compliance_m_per_n==c && s.stiffness_n_per_m==1.0/c
+        assert std.f64.abs(s.axial_stress_pa-expected_stress)<0.001
+        assert std.f64.abs(s.axial_force_n+expected_lambda/(LINK_DT*LINK_DT))<0.000000001
+        assert std.f64.abs(s.elastic_energy_j-0.5*e*area*extension*extension/rest)<0.000000000001
+        assert std.f64.abs(s.elastic_energy_j-s.distance.elastic_energy_j)<0.000000000001
+        assert norm(oriented_report(w).linear_momentum)<0.000000001
+        for _ in 0..120 {assert oriented_step(mut w) && oriented_step(mut copy);assert oriented_save_checkpoint(w)==oriented_save_checkpoint(copy)}
+        assert oriented_distance_remove(mut w,9) && oriented_elastic_bar_report(w).bars.len()==0
+    }
+}
+test "native oriented elastic bar rejects unsupported material, geometry, strain and preserves exact rollback" {
+    let .Some(w)=oriented_new(v(0.0,0.0,0.0),false) else {assert false;return}
+    let z=v(0.0,0.0,0.0);let h=v(0.05,0.05,0.05)
+    let .Some(a)=create(v(0.5,0.5,1.0),z,h,600.0,identity(),z) else {assert false;return}
+    let .Some(b)=create(v(1.0,0.5,1.0),v(0.1,0.0,0.0),h,600.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut w,1,a,true,0.3,0.0) && oriented_add(mut w,2,b,false,0.3,0.0)
+    let .Some(before)=oriented_save_checkpoint(w) else {assert false;return}
+    assert !oriented_elastic_bar_add(mut w,9,1,2,8,0.000001,0.5)
+    assert !oriented_elastic_bar_add(mut w,9,1,2,12,0.02,0.5)
+    assert !oriented_elastic_bar_add(mut w,9,1,2,20,0.007,0.5)
+    assert !oriented_elastic_bar_add(mut w,9,1,2,12,0.000001,0.49)
+    assert oriented_save_checkpoint(w)==.Some(before)
+    assert oriented_elastic_bar_add(mut w,9,1,2,12,0.00000001,0.5)
+    let .Some(active)=oriented_save_checkpoint(w) else {assert false;return}
+    assert !oriented_step(mut w) && oriented_save_checkpoint(w)==.Some(active.clone())
+    assert oriented_report(w).tick==0
+    let env=try {std.json.decode<OrientedEnvelope>(active)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let p=try {std.json.decode<OrientedElasticSave>(env.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    p.bars[0].material=20
+    let payload=std.json.encode(p)
+    assert oriented_load_checkpoint(std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload})).is_none()
+}

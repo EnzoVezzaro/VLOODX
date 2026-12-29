@@ -1,0 +1,409 @@
+namespace vloodx.vof_coupled_projection
+
+// Instantaneous fixed-geometry ordinary cube/water monolithic projection.
+// Actual cut-cell open flux and body boundary incidence enter ONE pressure
+// solve. No pose/interface advance, no separate buoyancy or body kick.
+@derive(Copy,std.Json)
+pub struct Face { pub low:u64,pub high:u64,pub axis:u64,pub area:f64,pub mass:f64 }
+@derive(Copy)
+priv struct Row { t:vloodx.vof_cube_cutcell.Vec3,r:vloodx.vof_cube_cutcell.Vec3 }
+pub struct Model {
+    priv geo:vloodx.vof_cube_cutcell.Geometry
+    priv volume:Vec<f64>
+    priv rows:Vec<Row>
+    priv faces:Vec<Face>
+    priv diagonal:Vec<f64>
+    priv mass:f64
+    priv inertia:f64
+    priv water:f64
+    priv active:u64
+}
+@derive(std.Json)
+pub struct Projection {
+    pub pressure_pa:Vec<f64>
+    pub face_velocity_ms:Vec<f64>
+    pub body:vloodx.vof_cube_cutcell.Generalized
+    pub pressure_force_n:vloodx.vof_cube_cutcell.Vec3
+    pub pressure_torque_nm:vloodx.vof_cube_cutcell.Vec3
+    pub impulse_error_kg_ms:f64
+    pub angular_impulse_error_kg_m2_s:f64
+    pub pressure_work_after_w:f64
+    pub adjoint_error_w:f64
+    pub kinetic_before_j:f64
+    pub kinetic_after_j:f64
+    pub energy_projection_error_j:f64
+    pub divergence_before_s1:f64
+    pub divergence_after_s1:f64
+    pub divergence_max_s1:f64
+    pub global_flux_m3_s:f64
+    pub iterations:u64
+}
+priv fn v(x:f64,y:f64,z:f64)->vloodx.vof_cube_cutcell.Vec3 { .{ x,y,z } }
+priv fn zero()->vloodx.vof_cube_cutcell.Vec3 { v(0.0,0.0,0.0) }
+priv fn plus(a:vloodx.vof_cube_cutcell.Vec3,b:vloodx.vof_cube_cutcell.Vec3)->vloodx.vof_cube_cutcell.Vec3 { v(a.x+b.x,a.y+b.y,a.z+b.z) }
+priv fn minus(a:vloodx.vof_cube_cutcell.Vec3,b:vloodx.vof_cube_cutcell.Vec3)->vloodx.vof_cube_cutcell.Vec3 { v(a.x-b.x,a.y-b.y,a.z-b.z) }
+priv fn scale(a:vloodx.vof_cube_cutcell.Vec3,s:f64)->vloodx.vof_cube_cutcell.Vec3 { v(a.x*s,a.y*s,a.z*s) }
+priv fn dot(a:vloodx.vof_cube_cutcell.Vec3,b:vloodx.vof_cube_cutcell.Vec3)->f64 { a.x*b.x+a.y*b.y+a.z*b.z }
+priv fn cross(a:vloodx.vof_cube_cutcell.Vec3,b:vloodx.vof_cube_cutcell.Vec3)->vloodx.vof_cube_cutcell.Vec3 { v(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x) }
+priv fn norm(a:vloodx.vof_cube_cutcell.Vec3)->f64 { std.f64.sqrt(dot(a,a)) }
+priv fn finite(a:f64)->bool { std.f64.is_finite(a) }
+priv fn valid(a:vloodx.vof_cube_cutcell.Vec3)->bool { finite(a.x)&&finite(a.y)&&finite(a.z) }
+priv fn abs(a:f64)->f64 { if a<0.0 { -a } else { a } }
+priv fn max(a:f64,b:f64)->f64 { if a>b { a } else { b } }
+priv fn min(a:f64,b:f64)->f64 { if a<b { a } else { b } }
+priv fn sq(a:f64)->f64 { a*a }
+priv fn overlap(a:f64,b:f64,c:f64,d:f64)->f64 { max(0.0,min(b,d)-max(a,c)) }
+priv fn row(g:vloodx.vof_cube_cutcell.Geometry,c:vloodx.vof_cube_cutcell.CellCut)->Row {
+    let t=zero()
+    let r=zero()
+    for patch in c.patches {
+        let n=scale(patch.normal_out_of_solid,-patch.area_m2)
+        t=plus(t,n)
+        r=plus(r,cross(minus(patch.center_m,g.cube.center),n))
+    }
+    .{ t,r }
+}
+
+// Fixed .4×.4×.6m tank. Exact available water volume beneath horizontal
+// initial interface. Face mass is first-order open-area*dx*mean density.
+// Reject tiny cut cells; moving occupancy and better dual geometry pending.
+pub fn new(n:u64,cube:vloodx.vof_cube_cutcell.Cube,solid_density:f64,height:f64)->Option<Model> {
+    if n<4 || n>48 || n%2!=0 || !finite(solid_density) || solid_density<10.0 || solid_density>20000.0 || !finite(height) || height<=0.0 || height>=0.6 { return .None }
+    let dx=0.4/n.to_f64()
+    let nz=3*n/2
+    let .Some(g)=vloodx.vof_cube_cutcell.build(n,n,nz,dx,cube) else { return .None }
+    let count=n*n*nz
+    let area=dx*dx
+    let vol=area*dx
+    let volume:Vec<f64>=Vec.filled(count,vol)
+    let density:Vec<f64>=Vec.filled(count,0.0)
+    let rows:Vec<Row>=Vec.filled(count,.{ t:zero(),r:zero() })
+    let closed:Vec<vloodx.vof_cube_cutcell.FaceAreas>=Vec.filled(count,.{ xm:0.0,xp:0.0,ym:0.0,yp:0.0,zm:0.0,zp:0.0 })
+    let half=0.5*cube.edge_m
+    let low=minus(cube.center,v(half,half,half))
+    let high=plus(cube.center,v(half,half,half))
+    for c in g.cells {
+        let covered=low.x<=c.x.to_f64()*dx && high.x>=(c.x+1).to_f64()*dx && low.y<=c.y.to_f64()*dx && high.y>=(c.y+1).to_f64()*dx && low.z<=c.z.to_f64()*dx && high.z>=(c.z+1).to_f64()*dx
+        volume[c.index]=if covered { 0.0 } else { c.available_m3 }
+        rows[c.index]=row(g,c)
+        closed[c.index]=c.closed_area_m2
+        if volume[c.index]>0.0 && volume[c.index]<1e-8*vol { return .None }
+        if volume[c.index]==0.0 && c.patches.len()>0 { return .None }
+    }
+    let water:f64=0.0
+    let active:u64=0
+    for i in 0..count {
+        if volume[i]<=0.0 { continue }
+        active+=1
+        let x=i%n
+        let y=(i/n)%n
+        let z=i/(n*n)
+        let xl=x.to_f64()*dx
+        let xh=(x+1).to_f64()*dx
+        let yl=y.to_f64()*dx
+        let yh=(y+1).to_f64()*dx
+        let zl=z.to_f64()*dx
+        let zh=(z+1).to_f64()*dx
+        let wet=max(0.0,min(zh,height)-zl)
+        let cut=overlap(xl,xh,low.x,high.x)*overlap(yl,yh,low.y,high.y)*overlap(zl,min(zh,height),low.z,high.z)
+        let actual=max(0.0,min(volume[i],area*wet-cut))
+        water+=actual
+        density[i]=1.2+(1000.0-1.2)*actual/volume[i]
+    }
+    let faces:Vec<Face>=[]
+    let diagonal:Vec<f64>=Vec.filled(count,0.0)
+    for i in 0..count {
+        if volume[i]<=0.0 { continue }
+        for axis in 0..3 {
+            if (axis==0 && i%n+1>=n) || (axis==1 && (i/n)%n+1>=n) || (axis==2 && i/(n*n)+1>=nz) { continue }
+            let j=i+(if axis==0 { 1 } else if axis==1 { n } else { n*n })
+            if volume[j]<=0.0 { continue }
+            let open=area-(if axis==0 { closed[i].xp } else if axis==1 { closed[i].yp } else { closed[i].zp })
+            if open<=0.0 { continue }
+            let fm=0.5*(density[i]+density[j])*open*dx
+            if !finite(fm) || fm<=0.0 { return .None }
+            faces.push(.{ low:i,high:j,axis,area:open,mass:fm })
+            let coef=open*open/fm
+            diagonal[i]+=coef
+            diagonal[j]+=coef
+        }
+    }
+    let mass=solid_density*cube.edge_m*cube.edge_m*cube.edge_m
+    let inertia=mass*cube.edge_m*cube.edge_m/6.0
+    if !finite(mass) || !finite(inertia) || mass<=0.0 || inertia<=0.0 { return .None }
+    for i in 0..count {
+        if volume[i]<=0.0 { continue }
+        diagonal[i]+=dot(rows[i].t,rows[i].t)/mass+dot(rows[i].r,rows[i].r)/inertia
+        if diagonal[i]<=0.0 || !finite(diagonal[i]) { return .None }
+    }
+    .Some(Model { geo:move g,volume:move volume,rows:move rows,faces:move faces,diagonal:move diagonal,mass,inertia,water,active })
+}
+pub fn face_count(m:Model)->u64 { m.faces.len() }
+pub fn faces(m:Model)->Vec<Face> { m.faces.clone() }
+pub fn water_volume_m3(m:Model)->f64 { m.water }
+pub fn body_mass_kg(m:Model)->f64 { m.mass }
+priv fn qdot(r:Row,q:vloodx.vof_cube_cutcell.Generalized)->f64 { dot(r.t,q.translation)+dot(r.r,q.rotation) }
+priv fn generalized(m:Model,p:Vec<f64>)->vloodx.vof_cube_cutcell.Generalized {
+    let t=zero()
+    let r=zero()
+    for i in 0..m.rows.len() { t=plus(t,scale(m.rows[i].t,p[i]))
+        r=plus(r,scale(m.rows[i].r,p[i])) }
+    .{ translation:t,rotation:r }
+}
+priv fn flux(m:Model,u:Vec<f64>,q:vloodx.vof_cube_cutcell.Generalized)->Vec<f64> {
+    let out:Vec<f64>=Vec.filled(m.rows.len(),0.0)
+    for i in 0..m.rows.len() { out[i]=qdot(m.rows[i],q) }
+    for i in 0..m.faces.len() { let f=m.faces[i]
+        let flow=f.area*u[i]
+        out[f.low]+=flow
+        out[f.high]-=flow }
+    move out
+}
+// C=[D_open,J], C M^-1 C^T. Same pressure drives BOTH velocity sets.
+priv fn apply(m:Model,p:Vec<f64>,mut out:Vec<f64>) {
+    let f=generalized(m,p)
+    let acc=vloodx.vof_cube_cutcell.Generalized { translation:scale(f.translation,1.0/m.mass),rotation:scale(f.rotation,1.0/m.inertia) }
+    for i in 0..m.rows.len() { out[i]=qdot(m.rows[i],acc) }
+    for face in m.faces {
+        let term=sq(face.area)*(p[face.low]-p[face.high])/face.mass
+        out[face.low]+=term
+        out[face.high]-=term
+    }
+}
+priv fn kinetic(m:Model,u:Vec<f64>,q:vloodx.vof_cube_cutcell.Generalized)->f64 {
+    let e=0.5*(m.mass*dot(q.translation,q.translation)+m.inertia*dot(q.rotation,q.rotation))
+    for i in 0..m.faces.len() { e+=0.5*m.faces[i].mass*sq(u[i]) }
+    e
+}
+pub fn project(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generalized,dt:f64)->Option<Projection> {
+    if predicted.len()!=m.faces.len() || !valid(body.translation) || !valid(body.rotation) || !finite(dt) || dt<=0.0 || dt>0.02 { return .None }
+    for speed in predicted { if !finite(speed) { return .None } }
+    let count=m.rows.len()
+    let before=flux(m,predicted,body)
+    let mean:f64=0.0
+    let db:f64=0.0
+    for i in 0..count { if m.volume[i]>0.0 { mean+=before[i]
+        db+=sq(before[i]/m.volume[i]) } }
+    mean/=m.active.to_f64()
+    if abs(mean)>1e-10 { return .None }
+    let rhs:Vec<f64>=Vec.filled(count,0.0)
+    let p:Vec<f64>=Vec.filled(count,0.0)
+    let r:Vec<f64>=Vec.filled(count,0.0)
+    let d:Vec<f64>=Vec.filled(count,0.0)
+    let ap:Vec<f64>=Vec.filled(count,0.0)
+    let rr:f64=0.0
+    let rz:f64=0.0
+    for i in 0..count {
+        if m.volume[i]<=0.0 { continue }
+        rhs[i]=-(before[i]-mean)/dt
+        r[i]=rhs[i]
+        d[i]=r[i]/m.diagonal[i]
+        rr+=sq(r[i])
+        rz+=r[i]*d[i]
+    }
+    let target=m.active.to_f64()*sq(1e-11*m.geo.dx_m*m.geo.dx_m*m.geo.dx_m/dt)
+    let it:u64=0
+    while rr>target && it<64*(m.geo.nx+m.geo.ny+m.geo.nz) {
+        apply(m,d,mut ap)
+        let denom:f64=0.0
+        for i in 0..count { denom+=d[i]*ap[i] }
+        if denom<=0.0 || !finite(denom) || rz<=0.0 { return .None }
+        let alpha=rz/denom
+        let nr:f64=0.0
+        let nz:f64=0.0
+        for i in 0..count {
+            if m.volume[i]<=0.0 { continue }
+            p[i]+=alpha*d[i]
+            r[i]-=alpha*ap[i]
+            nr+=sq(r[i])
+            nz+=sq(r[i])/m.diagonal[i]
+        }
+        if !finite(nr) || !finite(nz) { return .None }
+        let beta=nz/rz
+        for i in 0..count { if m.volume[i]>0.0 { d[i]=r[i]/m.diagonal[i]+beta*d[i] } }
+        rr=nr
+        rz=nz
+        it+=1
+    }
+    if rr>target { return .None }
+    let gauge:f64=0.0
+    for i in 0..count { if m.volume[i]>0.0 { gauge+=p[i] } }
+    gauge/=m.active.to_f64()
+    for i in 0..count { if m.volume[i]>0.0 { p[i]-=gauge } }
+    let f=generalized(m,p)
+    let next=vloodx.vof_cube_cutcell.Generalized { translation:plus(body.translation,scale(f.translation,dt/m.mass)),rotation:plus(body.rotation,scale(f.rotation,dt/m.inertia)) }
+    let u=predicted.clone()
+    for i in 0..m.faces.len() { let face=m.faces[i]
+        u[i]+=dt*face.area*(p[face.low]-p[face.high])/face.mass }
+    let after=flux(m,u,next)
+    let da:f64=0.0
+    let dmax:f64=0.0
+    let work:f64=0.0
+    let global:f64=0.0
+    for i in 0..count {
+        if m.volume[i]<=0.0 { continue }
+        let dv=after[i]/m.volume[i]
+        da+=sq(dv)
+        dmax=max(dmax,abs(dv))
+        work+=p[i]*after[i]
+        global+=after[i]
+    }
+    if dmax>1e-6 || !finite(da) { return .None }
+    let eb=kinetic(m,predicted,body)
+    let ea=kinetic(m,u,next)
+    apply(m,p,mut ap)
+    let quadratic:f64=0.0
+    for i in 0..count { quadratic+=p[i]*ap[i] }
+    let energy_error=abs(eb-ea-0.5*dt*dt*quadratic)
+    let .Some(reaction)=vloodx.vof_cube_cutcell.reaction(m.geo,p,next) else { return .None }
+    if norm(minus(reaction.force_n,f.translation))+norm(minus(reaction.torque_nm,f.rotation))>1e-10 { return .None }
+    .Some(Projection { pressure_pa:move p,face_velocity_ms:move u,body:next,pressure_force_n:f.translation,pressure_torque_nm:f.rotation,impulse_error_kg_ms:norm(minus(scale(minus(next.translation,body.translation),m.mass),scale(f.translation,dt))),angular_impulse_error_kg_m2_s:norm(minus(scale(minus(next.rotation,body.rotation),m.inertia),scale(f.rotation,dt))),pressure_work_after_w:work,adjoint_error_w:reaction.adjoint_residual_w,kinetic_before_j:eb,kinetic_after_j:ea,energy_projection_error_j:energy_error,divergence_before_s1:std.f64.sqrt(db/m.active.to_f64()),divergence_after_s1:std.f64.sqrt(da/m.active.to_f64()),divergence_max_s1:dmax,global_flux_m3_s:global,iterations:it })
+}
+
+pub fn gravity_predictor(m:Model,dt:f64)->Option<Projection> {
+    if !finite(dt) || dt<=0.0 || dt>0.02 { return .None }
+    let u:Vec<f64>=[]
+    for f in m.faces { u.push(if f.axis==2 { -9.81*dt } else { 0.0 }) }
+    project(m,u,vloodx.vof_cube_cutcell.Generalized { translation:v(0.0,0.0,-9.81*dt),rotation:zero() },dt)
+}
+
+@derive(std.Json)
+pub struct Measurement {
+    pub n:u64
+    pub density_kg_m3:f64
+    pub water_volume_m3:f64
+    pub body_mass_kg:f64
+    pub body_z_velocity_ms:f64
+    pub pressure_force_z_n:f64
+    pub pressure_force_norm_n:f64
+    pub fluid_max_speed_ms:f64
+    pub peak_pressure_pa:f64
+    pub divergence_max_s1:f64
+    pub pressure_work_w:f64
+    pub adjoint_error_w:f64
+    pub impulse_error_kg_ms:f64
+    pub angular_impulse_error_kg_m2_s:f64
+    pub kinetic_before_j:f64
+    pub kinetic_after_j:f64
+    pub energy_projection_error_j:f64
+    pub global_flux_m3_s:f64
+    pub iterations:u64
+}
+priv fn measured(m:Model,r:Projection,n:u64,density:f64)->Measurement {
+    let peak:f64=0.0
+    let speed:f64=0.0
+    for p in r.pressure_pa { peak=max(peak,abs(p)) }
+    for u in r.face_velocity_ms { speed=max(speed,abs(u)) }
+    .{ n,density_kg_m3:density,water_volume_m3:m.water,body_mass_kg:m.mass,body_z_velocity_ms:r.body.translation.z,pressure_force_z_n:r.pressure_force_n.z,pressure_force_norm_n:norm(r.pressure_force_n),fluid_max_speed_ms:speed,peak_pressure_pa:peak,divergence_max_s1:r.divergence_max_s1,pressure_work_w:r.pressure_work_after_w,adjoint_error_w:r.adjoint_error_w,impulse_error_kg_ms:r.impulse_error_kg_ms,angular_impulse_error_kg_m2_s:r.angular_impulse_error_kg_m2_s,kinetic_before_j:r.kinetic_before_j,kinetic_after_j:r.kinetic_after_j,energy_projection_error_j:r.energy_projection_error_j,global_flux_m3_s:r.global_flux_m3_s,iterations:r.iterations }
+}
+
+pub fn measure_gravity(n:u64,solid_density:f64)->Option<Measurement> {
+    let cube=vloodx.vof_cube_cutcell.Cube { center:v(0.197,0.183,0.311),edge_m:0.1 }
+    let .Some(m)=new(n,cube,solid_density,0.3) else { return .None }
+    let .Some(r)=gravity_predictor(m,1.0/120.0) else { return .None }
+    .Some(measured(m,r,n,solid_density))
+}
+
+pub fn measure_added_mass(n:u64)->Option<Measurement> {
+    let cube=vloodx.vof_cube_cutcell.Cube { center:v(0.197,0.183,0.211),edge_m:0.1 }
+    let .Some(m)=new(n,cube,600.0,0.3) else { return .None }
+    let q=vloodx.vof_cube_cutcell.Generalized { translation:v(0.03,-0.02,0.1),rotation:v(0.2,-0.1,0.3) }
+    let .Some(r)=project(m,Vec.filled(m.faces.len(),0.0),q,1.0/120.0) else { return .None }
+    .Some(measured(m,r,n,600.0))
+}
+
+test "coupled cube projection actual free body velocity excites fluid with reciprocal pressure and energy" {
+    let cube=vloodx.vof_cube_cutcell.Cube { center:v(0.197,0.183,0.211),edge_m:0.1 }
+    let .Some(m)=new(8,cube,600.0,0.3) else { assert false
+        return }
+    let q=vloodx.vof_cube_cutcell.Generalized { translation:v(0.03,-0.02,0.1),rotation:v(0.2,-0.1,0.3) }
+    let .Some(r)=project(m,Vec.filled(m.faces.len(),0.0),q,1.0/120.0) else { assert false
+        return }
+    let .Some(s)=project(m,Vec.filled(m.faces.len(),0.0),q,1.0/120.0) else { assert false
+        return }
+    assert r.pressure_pa==s.pressure_pa && r.face_velocity_ms==s.face_velocity_ms
+    assert r.body.translation.z<q.translation.z && r.body.translation.z>0.0
+    assert norm(r.pressure_force_n)>0.001 && norm(r.pressure_torque_nm)>1e-6
+    assert r.kinetic_after_j<r.kinetic_before_j && r.kinetic_after_j>0.0
+    assert r.energy_projection_error_j<1e-10 && abs(r.pressure_work_after_w)<1e-8
+    assert r.impulse_error_kg_ms<1e-12 && r.angular_impulse_error_kg_m2_s<1e-12
+    assert r.divergence_after_s1<1e-8 && r.divergence_max_s1<1e-6 && abs(r.global_flux_m3_s)<1e-12
+    let fluid:f64=0.0
+    for u in r.face_velocity_ms { fluid=max(fluid,abs(u)) }
+    assert fluid>0.001
+    assert abs(water_volume_m3(m)-0.047)<1e-12
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    let out:Vec<Measurement>=[]
+    for n in [4u64,8u64,12u64,24u64,48u64] {
+        for density in [100.0f64,390.732,1800.0] {
+            let .Some(r)=measure_gravity(n,density) else { std.sys.Stdio.write_out("gravity failed n=$n density=$density\n") ?? ()
+                return 1 }
+            out.push(move r)
+        }
+        let .Some(r)=measure_added_mass(n) else { std.sys.Stdio.write_out("added mass failed n=$n\n") ?? ()
+            return 2 }
+        out.push(move r)
+    }
+    let json=std.json.encode(out)
+    std.sys.Stdio.write_out("$json\n") ?? ()
+    0
+}
+
+@derive(std.Json)
+pub struct AddedMassMeasure {
+    pub n:u64
+    pub predicted_z_ms:f64
+    pub actual_z_ms:f64
+    pub body_mass_kg:f64
+    pub added_mass_impulse_kg:f64
+    pub added_mass_energy_kg:f64
+    pub relative_method_error:f64
+    pub lateral_speed_ms:f64
+    pub angular_speed_rad_s:f64
+    pub pressure_work_w:f64
+}
+// Symmetric submerged cube in initially still fluid, no external force.
+// Compare effective added mass from body momentum and actual fluid energy.
+// This is a discrete identity, not an infinite-domain coefficient.
+pub fn added_mass(n:u64)->Option<AddedMassMeasure> {
+    let cube=vloodx.vof_cube_cutcell.Cube { center:v(0.2,0.2,0.2),edge_m:0.091 }
+    let .Some(m)=new(n,cube,600.0,0.3) else { return .None }
+    let q=vloodx.vof_cube_cutcell.Generalized { translation:v(0.0,0.0,0.1),rotation:zero() }
+    let .Some(r)=project(m,Vec.filled(m.faces.len(),0.0),q,1.0/120.0) else { return .None }
+    let z=r.body.translation.z
+    if z<=0.0 || z>=0.1 { return .None }
+    let mi=m.mass*(0.1/z-1.0)
+    let fluid_energy:f64=0.0
+    for i in 0..m.faces.len() { fluid_energy+=0.5*m.faces[i].mass*sq(r.face_velocity_ms[i]) }
+    let me=2.0*fluid_energy/sq(z)
+    .Some(AddedMassMeasure { n,predicted_z_ms:0.1,actual_z_ms:z,body_mass_kg:m.mass,added_mass_impulse_kg:mi,added_mass_energy_kg:me,relative_method_error:abs(mi-me)/max(mi,me),lateral_speed_ms:std.f64.sqrt(sq(r.body.translation.x)+sq(r.body.translation.y)),angular_speed_rad_s:norm(r.body.rotation),pressure_work_w:r.pressure_work_after_w })
+}
+
+test "coupled cube projection independent discrete added mass impulse and fluid energy agree" {
+    for n in [4u64,8u64,12u64,24u64] {
+        let .Some(a)=added_mass(n) else { assert false
+            return }
+        assert a.added_mass_impulse_kg>0.0 && a.added_mass_energy_kg>0.0
+        assert a.relative_method_error<1e-8 && a.lateral_speed_ms<1e-9 && a.angular_speed_rad_s<1e-8
+    }
+}
+
+test "coupled cube projection light upward heavy downward and neutral refinement" {
+    let .Some(coarse)=measure_gravity(4,390.732) else { assert false
+        return }
+    let .Some(fine)=measure_gravity(24,390.732) else { assert false
+        return }
+    assert abs(fine.body_z_velocity_ms)<abs(coarse.body_z_velocity_ms)
+    for n in [4u64,8u64,12u64,24u64] {
+        let .Some(light)=measure_gravity(n,100.0) else { assert false
+            return }
+        let .Some(heavy)=measure_gravity(n,1800.0) else { assert false
+            return }
+        assert light.body_z_velocity_ms>0.0 && heavy.body_z_velocity_ms<0.0
+        assert abs(light.water_volume_m3-0.04761)<1e-12 && abs(heavy.water_volume_m3-0.04761)<1e-12
+        assert light.energy_projection_error_j<1e-10 && heavy.energy_projection_error_j<1e-10
+        assert light.divergence_max_s1<1e-8 && heavy.divergence_max_s1<1e-8
+    }
+}
