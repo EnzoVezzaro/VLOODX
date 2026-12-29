@@ -59,6 +59,14 @@ priv struct MixedMoistureSave {
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct MixedDrainSave {
+    version:u64
+    base:MixedMoistureSave
+    drained:u64
+    credits:Vec<DrainCredit>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct MixedEnvelope {payload:str,sha256:str}
 
 priv fn digest(s:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))}
@@ -81,7 +89,10 @@ priv fn restore_with_vapor(p:MixedSave,gases:Vec<VaporParcel>,evaporated:u64,con
 }
 
 priv fn restore_with_materials(p:MixedSave,gases:Vec<VaporParcel>,evaporated:u64,condensed:u64,ambient:f64,retained:Vec<MoistureParcel>,absorbed:u64,transfers:u64)->Option<World> {
-    if retained.len()>256 || absorbed!=retained.len() || transfers>1000000000000000000 ||
+    restore_with_drainage(p,gases,evaporated,condensed,ambient,retained,absorbed,transfers,0,[])
+}
+priv fn restore_with_drainage(p:MixedSave,gases:Vec<VaporParcel>,evaporated:u64,condensed:u64,ambient:f64,retained:Vec<MoistureParcel>,absorbed:u64,transfers:u64,drained:u64,credits:Vec<DrainCredit>)->Option<World> {
+    if retained.len()>256 || drained>absorbed || absorbed-drained!=retained.len() || absorbed>1000000000000000000 || credits.len()>256 || transfers>1000000000000000000 ||
         (retained.len()>0 && (!p.thermal_active || p.ticks==0)) ||
         gases.len()+p.water_ids.len()+retained.len()>vloodx.particle_fluid.liquid_capacity() ||
         condensed>evaporated || evaporated-condensed!=gases.len() || evaporated>1000000000000000000 ||
@@ -154,8 +165,19 @@ priv fn restore_with_materials(p:MixedSave,gases:Vec<VaporParcel>,evaporated:u64
         let (lo,hi)=energy_limits(a)
         if a.energy<lo-0.000001 || a.energy>hi+0.000001 {return .None}
     }
+    for credit in credits {
+        let .Some(host)=identity_slot(w,credit.host_id) else {return .None}
+        if host.liquid || host.vapor || host.moisture || w.solids[host.index].material!=8 ||
+            !std.f64.is_finite(credit.mass_kg) || credit.mass_kg<=0.0 ||
+            credit.mass_kg>vloodx.particle_fluid.parcel_mass(w.water) || drain_credit(w,credit.host_id)!=0.0 {return .None}
+        let n=host_retained_count(w,credit.host_id)
+        let cap=pore_mass(vloodx.contact3d.cube_edge(w.solids[host.index]))
+        if n<2 || (n-1).to_f64()*vloodx.particle_fluid.parcel_mass(w.water)<field_capacity(cap) {return .None}
+        w.drain_credits.push(credit)
+    }
     w.absorbed_count=absorbed
     w.moisture_transfers=transfers
+    w.drained_count=drained
     w.vaporized_count=evaporated
     w.condensed_count=condensed
     w.ambient_heat_j=ambient
@@ -174,8 +196,12 @@ priv fn restore_with_materials(p:MixedSave,gases:Vec<VaporParcel>,evaporated:u64
 pub fn save_checkpoint(w:World)->Option<str> {
     let p=capture(w)
     let has_vapor=w.vaporized_count!=0
-    if !restore_with_materials(p,w.vapor,w.vaporized_count,w.condensed_count,w.ambient_heat_j,w.moisture,w.absorbed_count,w.moisture_transfers).is_some() {return .None}
-    let payload=if w.moisture.len()>0 {
+    if !restore_with_drainage(p,w.vapor,w.vaporized_count,w.condensed_count,w.ambient_heat_j,w.moisture,w.absorbed_count,w.moisture_transfers,w.drained_count,w.drain_credits).is_some() {return .None}
+    let payload=if w.drained_count>0 || w.drain_credits.len()>0 {
+        let base=MixedVaporSave{version:2,base:move p,vapor:w.vapor.clone(),evaporated:w.vaporized_count,condensed:w.condensed_count,ambient_heat_j:w.ambient_heat_j}
+        let wet=MixedMoistureSave{version:3,base:move base,retained:w.moisture.clone(),absorbed:w.absorbed_count,transfers:w.moisture_transfers}
+        std.json.encode(MixedDrainSave{version:4,base:move wet,drained:w.drained_count,credits:w.drain_credits.clone()})
+    } else if w.moisture.len()>0 {
         let base=MixedVaporSave{version:2,base:move p,vapor:w.vapor.clone(),evaporated:w.vaporized_count,condensed:w.condensed_count,ambient_heat_j:w.ambient_heat_j}
         std.json.encode(MixedMoistureSave{version:3,base:move base,retained:w.moisture.clone(),absorbed:w.absorbed_count,transfers:w.moisture_transfers})
     } else if has_vapor {std.json.encode(MixedVaporSave{version:2,base:move p,vapor:w.vapor.clone(),evaporated:w.vaporized_count,condensed:w.condensed_count,ambient_heat_j:w.ambient_heat_j})} else {std.json.encode(p)}
@@ -188,7 +214,13 @@ pub fn load_checkpoint(text:str)->Option<World> {
     if e.sha256!=digest(e.payload) {return .None}
     let p=try {std.json.decode<MixedSave>(e.payload)?} catch {std.json.Bad{..}=>{
         let extended=try {std.json.decode<MixedVaporSave>(e.payload)?} catch {std.json.Bad{..}=>{
-            let wet=try {std.json.decode<MixedMoistureSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+            let wet=try {std.json.decode<MixedMoistureSave>(e.payload)?} catch {std.json.Bad{..}=>{
+                let drain=try {std.json.decode<MixedDrainSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+                if drain.version!=4 || drain.base.version!=3 || drain.base.base.version!=2 ||
+                    (drain.drained==0 && drain.credits.len()==0) {return .None}
+                let wet=drain.base
+                return restore_with_drainage(wet.base.base,wet.base.vapor,wet.base.evaporated,wet.base.condensed,wet.base.ambient_heat_j,wet.retained,wet.absorbed,wet.transfers,drain.drained,drain.credits)
+            }}
             if wet.version!=3 || wet.base.version!=2 || wet.retained.len()==0 {return .None}
             return restore_with_materials(wet.base.base,wet.base.vapor,wet.base.evaporated,wet.base.condensed,wet.base.ambient_heat_j,wet.retained,wet.absorbed,wet.transfers)
         }}

@@ -1,0 +1,217 @@
+namespace vloodx.mixed_world
+
+// Ordinary gravity drainage of retained water. Fixed illustrative coarse
+// porous-soil conductivity and field capacity, not calibrated Darcy CFD.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DrainCredit {host_id:u64,mass_kg:f64}
+priv fn field_capacity(capacity:f64)->f64 {capacity*0.60}
+priv fn drain_credit(w:World,id:u64)->f64 {
+    for c in w.drain_credits {if c.host_id==id {return c.mass_kg}}
+    0.0
+}
+priv fn set_drain_credit(mut w:World,id:u64,mass:f64) {
+    for i in 0..w.drain_credits.len() {
+        if w.drain_credits[i].host_id!=id {continue}
+        if mass>0.0 {w.drain_credits[i].mass_kg=mass}
+        else {
+            let old=w.drain_credits[i]
+            w.drain_credits[i]=w.drain_credits[w.drain_credits.len()-1]
+            let _=w.drain_credits.pop() ?? old
+        }
+        return
+    }
+    if mass>0.0 {w.drain_credits.push(DrainCredit{host_id:id,mass_kg:mass})}
+}
+priv fn drainage_room(w:World,p:vloodx.particle_fluid.Vec3)->bool {
+    let radius=nominal_edge(w)*0.35
+    if !vapor_inside(w,p,radius) {return false}
+    for c in w.solids {if occupied_water(c,p,radius+0.0005) {return false}}
+    let separation=2.0*radius+0.0005
+    for i in 0..w.water_ids.len() {
+        let .Some(q)=vloodx.particle_fluid.position_at(w.water,i) else {return false}
+        let d=vloodx.contact3d.sub(cv(p),cv(q))
+        if vloodx.contact3d.dot(d,d)<separation*separation {return false}
+    }
+    true
+}
+priv fn drainage_outlet(w:World,i:u64)->Option<vloodx.particle_fluid.Vec3> {
+    let c=w.solids[i]
+    let r=nominal_edge(w)*0.35
+    let z=c.body.position.z-c.body.radius-r-0.001
+    let offset=c.body.radius*0.5
+    // Probe center and four lower-face quarter points in deterministic order.
+    let points:Vec<(f64,f64)>=[(0.0,0.0),(offset,0.0),(-offset,0.0),(0.0,offset),(0.0,-offset)]
+    for (x,y) in points {
+        let p=vloodx.particle_fluid.Vec3{x:c.body.position.x+x,y:c.body.position.y+y,z}
+        if drainage_room(w,p) {return .Some(p)}
+    }
+    .None
+}
+
+priv fn drain_parcel(mut w:World,k:u64)->bool {
+    let p=w.moisture[k]
+    let .Some(slot)=identity_slot(w,p.host_id) else {return false}
+    let i=slot.index
+    let host=w.solids[i]
+    let count=host_retained_count(w,host.id)
+    let mass=vloodx.particle_fluid.parcel_mass(w.water)
+    let cap=pore_mass(vloodx.contact3d.cube_edge(host))
+    if count<2 || (count-1).to_f64()*mass<field_capacity(cap) ||
+        drain_credit(w,host.id)<mass {return false}
+    let .Some(outlet)=drainage_outlet(w,i) else {return false}
+    // Prevalidate reduced actual host body before committing any change.
+    // Both water and remaining host initially inherit the same velocity:
+    // their total translational momentum is unchanged by the split.
+    let .Some(replacement)=rebuild_wet_body(w,i,p.dry_density,count-1,host.body.velocity) else {return false}
+    if !vloodx.particle_fluid.add(mut w.water,outlet,pvec(host.body.velocity)) {return false}
+    let index=w.water_ids.len()
+    w.water_ids.push(p.id);w.water_energy.push(p.energy)
+    index_identity(mut w,p.id,true,index)
+    let last=w.moisture.len()-1
+    w.moisture[k]=w.moisture[last]
+    if k!=last {index_moisture(mut w,w.moisture[k].id,k)}
+    let _=w.moisture.pop() ?? p
+    w.solids[i]=move replacement
+    set_drain_credit(mut w,p.host_id,0.0)
+    if w.drained_count<std.u64.MAX {w.drained_count+=1}
+    true
+}
+
+priv fn drainage_interval(mut w:World)->bool {
+    let changed=false
+    let mass=vloodx.particle_fluid.parcel_mass(w.water)
+    // 1-second interval; gravity unit hydraulic gradient and illustrative
+    // saturated conductivity 0.001 m/s over the real lower face area.
+    // Reduce by normalized saturation excess above the retained field
+    // capacity. Accumulate credit only while a whole parcel can leave.
+    for i in 0..w.solids.len() {
+        let c=w.solids[i]
+        if c.material!=8 {continue}
+        let n=host_retained_count(w,c.id)
+        let edge=vloodx.contact3d.cube_edge(c)
+        let cap=pore_mass(edge)
+        if n<2 || (n-1).to_f64()*mass<field_capacity(cap) {
+            set_drain_credit(mut w,c.id,0.0)
+            continue
+        }
+        let saturation=n.to_f64()*mass/cap
+        let relative=std.num.max(0.0,std.num.min(1.0,(saturation-0.60)/0.40))
+        let flux=0.001*edge*edge*1000.0*relative
+        // Cap stored credit at one parcel: blocked outlets cannot build up
+        // an artificial discharge impulse. At most one release per host.
+        let credit=std.num.min(mass,drain_credit(w,c.id)+flux)
+        set_drain_credit(mut w,c.id,credit)
+        if credit<mass {continue}
+        for k in 0..w.moisture.len() {
+            if w.moisture[k].host_id==c.id {if drain_parcel(mut w,k) {changed=true};break}
+        }
+    }
+    changed
+}
+
+priv fn irrigated_soil(open:bool)->Option<World> {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.05) else {return .None}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let z=if open {0.15} else {0.1}
+    if !add_solid(mut w,10,8,vloodx.contact3d.v(0.7,0.7,z),zero,0.2,1300.0) {return .None}
+    // Centered narrow steel support creates a stable actual gravity
+    // contact while leaving the lower-face quarter outlets unobstructed.
+    if open && !add_solid(mut w,11,20,vloodx.contact3d.v(0.7,0.7,0.025),zero,0.05,7850.0) {return .None}
+    for k in 0..22 {
+        let c=w.solids[0]
+        let p=vloodx.contact3d.v(c.body.position.x,c.body.position.y,c.body.position.z+c.body.radius+nominal_edge(w)*0.35+0.0002)
+        if !add_water(mut w,1000+k,p,zero) || !step(mut w,1) {return .None}
+    }
+    .Some(move w)
+}
+
+test "saturated ordinary elevated soil drains through a free lower face and continues checkpoint without immediate reabsorption" {
+    let .Some(a)=irrigated_soil(true) else {assert false;return}
+    let before=moisture_snapshot(a)
+    assert before.absorbed==22 && before.parcels.len()==22 && liquid_count(a)==0 && before.soils[0].saturation>0.95
+    let total=snapshot(a).total_water_mass_kg
+    for _ in 0..3 {assert step(mut a,120)}
+    let credited=moisture_snapshot(a)
+    assert credited.drained==0 && credited.soils[0].drain_credit_kg>0.0
+    let .Some(saved)=save_checkpoint(a) else {assert false;return}
+    let .Some(b)=load_checkpoint(saved) else {assert false;return}
+    assert save_checkpoint(b)==.Some(saved)
+    assert step(mut a,120) && step(mut b,120)
+    let wet=moisture_snapshot(a)
+    let q=snapshot(a)
+    assert wet.drained==1 && wet.absorbed==22 && wet.parcels.len()==21 && q.water.len()==1
+    assert q.water[0].id==1000 && q.water[0].position.z<q.solids[0].position.z-q.solids[0].edge_m*0.5
+    assert wet.soils[0].retained_kg>=wet.soils[0].field_capacity_kg
+    assert std.f64.abs(q.total_water_mass_kg-total)<0.000000001
+    assert std.f64.abs(q.mass_residual_kg)<0.000000001 && std.f64.abs(q.energy_residual_j)<0.000001
+    assert save_checkpoint(a)==save_checkpoint(b)
+    // Falling released water must not chatter back into the same pores.
+    assert step(mut a,20) && step(mut b,20)
+    assert moisture_snapshot(a).absorbed==22 && liquid_count(a)==1
+    assert save_checkpoint(a)==save_checkpoint(b)
+}
+test "saturated soil on a closed floor retains all water and bounded drainage credit" {
+    let .Some(w)=irrigated_soil(false) else {assert false;return}
+    assert moisture_count(w)==22
+    for _ in 0..6 {assert step(mut w,120)}
+    let q=moisture_snapshot(w)
+    assert q.drained==0 && q.parcels.len()==22 && liquid_count(w)==0
+    assert q.soils[0].drain_credit_kg==vloodx.particle_fluid.parcel_mass(w.water)
+    assert save_checkpoint(w).is_some() && std.f64.abs(snapshot(w).mass_residual_kg)<0.000000001
+}
+test "ordinary drainage split retains both real mass and linear momentum exactly within floating tolerance" {
+    let .Some(w)=irrigated_soil(true) else {assert false;return}
+    assert moisture_count(w)==22
+    let mass=vloodx.particle_fluid.parcel_mass(w.water)
+    set_drain_credit(mut w,10,mass)
+    // Explicit ordinary host velocity input to isolate transfer momentum,
+    // rather than include the subsequent gravity/contact time integration.
+    w.solids[0].body.velocity=vloodx.contact3d.v(0.1,0.02,-0.03)
+    let host=w.solids[0]
+    let before=vloodx.contact3d.mul(host.body.velocity,1.0/host.body.inv_mass)
+    let e=energy_total(w)
+    let m=solid_mass(w)+water_mass(w)
+    let id=w.moisture[0].id
+    let enthalpy=w.moisture[0].energy
+    assert drain_parcel(mut w,0)
+    let q=snapshot(w)
+    let after=vloodx.contact3d.add(vloodx.contact3d.mul(w.solids[0].body.velocity,1.0/w.solids[0].body.inv_mass),vloodx.contact3d.mul(cv(q.water[0].velocity),mass))
+    assert vloodx.contact3d.norm(vloodx.contact3d.sub(before,after))<0.000000001
+    assert std.f64.abs(solid_mass(w)+water_mass(w)-m)<0.000000001
+    assert std.f64.abs(energy_total(w)-e)<0.000001
+    assert q.water[0].id==id && q.water[0].enthalpy_j==enthalpy && q.water[0].mass_kg==mass
+}
+
+test "drainage rejects occupied lower outlets and preserves exact retained state" {
+    let .Some(w)=irrigated_soil(true) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let mass=vloodx.particle_fluid.parcel_mass(w.water)
+    set_drain_credit(mut w,10,mass)
+    let c=w.solids[0]
+    let z=c.body.position.z-c.body.radius-nominal_edge(w)*0.35-0.001
+    let d=c.body.radius*0.5
+    let points:Vec<(f64,f64)>=[(d,0.0),(-d,0.0),(0.0,d),(0.0,-d)]
+    for i in 0..points.len() {
+        let (x,y)=points[i]
+        assert add_water(mut w,5000+i,vloodx.contact3d.v(c.body.position.x+x,c.body.position.y+y,z),zero)
+    }
+    assert drainage_outlet(w,0).is_none()
+    let .Some(before)=save_checkpoint(w) else {assert false;return}
+    assert !drain_parcel(mut w,0) && save_checkpoint(w)==.Some(before)
+}
+test "drainage checkpoint rejects duplicate overfull and nonsoil hydraulic credits" {
+    let .Some(w)=irrigated_soil(true) else {assert false;return}
+    assert step(mut w,120)
+    assert w.drain_credits.len()==1
+    let p=capture(w)
+    let bad=w.drain_credits.clone()
+    bad[0].mass_kg=vloodx.particle_fluid.parcel_mass(w.water)*2.0
+    assert !restore_with_drainage(p,[],0,0,0.0,w.moisture,w.absorbed_count,w.moisture_transfers,w.drained_count,bad).is_some()
+    bad[0]=w.drain_credits[0]
+    bad.push(bad[0])
+    assert !restore_with_drainage(p,[],0,0,0.0,w.moisture,w.absorbed_count,w.moisture_transfers,w.drained_count,bad).is_some()
+    let wrong=w.drain_credits.clone()
+    wrong[0].host_id=11
+    assert !restore_with_drainage(p,[],0,0,0.0,w.moisture,w.absorbed_count,w.moisture_transfers,w.drained_count,wrong).is_some()
+}
