@@ -10,6 +10,9 @@ pub struct WaterField {
     priv height_q:Vec<i64>
     priv east_q:Vec<i64>
     priv north_q:Vec<i64>
+    priv entries:Vec<u64>
+    priv wet_ix:Vec<u64>
+    priv stale:bool
     priv surface:Vec<u64>
     priv next_surface:Vec<u64>
     priv resistance:i64
@@ -20,7 +23,7 @@ pub struct WaterField {
 
 pub fn water_new(width:u64,depth:u64)->WaterField {
     let n=width*depth
-    WaterField { resistance:0,transfers:0,
+    WaterField { entries:[],stale:true,wet_ix:[],resistance:0,transfers:0,
         height_q:Vec.filled(n,0),east_q:Vec.filled(n,0),north_q:Vec.filled(n,0),
         surface:Vec.filled(n,0),next_surface:Vec.filled(n,0),open_sea:false,seeded:false
     }
@@ -35,6 +38,8 @@ priv fn wave_clamp(v:i64,low:i64,high:i64)->i64 {
 // zero mean independently within each connected basin to account for removed
 // displacement without leaking a wave across a dry barrier.
 priv fn water_refresh(mut w:World)->u64 {
+    if !w.water.stale { return w.water.wet_ix.len() }
+    w.water.stale=false
     let n=w.width*w.depth
     for i in 0..n { w.water.next_surface[i]=0 }
     for i in w.dynamic_ix {
@@ -67,7 +72,13 @@ priv fn water_refresh(mut w:World)->u64 {
         }
         w.water.surface[i]=w.water.next_surface[i]
     }
-    if changed && wet>0 { water_rebalance(mut w.water,w.width,w.depth) }
+    if changed {
+        w.water.wet_ix=[]
+        for i in 0..n {
+            if w.water.surface[i]>0 { w.water.wet_ix.push(i) }
+        }
+        if wet>0 { water_rebalance(mut w.water,w.width,w.depth) }
+    }
     if wet==0 { w.water.seeded=false }
     wet
 }
@@ -181,9 +192,30 @@ pub fn water_ripple(mut w:World,x:i64,y:i64)->bool {
     ripple_at(mut w.water,x.to_u64(),y.to_u64(),w.width,w.depth)
 }
 
-pub fn water_step(mut w:World) {
+pub fn water_step(mut w:World) { advance_surface(mut w,true) }
+
+priv fn advance_surface(mut w:World,cached:bool) {
     if w.depth==1 { return }
     let wet=water_refresh(mut w)
+    // Resolve entry disturbances after rebuilding the surface once for
+    // all exchanges. Paired transfers preserve volume on each wet patch.
+    if w.water.entries.len()>0 {
+        for col in w.water.entries {
+            let x=col%w.width
+            let y=col/w.width
+            if ripple_at(mut w.water,x,y,w.width,w.depth) { continue }
+            // An entering block can raise its own column one level. Couple
+            // the displaced parcel to a neighboring free surface at the
+            // former level without crossing a dry bank.
+            let h=w.water.surface[col]
+            if h<2 { continue }
+            for other in [col+1,col+w.width,if x>0 { col-1 } else { col },if y>0 { col-w.width } else { col }] {
+                if other>=w.water.surface.len() || (other==col+1 && x+1==w.width) { continue }
+                if w.water.surface[other]+1==h && ripple_at(mut w.water,other%w.width,other/w.width,w.width,w.depth) { break }
+            }
+        }
+        w.water.entries=[]
+    }
     if wet==0 { w.env.report.projected=false; w.env.report.divergence=0.0; w.env.report.wet=0; return }
     if w.water.open_sea {
         // Wind stress on the exposed incoming boundary. No height playback.
@@ -214,9 +246,12 @@ pub fn water_step(mut w:World) {
     let coupled=solve_surface(mut w)
     // Alternating forward/backward sweeps avoid persistent directional
     // bias while retaining exact, deterministic equal-opposite transfers.
-    let n=w.width*w.depth
+    // Dry incident edges are zeroed on topology changes. Keep row-major
+    // ordering of all remaining pairs, including on reversed sweeps.
+    let n=if cached { w.water.wet_ix.len() } else { w.width*w.depth }
     for rank in 0..n {
-        let i=if w.tick%2==0 { rank } else { n-1-rank }
+        let k=if w.tick%2==0 { rank } else { n-1-rank }
+        let i=if cached { w.water.wet_ix[k] } else { k }
         let x=i%w.width
         let y=i/w.width
         if x+1<w.width && !(coupled && inside_flow(w,i) && inside_flow(w,i+1)) { wave_edge(mut w.water,i,i+1,false) }
@@ -387,6 +422,7 @@ priv fn hydraulic_move(mut w:World,i:u64,x:i64,y:i64,z:i64,sign:i64) {
 
 pub fn resistance(mut w:World,value:u64)->bool {
     if value<64 || value>1024 { return false }
+    w.resting=false
     w.water.resistance=value.to_i64()
     true
 }

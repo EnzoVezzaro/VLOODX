@@ -126,3 +126,22 @@ The environment benchmark also measures 48 native ticks on a 32 × 32 × 24
 grid after a hand move, four drops and four concurrent fields at 0.01 m.
 It checks four contacts, 1,600 occupied cells and zero net wave displacement.
 The 2500 subdivisions per edge describe logical capacity, not work per tick.
+
+### Resting grid and water contact
+
+Apple M2, macOS, Blood 0.0.26 release. Ten paired runs alternating executable
+order against b270452. Each value is the median elapsed microseconds per
+native step over 60 steps from the landscape fixture, including first-step
+support, excluding snapshots, rendering and transport.
+
+| Scene | b270452 | Resting grid and wet index |
+| --- | ---: | ---: |
+| Coastal plaza | 758.07 | 163.62 |
+| River highlands | 247.14 | 127.25 |
+| Archipelago | 1149.54 | 177.15 |
+| Spillway | 337.97 | 352.95 |
+
+The spillway has continuous topology changes and overlapping measurement
+ranges. The environment fixture also drops 64 bricks into 12,288 parcels,
+checks each final material, zero net surface displacement and 16,448
+occupied voxels, and times 60 entry steps followed by 60 resting steps.

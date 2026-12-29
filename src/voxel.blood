@@ -47,6 +47,7 @@ pub struct World {
     priv tick: u64
     priv removed: u64
     priv last_moves: u64
+    priv resting:bool
     priv scanned: u64
     priv step_ns: u64
     priv effect_kind: u64
@@ -90,7 +91,7 @@ pub fn new(width: u64, depth: u64, height: u64) -> Option<World> {
         cells: Vec.filled(size, empty()), supported: Vec.filled(size, 0),
         dynamic_ix: [], dynamic_slots: Vec.filled(size, 0),
         dirty: true, unsupported: 0, released_total:0,released_step:0,contacts:0,contact_id:0,dynamic: 0, live: 0, next_id: 1,
-        tick: 0, removed: 0, last_moves: 0, scanned: 0, step_ns: 0,
+        tick: 0, removed: 0, last_moves: 0, resting:false, scanned: 0, step_ns: 0,
         effect_kind: 0, effect_age: 0, effect_duration: 0, effect_running:false,effect_x: 0, effect_y: 0,
         effect_z: 0, effect_moves: 0, effect_total: 0,
         assembly: [], assembly_state: 0, assembly_fragments: 0, assembly_moves: 0, fracture_tick: 0,
@@ -200,10 +201,10 @@ priv fn dynamic_move(mut w: World, i: u64, x: i64, y: i64, z: i64, sign: i64, li
     if w.cells[i].mode==2 { integrate_loose(mut w,i,sign); return }
     if liquid && w.water.resistance>0 { hydraulic_move(mut w,i,x,y,z,sign); return }
     if transfer(mut w,i,x,y,z-1) { return }
-    if (!liquid || liquid_side_open(w,x+sign,y,z)) && transfer(mut w,i,x+sign,y,z-1) { return }
-    if (!liquid || liquid_side_open(w,x-sign,y,z)) && transfer(mut w,i,x-sign,y,z-1) { return }
-    if (!liquid || liquid_side_open(w,x,y+sign,z)) && transfer(mut w,i,x,y+sign,z-1) { return }
-    if (!liquid || liquid_side_open(w,x,y-sign,z)) && transfer(mut w,i,x,y-sign,z-1) { return }
+    if liquid_side_open(w,x+sign,y,z) && transfer(mut w,i,x+sign,y,z-1) { return }
+    if liquid_side_open(w,x-sign,y,z) && transfer(mut w,i,x-sign,y,z-1) { return }
+    if liquid_side_open(w,x,y+sign,z) && transfer(mut w,i,x,y+sign,z-1) { return }
+    if liquid_side_open(w,x,y-sign,z) && transfer(mut w,i,x,y-sign,z-1) { return }
     // Whole-cell liquid pressure proxy: only a loaded column flows sideways
     // on level ground. Gravity still moves water into lower empty cells.
     // A flat one-cell layer no longer oscillates forever on alternating scans.
@@ -233,7 +234,11 @@ pub fn step(mut w: World, cached: bool) {
     affect(mut w)
     if w.dirty || !cached { support(mut w) }
     let sign:i64=if w.tick%2==0 { -1 } else { 1 }
+    // A motionless pass proves the parcel grid can sleep. Waves, thermal
+    // exchange, weather and the fine solver continue on their own clocks.
     if !cached || w.unsupported > 0 {
+        w.resting=false
+        w.water.stale=true
         for z in 0..w.height {
             for row in 0..w.depth {
                 let y = (if sign == 1 { row } else { w.depth - 1 - row }).to_i64()
@@ -250,7 +255,7 @@ pub fn step(mut w: World, cached: bool) {
             }
         }
         w.scanned = w.cells.len()
-    } else if w.dynamic>0 {
+    } else if w.dynamic>0 && !w.resting {
         // Rank active cells in the exact same order as the full grid traversal.
         // A cell moved into an old ranked location is skipped by the tick stamp.
         let plane=w.width*w.depth
@@ -273,8 +278,16 @@ pub fn step(mut w: World, cached: bool) {
             }
         }
         w.scanned=w.dynamic
+        if w.last_moves==0 && !w.linked && w.water.resistance==0 {
+            // Loose bodies may still accumulate fractional displacement.
+            // Require a stable contact for each released solid.
+            w.resting=true
+            for i in w.dynamic_ix {
+                if w.cells[i].mode==5 || (w.cells[i].mode==2 && !settled_body(w,i)) { w.resting=false; break }
+            }
+        }
     }
-    water_step(mut w)
+    advance_surface(mut w,cached)
     if w.linked { let _=vloodx.microcells.step_gravity(mut w.fine,8) }
     w.step_ns = std.perf.now_ns() - begin
 }
@@ -417,6 +430,7 @@ pub fn refine_at(mut w:World,n:u64)->bool {
     let .Some(fine)=vloodx.microcells.from_runs_at(w.width,w.depth,w.height,packet.runs,w.cells.len(),1048576,n) else { return false }
     if !vloodx.microcells.configure_edge(mut fine,w.edge_dmm,w.gravity_mm) { return false }
     vloodx.microcells.link(mut fine)
+    w.resting=false
     w.fine=move fine
     w.linked=true
     true

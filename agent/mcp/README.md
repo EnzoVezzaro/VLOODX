@@ -129,3 +129,8 @@ The operation rejects stale identities and obstructed paths. Snapshot drops
 lists falling markers and impacts counts contacts. Effect kinds 7 through 10
 select hurricane, earthquake, tsunami and firestorm. The water budget fields
 ending in _nl are integer nanolitres. One parcel holds edge_dmm cubed nL.
+
+For voxel snapshots, scanned counts motion visits only. It can be zero
+while water_runs changes. Inspect the same column before and after stepping
+to follow a released dense block as it exchanges places with water. A
+water surface can still be visible when a solid is submerged.

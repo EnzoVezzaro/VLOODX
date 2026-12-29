@@ -293,3 +293,20 @@ resumes transport. The last brush location exchanges heat with nearby soil
 and water for 120 steps using representative equal-mass samples. This
 does not model steam pressure, expansion or vapor mixing with the weather
 front. Storm inventory and thermal parcel phases are tracked separately.
+
+## Water contact and resting material
+
+With playback enabled, paint a brick directly on open water in the coastal
+plaza. After release it sinks, exchanging places with liquid parcels.
+Wood and leaves can rise through water. Ice blocks the exchange. The
+metric solver approximates full immersion when liquid is directly overhead.
+It uses effective body/water density ratios of 0.6 and 2, fixed-point
+acceleration and dissipative drag. These are two gameplay classes. The
+model has no fractional submerged volume, torque or calibrated drag law.
+Whole-cell exchanges retain parcel IDs, heat, moisture and carved detail.
+
+In optimized mode a stable grid can report zero motion visits while the
+surface waves continue. Material edits, support loss, impulses and phase
+changes wake the grid. Linked microcell worlds and hydraulic transport with
+viscous credit continue to check motion each tick. Full traversal remains
+available to compare results.

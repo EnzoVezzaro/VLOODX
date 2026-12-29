@@ -197,6 +197,28 @@ fs.mkdirSync("build/controls",{recursive:true});
  for(let i=0;i<12;i++)wave=await post("step",()=>click("step"));
  assert.equal(wave.water_balance_q,0);assert.notDeepEqual(wave.water_runs,sea.water_runs);
  await shot("swell-end");
+ assert.equal(wave.scanned,0);
+ await click("fit");await tool("paint");await select("material",4);
+ const placement=p.waitForRequest(r=>r.url().endsWith("/api/lab")&&r.postDataJSON().op==="paint");
+ const added=await post("paint",()=>point(.77,.66));
+ const pos=(await placement).postDataJSON();
+ const column=(s,z)=>{
+  let at=(z*s.depth+pos.y)*s.width+pos.x;
+  for(let i=0;i<s.runs.length;i+=2){
+   if(at<s.runs[i])return s.runs[i+1];
+   at-=s.runs[i];
+  }
+  throw Error("Truncated native column");
+ };
+ assert.equal(column(added,pos.z),4);assert.equal(column(added,pos.z-1),3);
+ await select("batch",5);
+ let sunk;
+ for(let k=0;k<6;k++)sunk=await post("step",()=>click("step"));
+ assert.equal(sunk.occupied,sea.occupied+1);assert.equal(sunk.water_balance_q,0);
+ assert.equal(column(sunk,pos.z),3);
+ assert(Array.from({length:pos.z},(_,z)=>column(sunk,z)).includes(4));
+ await shot("immersion");
+ console.log("PASS sleeping ocean wakes on painted brick and displaces water",pos);
  console.log("PASS live hydro, CFD, all phase tools and precipitation");
  assert.deepEqual(errors,[]);console.log("PASS ripple and resistance, no page or API errors");
  }catch(e){console.error(e);throw e}finally{await browser.close()}

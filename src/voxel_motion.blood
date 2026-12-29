@@ -8,6 +8,7 @@ namespace vloodx.voxel
 priv struct AxisResult {
     i:u64
     blocked:bool
+    immersed:bool
 }
 
 priv fn observe_contact(mut w:World,x:i64,y:i64,z:i64) {
@@ -25,12 +26,18 @@ priv fn axis_move(mut w:World,i:u64,delta:i64,axis:u64)->AxisResult {
         let y=((current/w.width)%w.depth).to_i64()+(if axis==1 { sign } else { 0 })
         let z=(current/(w.width*w.depth)).to_i64()+(if axis==2 { sign } else { 0 })
         if !transfer(mut w,current,x,y,z) {
+            if axis==2 && in_bounds(w,x,y,z) {
+                let dst=ix(w,x,y,z)
+                if displace_water(mut w,current,dst) {
+                    return AxisResult { i:dst,immersed:true,blocked:false }
+                }
+            }
             observe_contact(mut w,x,y,z)
-            return AxisResult { i:current,blocked:true }
+            return AxisResult { i:current,immersed:false,blocked:true }
         }
         current=ix(w,x,y,z)
     }
-    AxisResult { i:current,blocked:false }
+    AxisResult { i:current,immersed:false,blocked:false }
 }
 
 // Game material response, not calibrated to real material parameters.
@@ -57,9 +64,13 @@ pub fn configure_edge(mut w:World,edge_dmm:u64,gravity_mm:u64)->bool {
 // Exact rational Q8 acceleration with fractional carry over fixed ticks.
 priv fn gravity_quantum(w:World)->i64 {
     if !w.physical { return 256 }
+    scaled_gravity(w,1,1)
+}
+
+priv fn scaled_gravity(w:World,multiplier:u64,divisor:u64)->i64 {
     let hz=vloodx.microcells.rate(w.edge_dmm)
-    let den=w.edge_dmm*hz*hz
-    let num=w.gravity_mm*2560
+    let den=w.edge_dmm*hz*hz*divisor
+    let num=w.gravity_mm*2560*multiplier
     let phase=w.tick%den
     let extra:u64=if (phase*(num%den))%den<num%den { 1 } else { 0 }
     (num/den+extra).to_i64()
@@ -71,14 +82,34 @@ priv fn brake(v:i64,amount:i64)->i64 {
 
 priv fn grounded(w:World,i:u64)->bool {
     let plane=w.width*w.depth
-    i<plane || w.cells[i-plane].material!=0
+    if i<plane { return true }
+    let below=w.cells[i-plane]
+    if w.cells[i].mode==2 && !floats(w.cells[i].material) && liquid_cell(below) { return false }
+    below.material!=0
+}
+
+priv fn settled_body(w:World,i:u64)->bool {
+    let c=w.cells[i]
+    if !w.physical || c.mode!=2 || c.vx!=0 || c.vy!=0 || c.vz!=0 || !grounded(w,i) { return false }
+    let above=i+w.width*w.depth
+    !(floats(c.material) && above<w.cells.len() && liquid_cell(w.cells[above]))
 }
 
 priv fn integrate_loose(mut w:World,i:u64,sign:i64) {
     let c=w.cells[i]
+    if settled_body(w,i) { return }
+    let above=i+w.width*w.depth
+    let submerged=c.mode==2 && above<w.cells.len() && liquid_cell(w.cells[above])
+    // Full immersion approximation: a = g (rho_water/rho_body - 1).
+    // Effective relative densities 3/5 and 2, with dissipative drag.
+    let acceleration=if !submerged { -gravity_quantum(w) }
+        else if !w.physical { if floats(c.material) { 256 } else { -128 } }
+        else if floats(c.material) { scaled_gravity(w,2,3) }
+        else { -scaled_gravity(w,1,2) }
+    let vertical=if submerged { c.vz.to_i64()-c.vz.to_i64()/16 } else { c.vz.to_i64() }
     let vx=std.num.max(-768,std.num.min(768,c.vx.to_i64()))
     let vy=std.num.max(-768,std.num.min(768,c.vy.to_i64()))
-    let vz=std.num.max(-768,std.num.min(768,c.vz.to_i64()-gravity_quantum(w)))
+    let vz=std.num.max(-768,std.num.min(768,vertical+acceleration))
     let px=c.rx.to_i64()+vx
     let py=c.ry.to_i64()+vy
     let pz=c.rz.to_i64()+vz
@@ -97,7 +128,13 @@ priv fn integrate_loose(mut w:World,i:u64,sign:i64) {
         rx=0 }
     if b.blocked { vy=-vy*e/256
         ry=0 }
-    if d.blocked || (w.physical && vz<0 && grounded(w,j)) {
+    if d.immersed {
+        // Dissipate entry velocity and limit submerged travel to one
+        // exchanged layer per tick. Never rebound from a liquid interface.
+        vx=vx/2; vy=vy/2; vz=vz/4
+        rz=0
+        if vz<0 && grounded(w,j) { vz=0 }
+    } else if d.blocked || (w.physical && vz<0 && grounded(w,j)) {
         // Restitution is a bounded game material coefficient. Suppress
         // numerical chatter below the chosen small-contact threshold.
         let threshold:i64=if w.physical { 32 } else { 512 }
@@ -131,6 +168,7 @@ priv fn integrate_loose(mut w:World,i:u64,sign:i64) {
         }
     }
     if c.mode==5 && grounded(w,j) && vz<=48 {
+        if c.material==3 { w.water.stale=true }
         w.cells[j].mode=0
         vx=0; vy=0; vz=0; rx=0; ry=0; rz=0
     }
@@ -190,4 +228,33 @@ test "custom metric clock, sparse volume and fixed extent stay consistent" {
         for _ in 0..120 { step(mut w,true) }
         assert w.cells[ix(w,4,4,0)].material==4 && w.live==1
     }
+}
+
+// Reduced density classes for released solids. No exchange across ice,
+// vapor, a bonded structure or a diagonal. Keep each parcel's ID, heat,
+// moisture and fine detail on the same material throughout the exchange.
+priv fn floats(m:u8)->bool { m==11 || m==12 }
+
+priv fn displace_water(mut w:World,i:u64,j:u64)->bool {
+    let plane=w.width*w.depth
+    if i>=w.cells.len() || j>=w.cells.len() { return false }
+    let c=w.cells[i]
+    let water=w.cells[j]
+    if c.mode!=2 || !liquid_cell(water) { return false }
+    if floats(c.material) {
+        if j!=i+plane { return false }
+    } else if j+plane!=i { return false }
+    if w.linked && !vloodx.microcells.exchange_blocks(mut w.fine,i,j) { return false }
+    invalidate(mut w,i)
+    invalidate(mut w,j)
+    // Both addresses remain dynamic, so their inverse slots remain valid.
+    w.cells[i]=water
+    w.cells[j]=c
+    w.cells[i].moved=w.tick
+    w.cells[j].moved=w.tick
+    w.cells[i].rx=0; w.cells[i].ry=0
+    w.cells[i].vx=0; w.cells[i].vy=0
+    w.last_moves+=2
+    w.water.entries.push(i%plane)
+    true
 }
