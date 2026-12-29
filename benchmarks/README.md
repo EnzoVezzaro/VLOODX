@@ -57,7 +57,7 @@ observation, not a universal language ranking. The Rust implementation is a
 small matched reference kernel, not a full substitute game engine. Add
 simulation workloads and peak-memory measurements before selecting a platform.
 
-## Interactive voxel lab
+## Matched granular solver benchmark\n\nThe second matched benchmark executes a sparse 32³ world with a fixed floor and a 16×16×8 sand pile. It warms one tick, then records 100 granular solver steps over five fresh worlds. Both Blood and Rust compare moves, scanned active cells, occupied cells, active-cell count, chunk count and final checksum before timing is accepted. The summary reports median/p95/p99 step times. This is a deliberately simple cellular-granular model, not a full DEM/contact solver.\n\nRun the complete language comparison workflow or build the native workload with:\n\n```sh\nblood build vloodx.granular_benchmark.main --release -o build/vloodx-granular-bench\n./build/vloodx-granular-bench\n```\n\n## Interactive voxel lab
 
 Native release build, same M2, 21 one-step requests per solver/scenario; first
 step omitted as warm-up, 20 actual samples per mode. Exact RLE state and movement
