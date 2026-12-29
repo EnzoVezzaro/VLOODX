@@ -106,3 +106,5 @@ conservative motion and contact proofs supporting dense multi-material
 frontiers; per-region stable entity migration and shared pressure/thermal
 halo exchanges, active-set scheduling and deterministic cross-page ledger.
 Occupied eviction, hosted endpoints and performance claims remain absent.
+
+A subsequent bounded occupied sleeping-stone page gate is described in [NATIVE-MIXED-SLEEPING-PAGE.md](NATIVE-MIXED-SLEEPING-PAGE.md).
