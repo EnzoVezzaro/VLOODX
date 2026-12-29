@@ -226,7 +226,7 @@ def main():
             print(f"Vloodx {version} native studio: http://127.0.0.1:{args.port}",flush=True)
             if args.allow_pages:
                 print(f"Hosted Matter Lab connects automatically: {PAGES_LAB}",flush=True)
-                print(f"Manual pairing token (only for {PAGES_LAB}): {token}",flush=True)
+                print(f"PAIRING TOKEN (manual fallback; paste only into {PAGES_LAB}): {token}",flush=True)
             if args.open:
                 target=PAGES_LAB+("" if args.port==4193 else f"?port={args.port}") if args.allow_pages else f"http://127.0.0.1:{args.port}/"
                 threading.Timer(0.3,lambda:webbrowser.open(target)).start()
