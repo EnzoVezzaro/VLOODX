@@ -40,3 +40,16 @@ The failing ordinary AABB stack is a real known limitation, not acceptable gener
 ## Aligned dispatch correction
 
 The native dispatcher now selects the exact separated-column projection at **any** eligible body count. The small aligned stack re-run measured zero overlap, zero center error and zero residual velocity; it now passes identically to the large aligned case. All eight selected scientific, resize, terrain and hand-release tests passed. This does not bypass genuine general motion: the explicitly off-grid fixture still reaches the AABB fallback and measured the same failing result above. The standalone engineering benchmark still returns **1**, intentionally.
+
+## General off-grid contact iteration sensitivity
+
+Identical off-grid eight-body fixture, 60 Hz clock and 120 Hz substeps, changing only the number of AABB contact sweeps per substep in isolated release builds:
+
+| Sweeps | Maximum overlap | Maximum center error | Residual vertical speed | Stack gate |
+|---:|---:|---:|---:|---|
+| 2 (shipped baseline) | 57.008 mm | 132.900 mm | 1.15519 m/s | FAIL |
+| 8 | 3.525 mm | 8.251 mm | 0.25842 m/s | FAIL |
+| 32 | 0.196 mm | 0.461 mm | 0.03884 m/s | FAIL |
+| 128 | 0.002586 mm | 0.006084 mm | 0.000724 m/s | PASS |
+
+These experiments show convergence for this particular isolated stack; they are not evidence of general arbitrary-scene contact stability. Raising sweeps unconditionally would rebuild the spatial broadphase excessively over large moving scenes. The temporary iterations were restored. A production remedy needs contact-island constraints, residual-driven iterations and a measured time budget, with contact quality explicitly reported when it cannot converge.
