@@ -200,10 +200,24 @@ static void check_sparse_thermal_host(void) {
     free(buf);
     assert(vloodx_sparse_destroy(h)==1);
 }
+static void check_migrated_host(void) {
+    uint64_t h=vloodx_world_create(8,8,8);
+    assert(h && vloodx_world_configure_grid(h,2000,9810)==1);
+    assert(vloodx_world_put(h,2,2,0,4)==1 && vloodx_world_put(h,2,2,1,4)==1);
+    assert(vloodx_world_put(h,5,5,0,3)==1 && vloodx_world_put(h,5,5,2,3)==1);
+    uint64_t meta[2]={0}; double hit[7]={0};
+    assert(vloodx_world_geometry_query(h,0.5,0.5,1.5,0,0,-1,2,meta,2,hit,7)==1);
+    assert(meta[0]==2 && fabs(hit[0]-1.1)<1e-9 && vloodx_world_tick(h)==0);
+    assert(vloodx_world_migrate_mixed(h,1000)==1 && vloodx_world_model_hz(h)==120);
+    assert(vloodx_world_material(h,2,2,1)==255 && vloodx_world_geometry_query(h,0.5,0.5,1.5,0,0,-1,2,meta,2,hit,7)==2);
+    assert(vloodx_world_step(h,5)==1 && vloodx_world_step(h,1)==1 && vloodx_world_resize_blocks(h,750)==1);
+    assert(vloodx_world_mixed_heat(h,4,1000)==1 && vloodx_world_mixed_snapshot(h,NULL,0)>0);
+    assert(vloodx_world_destroy(h)==1);
+}
 int main(int argc,char **argv) {
     assert(blood_thread_enter() == 0);
     assert(vloodx_sdk_version() == 1);
-    assert((vloodx_sdk_capabilities()&511)==511);
+    assert((vloodx_sdk_capabilities()&2047)==2047);
     uint64_t world = vloodx_world_create(8,8,8);
     assert(world != 0);
     for (int x=0; x<8; x++) for (int y=0; y<8; y++)
@@ -232,6 +246,7 @@ int main(int argc,char **argv) {
     check_sparse_native_host();
     check_mixed_host();
     check_sparse_thermal_host();
+    check_migrated_host();
     blood_thread_leave();
     printf("Vloodx SDK ABI 1: ordinary sand voxel %" PRIu64 " landed with identity preserved; independent handles, natural weather, invalid inputs and native render verified.\n",id);
     return 0;

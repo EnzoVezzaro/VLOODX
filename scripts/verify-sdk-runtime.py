@@ -194,3 +194,39 @@ assert ret[604]==ledger
 assert [ret[605]["temperature_mc"],ret[605]["cell"]["heat_mj"],ret[605]["cell"]["moisture_mg"]]==list(cell)
 assert ret[606]["text"]==checkpoint
 print("PASS independent linked C SDK ↔ MCP native sparse thermal ledger, exact moved fields and byte-identical authoritative checkpoint.")
+
+# Same-handle migration: one native World, not separate test double.
+configure=bind("vloodx_world_configure_grid",u32,u64,u32,u32)
+migrate=bind("vloodx_world_migrate_mixed",u32,u64,u32)
+world_mixed=bind("vloodx_world_mixed_snapshot",u64,u64,C.POINTER(C.c_uint8),C.c_size_t)
+world_heat=bind("vloodx_world_mixed_heat",u32,u64,u64,f64)
+world_resize=bind("vloodx_world_resize_blocks",u32,u64,u32)
+model_hz=bind("vloodx_world_model_hz",u64,u64)
+query=bind("vloodx_world_geometry_query",u32,u64,f64,f64,f64,f64,f64,f64,f64,C.POINTER(u64),C.c_size_t,C.POINTER(f64),C.c_size_t)
+assert enter()==0
+h=create(8,8,8)
+assert h
+try:
+    assert configure(h,2000,9810)==1
+    for x,y,z,m in [(2,2,0,4),(2,2,1,4),(5,5,0,3),(5,5,2,3)]:
+        assert put(h,x,y,z,m)==1
+    info=(u64*2)();coords=(f64*7)()
+    assert query(h,0.5,0.5,1.5,0,0,-1,2,info,2,coords,7)==1 and info[0]==2 and abs(coords[0]-1.1)<1e-9
+    assert migrate(h,1000)==1 and model_hz(h)==120
+    assert query(h,0.5,0.5,1.5,0,0,-1,2,info,2,coords,7)==2
+    assert step(h,5)==1 and step(h,1)==1 and world_resize(h,750)==1 and world_heat(h,4,1000)==1
+    n=world_mixed(h,None,0);out=(C.c_uint8*n)()
+    assert n and world_mixed(h,out,n)==n
+    mixed_state=json.loads(bytes(out))
+finally:
+    assert destroy(h)==1
+    leave()
+req=requests[:2]
+for i,(op,args) in enumerate((("create",{"width":8,"depth":8,"height":8}),("configure_grid",{"edge_dmm":2000,"gravity_mm":9810}),
+    ("put",{"x":2,"y":2,"z":0,"material":4}),("put",{"x":2,"y":2,"z":1,"material":4}),("put",{"x":5,"y":5,"z":0,"material":3}),("put",{"x":5,"y":5,"z":2,"material":3}),
+    ("migrate_mixed",{"edge_dmm":1000}),("step",{"steps":5}),("step",{"steps":1}),("resize_blocks",{"edge_dmm":750}),("mixed_heat",{"id":4,"delta_j":1000}),("mixed_snapshot",{})),700):
+    req.append({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":op,**args}}})
+p=subprocess.run([root/"build/vloodx-mcp"],input="\n".join(map(json.dumps,req))+"\n",text=True,capture_output=True,check=True,timeout=30)
+ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.splitlines()) if r.get("id")==711}
+assert ret[711]==mixed_state
+print("PASS same-handle native voxel migration SDK ↔ MCP physical state parity; native geometry query read-only and stale authority rejected.")

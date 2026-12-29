@@ -243,6 +243,33 @@ requests = [
     chunks(513,"moisture",x=4,y=4,z=16,amount_mg=100),
     chunks(514,"coupled_step",steps=1,dt_ms=1000),
     chunks(515,"temperature",x=4,y=4,z=15),
+    world(700,"create",width=8,depth=8,height=8),
+    world(701,"configure_grid",edge_dmm=2000,gravity_mm=9810),
+    world(702,"put",x=2,y=2,z=0,material=4),
+    world(703,"put",x=2,y=2,z=1,material=4),
+    world(704,"put",x=5,y=5,z=0,material=3),
+    world(705,"put",x=5,y=5,z=2,material=3),
+    world(706,"geometry_query",origin_x_m=0.5,origin_y_m=0.5,origin_z_m=1.5,direction_z=-1,limit_m=2),
+    world(707,"migrate_mixed",edge_dmm=1000),
+    world(708,"mixed_snapshot"),
+    world(709,"inspect",x=2,y=2,z=1),
+    world(710,"geometry_query",origin_x_m=0.5,origin_y_m=0.5,origin_z_m=1.5,direction_z=-1,limit_m=2),
+    world(711,"clock_configure",max_steps=8),
+    world(712,"advance_time",elapsed_ns=50000000),
+    world(713,"mixed_snapshot"),
+    world(714,"resize_blocks",edge_dmm=750),
+    world(715,"mixed_heat",id=4,delta_j=1000),
+    world(716,"mixed_snapshot"),
+    world(717,"checkpoint_supported"),
+    world(718,"put",x=0,y=0,z=0,material=1),
+    world(720,"create",width=8,depth=8,height=8),
+    world(721,"configure_grid",edge_dmm=2000,gravity_mm=9810),
+    world(722,"put",x=2,y=2,z=1,material=4),
+    world(723,"geometry_query",origin_x_m=0.5,origin_y_m=0.5,origin_z_m=1.5,direction_z=-1,limit_m=2),
+    world(724,"resize_blocks",edge_dmm=1000),
+    world(725,"geometry_query",origin_x_m=0.5,origin_y_m=0.5,origin_z_m=1.5,direction_z=-1,limit_m=2),
+    world(726,"snapshot"),
+
 
 
 
@@ -426,6 +453,33 @@ extra=requests[:2]+[mixed(480,"create",bx=2,by=2,bz=2,spacing=0.1),
     chunks(513,"moisture",x=4,y=4,z=16,amount_mg=100),
     chunks(514,"coupled_step",steps=1,dt_ms=1000),
     chunks(515,"temperature",x=4,y=4,z=15),
+    world(700,"create",width=8,depth=8,height=8),
+    world(701,"configure_grid",edge_dmm=2000,gravity_mm=9810),
+    world(702,"put",x=2,y=2,z=0,material=4),
+    world(703,"put",x=2,y=2,z=1,material=4),
+    world(704,"put",x=5,y=5,z=0,material=3),
+    world(705,"put",x=5,y=5,z=2,material=3),
+    world(706,"geometry_query",origin_x_m=0.5,origin_y_m=0.5,origin_z_m=1.5,direction_z=-1,limit_m=2),
+    world(707,"migrate_mixed",edge_dmm=1000),
+    world(708,"mixed_snapshot"),
+    world(709,"inspect",x=2,y=2,z=1),
+    world(710,"geometry_query",origin_x_m=0.5,origin_y_m=0.5,origin_z_m=1.5,direction_z=-1,limit_m=2),
+    world(711,"clock_configure",max_steps=8),
+    world(712,"advance_time",elapsed_ns=50000000),
+    world(713,"mixed_snapshot"),
+    world(714,"resize_blocks",edge_dmm=750),
+    world(715,"mixed_heat",id=4,delta_j=1000),
+    world(716,"mixed_snapshot"),
+    world(717,"checkpoint_supported"),
+    world(718,"put",x=0,y=0,z=0,material=1),
+    world(720,"create",width=8,depth=8,height=8),
+    world(721,"configure_grid",edge_dmm=2000,gravity_mm=9810),
+    world(722,"put",x=2,y=2,z=1,material=4),
+    world(723,"geometry_query",origin_x_m=0.5,origin_y_m=0.5,origin_z_m=1.5,direction_z=-1,limit_m=2),
+    world(724,"resize_blocks",edge_dmm=1000),
+    world(725,"geometry_query",origin_x_m=0.5,origin_y_m=0.5,origin_z_m=1.5,direction_z=-1,limit_m=2),
+    world(726,"snapshot"),
+
 
     mixed(482,"heat",id=72,delta_j=freeze),mixed(483,"step",steps=1),
     mixed(484,"heat",id=72,delta_j=thaw),mixed(485,"step",steps=1),
@@ -453,6 +507,17 @@ assert ret[522]["cell"]==result(505)["cell"]
 assert ret[524]["cell"]["heat_mj"]>0 and ret[523]["total_heat_mj"]==40000
 assert ret[523]["total_moisture_mg"]==100 and ret[523]["residual_heat_mj"]==0 and ret[523]["residual_moisture_mg"]==0
 print("PASS: native sparse sensible heat and moisture survive page checkpoint, closed seam insulated, restored seam conducts conservatively, granular transport retains actual fields.")
+assert result(706)["hit"]["id"]==2 and abs(result(706)["hit"]["distance_m"]-1.1)<1e-9
+assert result(707)["mixed_mode"] and result(707)["runs"]==[] and result(707)["physics_hz"]==120
+assert result(708)["solids"][0]["id"]==1 and result(708)["water"][1]["id"]==4
+assert replies[709]["result"]["isError"] and replies[710]["result"]["isError"]
+assert result(712)["plan"]["steps"]==6 and result(713)["ticks"]==6
+assert result(716)["water"][1]["id"]==4 and result(716)["water"][1]["nominal_edge_m"]==0.075
+assert result(716)["external_heat_j"]==1000 and abs(result(716)["mass_residual_kg"])<1e-9 and abs(result(716)["energy_residual_j"])<1e-6
+assert not result(717)["supported"] and replies[718]["result"]["isError"]
+assert result(723)["hit"]["id"]==result(725)["hit"]["id"]==1
+assert abs(result(725)["hit"]["distance_m"]-1.15)<1e-9 and result(726)["tick"]==0
+print("PASS: same active native World migrates once to mixed 120Hz authority, stable IDs/heat/physical resizing, stale grid/query rejected and read-only native geometry follows actual cube size.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")
