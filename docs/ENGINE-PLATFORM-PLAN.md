@@ -182,7 +182,7 @@ These are module boundaries, not instructions to create empty files. Add code on
 
 Avoid duplicate solvers and premature separately-versioned packages. One clear owner per behavior; public handles must not expose internal array indices or chunk pointers.
 
-## First native/non-Blood benchmark baseline\n\n`src/chunks.blood` is the first standalone Blood sparse chunk store. `benchmarks/reference/rust_sparse_voxels.rs` is a deliberately matched Rust reference kernel. Both run the same 128×128×64, 16³-chunk allocation, query, edit and checksum workload. CI compares final occupancy/chunk counts and deterministic checksums before reporting timing ratios. This is a language/runtime microbenchmark only: it is not yet a comparison against a complete alternative game engine, a physics-fidelity benchmark, or a GPU benchmark. See `benchmarks/README.md`.\n\n## World-step contract
+See [ALTERNATIVE-ENGINE-COMPARISON.md](ALTERNATIVE-ENGINE-COMPARISON.md) for the practical Godot + Voxel Tools + Jolt alternative, Luanti and Unity trade-offs.\n\n## First native/non-Blood benchmark baseline\n\n`src/chunks.blood` is the first standalone Blood sparse chunk store. `benchmarks/reference/rust_sparse_voxels.rs` is a deliberately matched Rust reference kernel. Both run the same 128×128×64, 16³-chunk allocation, query, edit and checksum workload. CI compares final occupancy/chunk counts and deterministic checksums before reporting timing ratios. This is a language/runtime microbenchmark only: it is not yet a comparison against a complete alternative game engine, a physics-fidelity benchmark, or a GPU benchmark. See `benchmarks/README.md`.\n\n## World-step contract
 
 The eventual full world step should have explicit phases:
 
