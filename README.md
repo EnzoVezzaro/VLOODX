@@ -6,7 +6,7 @@ It treats pixels as physical matter: independently addressable elements that can
 
 Vloodx is an engine, not a game and not a falling-sand toy. It is infrastructure for developers building games, interactive worlds, and physical simulations.
 
-> Project status: experimental native Blood 0.0.26 scalar CPU engine. The reusable discrete 2D and 3D voxel world cores, continuous-motion SoA prototype with pairwise free-contact solver, CLI and MCP adapter compile and run. Full continuous collision, rigid/deformable structures, chunk scheduling, thermal reactions, C ABI, production rendering and GPU physics are not implemented. The local Matter Lab renders native voxel snapshots via WebGL2 or Canvas.
+> Project status: experimental native Blood 0.0.26 scalar CPU engine. The reusable discrete 2D and 3D voxel world cores, continuous-motion SoA prototype with uniform-grid, density/restitution-aware free-contact solver, CLI and MCP adapter compile and run. Continuous collision detection, rigid/deformable structures, chunk scheduling, thermal reactions, C ABI, production rendering and GPU physics are not implemented. The local Matter Lab renders native voxel snapshots via WebGL2 or Canvas.
 
 ## Principles
 
@@ -25,10 +25,13 @@ The initial `physics.blood` module defines:
 - Vector addition and scalar multiplication.
 - Semi-implicit Euler integration for free pixels under a uniform acceleration vector.
 - Append-only structure-of-arrays storage for stable IDs, materials, positions, velocities and modes; scalar world stepping.
-- Equal-mass free/free pairwise unit-square overlap and elastic normal velocity exchange. This O(n²) reference is not a scalable broadphase.
+- Per-world material registry with validated density and restitution.
+- Uniform-grid broadphase and material-aware free/free unit-square collision, with four deterministic passes. Worst-case dense-cell behavior remains quadratic; no continuous/static collision or friction yet.
 - Tests for vector arithmetic, gravity integration, zero timestep, stable IDs, and leaving non-free modes untouched.
 
 The bounded world core in `src/world.blood` adds cell occupancy, stable pixel identities, stone/sand/water, deterministic gravity and lateral motion, insertion/removal, raster inspection and conservation tests. The continuous-motion SoA solver above is a separate experimental backend, not wired into the cellular solver. The two representations have different numerical semantics; a shared abstraction and conformance plan are future work.
+
+The 3D voxel core adds bounded, individually editable cells, grounded connectivity, unsupported-cell gravity and a cached active-cell solver; the interactive lab uses this backend.
 
 The same native scenario API drives CLI and MCP output. See [World contract](docs/WORLD-CORE.md) and [MCP quickstart](agent/mcp/README.md#working-native-server).
 
