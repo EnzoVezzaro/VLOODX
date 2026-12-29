@@ -1,6 +1,6 @@
 namespace vloodx.cuboid
 
-// Center-to-center distance constraints only. The native cuboid poses and
+// Center and local-anchor distance constraints. The native cuboid poses and
 // inverse masses remain authoritative; these links have no shadow geometry.
 @derive(Copy)
 priv struct CenterLink {
@@ -10,6 +10,8 @@ priv struct CenterLink {
     rest_m:f64
     compliance_m_per_n:f64
     lambda:f64
+    first_local:vloodx.contact3d.Vec3
+    second_local:vloodx.contact3d.Vec3
 }
 @derive(std.Json)
 pub struct OrientedDistanceState {
@@ -44,6 +46,12 @@ priv fn oriented_index(w:OrientedWorld,id:u64)->Option<u64> {
 }
 priv fn min_half(body:RigidCuboid)->f64 {std.num.min(body.half.x,std.num.min(body.half.y,body.half.z))}
 priv fn link_parameters(w:OrientedWorld,id:u64,first_id:u64,second_id:u64,rest:f64,compliance:f64)->Option<CenterLink> {
+    anchor_parameters(w,id,first_id,second_id,rest,compliance,v(0.0,0.0,0.0),v(0.0,0.0,0.0))
+}
+priv fn local_inside(body:RigidCuboid,p:vloodx.contact3d.Vec3)->bool {
+    std.f64.abs(p.x)<=body.half.x && std.f64.abs(p.y)<=body.half.y && std.f64.abs(p.z)<=body.half.z
+}
+priv fn anchor_parameters(w:OrientedWorld,id:u64,first_id:u64,second_id:u64,rest:f64,compliance:f64,first_local:vloodx.contact3d.Vec3,second_local:vloodx.contact3d.Vec3)->Option<CenterLink> {
     if id==0 || first_id==second_id || w.links.len()>=64 || !(rest>=0.02 && rest<=100.0) ||
         !((compliance==0.0 || compliance>=0.000000001) && compliance<=1.0) {return .None}
     let .Some(a)=oriented_index(w,first_id) else {return .None}
@@ -51,14 +59,15 @@ priv fn link_parameters(w:OrientedWorld,id:u64,first_id:u64,second_id:u64,rest:f
     if w.bodies[a].fixed && w.bodies[b].fixed {return .None}
     // Each body contains its central inscribed sphere. A shorter target
     // would mandate physical interpenetration in every orientation.
-    if rest<min_half(w.bodies[a].body)+min_half(w.bodies[b].body) {return .None}
+    if !local_inside(w.bodies[a].body,first_local) || !local_inside(w.bodies[b].body,second_local) {return .None}
+    if norm(first_local)==0.0 && norm(second_local)==0.0 && rest<min_half(w.bodies[a].body)+min_half(w.bodies[b].body) {return .None}
     if w.bounds is .Some(bounds) {if rest>norm(bounds) {return .None}}
     for l in w.links {
         if l.id==id || (l.first==a && l.second==b) || (l.first==b && l.second==a) {return .None}
     }
-    let length=norm(sub(w.bodies[b].body.position,w.bodies[a].body.position))
+    let length=norm(sub(anchor_point(w.bodies[b].body,second_local),anchor_point(w.bodies[a].body,first_local)))
     if !(length>0.000000001 && length<=1000000.0) {return .None}
-    .Some(CenterLink{id,first:a,second:b,rest_m:rest,compliance_m_per_n:compliance,lambda:0.0})
+    .Some(CenterLink{id,first:a,second:b,rest_m:rest,compliance_m_per_n:compliance,lambda:0.0,first_local,second_local})
 }
 
 priv fn reset_oriented_links(mut w:OrientedWorld) {
@@ -97,7 +106,7 @@ priv fn linked_pin_allowed(w:OrientedWorld,index:u64)->bool {
 // force over this tick is -lambda/dt² (positive tension, negative compression).
 priv fn link_alpha(l:CenterLink)->f64 {l.compliance_m_per_n/(LINK_DT*LINK_DT)}
 priv fn link_state(w:OrientedWorld,l:CenterLink)->OrientedDistanceState {
-    let length=norm(sub(w.bodies[l.second].body.position,w.bodies[l.first].body.position))
+    let length=norm(link_delta(w,l))
     let extension=length-l.rest_m
     OrientedDistanceState{id:l.id,first_id:w.bodies[l.first].id,second_id:w.bodies[l.second].id,
         rest_m:l.rest_m,compliance_m_per_n:l.compliance_m_per_n,length_m:length,extension_m:extension,
@@ -131,6 +140,7 @@ pub fn oriented_constraint_report(w:OrientedWorld)->OrientedConstraintReport {
 // Geometric OBB/contact projection is kept separate as in the legacy solver.
 priv fn project_oriented_links(mut w:OrientedWorld)->bool {
     if w.links.len()==0 {return true}
+    for l in w.links {if offset_link(l) {return project_anchor_links(mut w)}}
     reset_oriented_links(mut w)
     let displacement:Vec<vloodx.contact3d.Vec3>=Vec.filled(w.bodies.len(),v(0.0,0.0,0.0))
     for _ in 0..LINK_ITERATIONS {
