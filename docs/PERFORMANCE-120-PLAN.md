@@ -78,3 +78,17 @@ Exact 16-strip dynamic scheduling and conservative depth-occlusion pruning prese
 | 1 mm | 4.81 ms | 3.41 ms | 7.97 ms |
 
 The measured solver spread narrowed to **9.57%** (ratio 1.096), with identical cube counts and unchanged camera. All five sizes satisfy the p95 combined 60 Hz budget in this final run (250 mm 59/60 individual frames; other sizes 60/60). The dense 250 mm raster p95 improved from 16.88 to 11.51 ms and combined p95 from 21.44 to 16.30 ms. Raster time still differs with actual coverage; the 120 Hz budget does not pass at every size. All six natural landscape combined core gates also passed, with the dry 125 mm scene at 11.59 ms p95. See [raw resize results](../benchmarks/results/m2-native-resize-dense-optimized-2026-12-29.json) and [raw landscape results](../benchmarks/results/m2-native-parallel-landscapes-dense-optimized-2026-12-29.json). This is native model step + CPU raster, not unique displayed 120 FPS.
+
+## Exact aligned-column reuse, matched M2 follow-up
+
+A separately measured 215,448-body dry native terrain trial localized its two exact fixed substeps to independent vertical columns and cached the stable column layout. No camera, geometry, resolution or body-state arithmetic changes. Cache invalidated by real resize, movement and configuration; native checkpoint restores reconstruct it from authoritative poses. Native parity tests compare every identity, position and velocity to the reference.
+
+| Cube edge | Baseline solver p95 | Cached local solver p95 | Baseline combined p95 | Cached local combined p95 | ≤8.33 ms samples |
+|---:|---:|---:|---:|---:|---:|
+| 250mm | 7.262 | 3.518 | 17.410 | 12.824 | 0/60 |
+| 125mm | 6.155 | 3.139 | 13.554 | 11.225 | 0/60 |
+| 50mm | 5.241 | 2.830 | 10.209 | 7.998 | 59/60 |
+| 2.5mm | 5.965 | 2.877 | 9.397 | 6.229 | 60/60 |
+| 1mm | 5.403 | 2.811 | 8.672 | 6.165 | 60/60 |
+
+All 300 candidate transactions meet the 16.67 ms budget. Times in ms. Physical solver p95 max/min ratio ≈1.252, narrowly outside the provisional 25% consistency tolerance on this run despite every case getting faster; additional isolated repetitions are needed. Smaller cubes really cover fewer source pixels under the same fixed camera; do not equate them to a matched 120 FPS Minecraft workload. Raw [matched results](../benchmarks/results/m2-native-column-cache-matched-2026-12-29.json).
