@@ -18,10 +18,10 @@
 Vloodx is a reusable physical-pixel engine written in [Blood](https://github.com/anomalyco/blood). Build interactive worlds from addressable matter rather than static scenery. The simulation owns the state: renders, tools and agents read the same native world.
 
 - **Addressable matter.** Stable cell identities, material state, gravity, contact, support and individual edits.
-- **Native worlds.** Bounded 2D cellular and 3D voxel models, plus a separate scalar continuous-motion prototype. Sparse microcells and active scheduling keep local detail tractable.
+- **Native worlds.** Bounded 2D cellular and 3D voxel models, independent physical cubes, native sparse regions and separate oriented/continuous authorities. Sparse microcells and active scheduling keep local detail tractable.
 - **Natural phenomena.** Native surface waves, granular materials, atmospheric water transport and thermal phase-change reference kernels, with explicit numerical contracts.
 - **Interactive editing.** Matter Lab exposes native state, diagnostics, topology and scene controls. Only supported native operations mutate the world.
-- **Agent-ready.** CLI, stdio MCP, documented capabilities and reproducible scenarios.
+- **Agent-ready.** CLI, local stdio MCP, native C ABI, documented capability discovery and reproducible scenarios.
 
 ## Install Vloodx
 
@@ -45,7 +45,7 @@ vloodx-agent setup codex # opt-in: register MCP + integration skill
 # or: vloodx-agent setup claude
 ```
 
-Agents can call the bundled native MCP tools `vloodx_simulate` and `vloodx_world` to create, edit, step and inspect isolated state. See the [agent-first integration guide](docs/INTEGRATE.md) and [MCP contract](agent/mcp/README.md). Registration is explicit; the installer does not change your agent settings.
+Agents can call the bundled native MCP tools `vloodx_simulate` and `vloodx_world` to create, edit, step and inspect isolated state. Always query `vloodx_capabilities` for the actual version and supported world operations. See the [agent-first integration guide](docs/INTEGRATE.md) and [MCP contract](agent/mcp/README.md). Registration is explicit; the installer does not change your agent settings.
 
 ### Embed Vloodx in your application
 
@@ -73,17 +73,21 @@ Explore the native voxel scenes, granular and liquid fixtures, gravity and suppo
 
 In **Settings → Fine cubes · live**, change subdivision without resizing the landscape. At 16×, the plaza represents 599,461,888 material cells in 146,353 occupied parent records. Uniform surfaces select a level of detail. Up to 256 edited blocks are meshed at their exact pitch through 16×. The sparse chunk prototype and 24-material catalog are separate from the lab's coarse contact solver.
 
+## Development engine qualification
+
+The ongoing pre-alpha development branch adds authoritative independent dry body and mixed water/ice checkpoints, atomic sparse region streaming, managed C SDK lifecycle, native elastic links and a separate bounded oriented cuboid contact world. The local MCP exposes the same native operations, with bounded checkpoint transfer; the published release installer above is not a promise that unreleased features are already distributed. See the [production-readiness gates](docs/PRODUCTION-READINESS.md), [scientific conformance](docs/SEEDED-SCIENTIFIC-CONFORMANCE.md), and [matched M2 timing results](docs/PERFORMANCE-120-PLAN.md).
+
 ## Physics
 
 | System | Current implementation |
 |---|---|
-| Continuous world | Scalar SoA storage, material-aware free contacts |
+| Continuous world | Native independent cubes, bounded dry elastic links and separate oriented contact manifold |
 | Discrete world | Native cellular rules, stable IDs and conservation tests |
 | 3D voxels | Authored bonds, support changes, gravity/contact, cached traversal |
 | Fine detail | Sparse local subdivisions and active microcells |
-| Fluids | Native bounded surface-wave and hydro reference models |
+| Fluids | Native bounded surface waves, shallow-water and continuous solid/liquid contact; limited domain and parcel quotas |
 | CFD | Separate periodic 2D incompressible reference solver |
-| Weather and thermal | Native atmosphere/phase reference models; partial voxel coupling |
+| Weather and thermal | Native weather, thermal/moisture regional ledger, bounded mixed ice/water migration; partial world-wide coupling |
 
 The [world contract](docs/WORLD-CORE.md) and [reference solvers](docs/physics/REFERENCE-PORTS.md) describe equations, units, limitations and reproducible tests.
 
