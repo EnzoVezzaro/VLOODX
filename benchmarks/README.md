@@ -79,8 +79,10 @@ stable-terrain workloads, not all voxels actively moving at once.
 Native Blood 0.0.26 on Apple M2. The native microcell benchmark imports the
 actual revised landscape snapshots into sparse storage, then removes 10,000
 individual fine cells in one slice and exports the slice as native RLE.
-A uniform block represents one million 2.5 mm cells without allocating or
-simulating them independently.
+The current benchmark repeats both scenes at 100 and 1000 divisions per
+edge. A uniform 25 cm block represents one million 2.5 mm cells or one
+billion 0.25 mm cells. Compare occupied cells, allocated blocks and exact
+overrides separately. The historical measurements below cover 100×.
 
 [Native microcell measurements](results/m2-microcells-2026-12-29.json).
 [Native landscape/wave measurements](results/m2-landscapes-water-2026-12-29.json).

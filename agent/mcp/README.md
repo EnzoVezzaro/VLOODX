@@ -92,9 +92,13 @@ Project mutation, persisted worlds, custom materials and profiling tools remain
 future work. The server bounds each scenario but does not implement interruptible
 mid-step cancellation or concurrent session scheduling yet.
 
-In the ephemeral lab, micro_open links fine storage to the world. Use micro_set
+In the ephemeral lab, reset accepts divisions (100 by default or 1000) per
+base edge. This preserves the landscape extent. micro_open takes coarse
+coordinates and links fine storage, returning the first 100×100 tile at the
+top layer. micro_slice takes local x,y,z and returns the 100×100 tile
+containing x,y (both default to zero). Use micro_set
 in an empty coarse block followed by micro_activate with the same local x,y,z
-(0..99). Step the world and read micro_slice. Activation is bounded to 10,000
+(0..divisions−1). Step the world and read micro_slice. Activation is bounded to 10,000
 tracked grains including sleepers. Coarse reset destroys the refinement.
 
 Scenario 16 is a planar rigid workshop. Read bodies (meters, kilograms,

@@ -21,6 +21,20 @@ try:
     assert cmd(op="micro_set",x=50,y=50,z=99,material=1)["stats"]["occupied"]==count
     # A single override preserves the coarse envelope.
     assert cmd(op="snapshot")["occupied"]==initial["occupied"]
+    dense=cmd(op="reset",scenario=12,divisions=1000)
+    assert dense["runs"]==initial["runs"]
+    top=cmd(op="micro_open",x=0,y=0,z=0)
+    stats=top["stats"]
+    assert stats["occupied"]==count*1000 and stats["cell_um"]==250
+    assert stats["allocated_chunks"]==fine["stats"]["allocated_chunks"]
+    for axis in ("width","depth","height"):
+        assert stats[axis]*250==fine["stats"][axis]*2500
+    cut=cmd(op="micro_set",x=999,y=999,z=999,material=0)
+    assert cut["runs"]==[9999,1,1,0] and cut["stats"]["occupied"]==stats["occupied"]-1
+    assert cmd(op="micro_slice",x=900,y=900,z=999)["runs"]==cut["runs"]
+    assert cmd(op="micro_slice",x=800,y=900,z=999)["runs"]==[10000,1]
+    assert cmd(op="micro_slice",x=900,y=900,z=998)["runs"]==[10000,1]
+    print("PASS: 1000x same terrain, exact last-cell edit and adjacent pages")
     s=cmd(op="reset",scenario=12)
     assert s["water_balance_q"]==0
     assert cmd(op="step",steps=5)["water_amplitude_q"]>0

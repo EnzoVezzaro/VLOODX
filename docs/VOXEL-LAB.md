@@ -168,14 +168,15 @@ quarter-meter scale is separate from the projected screen-pixel size.
 
 ## Matter Lab 0.5: microscopic material editing, water and weather
 
-- Native sparse material address space: each 25 cm block represents
-  100 × 100 × 100 fine cells of 2.5 mm. Exact individual edits are sparse
-  overrides. This avoids allocating roughly one trillion dense cells for
-  a complete landscape. Opening **Microscope 100×** captures a native
-  coarse-state material snapshot. Click a cell to inspect its 100 × 100
-  horizontal slice at a chosen sublayer, and paint or erase one fine cell.
-  The microscope tracks sparse overrides in the live world. See linked
-  refinement below.
+- Choose **Settings → Subdivisions per edge** to keep the landscape dimensions
+  fixed. Each 25 cm base block holds either 100³ cells of 2.5 mm or 1000³
+  cells of 0.25 mm. A uniform block uses one record. Individual edits
+  allocate sparse exceptions. Changing subdivisions resets the scene.
+- Select **Microscope** and click a block to link the current world. Each
+  native slice contains 100 × 100 cells. At 1000× choose X and Y ranges
+  and a layer from 0 to 999. Click to paint or erase one fine cell.
+  The main view still draws the base mesh. The standalone grain test keeps
+  its original scale.
 - Native water stores signed surface displacement and edge momentum.
   Conservative pairwise flux, damping, reflecting dry/solid boundaries and
   same-level basin connectivity produce evolving waves. They are seeded in
@@ -193,7 +194,7 @@ quarter-meter scale is separate from the projected screen-pixel size.
   appearance, not a physical weapon or energy/damage model.
 - **Micro lab** is a separate native 2.5 mm grain workshop. Activated individual grains move through contiguous fine cells under fixed-point gravity at 240 Hz, stop on occupied material, and conserve occupancy; up to 10,000 may be activated in the bounded fine solver. The vertical slice is rendered from native state. It is not linked to coarse-world edits.
 - Tidal archipelago provides broad ocean wave surfaces, rocky islands, beaches, native foliage and a lighthouse.
-- Full-world 100×-finer independent collision, rotation and fracture are
+- Full-world fine-scale independent collision, rotation and fracture are
   not implemented yet. Sparse logical resolution is distinct from active
   physics and visual detail, so the lab reports them separately.
 
@@ -258,7 +259,7 @@ Settings saves the cube edge, gravity, starting zoom, sun shadows and
 play-after-edit preference in this browser. Changing a physical profile
 resets the scene. View settings leave material edits intact. The edge changes
 world dimensions and calibrated loose-body gravity at fixed cell count.
-Fine cells inherit 1/100 of the edge. The separate grain test remains at
+Fine cells inherit 1/100 or 1/1000 of the edge. The separate grain test remains at
 2.5 mm. Playback rate changes wall-clock pacing. It does not recalibrate
 gravity, the grid transport rules, arcade effects or the rigid SI workshop.
 Select Scene default to restore each scene's original clock and scale.

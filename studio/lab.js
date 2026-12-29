@@ -323,8 +323,9 @@ function load(i){return action(()=>resetScene(i))}
 async function resetScene(i){
  status("Building scene in Blood…");
  const profile=i!==16&&prefs.edge?{cell_mm:prefs.edge,gravity_mm:prefs.gravity}:{};
- const result=await call({op:"reset",scenario:i,...profile});
+ const result=await call({op:"reset",scenario:i,...(prefs.divisions===1000?{divisions:1000}:{}),...profile});
  const s=result.state,flat=s.depth===1,rigid=!!s.bodies?.length;
+ document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
  scene=i;rotation=0;zoom=prefs.zoom;panX=panY=0;breakTick=-1;orbTrail=[];tool("erase");setPalette(i);
  for(const b of document.querySelectorAll(".scene")){
   b.classList.toggle("active",Number(b.dataset.scenario)===i);
@@ -405,35 +406,36 @@ $("tools").onclick=e=>{
  const b=e.target.closest("button[data-mode]");if(!b||b.disabled)return;
  tool(b.dataset.mode);status("Tool · "+b.textContent);
 };
-const defaults={edge:0,gravity:9810,zoom:1,shadows:true,auto:true};
+const defaults={divisions:100,edge:0,gravity:9810,zoom:1,shadows:true,auto:true};
 const prefKey="vloodx.settings.v1";
 function readPrefs(){
  try{
   const p=JSON.parse(localStorage.getItem(prefKey));
-  if(p&&[0,50,100,125,250,500,1000].includes(p.edge)&&[1620,3710,9810,19620].includes(p.gravity)&&
-   [.75,1,1.25,1.5,2].includes(p.zoom)&&typeof p.shadows==="boolean"&&typeof p.auto==="boolean")return p;
+  if(p&&[100,1000].includes(p.divisions??100)&&[0,50,100,125,250,500,1000].includes(p.edge)&&[1620,3710,9810,19620].includes(p.gravity)&&
+   [.75,1,1.25,1.5,2].includes(p.zoom)&&typeof p.shadows==="boolean"&&typeof p.auto==="boolean")return {...p,divisions:p.divisions??100};
  }catch{}
  return {...defaults};
 }
 let prefs=readPrefs();
 function draft(){
- return {edge:Number($("cubeSize").value),gravity:Number($("gravity").value),zoom:Number($("startZoom").value),shadows:$("shadows").checked,auto:$("autoPlay").checked};
+ return {divisions:Number($("divisions").value),edge:Number($("cubeSize").value),gravity:Number($("gravity").value),zoom:Number($("startZoom").value),shadows:$("shadows").checked,auto:$("autoPlay").checked};
 }
 function needsReset(p){
- return scene!==16&&(prefs.edge!==p.edge||p.edge&&p.gravity!==prefs.gravity);
+ return scene!==16&&(prefs.divisions!==p.divisions||prefs.edge!==p.edge||p.edge&&p.gravity!==prefs.gravity);
 }
 function describeSettings(){
  const p=draft(),edge=p.edge||250;
  $("gravity").disabled=!p.edge||scene===16;
  $("cubeSize").disabled=scene===16;
+ $("divisions").disabled=scene===16;
  $("scaleReadout").textContent=scene===16?"The rigid workshop uses fixed SI geometry. Select a voxel scene to change cube size.":
-  !p.edge&&!state.physical?"Original scene units. Choose a metric edge to enable 30 Hz loose-body gravity.":
-  (state.width*edge/1000).toFixed(2)+" × "+(state.depth*edge/1000).toFixed(2)+" × "+(state.height*edge/1000).toFixed(2)+" m world · "+edge/100+" mm fine cells. Zoom changes the view only.";
+  (p.edge||state.physical?[state.width,state.depth,state.height].map(v=>v*edge/1000).join(" × ")+" m world. ":"25 cm reference grid. ")+
+  (edge/p.divisions)+" mm per fine cube · "+fmt(p.divisions**3)+" per base cube. Subdivision preserves world size. Open the microscope to edit fine cubes.";
  $("settingsNotice").textContent=needsReset(p)?"Changing physics rebuilds this scene and clears its edits.":"Saved on this browser for future scenes.";
  $("saveSettings").textContent=needsReset(p)?"Apply & reset scene":"Apply";
 }
 function fillPrefs(p){
- $("cubeSize").value=String(p.edge);$("gravity").value=String(p.gravity);$("startZoom").value=String(p.zoom);
+ $("divisions").value=String(p.divisions);$("cubeSize").value=String(p.edge);$("gravity").value=String(p.gravity);$("startZoom").value=String(p.zoom);
  $("shadows").checked=p.shadows;$("autoPlay").checked=p.auto;describeSettings();
 }
 $("settings").onclick=()=>action(()=>{fillPrefs(prefs);$("settingsDialog").showModal()});
@@ -723,7 +725,10 @@ function editHit(hit,op,openAir=false){
   if(original!==scene){status("Scene changed · choose a new target");return}
   const result=await call(args),s=result.state;
   if(op==="micro_open"){
-   microIsDemo=false;setMicroMode();drawMicro(s);$("microLayer").value=99;$("microLayerNo").textContent=99;
+   microIsDemo=false;
+   $("microLayer").max=s.stats.cells_per_axis-1;
+   $("microX").value=$("microY").value="0";
+   setMicroMode();drawMicro(s);
    if(!$("microDialog").open)$("microDialog").showModal();
    status("Native microscope opened");return;
   }
@@ -754,7 +759,12 @@ $("rotate").onclick=()=>{rotation=(rotation+1)%4;render()};
 $("focus").onclick=()=>{const active=document.body.classList.toggle("focus-lab");$("focus").setAttribute("aria-pressed",String(active));resize()};
 $("grid").onclick=()=>{showGrid=!showGrid;$("grid").setAttribute("aria-pressed",String(showGrid));$("grid").classList.toggle("active",showGrid);render()};
 let microTail=Promise.resolve(),microIsDemo=false,microPlaying=false,microRun=0;
+for(const axis of ["microX","microY"]){
+ for(let i=0;i<1000;i+=100)$(axis).add(new Option(i+"–"+(i+99),i));
+}
 function setMicroMode(){
+ $("microPages").hidden=microIsDemo||prefs.divisions===100;
+ $("microTitle").textContent=microIsDemo?"Grain test":prefs.divisions+"× material microscope";
  $("microDemo").textContent=microIsDemo?"Restart grain test":"Open grain test";
  $("microDemoStep").hidden=!microIsDemo;
  $("microPlay").hidden=!microIsDemo;
@@ -774,11 +784,17 @@ function drawMicro(s){
  if(n!==10000)throw Error("Incomplete native micro slice");
  c.putImageData(data,0,0);
  const t=s.stats;
- $("microStats").textContent=fmt(t.active_particles)+" active · "+fmt(t.settled_particles)+" sleeping\n"+t.cell_um/1000+" mm edge\n"+fmt(t.occupied)+" occupied fine cells\n"+fmt(t.logical_capacity)+" logical capacity\n"+fmt(t.allocated_chunks)+" allocated uniform blocks\n"+fmt(t.overrides)+" exact overrides";
+ $("microStats").textContent=fmt(t.active_particles)+" active · "+fmt(t.settled_particles)+" sleeping\n"+t.cell_um/1000+" mm edge\n"+fmt(t.occupied)+" occupied fine cells\n"+fmt(t.logical_capacity)+" logical capacity\n"+fmt(t.allocated_chunks)+" allocated blocks\n"+fmt(t.overrides)+(t.overrides===1?" exact override":" exact overrides");
  if(microIsDemo){
   $("microStats").textContent=fmt(t.active_particles)+" active grains\n"+fmt(t.settled_particles)+" settled\n"+fmt(t.physics_ticks)+" ticks at "+fmt(t.physics_hz)+" Hz\n"+fmt(t.occupied)+" material cells";
   $("microStatus").textContent="Native gravity workshop · each grain is its own 2.5 mm occupied cell.";
- }else $("microStatus").textContent="Slice origin "+s.x0+", "+s.y0+", "+s.z+" · click to edit one cell.";
+ }else{
+  const n=t.cells_per_axis;
+  $("microLayer").value=s.z%n;
+  $("microLayerNo").textContent=s.z%n;
+  $("microStatus").textContent="Slice origin "+s.x0+", "+s.y0+", "+s.z+" · click to edit one cell.";
+ }
+
 }
 function microCommand(args){
  microTail=microTail.then(async()=>{
@@ -803,6 +819,17 @@ $("microDemo").onclick=openMicroDemo;
 $("microDemoOpen").onclick=()=>action(openMicroDemo);
 $("microDemoStep").onclick=()=>{stopMicro();microCommand({op:"micro_demo_step",steps:12})};
 $("microPlay").onclick=()=>{if(microPlaying){stopMicro();return}microPlaying=true;microRun++;$("microPlay").textContent="Pause micro";runMicro(microRun)};
-$("microLayer").onchange=()=>{const z=Number($("microLayer").value);$("microLayerNo").textContent=z;microCommand({op:"micro_slice",z})};
-$("microView").onclick=e=>{if(microIsDemo)return;const r=e.currentTarget.getBoundingClientRect();const x=Math.min(99,Math.max(0,Math.floor((e.clientX-r.left)/r.width*100))),y=Math.min(99,Math.max(0,Math.floor((e.clientY-r.top)/r.height*100)));microCommand({op:e.altKey?"micro_activate":"micro_set",x,y,z:Number($("microLayer").value),material:Number($("microMaterial").value)})};
+function microPosition(){
+ return {x:Number($("microX").value),y:Number($("microY").value),z:Number($("microLayer").value)};
+}
+for(const id of ["microLayer","microX","microY"]){
+ $(id).onchange=()=>microCommand({op:"micro_slice",...microPosition()});
+}
+$("microView").onclick=e=>{
+ if(microIsDemo)return;
+ const r=e.currentTarget.getBoundingClientRect(),pos=microPosition();
+ pos.x+=Math.min(99,Math.max(0,Math.floor((e.clientX-r.left)/r.width*100)));
+ pos.y+=Math.min(99,Math.max(0,Math.floor((e.clientY-r.top)/r.height*100)));
+ microCommand({op:e.altKey?"micro_activate":"micro_set",...pos,material:Number($("microMaterial").value)});
+};
 load(scene);

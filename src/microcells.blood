@@ -1,11 +1,13 @@
 namespace vloodx.microcells
 
-// Sparse editable spatial storage at 100× finer linear resolution than the
-// calibrated 25 cm grid. Each occupied uniform block represents 1,000,000
+// Sparse editable spatial storage at 100× or 1000× finer linear resolution than the
+// calibrated 25 cm grid. Each occupied uniform block represents 10⁶ or 10⁹
 // material cells; only exceptions allocate entries. This module stores exact
 // material occupancy. Opted-in local grains advance independently under
 // bounded vertical gravity/contact. Uniform inactive matter remains compact.
 pub struct MicroWorld {
+    priv divisions:u64
+    priv volume:u64
     priv width:u64
     priv depth:u64
     priv height:u64
@@ -90,7 +92,7 @@ pub fn new(width:u64,depth:u64,height:u64,max_chunks:u64,max_overrides:u64)->Opt
     }
     let capacity=width*depth*height
     if capacity>1048576 || max_chunks>1048576 || max_overrides>1048576 { return .None }
-    .Some(MicroWorld { width,depth,height,chunks:Map.new(),occupied:0,overrides:0,edited_chunks:0,
+    .Some(MicroWorld { divisions:100,volume:1000000,width,depth,height,chunks:Map.new(),occupied:0,overrides:0,edited_chunks:0,
         max_chunks:std.num.min(max_chunks,capacity),max_overrides,particles:[],active:Map.new(),
         sleepers:[],next_id:1,check_support:false,linked:false,cell_mm:250,gravity_mm:9810,physics_ticks:0,quota_stalls:0 })
 }
@@ -103,25 +105,25 @@ priv fn block_key(world:MicroWorld,x:u64,y:u64,z:u64)->u64 {
     (z*world.depth+y)*world.width+x
 }
 
-priv fn cell_key(x:u64,y:u64,z:u64)->u64 {
-    ((z%100)*100+y%100)*100+x%100
+priv fn cell_key(n:u64,x:u64,y:u64,z:u64)->u64 {
+    ((z%n)*n+y%n)*n+x%n
 }
 
 priv fn fine_key(world:MicroWorld,x:u64,y:u64,z:u64)->u64 {
-    (z*world.depth*100+y)*world.width*100+x
+    (z*world.depth*world.divisions+y)*world.width*world.divisions+x
 }
 
 priv fn cell_bounds(world:MicroWorld,x:u64,y:u64,z:u64)->bool {
-    x<world.width*100 && y<world.depth*100 && z<world.height*100
+    x<world.width*world.divisions && y<world.depth*world.divisions && z<world.height*world.divisions
 }
 
-priv fn uniform(material:u8)->Chunk {
-    Chunk { base:material,edits:Map.new(),occupied:if material==0 { 0 } else { 1000000 } }
+priv fn uniform(volume:u64,material:u8)->Chunk {
+    Chunk { base:material,edits:Map.new(),occupied:if material==0 { 0 } else { volume } }
 }
 
 pub fn stats(world:MicroWorld)->MicroStats {
-    MicroStats { width:world.width*100,depth:world.depth*100,height:world.height*100,
-        cell_um:world.cell_mm*10,cells_per_axis:100,logical_capacity:world.width*world.depth*world.height*1000000,
+    MicroStats { width:world.width*world.divisions,depth:world.depth*world.divisions,height:world.height*world.divisions,
+        cell_um:world.cell_mm*1000/world.divisions,cells_per_axis:world.divisions,logical_capacity:world.width*world.depth*world.height*world.volume,
         occupied:world.occupied,allocated_chunks:world.chunks.len(),edited_chunks:world.edited_chunks,
         overrides:world.overrides,max_chunks:world.max_chunks,max_overrides:world.max_overrides,
         active_particles:world.particles.len(),settled_particles:world.sleepers.len(),physics_ticks:world.physics_ticks,
@@ -132,10 +134,10 @@ pub fn stats(world:MicroWorld)->MicroStats {
 pub fn set_block(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
     if !block_bounds(world,x,y,z) || material>12 { return false }
     for p in world.sleepers {
-        if p.x/100==x && p.y/100==y && p.z/100==z { return false }
+        if p.x/world.divisions==x && p.y/world.divisions==y && p.z/world.divisions==z { return false }
     }
     for p in world.particles {
-        if p.x/100==x && p.y/100==y && p.z/100==z { return false }
+        if p.x/world.divisions==x && p.y/world.divisions==y && p.z/world.divisions==z { return false }
     }
     let key=block_key(world,x,y,z)
     if material!=0 && !world.chunks.contains(key) && world.chunks.len()>=world.max_chunks {
@@ -148,17 +150,17 @@ pub fn set_block(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
         if old.edits.len()!=0 { world.edited_chunks-=1 }
     }
     if material!=0 {
-        world.chunks.insert(key,uniform(material))
-        world.occupied+=1000000
+        world.chunks.insert(key,uniform(world.volume,material))
+        world.occupied+=world.volume
     }
     true
 }
 
 pub fn material_at(world:MicroWorld,x:u64,y:u64,z:u64)->Option<u8> {
     if !cell_bounds(world,x,y,z) { return .None }
-    let key=block_key(world,x/100,y/100,z/100)
+    let key=block_key(world,x/world.divisions,y/world.divisions,z/world.divisions)
     if world.chunks.get_view(key) is .Some(chunk) {
-        return .Some(chunk.edits.lookup(cell_key(x,y,z)) ?? chunk.base)
+        return .Some(chunk.edits.lookup(cell_key(world.divisions,x,y,z)) ?? chunk.base)
     }
     .Some(0)
 }
@@ -179,8 +181,8 @@ pub fn set_cell(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
 
 priv fn set_cell_raw(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
     if !cell_bounds(world,x,y,z) || material>12 { return false }
-    let key=block_key(world,x/100,y/100,z/100)
-    let local=cell_key(x,y,z)
+    let key=block_key(world,x/world.divisions,y/world.divisions,z/world.divisions)
+    let local=cell_key(world.divisions,x,y,z)
     let base:u8=0
     let old:u8=0
     let had_edit:bool=false
@@ -192,7 +194,7 @@ priv fn set_cell_raw(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
     if old==material { return true }
     if !world.chunks.contains(key) && world.chunks.len()>=world.max_chunks { return false }
     if !had_edit && material!=base && world.overrides>=world.max_overrides { return false }
-    let chunk=world.chunks.remove(key) ?? uniform(0)
+    let chunk=world.chunks.remove(key) ?? uniform(world.volume,0)
     let old_edits=chunk.edits.len()
     if had_edit {
         let _=chunk.edits.remove(local)
@@ -219,7 +221,14 @@ priv fn set_cell_raw(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
 // Import authoritative coarse material runs in X-major order. Reject malformed
 // runs and partial coverage. Empty runs are skipped rather than expanded.
 pub fn from_runs(width:u64,depth:u64,height:u64,runs:Vec<u64>,max_chunks:u64,max_overrides:u64)->Option<MicroWorld> {
+    from_runs_at(width,depth,height,runs,max_chunks,max_overrides,100)
+}
+
+pub fn from_runs_at(width:u64,depth:u64,height:u64,runs:Vec<u64>,max_chunks:u64,max_overrides:u64,divisions:u64)->Option<MicroWorld> {
     let .Some(world)=new(width,depth,height,max_chunks,max_overrides) else { return .None }
+    if divisions!=100 && divisions!=1000 { return .None }
+    world.divisions=divisions
+    world.volume=divisions*divisions*divisions
     let capacity=width*depth*height
     if runs.len()%2!=0 { return .None }
     let cursor:u64=0
@@ -230,8 +239,8 @@ pub fn from_runs(width:u64,depth:u64,height:u64,runs:Vec<u64>,max_chunks:u64,max
         if material!=0 {
             if count>world.max_chunks-world.chunks.len() { return .None }
             for offset in 0..count {
-                world.chunks.insert(cursor+offset,uniform(material.to_u8()))
-                world.occupied+=1000000
+                world.chunks.insert(cursor+offset,uniform(world.volume,material.to_u8()))
+                world.occupied+=world.volume
             }
         }
         cursor+=count
@@ -246,7 +255,7 @@ pub fn slice(world:MicroWorld,x0:u64,y0:u64,z:u64,width:u64,height:u64)->Option<
     if width<1 || height<1 || width>100 || height>100 || !cell_bounds(world,x0,y0,z) {
         return .None
     }
-    if width>world.width*100-x0 || height>world.depth*100-y0 { return .None }
+    if width>world.width*world.divisions-x0 || height>world.depth*world.divisions-y0 { return .None }
     let runs:Vec<u64>=[]
     let current=material_at(world,x0,y0,z) ?? 0
     let count:u64=0
@@ -297,9 +306,9 @@ priv fn rest_contact(world:MicroWorld,g:Grain)->GrainAdvance {
 priv fn advance_grain(mut world:MicroWorld,p:Grain)->GrainAdvance {
     if p.z==0 { return rest_contact(world,p) }
     if blocked_below(world,p) { return rest_contact(world,p) }
-    // 100 fine cells per coarse edge, 240 Hz. Keep integer remainder.
+    // Acceleration in Q8 fine cells at 240 Hz. Keep integer remainder.
     let denominator=world.cell_mm*240*240
-    let remainder=p.gravity_r+world.gravity_mm*100*256
+    let remainder=p.gravity_r+world.gravity_mm*world.divisions*256
     let velocity=std.num.min(8192,p.velocity_q+remainder/denominator)
     let pos=p.position_q+velocity
     let g=Grain { id:p.id,x:p.x,y:p.y,z:p.z,velocity_q:velocity,position_q:pos%256,gravity_r:remainder%denominator }
@@ -364,7 +373,7 @@ pub fn vertical_slice(world:MicroWorld,x0:u64,z0:u64,y:u64,width:u64,height:u64)
     if width<1 || height<1 || width>100 || height>100 || !cell_bounds(world,x0,y,z0) {
         return .None
     }
-    if width>world.width*100-x0 || height>world.height*100-z0 { return .None }
+    if width>world.width*world.divisions-x0 || height>world.height*world.divisions-z0 { return .None }
     let runs:Vec<u64>=[]
     let current=material_at(world,x0,y,z0) ?? 0
     let count:u64=0
@@ -548,11 +557,11 @@ pub struct Measurement {
     pub after:MicroStats
 }
 
-priv fn measure(id:u64)->Option<Measurement> {
+priv fn measure(id:u64,n:u64)->Option<Measurement> {
     let .Some(coarse)=vloodx.voxel.scenario(id) else { return .None }
     let packet=vloodx.voxel.snapshot(coarse)
     let start=std.perf.now_ns()
-    let .Some(world)=from_runs(packet.width,packet.depth,packet.height,packet.runs,1048576,100000) else { return .None }
+    let .Some(world)=from_runs_at(packet.width,packet.depth,packet.height,packet.runs,1048576,100000,n) else { return .None }
     let import_ns=std.perf.now_ns()-start
     let before=stats(world)
     let count:u64=0
@@ -570,7 +579,7 @@ priv fn measure(id:u64)->Option<Measurement> {
     let slice_start=std.perf.now_ns()
     let .Some(data)=slice(world,0,0,0,100,100) else { return .None }
     let slice_ns=std.perf.now_ns()-slice_start
-    if before.occupied!=packet.occupied*1000000 || data.stats.occupied+count!=before.occupied { return .None }
+    if before.occupied!=packet.occupied*n*n*n || data.stats.occupied+count!=before.occupied { return .None }
     .Some(Measurement { scenario:id,import_ns,edit_ns,slice_ns,edit_count:count,before:move before,after:move data.stats })
 }
 
@@ -587,9 +596,11 @@ pub fn main()->u8 needs { std.sys.Stdio } {
     let sleep_ns=std.perf.now_ns()-idle
     std.sys.Stdio.write_out("1024 grains 120 ticks drop_ns=$elapsed sleeping_ns=$sleep_ns\n") ?? ()
     let results:Vec<Measurement>=[]
-    for id in 12..14 {
-        let .Some(m)=measure(id) else { return 1 }
-        results.push(move m)
+    for n in [100u64,1000u64] {
+        for id in 12..14 {
+            let .Some(m)=measure(id,n) else { return 1 }
+            results.push(move m)
+        }
     }
     let output=std.json.encode(results)
     std.sys.Stdio.write_out("$output\n") ?? ()
@@ -599,7 +610,7 @@ pub fn main()->u8 needs { std.sys.Stdio } {
 // A linked coarse body owns its entire collision envelope, including carved
 // details. Independent grains occupy air chunks and obstruct coarse entry.
 priv fn coarse_solid(w:MicroWorld,x:u64,y:u64,z:u64)->bool {
-    if w.chunks.get_view(block_key(w,x/100,y/100,z/100)) is .Some(c) { return c.base!=0 }
+    if w.chunks.get_view(block_key(w,x/w.divisions,y/w.divisions,z/w.divisions)) is .Some(c) { return c.base!=0 }
     false
 }
 
