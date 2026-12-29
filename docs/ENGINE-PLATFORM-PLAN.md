@@ -28,7 +28,7 @@ Support both grid-native worlds (2D pixels, 3D voxels, sparse microcells) and hy
 | Fluids / atmosphere | Partial | Separate shallow-water, particle-fluid, CFD and atmosphere prototypes; no complete coupled multiphase system. |
 | Thermal / reactions | Partial | Thermal experiments and material metadata; no complete coupled reaction lifecycle. |
 | Rendering | Partial | WebGL2/Canvas Matter Lab derived from native snapshots; not a production renderer. |
-| Chunk storage / streaming | Planned | No general sparse chunk store, paging or chunk streaming. |
+| Chunk storage / streaming | Partial | New native 16³ sparse storage prototype has stable IDs, allocation quotas, dirty versions and explicit sleep/wake; it is not yet the authoritative storage for `voxel.World`, and has no paging, halos or streaming. |
 | Game runtime | Planned | No complete entity/component runtime, scenes, input, animation, audio or navigation. |
 | Asset pipeline | Planned | No production VOX/glTF/image-slice import, asset registry or packaging. |
 | Multiplayer | Planned | No authoritative replication, rollback, prediction or interest management. |
@@ -182,7 +182,7 @@ These are module boundaries, not instructions to create empty files. Add code on
 
 Avoid duplicate solvers and premature separately-versioned packages. One clear owner per behavior; public handles must not expose internal array indices or chunk pointers.
 
-## World-step contract
+## First native/non-Blood benchmark baseline\n\n`src/chunks.blood` is the first standalone Blood sparse chunk store. `benchmarks/reference/rust_sparse_voxels.rs` is a deliberately matched Rust reference kernel. Both run the same 128×128×64, 16³-chunk allocation, query, edit and checksum workload. CI compares final occupancy/chunk counts and deterministic checksums before reporting timing ratios. This is a language/runtime microbenchmark only: it is not yet a comparison against a complete alternative game engine, a physics-fidelity benchmark, or a GPU benchmark. See `benchmarks/README.md`.\n\n## World-step contract
 
 The eventual full world step should have explicit phases:
 
