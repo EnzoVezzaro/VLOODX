@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     cli=prefix/"bin/vloodx"; agent=prefix/"bin/vloodx-agent"; server=prefix/"bin/vloodx-mcp"
     assert json.loads(run([cli,"doctor"]))["version"]==version[1:]
     config=json.loads(run([agent,"config"]))
-    assert config["mcpServers"]["vloodx"]["command"]==str(dest/"bin/vloodx-mcp")
+    assert Path(config["mcpServers"]["vloodx"]["command"]).resolve()==(dest/"bin/vloodx-mcp").resolve()
     # A real packaged native stdio server responds to generic ordinary world
     # requests and exits cleanly when its client's stdin closes.
     request=[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"distribution-smoke","version":"1"}}},
@@ -124,7 +124,9 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
         assert receipt.is_file()
         cfg=home/".codex/config.toml"
         original=cfg.read_text()
-        cfg.write_text(original.replace(str(dest/"bin/vloodx-mcp"),str(dest/"bin/vloodx-mcp-edited")))
+        installed_command=config["mcpServers"]["vloodx"]["command"]
+        assert installed_command in original
+        cfg.write_text(original.replace(installed_command,installed_command+"-edited"))
         run([agent,"teardown","codex"],ok=False)
         assert receipt.exists() and cfg.read_text()!=original
         cfg.write_text(original)
