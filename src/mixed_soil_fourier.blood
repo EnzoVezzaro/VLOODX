@@ -1,0 +1,153 @@
+namespace vloodx.mixed_world
+
+// Ordinary one-dimensional series thermal resistance across representative
+// finite-volume interfaces. MIT Unified Thermodynamics notes §§16.2/16.4:
+// Qdot = A * (Ta - Tb) / (La/ka + Lb/kb), over the native 120 Hz interval.
+// This is a bounded interface model, not a resolved multidimensional PDE.
+priv fn fourier_exchange(a:ThermalSample,b:ThermalSample,la:f64,lb:f64,area:f64)->f64 {
+    let ta=temperature(a)
+    let tb=temperature(b)
+    if std.f64.abs(ta-tb)<0.000000001 || la<=0.0 || lb<=0.0 || area<=0.0 || a.conductivity<=0.0 || b.conductivity<=0.0 {return 0.0}
+    let resistance=la/a.conductivity+lb/b.conductivity
+    let requested=area*std.f64.abs(ta-tb)/resistance/120.0
+    limit_heat_exchange(a,b,ta,tb,requested)
+}
+priv fn overlap_length(a:f64,ra:f64,b:f64,rb:f64)->f64 {
+    let overlap=std.num.min(a+ra,b+rb)-std.num.max(a-ra,b-rb)
+    // Suppress only nanometre-scale floating boundary noise, not actual
+    // millimetre/metre-scale face contact area.
+    if overlap<=0.000000001 {0.0} else {overlap}
+}
+priv fn soil_face_area(a:vloodx.contact3d.CubeBody,b:vloodx.contact3d.CubeBody)->f64 {
+    let p=a.body.position
+    let q=b.body.position
+    let ra=a.body.radius
+    let rb=b.body.radius
+    let dx=std.f64.abs(p.x-q.x)
+    let dy=std.f64.abs(p.y-q.y)
+    let dz=std.f64.abs(p.z-q.z)
+    // Same axis priority as scalar cube narrowphase for minimum overlap.
+    // Exact tangential interval intersection, so edge/corner contact carries
+    // no fictitious full-face conductance.
+    if dz>=dx && dz>=dy {return overlap_length(p.x,ra,q.x,rb)*overlap_length(p.y,ra,q.y,rb)}
+    if dy>=dx {return overlap_length(p.x,ra,q.x,rb)*overlap_length(p.z,ra,q.z,rb)}
+    overlap_length(p.y,ra,q.y,rb)*overlap_length(p.z,ra,q.z,rb)
+}
+priv fn water_soil_area(p:vloodx.particle_fluid.Vec3,c:vloodx.contact3d.CubeBody,r:f64)->f64 {
+    let q=c.body.position
+    let cr=c.body.radius
+    let dx=std.f64.abs(p.x-q.x)
+    let dy=std.f64.abs(p.y-q.y)
+    let dz=std.f64.abs(p.z-q.z)
+    // Representative projected circular footprint of the actual parcel
+    // envelope (pi/4 times its clipped bounding square), not a resolved
+    // wetting/contact-angle model. A full unobstructed face gives pi*r².
+    if dz>=dx && dz>=dy {return 3.141592653589793*0.25*overlap_length(p.x,r,q.x,cr)*overlap_length(p.y,r,q.y,cr)}
+    if dy>=dx {return 3.141592653589793*0.25*overlap_length(p.x,r,q.x,cr)*overlap_length(p.z,r,q.z,cr)}
+    3.141592653589793*0.25*overlap_length(p.y,r,q.y,cr)*overlap_length(p.z,r,q.z,cr)
+}
+priv fn retained_soil_area(w:World,i:u64)->f64 {
+    let c=w.solids[i]
+    let n=host_retained_count(w,c.id)
+    if n==0 {return 0.0}
+    let host_edge=vloodx.contact3d.cube_edge(c)
+    let parcel_edge=nominal_edge(w)
+    let cap=pore_mass(host_edge)
+    let saturated=std.num.min(1.0,n.to_f64()*vloodx.particle_fluid.parcel_mass(w.water)/cap)
+    // Distributed pore-water representative cross-section: actual
+    // volumetric saturation times declared pore fraction of one host face,
+    // distributed among the retained parcels. Do not award every parcel a
+    // separate full host face.
+    std.num.min(parcel_edge*parcel_edge,0.35*host_edge*host_edge*saturated/n.to_f64())
+}
+
+@derive(std.Json)
+pub struct SoilFourierReport {
+    pub face_area_m2:f64
+    pub face_expected_j:f64
+    pub face_measured_j:f64
+    pub face_residual_j:f64
+    pub footprint_area_m2:f64
+    pub free_water_expected_j:f64
+    pub free_water_measured_j:f64
+    pub free_water_residual_j:f64
+    pub pore_area_m2:f64
+    pub retained_expected_j:f64
+    pub retained_measured_j:f64
+    pub retained_residual_j:f64
+    pub maximum_energy_residual_j:f64
+}
+pub fn soil_fourier_report()->Option<SoilFourierReport> {
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let bounds=vloodx.contact3d.v(2.0,2.0,2.0)
+    let .Some(face)=new(bounds,0.1) else {return .None}
+    // Soil face overlaps only .03 m width × .10 m height of the hot steel.
+    if !add_solid(mut face,1,8,vloodx.contact3d.v(0.6,0.6,0.1),zero,0.2,1300.0) ||
+       !add_solid(mut face,2,20,vloodx.contact3d.v(0.75,0.72,0.05),zero,0.1,7850.0) {return .None}
+    let hot=solid_sample(face,1)
+    if !apply_heat(mut face,2,hot.mass*hot.cp*20.0) {return .None}
+    let a=solid_sample(face,0)
+    let b=solid_sample(face,1)
+    let area=0.003
+    let face_expected=area*(temperature(b)-temperature(a))/(0.1/a.conductivity+0.05/b.conductivity)/120.0
+    let face_energy=energy_total(face)
+    let area_measured=soil_face_area(face.solids[0],face.solids[1])
+    conduct_solid_pair(mut face,0,1,0.0005)
+    let face_measured=face.solid_energy[0]-a.energy
+    let residual_face=std.f64.abs(energy_total(face)-face_energy)
+
+    let .Some(free)=new(bounds,0.1) else {return .None}
+    if !add_solid(mut free,3,8,vloodx.contact3d.v(0.6,0.6,0.05),zero,0.1,1300.0) ||
+       !add_water(mut free,4,vloodx.contact3d.v(0.6,0.6,0.1352),zero) {return .None}
+    let initial=water_sample(free,0)
+    if !apply_heat(mut free,4,initial.mass*4184.0*20.0) {return .None}
+    let hot_water=water_sample(free,0)
+    let soil=solid_sample(free,0)
+    let .Some(point)=vloodx.particle_fluid.position_at(free.water,0) else {return .None}
+    let disk=3.141592653589793*0.035*0.035
+    let free_expected=disk*(temperature(hot_water)-temperature(soil))/(0.05/hot_water.conductivity+0.05/soil.conductivity)/120.0
+    let free_energy=energy_total(free)
+    let disk_measured=water_soil_area(point,free.solids[0],0.035)
+    conduct_water_solid(mut free,0,0,point,0.0355,0.1)
+    let free_measured=free.solid_energy[0]-soil.energy
+    let residual_free=std.f64.abs(energy_total(free)-free_energy)
+
+    let .Some(wet)=new(bounds,0.05) else {return .None}
+    if !add_solid(mut wet,5,8,vloodx.contact3d.v(0.6,0.6,0.1),zero,0.2,1300.0) ||
+       !add_water(mut wet,6,vloodx.contact3d.v(0.6,0.6,0.2177),zero) ||
+       !step(mut wet,1) || moisture_count(wet)!=1 {return .None}
+    let retained=moisture_sample(wet,0)
+    if !apply_heat(mut wet,6,retained.mass*4184.0*20.0) {return .None}
+    let h=moisture_sample(wet,0)
+    let dry=solid_sample(wet,0)
+    let pore_area=0.05*0.05*0.05/0.2
+    let retained_expected=pore_area*(temperature(h)-temperature(dry))/(0.025/h.conductivity+0.1/dry.conductivity)/120.0
+    let wet_energy=energy_total(wet)
+    let pore_measured=retained_soil_area(wet,0)
+    conduct_moisture(mut wet)
+    let retained_measured=wet.solid_energy[0]-dry.energy
+    let residual_wet=std.f64.abs(energy_total(wet)-wet_energy)
+    .Some(SoilFourierReport{face_area_m2:area_measured,face_expected_j:face_expected,face_measured_j:face_measured,face_residual_j:std.f64.abs(face_measured-face_expected),footprint_area_m2:disk_measured,free_water_expected_j:free_expected,free_water_measured_j:free_measured,free_water_residual_j:std.f64.abs(free_measured-free_expected),pore_area_m2:pore_measured,retained_expected_j:retained_expected,retained_measured_j:retained_measured,retained_residual_j:std.f64.abs(retained_measured-retained_expected),maximum_energy_residual_j:std.num.max(residual_face,std.num.max(residual_free,residual_wet))})
+}
+
+test "native ordinary soil interfaces match analytical Fourier series conductance for partial face free water and retained water" {
+    let .Some(q)=soil_fourier_report() else {assert false;return}
+    assert std.f64.abs(q.face_area_m2-0.003)<0.000000000001
+    assert std.f64.abs(q.footprint_area_m2-3.141592653589793*0.035*0.035)<0.000000000001
+    assert std.f64.abs(q.pore_area_m2-0.000625)<0.000000000001
+    assert q.face_expected_j>0.0 && q.free_water_expected_j>0.0 && q.retained_expected_j>0.0
+    assert q.face_residual_j<0.00000001 && q.free_water_residual_j<0.00000001 && q.retained_residual_j<0.00000001
+    assert q.maximum_energy_residual_j<0.00000001
+}
+test "ordinary soil edge-only contact carries no fictitious face heat" {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_solid(mut w,1,8,vloodx.contact3d.v(0.6,0.6,0.05),zero,0.1,1300.0)
+    assert add_solid(mut w,2,20,vloodx.contact3d.v(0.7,0.7,0.05),zero,0.1,7850.0)
+    let h=solid_sample(w,1)
+    assert apply_heat(mut w,2,h.mass*h.cp*20.0)
+    let before=w.solid_energy.clone()
+    assert soil_face_area(w.solids[0],w.solids[1])<0.000000000001
+    conduct_solid_pair(mut w,0,1,0.0005)
+    assert w.solid_energy==before && w.thermal_contacts==0
+}
