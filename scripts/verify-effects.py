@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise artistic, in-memory voxel effects through actual native MCP."""
+"""Exercise in-memory voxel forces through actual native MCP."""
 import importlib.util
 import json
 import pathlib
@@ -38,7 +38,7 @@ try:
                 trace.append((s["runs"],s["effect_moves"],s["effect_total"]))
                 elapsed.append(s["step_ns"]/1e6)
             assert s["effect_total"]>0
-            record["total_relocations"]=s["effect_total"]
+            record["force_inputs"]=s["effect_total"]
             record["cached" if cached else "dense"]={"median_step_ms":statistics.median(elapsed),"max_step_ms":max(elapsed)}
             traces.append(trace)
             if kind==3:

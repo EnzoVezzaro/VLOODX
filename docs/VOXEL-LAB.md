@@ -82,27 +82,27 @@ step after 70 individual editable cells are removed, with no spontaneous
 loss of remaining material.
 
 
-## Native animated effects and micro-pixel objects
+## Native forces and object contact
 
-Matter Lab 0.2 adds five scenes. They exercise actual native cell transfers,
-not pre-rendered video. The three effects are deliberately dimensionless,
-stylized artistic choreography, not meteorological, pressure, energy or
-real-world fracture models:
-
-- **Prism burst** disperses decorative glass/trim cells out of a crystalline
-  sculpture. Use Burst for a centered effect, or **Throw orb**, then click a
-  visible voxel. The native marker travels along a fixed stylized grid arc,
-  checks occupancy, and starts the visual burst at contact. It is not an
-  engineered projectile or explosive simulation.
-- **Storm vortex** moves the center of a spiral of loose grains, water and
-  decorative foliage/roof cells; the same occupancy rules govern transfers.
-- **Living fountain** recirculates water cells, creating a continuously
-  animated material column.
+- **Hand** is the default voxel tool. Drag a cube onto another surface.
+  Blood checks its identity, clearance above it, travel across the grid
+  and the descent before committing. Blocked moves leave the world intact.
+  **Move** or Shift-drag pans the camera.
+- **Prism burst**, **Storm vortex** and **Living fountain** use impulses,
+  tangential wind and upward force. The solver handles travel and collisions.
+  The force counter measures inputs, including attempts that lead to contact.
+- Hurricane, earthquake, tsunami and firestorm apply simplified wind,
+  ground impulses, water momentum and heat/updraft respectively. Different
+  fields overlap. Repeating a sustained field refreshes its duration.
+  These are game forces without calibrated disaster prediction or combustion.
+- Coastal swell starts with balanced height differences and momentum.
+  Boundary stress continues driving waves during Play. WebGL samples native
+  surface slopes for reflection and foam. Pausing freezes the surface.
+  [Initial coast](evidence/swell-start.png) · [After twelve steps](evidence/swell-end.png)
 - **Micro glass workshop** and **Micro ceramic vase** store the intact object
   as a group of original identifiable cells. An atomic grid translation moves
   the whole assembly, then a blocked translation releases the originals as
-  independently moving fragments. A bounded artistic drift varies each
-  cell's motion before the regular granular settle behavior. No cell is
+  independently moving fragments. Fragments inherit the assembly velocity. No cell is
   replaced, duplicated, or converted to a different material.
   Voxel modes are 0 normal, 1 intact assembly, 2 loose fragment.
 
@@ -169,11 +169,11 @@ quarter-meter scale is separate from the projected screen-pixel size.
 ## Matter Lab 0.5: microscopic material editing, water and weather
 
 - Choose **Settings → Subdivisions per edge** to keep the landscape dimensions
-  fixed. Each 25 cm base block holds either 100³ cells of 2.5 mm or 1000³
-  cells of 0.25 mm. A uniform block uses one record. Individual edits
+  fixed. Each 25 cm base block supports 1–10,000 subdivisions per edge.
+  Choose 25 for 0.01 m or 2500 for 0.0001 m fine cubes. A uniform block uses one record. Individual edits
   allocate sparse exceptions. Changing subdivisions resets the scene.
 - Select **Microscope** and click a block to link the current world. Each
-  native slice contains 100 × 100 cells. At 1000× choose X and Y ranges
+  native slice contains up to 100 × 100 cells. At 1000× choose X and Y ranges
   and a layer from 0 to 999. Click to paint or erase one fine cell.
   The main view still draws the base mesh. The standalone grain test keeps
   its original scale.
@@ -187,11 +187,8 @@ quarter-meter scale is separate from the projected screen-pixel size.
   waterfront structures, paving, planted areas and market details. River
   highlands has more varied terrain strata, forest, field walls and a
   smoother river. These are actual occupied native voxels, not textures.
-- The new **Wind gust** and **Rain recirculation** controls transfer existing
-  material through native occupancy rules, not a meteorological solver.
-  **Cut column** is an explicit material edit with normal support settling.
-  **Drop bomb** is a fictional arcade spectacle with a scripted vertical
-  appearance, not a physical weapon or energy/damage model.
+- Up to 16 showers can deposit atmospheric water concurrently.
+  **Cut column** removes material and wakes the affected structure.
 - **Micro lab** is a separate native 2.5 mm grain workshop. Activated individual grains move through contiguous fine cells under fixed-point gravity at 240 Hz, stop on occupied material, and conserve occupancy; up to 10,000 may be activated in the bounded fine solver. The vertical slice is rendered from native state. It is not linked to coarse-world edits.
 - Tidal archipelago provides broad ocean wave surfaces, rocky islands, beaches, native foliage and a lighthouse.
 - Full-world fine-scale independent collision, rotation and fracture are
@@ -253,13 +250,16 @@ Actual Chrome captures from the native lab show the [market](evidence/market.png
 choose its column. Escape cancels aiming. Stop FX cancels an in-flight prism
 and pauses playback. Native contact chooses the first occupied cell. A
 completely empty column is a miss. The base layer remains fixed. The
-fictional transfer pattern is not a real-world weapon model.
+native solver supports 64 simultaneous drops. Each applies a fictional
+impulse at contact. Gravity and swept collision determine travel.
 
 Settings saves the cube edge, gravity, starting zoom, sun shadows and
 play-after-edit preference in this browser. Changing a physical profile
 resets the scene. View settings leave material edits intact. The edge changes
 world dimensions and calibrated loose-body gravity at fixed cell count.
-Fine cells inherit 1/100 or 1/1000 of the edge. The separate grain test remains at
+Custom base edges span 0.0001–1 m in 0.0001 m increments. The ruler
+and material shading use the native edge. Fit frames the entire extent.
+Use subdivisions to increase logical density at constant world size. The separate grain test remains at
 2.5 mm. Playback rate changes wall-clock pacing. It does not recalibrate
 gravity, the grid transport rules, arcade effects or the rigid SI workshop.
 Select Scene default to restore each scene's original clock and scale.

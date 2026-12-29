@@ -92,10 +92,10 @@ Project mutation, persisted worlds, custom materials and profiling tools remain
 future work. The server bounds each scenario but does not implement interruptible
 mid-step cancellation or concurrent session scheduling yet.
 
-In the ephemeral lab, reset accepts divisions (100 by default or 1000) per
+In the ephemeral lab, reset accepts divisions (1–10000, default 100) per
 base edge. This preserves the landscape extent. micro_open takes coarse
-coordinates and links fine storage, returning the first 100×100 tile at the
-top layer. micro_slice takes local x,y,z and returns the 100×100 tile
+coordinates and links fine storage, returning the first tile up to 100×100 at the
+top layer. micro_slice takes local x,y,z and returns the bounded tile
 containing x,y (both default to zero). Use micro_set
 in an empty coarse block followed by micro_activate with the same local x,y,z
 (0..divisions−1). Step the world and read micro_slice. Activation is bounded to 10,000
@@ -110,7 +110,8 @@ resistance accepts viscosity 64..1024. Snapshots report water_resistance
 and cumulative horizontal water_transfers. Effect kind 6 enables bank
 erosion. Reset clears the coefficient and counters to the scenario defaults.
 
-Reset accepts optional cell_mm (50..1000) and gravity_mm (1000..25000 mm/s²,
+Reset accepts edge_dmm (1..10000 in tenths of a millimetre) or legacy
+cell_mm (50..1000) and gravity_mm (1000..25000 mm/s²,
 default 9810) for voxel scenes. Omit both for scene defaults. A custom gravity
 requires a metric edge. Scenario 16 has fixed SI geometry. Invalid profiles
 leave the current world intact. The drop operation sweeps the selected
@@ -119,6 +120,12 @@ column to its first native contact, even when the selected material moves.
 In vloodx_lab use hydro or cfd with wet x,y, shower with x,y, and freeze,
 melt, evaporate or condense with x,y,z. Inspect environment, phase_marks
 (index and mode pairs, 3 ice, 4 vapor, 5 moist soil), flow_samples and
-rain_hits (column, height, deposited mm³). Rain budget equals air plus
+rain_hits (column, height, deposited nL). Rain budget equals air plus
 retained plus soil plus removed soil plus cumulative runoff times cell volume.
 Runoff is a transfer counter, never add it again to world occupancy.
+
+Use move with the inspected id, source x,y,z and destination tx,ty,tz.
+The operation rejects stale identities and obstructed paths. Snapshot drops
+lists falling markers and impacts counts contacts. Effect kinds 7 through 10
+select hurricane, earthquake, tsunami and firestorm. The water budget fields
+ending in _nl are integer nanolitres. One parcel holds edge_dmm cubed nL.

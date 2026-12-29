@@ -80,7 +80,7 @@ function initGPU(){
     else if(lattice.z==3.)uv=vec2(uv.y,lattice.y-uv.x);
     world=vec3(uv,z);}`);
   let fs=shader(gl.FRAGMENT_SHADER,`#version 300 es
-  precision highp float;uniform vec3 eye;in vec3 tile;in vec3 world;in vec3 v_color;out vec4 frag;
+  precision highp float;uniform sampler2D sea;uniform float edgeMeters;uniform vec3 eye;in vec3 tile;in vec3 world;in vec3 v_color;out vec4 frag;
   float grain(vec2 p){
     vec3 q=fract(p.xyx*vec3(.1031,.11369,.13787));
     q+=dot(q,q.yzx+19.19);
@@ -99,7 +99,7 @@ function initGPU(){
     vec3 n=normalize(cross(dFdx(world),dFdy(world)));
     if(m==8){
       // A turf cap and a granular cut face, anchored to world coordinates.
-      vec2 ground=world.xy+world.z*vec2(.31,.27);
+      vec2 ground=(world.xy+world.z*vec2(.31,.27))*edgeMeters/.25;
       float clump=patchNoise(ground*.43);
       float grit=grain(floor(ground*4.));
       float cap=abs(n.z)>.6?1.:smoothstep(.65,.86,uv.y+.16*(grit-.5));
@@ -119,21 +119,27 @@ function initGPU(){
     }else if(m==6){
       f=.9+.3*step(.76,fract(uv.x+.65*uv.y));
     }else if(m==3){
-      // Native wave vertices supply the slope. Static fine-scale variation
-      // only affects reflected sky color, never height or wave timing.
       if(abs(n.z)>.45){
-        n*=sign(n.z);
-        vec2 p=world.xy;
-        float band=patchNoise(p*vec2(.23,.51));
-        float fine=patchNoise(p*vec2(.69,1.64));
-        vec3 normal=normalize(vec3(n.xy*1.85+vec2(band-.5,fine-.5)*.28,1.));
-
-        vec3 sky=reflect(-normalize(eye),normal);
-        float fresnel=.055+.55*pow(1.-clamp(dot(normal,normalize(eye)),0.,1.),3.);
-        float sun=pow(max(dot(sky,normalize(vec3(-.76,-.84,1.))),0.),92.);
-        vec3 body=v_color*(.79+.27*band+.11*fine);
-        vec3 reflection=mix(vec3(.91,.95,1.),vec3(.18,.48,.74),clamp(sky.z,0.,1.));
-        frag=vec4(mix(body,reflection,fresnel)+vec3(.66,.85,.83)*sun*.21,1.);
+        // Sample native displacement around this fragment. No time uniform.
+        vec2 texel=1./vec2(textureSize(sea,0)),p=world.xy*texel;
+        vec2 dx=vec2(texel.x,0.),dy=vec2(0.,texel.y);
+        float h=texture(sea,p).r-.5;
+        vec2 slope=vec2(texture(sea,p+dx).r-texture(sea,p-dx).r,
+                        texture(sea,p+dy).r-texture(sea,p-dy).r)*.5;
+        float swell=length(slope);
+        vec2 metres=world.xy*edgeMeters/.25;
+        vec2 chop=vec2(patchNoise(metres.xy*vec2(.6,1.7)+h),patchNoise(metres.yx*vec2(.45,1.1)-h))-.5;
+        vec3 normal=normalize(vec3(-slope*1.85+chop*(.075+swell*.35),1.));
+        vec3 view=normalize(eye);
+        vec3 sky=reflect(-view,normal);
+        float fresnel=.04+.85*pow(1.-max(dot(normal,view),0.),3.);
+        float sun=pow(max(dot(sky,normalize(vec3(-.65,-.52,.64))),0.),125.);
+        float shoal=smoothstep(.20,.46,v_color.r);
+        vec3 body=mix(vec3(.012,.21,.34),vec3(.08,.72,.69),clamp(v_color.g*.9+h*.6,0.,1.));
+        vec3 reflection=mix(vec3(.91,.96,1.),vec3(.20,.55,.80),clamp(sky.z,0.,1.));
+        float foam=smoothstep(.19,.39,h+swell*.42+.14*chop.y)*.58+shoal*.11;
+        vec3 water=mix(body,reflection,fresnel+.09)+sun*vec3(.96,.93,.76)*.76;
+        frag=vec4(mix(water,vec3(.82,.97,.94),foam)*clamp(v_color.g*1.9,.45,1.),1.);
         return;
       }
     }
@@ -147,10 +153,17 @@ function initGPU(){
   gl.enableVertexAttribArray(b);gl.vertexAttribPointer(b,3,gl.FLOAT,false,36,12);
   const tile=gl.getAttribLocation(gpuProgram,"a_tile");
   gl.enableVertexAttribArray(tile);gl.vertexAttribPointer(tile,3,gl.FLOAT,false,36,24);
-  for(const key of ["camera","lattice","eye","iso"])lighting[key]=gl.getUniformLocation(gpuProgram,key);
+  for(const key of ["camera","lattice","eye","iso","edgeMeters"])lighting[key]=gl.getUniformLocation(gpuProgram,key);
   gl.uniform2f(lighting.iso,ISO_Y,ISO_Z);
   timerExt=gl.getExtension("EXT_disjoint_timer_query_webgl2");
-  gpuResolution=gl.getUniformLocation(gpuProgram,"u_resolution");
+  const sea=gl.createTexture();
+ gl.bindTexture(gl.TEXTURE_2D,sea);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+ gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
+ gpuResolution=gl.getUniformLocation(gpuProgram,"u_resolution");
   gpuName="WebGL2";return true
  }catch(e){console.warn("WebGL unavailable",e.message);gl=null;$("renderer").value="canvas";$("renderer").options[0].disabled=true;return false}
 }
@@ -170,8 +183,10 @@ function readGPU(){
 }
 function flushGPU(reuse){
  gl.viewport(0,0,gpuCanvas.width,gpuCanvas.height);gl.clearColor(0,0,0,0);gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LESS);gl.depthMask(true);gl.clearDepth(1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ gl.texImage2D(gl.TEXTURE_2D,0,gl.R8,state.width,state.depth,0,gl.RED,gl.UNSIGNED_BYTE,Uint8Array.from(waterHeights,h=>Math.min(255,128+h)));
  gl.useProgram(gpuProgram);gl.uniform2f(gpuResolution,width,height);
  gl.uniform4f(lighting.camera,transform.ox,transform.oy,transform.scale,transform.depthExtent);
+ gl.uniform1f(lighting.edgeMeters,(state.cell_mm||250)/1000);
  gl.uniform3f(lighting.lattice,state.width,state.depth,rotation);
  const [u,v]=axes();
  gl.uniform3f(lighting.eye,u[0]+v[0],u[1]+v[1],2*ISO_Y/ISO_Z);
@@ -184,9 +199,10 @@ function flushGPU(reuse){
  if(measure){gl.endQuery(timerExt.TIME_ELAPSED_EXT);requestAnimationFrame(readGPU)}
 }
 let state=null,grid=null,nativeSurfaces=[],nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,zoom=1,panX=0,panY=0;
-let playing=false,mode="erase",width=0,height=0,transform=null,drag=null,renderMs=0;
-let requestCount=0,showGrid=false,effectStamp=performance.now(),breakTick=-1,orbTrail=[],loopToken=0,clockLast=0,clockDebt=0;
-const fmt=n=>Number(n).toLocaleString("en-US");
+let playing=false,mode="hand",width=0,height=0,transform=null,drag=null,renderMs=0;
+let requestCount=0,showGrid=false,loopToken=0,clockLast=0,clockDebt=0;
+const fmt=n=>typeof n==="string"&&/^\d{16,}$/.test(n)?BigInt(n).toLocaleString("en-US"):Number(n).toLocaleString("en-US");
+const metric=n=>Number(n.toPrecision(9));
 scenarios.forEach((s,i)=>{
  const b=document.createElement("button");b.className="scene";b.dataset.scenario=i;
  const num=document.createElement("em");num.textContent=s[0];const body=document.createElement("div");
@@ -199,7 +215,8 @@ function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance
  $("play").classList.toggle("playing",value);refreshAtmosphere()}
 async function call(args){
  const response=await fetch("/api/lab",{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)});
- const result=await response.json();
+ // Preserve exact u64 counts beyond the JavaScript safe integer range.
+ const result=args.op.startsWith("micro_")?JSON.parse((await response.text()).replace(/("(?:occupied|logical_capacity)"\s*:\s*)(\d{16,})/g,'$1"$2"')):await response.json();
  if(!response.ok)throw new Error(result.error||"Native engine error");
  requestCount++; return result;
 }
@@ -263,7 +280,7 @@ function updateStats(result){
   const flow=env.projected?"CFD · 8 × 8":env.detailed?"CFD waiting for open water":env.flow?"Shallow water · 8 × 8":"";
   const lines=[];
   if(flow)lines.push(flow,"Origin "+env.x0+", "+env.y0+" · "+env.wet+"/64 wet","Hydro "+fmt(env.hydro_steps)+" · CFD "+fmt(env.cfd_steps));
-  if(env.supply_mm3)lines.push("Rain · "+env.rain_ticks+" ticks left","Runoff "+fmt(env.runoff_cells)+" cells · Soil "+(env.soil_mm3/1e6).toFixed(2)+" L","Stored "+(env.retained_mm3/1e6).toFixed(2)+" L · Eroded "+fmt(env.eroded));
+  if(env.supply_nl)lines.push("Rain · "+env.rain_ticks+" ticks left","Runoff "+fmt(env.runoff_cells)+" cells · Soil "+(env.soil_nl/1e9).toFixed(2)+" L","Stored "+(env.retained_nl/1e9).toFixed(2)+" L · Eroded "+fmt(env.eroded));
   if(env.thermal_contacts)lines.push("Heat exchanges "+fmt(env.thermal_contacts));
   $("climateReport").textContent=lines.join("\n");
  }
@@ -277,7 +294,7 @@ function updateStats(result){
  $("roundtrip").textContent=result.roundtrip_ms.toFixed(1)+" ms";
  $("releasedCells").textContent=fmt(s.released_total||0);$("looseCells").textContent=fmt(s.loose_cells||0);
  $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=s.orb_hit_id?fmt(s.orb_hit_id):"—";
- $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.bodies?.length?" · 240 Hz":s.physical?" · "+s.cell_mm/10+" cm cells / 30 Hz":"");
+ $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.bodies?.length?" · 240 Hz":s.physical?" · "+(s.cell_mm>=10?metric(s.cell_mm/10)+" cm":s.cell_mm+" mm")+" cells / "+s.physics_hz+" Hz":"");
  const active=s.effect_running??(s.effect_kind&&s.effect_age<s.effect_duration);
  $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.orb_state===3?"NO CONTACT / MISSED":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
  if(s.bodies?.length){
@@ -286,7 +303,7 @@ function updateStats(result){
   $("inspector").textContent="Wheel 01 · "+s.bodies[0].vx.toFixed(2)+" m/s horizontal · "+s.bodies[0].spin.toFixed(2)+" rad/s";
   return;
  }
- $("effectMoves").textContent=s.assembly_state===2?fmt(s.assembly_fragments)+" original fragments":s.assembly_state===1?fmt(s.assembly_moves)+" grouped moves":fmt(s.effect_total||0)+" relocated";
+ $("effectMoves").textContent=s.assembly_state===2?fmt(s.assembly_fragments)+" original fragments":s.assembly_state===1?fmt(s.assembly_moves)+" grouped moves":fmt(s.effect_total||0)+" force inputs";
 }
 function apply(result,force=false){
  const s=result.state;
@@ -297,12 +314,6 @@ function apply(result,force=false){
   for(let i=0;i<marks.length;i+=2)phaseMarks.set(marks[i],marks[i+1]);
  }
  const waveChanged=!lastWaterRuns||lastWaterRuns.length!==(s.water_runs||[]).length||(s.water_runs||[]).some((v,i)=>v!==lastWaterRuns[i]);const changed=force||phaseChanged||!state||state.width!==s.width||state.depth!==s.depth||state.height!==s.height||!lastRuns||lastRuns.length!==s.runs.length||s.runs.some((v,i)=>v!==lastRuns[i]);
- if(s.effect_age!==state?.effect_age)effectStamp=performance.now();
- if(s.assembly_state===2&&state?.assembly_state===1)breakTick=s.tick;
- if(s.orb_state===1 && (s.orb_age!==state?.orb_age||state?.orb_state!==1)){
-  if(s.orb_age===0)orbTrail=[];
-  orbTrail.push([s.orb_x,s.orb_y,s.orb_z]);orbTrail=orbTrail.slice(-12)
- }else if(!s.orb_state)orbTrail=[];
  state=s;
  if(changed){grid=decode(s);decodeNativeSurfaces(s);shadows=lightField(s);lastRuns=s.runs}
  if(changed||waveChanged||s.bodies?.length){decodeWater(s);lastWaterRuns=s.water_runs||[];render(!changed&&waveChanged)}
@@ -335,13 +346,15 @@ const climateTips={
 };
 function tool(next){
  $("climateHint").textContent=climateTips[next]||"Choose a tool and click the landscape.";
- mode=next;refreshAtmosphere();
+ mode=next;
+ canvas.dataset.tool=mode;
+ refreshAtmosphere();
  const aiming=mode==="drop";
  $("throw").setAttribute("aria-pressed",String(aiming));
  $("throw").title=aiming?"Cancel aiming (Esc)":"Select a target in the world";
  $("throw").querySelector("span").textContent=aiming?"Cancel aim":"Aim bomb";
  document.body.classList.toggle("aiming",aiming);
- document.querySelector(".hint").textContent=aiming?"Click a voxel to drop · Esc cancels":"Click a pixel · Shift-drag to pan · Wheel to zoom";
+ document.querySelector(".hint").textContent=aiming?"Click a voxel to drop · Esc cancels":mode==="hand"?"Drag a cube · Shift-drag to pan · Wheel to zoom":mode==="pan"?"Drag to move the camera · Wheel to zoom":"Click a pixel · Shift-drag to pan · Wheel to zoom";
  for(const button of document.querySelectorAll("[data-mode]")){
   const selected=button.dataset.mode===mode;
   button.classList.toggle("active",selected);button.setAttribute("aria-pressed",String(selected));
@@ -350,11 +363,11 @@ function tool(next){
 function load(i){return action(()=>resetScene(i))}
 async function resetScene(i){
  status("Building scene in Blood…");
- const profile=i!==16&&prefs.edge?{cell_mm:prefs.edge,gravity_mm:prefs.gravity}:{};
- const result=await call({op:"reset",scenario:i,...(prefs.divisions===1000?{divisions:1000}:{}),...profile});
+ const profile=i!==16&&prefs.edge?{edge_dmm:Math.round(prefs.edge*10),gravity_mm:prefs.gravity}:{};
+ const result=await call({op:"reset",scenario:i,divisions:prefs.divisions,...profile});
  const s=result.state,flat=s.depth===1,rigid=!!s.bodies?.length;
  document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
- scene=i;rotation=0;zoom=prefs.zoom;panX=panY=0;breakTick=-1;orbTrail=[];tool("erase");setPalette(i);
+ scene=i;rotation=0;zoom=prefs.zoom;panX=panY=0;tool(rigid?"pan":"hand");setPalette(i);
  for(const b of document.querySelectorAll(".scene")){
   b.classList.toggle("active",Number(b.dataset.scenario)===i);
   b.setAttribute("aria-pressed",String(b.classList.contains("active")));
@@ -363,7 +376,7 @@ async function resetScene(i){
  for(const id of ["rotate","renderer"])$(id).disabled=flat;
  for(const id of ["solver","grid","radius","material"])$(id).disabled=rigid;
  for(const button of document.querySelectorAll("[data-mode]")){
-  button.disabled=rigid||(flat&&(button.dataset.mode==="ripple"||Object.hasOwn(climateTips,button.dataset.mode)));
+  button.disabled=(rigid&&button.id!=="pan")||(flat&&(button.dataset.mode==="ripple"||Object.hasOwn(climateTips,button.dataset.mode)));
  }
  for(const id of ["effect","weather","stopFx","throw","bomb"])$(id).hidden=flat||s.assembly_state!==0;
  document.querySelector(".powers").hidden=flat||s.assembly_state!==0;
@@ -374,8 +387,8 @@ async function resetScene(i){
 }
 async function advance(steps=Number($("batch").value)){
  apply(await call({op:"step",steps,cached:$("solver").value==="cached"}));
- if(state.orb_state===1)status("Prism descending · "+state.orb_age+" / 16");
- else if(state.orb_state===2)status("Prism contact #"+state.orb_hit_id+" · "+fmt(state.effect_total)+" material transfers");
+ if(state.orb_state===1)status(state.drops.length+" falling · "+state.impacts+" contacts");
+ else if(state.orb_state===2)status("Prism contact #"+state.orb_hit_id+" · "+fmt(state.effect_total)+" force inputs");
  else if(state.orb_state===3)status("Miss · no material on that path");
  else if(state.effect_kind&&!state.effect_running&&!state.effect_total)status("No material moved · try a scene with compatible material");
  else status("Native simulation active");
@@ -388,25 +401,29 @@ async function loop(generation=loopToken){
  if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps))}
  if(playing&&generation===loopToken)setTimeout(()=>loop(generation),Math.max(2,quantum-clockDebt))
 }
+$("hand").onclick=()=>tool("hand");
+$("pan").onclick=()=>tool("pan");
 $("play").onclick=()=>{if(playing)setPlaying(false);else enqueue(resume)};
 $("step").onclick=()=>action(()=>advance());
 $("reset").onclick=()=>load(scene);
 $("effect").onclick=()=>{
  const kind=Number($("weather").value);
  action(async()=>{
-  tool("erase");
+  tool("hand");
   apply(await call({op:"effect",kind}),true);status("Native effect started");resume();
  });
 };
 $("stopFx").onclick=()=>action(async()=>{
- tool("erase");apply(await call({op:"stop_effect"}));status("Effect stopped · world paused");
+ tool("hand");apply(await call({op:"stop_effect"}));status("Effect stopped · world paused");
 });
 $("throw").onclick=()=>{
- setPlaying(false);tool(mode==="drop"?"erase":"drop");
+ setPlaying(false);tool(mode==="drop"?"hand":"drop");
  status(mode==="drop"?"Choose a voxel for the arcade prism":"Aim cancelled");
 };
 document.addEventListener("keydown",e=>{
- if(e.key==="Escape"&&mode==="drop"&&!document.querySelector("dialog[open]"))tool("erase");
+ if(e.key==="Escape"&&!document.querySelector("dialog[open]")){
+  cancelDrag();tool(state?.bodies?.length?"pan":"hand");
+ }
 });
 $("bomb").onclick=()=>{
  // Pick a visible column only. The native sweep determines the actual hit.
@@ -419,7 +436,7 @@ $("bomb").onclick=()=>{
   if(score<distance){best=f;distance=score}
  }
  if(!best){status("No target visible · fit the world and try again");return}
- tool("erase");editHit(best,"drop");
+ tool("hand");editHit(best,"drop");
 };
 $("viscosity").onchange=()=>{
  const viscosity=Number($("viscosity").value);
@@ -439,35 +456,46 @@ const prefKey="vloodx.settings.v1";
 function readPrefs(){
  try{
   const p=JSON.parse(localStorage.getItem(prefKey));
-  if(p&&[100,1000].includes(p.divisions??100)&&[0,50,100,125,250,500,1000].includes(p.edge)&&[1620,3710,9810,19620].includes(p.gravity)&&
+  if(p&&Number.isInteger(p.divisions??100)&&(p.divisions??100)>=1&&(p.divisions??100)<=10000&&Number.isInteger(p.edge*10)&&p.edge>=0&&p.edge<=1000&&[1620,3710,9810,19620].includes(p.gravity)&&
    [.75,1,1.25,1.5,2].includes(p.zoom)&&typeof p.shadows==="boolean"&&typeof p.auto==="boolean")return {...p,divisions:p.divisions??100};
  }catch{}
  return {...defaults};
 }
 let prefs=readPrefs();
 function draft(){
- return {divisions:Number($("divisions").value),edge:Number($("cubeSize").value),gravity:Number($("gravity").value),zoom:Number($("startZoom").value),shadows:$("shadows").checked,auto:$("autoPlay").checked};
+ const divisions=Number($("divisions").value==="custom"?$("customDivisions").value:$("divisions").value);
+ const edge=$("cubeSize").value==="custom"?Math.round(Number($("customEdge").value)*10000)/10:Number($("cubeSize").value);
+ return {divisions,edge,gravity:Number($("gravity").value),zoom:Number($("startZoom").value),shadows:$("shadows").checked,auto:$("autoPlay").checked};
 }
 function needsReset(p){
  return scene!==16&&(prefs.divisions!==p.divisions||prefs.edge!==p.edge||p.edge&&p.gravity!==prefs.gravity);
 }
 function describeSettings(){
  const p=draft(),edge=p.edge||250;
+ for(const [row,input,select] of [["customRow","customEdge","cubeSize"],["divisionRow","customDivisions","divisions"]]){
+  $(row).hidden=$(select).value!=="custom";$(input).disabled=$(row).hidden||scene===16;
+ }
  $("gravity").disabled=!p.edge||scene===16;
  $("cubeSize").disabled=scene===16;
  $("divisions").disabled=scene===16;
  $("scaleReadout").textContent=scene===16?"The rigid workshop uses fixed SI geometry. Select a voxel scene to change cube size.":
-  (p.edge||state.physical?[state.width,state.depth,state.height].map(v=>v*edge/1000).join(" × ")+" m world. ":"25 cm reference grid. ")+
-  (edge/p.divisions)+" mm per fine cube · "+fmt(p.divisions**3)+" per base cube. Subdivision preserves world size. Open the microscope to edit fine cubes.";
+  !$("customEdge").validity.valid||!$("customDivisions").validity.valid?"Use 0.0001–1 m in steps of 0.0001 m and 1–10000 whole divisions.":
+  (p.edge||state.physical?[state.width,state.depth,state.height].map(v=>metric(v*edge/1000)).join(" × ")+" m world. ":"25 cm reference grid. ")+
+  metric(edge/p.divisions)+" mm per fine cube · "+fmt(p.divisions**3)+" per base cube. Subdivision preserves world size. Open the microscope to edit fine cubes.";
  $("settingsNotice").textContent=needsReset(p)?"Changing physics rebuilds this scene and clears its edits.":"Saved on this browser for future scenes.";
  $("saveSettings").textContent=needsReset(p)?"Apply & reset scene":"Apply";
 }
 function fillPrefs(p){
- $("divisions").value=String(p.divisions);$("cubeSize").value=String(p.edge);$("gravity").value=String(p.gravity);$("startZoom").value=String(p.zoom);
+ $("divisions").value=[25,100,1000,2500].includes(p.divisions)?String(p.divisions):"custom";
+ $("customDivisions").value=p.divisions;
+ $("cubeSize").value=[0,.1,10,50,100,125,250,500,1000].includes(p.edge)?String(p.edge):"custom";
+ $("customEdge").value=metric((p.edge||10)/1000);
+ $("gravity").value=String(p.gravity);$("startZoom").value=String(p.zoom);
  $("shadows").checked=p.shadows;$("autoPlay").checked=p.auto;describeSettings();
 }
 $("settings").onclick=()=>action(()=>{fillPrefs(prefs);$("settingsDialog").showModal()});
 $("settingsForm").onchange=describeSettings;
+$("settingsForm").oninput=describeSettings;
 $("defaults").onclick=()=>fillPrefs(defaults);
 $("cancelSettings").onclick=()=>$("settingsDialog").close();
 $("settingsForm").onsubmit=e=>{
@@ -502,7 +530,7 @@ function polygon(p,color,hit){
  let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
  for(const q of p){minX=Math.min(minX,q[0]);minY=Math.min(minY,q[1]);maxX=Math.max(maxX,q[0]);maxY=Math.max(maxY,q[1])}
  if(maxX<0||minX>width||maxY<0||minY>height)return;
- if(useGPU){const c=rgb.get(color);for(const i of [0,1,2,0,2,3])vertex(p[i],c,i,hit.material)}
+ if(useGPU){const c=rgb.get(color);for(const i of [0,1,2,0,2,3])vertex(p[i],c,i,hit.shadeMaterial??hit.material)}
  faces.push({p,minX,minY,maxX,maxY,color:rgbBytes.get(color),...hit});
 }
 function renderReference(){
@@ -578,6 +606,7 @@ function renderIso(reuse){
   const x=index%state.width,y=Math.floor(index/state.width)%state.depth,z=Math.floor(index/(state.width*state.depth));
   const [u,v]=orient(x,y);const hit={x,y,z,material:m};
   const phase=phaseMarks.get(index);
+  if(phase)hit.shadeMaterial=phase+10;
   const wave=m===3&&!phase&&top&&waterHeights;
   let level=(x*17+y*13+z*7)%4;
   if(wave){
@@ -585,7 +614,7 @@ function renderIso(reuse){
      (y>0&&cell(x,y-1,z)!==3)||(y+1<state.depth&&cell(x,y+1,z)!==3);
    const base=shore?3:cell(x,y,z-1)!==3?2:cell(x,y,z-2)===3?0:1;
    const slope=waterHeights[y*state.width+x]-(x?waterHeights[y*state.width+x-1]:0);
-   level=Math.max(0,Math.min(3,base+Math.round(slope/16)));
+   level=useGPU?base:Math.max(0,Math.min(3,base+Math.round(slope/32)));
   }
   const pal=palette[phase?phase+10:m][level];
   const tone=face=>shadows[index]?shadeLookup.get(pal[face]):pal[face];
@@ -609,97 +638,13 @@ function render(wavesOnly=false){
  if(!useGPU||!timerExt)$("gpuMs").textContent="—";
  if(useGPU)flushGPU(reuse);else if(state.depth>1)renderReference();
  $("viewBadge").textContent=state.depth===1?"2D · CANVAS":(useGPU?"ISO · WEBGL2 DEPTH":"ISO · CPU DEPTH");
- renderMs=performance.now()-started;$("drawMs").textContent=renderMs.toFixed(1)+" ms";$("pixelScale").textContent=(transform.scale*(transform.flat?1:2)*(canvas.width/width)).toFixed(1)+" device px / cell width";refreshAtmosphere();
+ renderMs=performance.now()-started;$("drawMs").textContent=renderMs.toFixed(1)+" ms";$("pixelScale").textContent=(transform.scale*(transform.flat?1:2)*(canvas.width/width)).toFixed(1)+" device px / cell width"+(state.cell_mm&&scene!==16?" · "+metric(state.width*state.cell_mm/1000)+" m wide":"");refreshAtmosphere();
 }
 // Cosmetic atmospheric rendering reads native effect phase and position.
 // It never writes pixels, velocities, occupancy or any native solver state.
 function worldPoint(x,y,z){
  if(transform.flat)return[transform.ox+(x+.5)*transform.scale,transform.oy+(state.height-z-.5)*transform.scale];
  const [u,v]=orient(x,y);return[transform.ox+(u-v)*transform.scale,transform.oy+(u+v)*transform.scale*.49-z*transform.scale*.94]
-}
-function rand(i){const n=Math.sin(i*127.1+311.7)*43758.5453;return n-Math.floor(n)}
-function glow(x,y,r,color,alpha){
- if(r<=0.1)return;fx.globalAlpha=alpha;let g=fx.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,color);g.addColorStop(.2,color);g.addColorStop(1,color+"00");fx.fillStyle=g;fx.fillRect(x-r,y-r,r*2,r*2);fx.globalAlpha=1;
-}
-function ring(cx,cy,z,r,phase,color,opacity,thickness=1){
- fx.save();fx.globalAlpha=opacity;fx.strokeStyle=color;fx.lineWidth=thickness;fx.beginPath();
- for(let j=0;j<=64;j++){const a=j/64*Math.PI*2+phase;const q=worldPoint(cx+Math.cos(a)*r,cy+Math.sin(a)*r,z);if(j===0)fx.moveTo(...q);else fx.lineTo(...q)}
- fx.stroke();fx.restore()
-}
-function prismAtmosphere(progress,age){
- const x=state.effect_x,y=state.effect_y,z=state.effect_z,s=transform.scale;
- const [px,py]=worldPoint(x,y,z+2);
- const alpha=Math.max(0,1-progress);
- fx.save();fx.globalCompositeOperation="screen";
- glow(px,py,s*(4+progress*12),"#6fe2ff",alpha*.54);
- glow(px,py,s*(2+progress*5),"#ffe2a4",alpha*.38);
- for(let i=0;i<3;i++)ring(x,y,z+i*.4,2+progress*23+i*2.2,age*.1,["#a4f9ff","#ffdd9e","#6da9ed"][i],alpha*(.95-i*.2),Math.max(.8,s*.16));
- // Faceted light around the native event. No independent debris state.
- for(let i=0;i<26;i++){
-  const angle=i*Math.PI/13+progress*.34;
-  const radius=3+progress*22;
-  const q=worldPoint(x+Math.cos(angle)*radius,y+Math.sin(angle)*radius,z+2);
-  const size=Math.max(2,s*1.45)*Math.sqrt(alpha);
-  fx.save();fx.translate(...q);fx.rotate(angle+progress*4);
-  fx.globalAlpha=alpha*.92;
-  fx.fillStyle=i%3?"#87f7ff":"#ffcc78";
-  fx.beginPath();fx.moveTo(0,-size);fx.lineTo(size*.58,0);fx.lineTo(0,size);fx.lineTo(-size*.58,0);fx.closePath();fx.fill();
-  fx.strokeStyle="#fff6cf";fx.lineWidth=.8;fx.stroke();fx.restore();
- }
- for(let i=0;i<90;i++){
-  const a=rand(i+1)*Math.PI*2,r=(2+rand(i+3)*4)+progress*(7+rand(i+11)*18);
-  const zoff=3+Math.sin(progress*Math.PI)*(rand(i+27)*13);
-  const p=worldPoint(x+Math.cos(a)*r,y+Math.sin(a)*r,z+zoff),q=worldPoint(x+Math.cos(a)*(r-.9),y+Math.sin(a)*(r-.9),z+zoff-1);
-  fx.globalAlpha=alpha*(.36+rand(i+73)*.55);fx.strokeStyle=i%4===0?"#ffce97":"#80eaff";fx.lineWidth=Math.max(.5,s*.17);fx.beginPath();fx.moveTo(...q);fx.lineTo(...p);fx.stroke();
-  if(i%5===0)glow(p[0],p[1],s*.75,"#9bf2ff",alpha*.5)
- }
- fx.restore()
-}
-function stormAtmosphere(progress,age){
- const x=state.effect_x,y=state.effect_y,s=transform.scale;
- const p=worldPoint(x,y,0);
- fx.save();
- const radius=s*14;
- const shadow=fx.createRadialGradient(p[0],p[1],0,p[0],p[1],radius);
- shadow.addColorStop(0,"#080f1bb0");shadow.addColorStop(1,"#080f1b00");fx.fillStyle=shadow;fx.fillRect(p[0]-radius,p[1]-radius,radius*2,radius*2);
- const fade=Math.min(1,(1-progress)*6+.1);
- // Layered helical wisps projected from the same native vortex center.
- for(let i=0;i<20;i++){
-  const z=i*1.65+1.5,r=2.8+z*.23+Math.sin(i*.38)*.8;
-  const phase=age*.38+i*.42;
-  for(let j=0;j<16;j++){
-   const a=phase+j/16*Math.PI*2;
-   const noise=(rand(i*31+j+2)-.5)*2;
-   const q=worldPoint(x+Math.cos(a)*(r+noise),y+Math.sin(a)*(r+noise),z+Math.sin(a+i)*.8);
-   const puff=(1.3+z*.033+rand(i*11+j)*.8)*s;
-   const color=j%5===0?"#c4dce9":j%3===0?"#7894a4":"#a8beca";
-   glow(q[0],q[1],puff,color,fade*(.055+rand(i*19+j)*.07))
-  }
-  ring(x,y,z,r,phase,i%5===0?"#dbeaf0":"#adc4d1",fade*(.037+Math.sin(i*.4+.1)*.016),Math.max(.8,s*.12));
- }
- fx.globalCompositeOperation="screen";
- for(let i=0;i<45;i++){
-  let z=1+rand(i+110)*30;const a=age*.47+i*.61+z*.18,r=2.5+z*.27;
-  const a1=a-.14;const p=worldPoint(x+Math.cos(a)*r,y+Math.sin(a)*r,z),q=worldPoint(x+Math.cos(a1)*r,y+Math.sin(a1)*r,z-.4);
-  fx.strokeStyle=i%4===0?"#d1e7ec":"#a6bac2";fx.globalAlpha=fade*(.11+rand(i)*.35);fx.lineWidth=Math.max(.55,s*.12);fx.beginPath();fx.moveTo(...q);fx.lineTo(...p);fx.stroke()
- }
- for(let i=0;i<16;i++){
-  const a=i/16*Math.PI*2+age*.16,r=9+rand(i+78)*4;
-  const p=worldPoint(x+Math.cos(a)*r,y+Math.sin(a)*r,1+rand(i+21)*2);
-  glow(p[0],p[1],s*2.7,"#b5a990",fade*.15)
- }
- fx.restore()
-}
-function fountainAtmosphere(progress,age){
- const x=state.effect_x,y=state.effect_y,s=transform.scale;
- fx.save();fx.globalCompositeOperation="screen";
- for(let i=0;i<5;i++)ring(x,y,1,4+((age*.6+i*2)%12),0,"#7fe6ff",.25*(1-progress),Math.max(.8,s*.1));
- for(let i=0;i<42;i++){
-  const a=i*2.399,phase=((age*.12+rand(i+81))%1),r=2+phase*10,z=2+Math.sin(phase*Math.PI)*18;
-  const p=worldPoint(x+Math.cos(a)*r,y+Math.sin(a)*r,z),q=worldPoint(x+Math.cos(a)*(r-.65),y+Math.sin(a)*(r-.65),z+1.1);
-  fx.globalAlpha=.45*(1-progress*.6);fx.strokeStyle="#a2f7ff";fx.lineWidth=Math.max(.5,s*.14);fx.beginPath();fx.moveTo(...q);fx.lineTo(...p);fx.stroke()
- }
- fx.restore()
 }
 let fxFrame=0;
 function drawEnvironment(){
@@ -721,35 +666,38 @@ function drawEnvironment(){
  for(let i=0;i<hits.length;i+=3){
   const col=hits[i],z=hits[i+1],amount=hits[i+2];
   const [x,y]=worldPoint(col%state.width,Math.floor(col/state.width),z);
-  fx.globalAlpha=Math.min(.9,.35+amount/5000000);
+  fx.globalAlpha=Math.min(.9,.35+amount/5000000000);
   fx.beginPath();fx.moveTo(x,y);fx.lineTo(x,y-Math.min(42,Math.log1p(amount)*2));fx.stroke();
  }
  fx.restore();
 }
-function drawAtmosphere(now){
+function drawAtmosphere(){
  fxFrame=0;fx.clearRect(0,0,width,height);if(!state||!transform)return;
- const active=state.effect_running??(state.effect_kind&&state.effect_age<state.effect_duration);
  drawEnvironment();
- if(state.orb_state===1){
-  fx.save();fx.globalCompositeOperation="screen";const s=transform.scale;
-  for(let i=1;i<orbTrail.length;i++){
-   const a=worldPoint(...orbTrail[i-1]),b=worldPoint(...orbTrail[i]);fx.globalAlpha=i/orbTrail.length*.65;fx.strokeStyle="#ffcf82";fx.lineWidth=Math.max(.9,s*.35);fx.beginPath();fx.moveTo(...a);fx.lineTo(...b);fx.stroke()
-  }
-  const p=worldPoint(state.orb_x,state.orb_y,state.orb_z);glow(p[0],p[1],Math.max(12,s*2.7),"#ff9748",.8);glow(p[0],p[1],Math.max(4,s*.65),"#fff2b7",1);fx.restore()
+ if(scene!==16 && state.cell_mm && width>440){
+  const pixels=transform.scale*(transform.flat?1:Math.hypot(1,ISO_Y))/state.cell_mm;
+  const base=10**Math.floor(Math.log10(116/pixels));
+  const mm=[5,2,1].find(k=>k*base*pixels<=116)*base;
+  const end=22+mm*pixels,y=height-60;
+  fx.save();fx.strokeStyle=fx.fillStyle="#f5fafc";fx.lineWidth=2;
+  fx.shadowColor="#101822";fx.shadowBlur=3;fx.font="bold 12px monospace";
+  fx.beginPath();fx.moveTo(22,y-5);fx.lineTo(22,y);fx.lineTo(end,y);fx.lineTo(end,y-5);fx.stroke();
+  fx.fillText(mm>=1000?metric(mm/1000)+" m":metric(mm)+" mm",22,y-9);
+  fx.restore();
  }
- if(active){
-  const phase=state.effect_age+(playing?Math.min(.92,Math.max(0,(now-effectStamp)/80)):0);
-  const progress=state.effect_kind===3?(phase%state.effect_duration)/state.effect_duration:phase/state.effect_duration;
-  if(state.effect_kind===1)prismAtmosphere(progress,phase);
-  else if(state.effect_kind===2)stormAtmosphere(progress,phase);
-  else if(state.effect_kind===3)fountainAtmosphere(progress,phase)
+ for(const d of state.drops||[]){
+  const [x,y]=worldPoint(d.x,d.y,d.z_q/256);
+  const r=Math.max(3,transform.scale*.85);
+  fx.fillStyle="#ffc272";fx.strokeStyle="#442618";fx.lineWidth=1;
+  fx.beginPath();fx.arc(x,y,r,0,Math.PI*2);fx.fill();fx.stroke();
  }
- if(breakTick>=0&&state.assembly_state===2&&state.tick-breakTick<12){
-  const age=state.tick-breakTick;const q=worldPoint(scene===9?118:107,scene===9?0:28,scene===9?47:24);
-  fx.save();fx.globalCompositeOperation="screen";glow(q[0],q[1],(3+age*.2)*transform.scale,"#c9f0ff",.55*(1-age/12));
-  fx.restore()
+ if(drag?.hit){
+  const r=Math.max(6,transform.scale);
+  fx.fillStyle=colors[drag.hit.material]||"#ffbd6c";
+  fx.strokeStyle="#fff";fx.lineWidth=2;
+  fx.fillRect(drag.px-r,drag.py-r,2*r,2*r);
+  fx.strokeRect(drag.px-r,drag.py-r,2*r,2*r);
  }
- if(playing&&(active||state.orb_state===1))fxFrame=requestAnimationFrame(drawAtmosphere)
 }
 function refreshAtmosphere(){if(fxFrame)cancelAnimationFrame(fxFrame);fxFrame=requestAnimationFrame(drawAtmosphere)}
 
@@ -787,7 +735,7 @@ function editHit(hit,op,openAir=false){
    status("Native microscope opened");return;
   }
   if(op==="inspect"){
-   $("inspector").textContent=`(${args.x},${args.y},${args.z}) · ${names[s.material]} #${s.id} · ${["bonded","assembly","loose","ice","vapor"][s.mode]||"normal"} · moisture ${s.moisture||0} mm³ · bonds ${s.bonds||0} · v(${s.vx||0},${s.vy||0},${s.vz||0})`;
+   $("inspector").textContent=`(${args.x},${args.y},${args.z}) · ${names[s.material]} #${s.id} · ${["bonded","assembly","loose","ice","vapor"][s.mode]||"normal"} · moisture ${s.moisture||0} nL · bonds ${s.bonds||0} · v(${s.vx||0},${s.vy||0},${s.vz||0})`;
    status("Native cell inspected");return;
   }
   const before=state.occupied;
@@ -805,9 +753,61 @@ function editHit(hit,op,openAir=false){
   if(prefs.auto)resume();
  });
 }
-canvas.addEventListener("pointerdown",e=>{if((e.shiftKey&&mode!=="micro_open")||e.button===1||e.button===2){drag={x:e.clientX,y:e.clientY,panX,panY};canvas.setPointerCapture(e.pointerId);e.preventDefault()}});
-canvas.addEventListener("pointermove",e=>{if(drag){panX=drag.panX+e.clientX-drag.x;panY=drag.panY+e.clientY-drag.y;render()}});
-canvas.addEventListener("pointerup",e=>{if(drag){drag=null;return}if(e.button===0){let r=canvas.getBoundingClientRect();edit(e.clientX-r.left,e.clientY-r.top,e.shiftKey)}});
+function cancelDrag(){
+ const d=drag;drag=null;
+ if(d&&canvas.hasPointerCapture(d.pointer))canvas.releasePointerCapture(d.pointer);
+ canvas.classList.remove("grabbing");refreshAtmosphere();
+}
+function localPoint(e){
+ const r=canvas.getBoundingClientRect();
+ return [e.clientX-r.left,e.clientY-r.top];
+}
+canvas.addEventListener("pointerdown",e=>{
+ if(drag||!transform)return;
+ const pan=mode==="pan"||(e.shiftKey&&mode!=="micro_open")||e.button===1||e.button===2;
+ if(!pan&&(mode!=="hand"||e.button!==0))return;
+ const [px,py]=localPoint(e),hit=pan?null:pick(px,py);
+ if(!pan&&!hit)return;
+ const d={pointer:e.pointerId,x:e.clientX,y:e.clientY,panX,panY,hit,px,py,scene,playing};
+ drag=d;canvas.setPointerCapture(e.pointerId);canvas.classList.add("grabbing");e.preventDefault();
+ if(hit){
+  const {x,y,z}=hit;
+  action(async()=>{
+   const s=(await call({op:"inspect",x,y,z})).state;
+   d.id=s.id;d.hit.material=s.material;
+   status("Holding "+names[s.material]+" #"+s.id+" · release on a face");
+   refreshAtmosphere();
+  });
+ }
+});
+canvas.addEventListener("pointermove",e=>{
+ if(!drag||drag.pointer!==e.pointerId)return;
+ if(drag.hit){[drag.px,drag.py]=localPoint(e);refreshAtmosphere();return}
+ panX=drag.panX+e.clientX-drag.x;panY=drag.panY+e.clientY-drag.y;render();
+});
+canvas.addEventListener("pointercancel",cancelDrag);
+canvas.addEventListener("lostpointercapture",()=>{if(drag)cancelDrag()});
+canvas.addEventListener("pointerup",e=>{
+ const [px,py]=localPoint(e);
+ if(!drag){if(e.button===0&&mode!=="hand"&&mode!=="pan")edit(px,py,e.shiftKey);return}
+ if(drag.pointer!==e.pointerId)return;
+ const d=drag;cancelDrag();
+ if(!d.hit)return;
+ const dest=pick(px,py);
+ action(async()=>{
+  if(scene!==d.scene||!d.id)return;
+  const {x,y,z}=d.hit;
+  if(!dest||Math.hypot(e.clientX-d.x,e.clientY-d.y)<3){
+   status(names[d.hit.material]+" #"+d.id+" · drag to a different face");
+   if(d.playing)resume();return;
+  }
+  const normal=cell(dest.x,dest.y,dest.z)?dest.normal:[0,0,0];
+  const tx=dest.x+normal[0],ty=dest.y+normal[1],tz=dest.z+normal[2];
+  apply(await call({op:"move",x,y,z,tx,ty,tz,id:d.id}),true);
+  status("Moved #"+d.id+" · "+tx+", "+ty+", "+tz);
+  if(d.playing||prefs.auto)resume();
+ });
+});
 canvas.addEventListener("contextmenu",e=>e.preventDefault());
 canvas.addEventListener("wheel",e=>{e.preventDefault();zoom=Math.min(5,Math.max(.02,zoom*Math.exp(-e.deltaY*.001)));render()},{passive:false});
 $("zoomIn").onclick=()=>{zoom=Math.min(5,zoom*1.23);render()};
@@ -818,11 +818,13 @@ $("rotate").onclick=()=>{rotation=(rotation+1)%4;render()};
 $("focus").onclick=()=>{const active=document.body.classList.toggle("focus-lab");$("focus").setAttribute("aria-pressed",String(active));resize()};
 $("grid").onclick=()=>{showGrid=!showGrid;$("grid").setAttribute("aria-pressed",String(showGrid));$("grid").classList.toggle("active",showGrid);render()};
 let microTail=Promise.resolve(),microIsDemo=false,microPlaying=false,microRun=0;
-for(const axis of ["microX","microY"]){
- for(let i=0;i<1000;i+=100)$(axis).add(new Option(i+"–"+(i+99),i));
-}
 function setMicroMode(){
- $("microPages").hidden=microIsDemo||prefs.divisions===100;
+ const n=prefs.divisions;
+ for(const axis of ["microX","microY"]){
+  $(axis).replaceChildren();
+  for(let i=0;i<n;i+=100)$(axis).add(new Option(i+"–"+Math.min(i+99,n-1),i));
+ }
+ $("microPages").hidden=microIsDemo||n<=100;
  $("microTitle").textContent=microIsDemo?"Grain test":prefs.divisions+"× material microscope";
  $("microDemo").textContent=microIsDemo?"Restart grain test":"Open grain test";
  $("microDemoStep").hidden=!microIsDemo;
@@ -832,18 +834,22 @@ function setMicroMode(){
  $("microDescription").textContent=microIsDemo?"Independent 2.5 mm grains · real native gravity stepping at 240 Hz. This is a local vertical solver, not a full rotating body engine.":"Live world · Shift-click a face to open adjacent air. Paint a cell, then Alt-click it to release. Close and step to advance.";
 }
 function drawMicro(s){
- const c=$("microView").getContext("2d");
- const data=c.createImageData(100,100);
+ const view=$("microView");
+ view.width=s.width;view.height=s.height;
+ view.style.aspectRatio=s.width+"/"+s.height;
+ view.setAttribute("aria-label",s.width+" by "+s.height+" native microcell slice");
+ const c=view.getContext("2d");
+ const data=c.createImageData(s.width,s.height);
  let n=0;
  for(let i=0;i<s.runs.length;i+=2){
   const count=s.runs[i],m=s.runs[i+1],hex=baseColors[m];
   const r=parseInt(hex.slice(1,3),16),g=parseInt(hex.slice(3,5),16),b=parseInt(hex.slice(5,7),16);
   for(let j=0;j<count;j++){const at=n++;const q=(microIsDemo?((99-Math.floor(at/100))*100+at%100):at)*4;data.data[q]=m?r:17;data.data[q+1]=m?g:29;data.data[q+2]=m?b:43;data.data[q+3]=255}
  }
- if(n!==10000)throw Error("Incomplete native micro slice");
+ if(n!==s.width*s.height)throw Error("Incomplete native micro slice");
  c.putImageData(data,0,0);
  const t=s.stats;
- $("microStats").textContent=fmt(t.active_particles)+" active · "+fmt(t.settled_particles)+" sleeping\n"+t.cell_um/1000+" mm edge\n"+fmt(t.occupied)+" occupied fine cells\n"+fmt(t.logical_capacity)+" logical capacity\n"+fmt(t.allocated_chunks)+" allocated blocks\n"+fmt(t.overrides)+(t.overrides===1?" exact override":" exact overrides");
+ $("microStats").textContent=fmt(t.active_particles)+" active · "+fmt(t.settled_particles)+" sleeping\n"+metric(t.cell_um/1000)+" mm edge · "+t.physics_hz+" Hz\n"+fmt(t.occupied)+" occupied fine cells\n"+fmt(t.logical_capacity)+" logical capacity\n"+fmt(t.allocated_chunks)+" allocated blocks\n"+fmt(t.overrides)+(t.overrides===1?" exact override":" exact overrides");
  if(microIsDemo){
   $("microStats").textContent=fmt(t.active_particles)+" active grains\n"+fmt(t.settled_particles)+" settled\n"+fmt(t.physics_ticks)+" ticks at "+fmt(t.physics_hz)+" Hz\n"+fmt(t.occupied)+" material cells";
   $("microStatus").textContent="Native gravity workshop · each grain is its own 2.5 mm occupied cell.";
@@ -887,8 +893,8 @@ for(const id of ["microLayer","microX","microY"]){
 $("microView").onclick=e=>{
  if(microIsDemo)return;
  const r=e.currentTarget.getBoundingClientRect(),pos=microPosition();
- pos.x+=Math.min(99,Math.max(0,Math.floor((e.clientX-r.left)/r.width*100)));
- pos.y+=Math.min(99,Math.max(0,Math.floor((e.clientY-r.top)/r.height*100)));
+ pos.x+=Math.min(e.currentTarget.width-1,Math.max(0,Math.floor((e.clientX-r.left)/r.width*e.currentTarget.width)));
+ pos.y+=Math.min(e.currentTarget.height-1,Math.max(0,Math.floor((e.clientY-r.top)/r.height*e.currentTarget.height)));
  microCommand({op:e.altKey?"micro_activate":"micro_set",...pos,material:Number($("microMaterial").value)});
 };
 load(scene);

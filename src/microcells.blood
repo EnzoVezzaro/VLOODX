@@ -22,7 +22,7 @@ pub struct MicroWorld {
     priv sleepers:Vec<Grain>
     priv next_id:u64
     priv check_support:bool
-    priv cell_mm:u64
+    priv edge_dmm:u64
     priv gravity_mm:u64
     priv linked:bool
     priv physics_ticks:u64
@@ -57,7 +57,7 @@ pub struct MicroStats {
     pub width:u64
     pub depth:u64
     pub height:u64
-    pub cell_um:u64
+    pub cell_um:f64
     pub cells_per_axis:u64
     pub logical_capacity:u64
     pub occupied:u64
@@ -94,7 +94,7 @@ pub fn new(width:u64,depth:u64,height:u64,max_chunks:u64,max_overrides:u64)->Opt
     if capacity>1048576 || max_chunks>1048576 || max_overrides>1048576 { return .None }
     .Some(MicroWorld { divisions:100,volume:1000000,width,depth,height,chunks:Map.new(),occupied:0,overrides:0,edited_chunks:0,
         max_chunks:std.num.min(max_chunks,capacity),max_overrides,particles:[],active:Map.new(),
-        sleepers:[],next_id:1,check_support:false,linked:false,cell_mm:250,gravity_mm:9810,physics_ticks:0,quota_stalls:0 })
+        sleepers:[],next_id:1,check_support:false,linked:false,edge_dmm:2500,gravity_mm:9810,physics_ticks:0,quota_stalls:0 })
 }
 
 priv fn block_bounds(world:MicroWorld,x:u64,y:u64,z:u64)->bool {
@@ -123,11 +123,11 @@ priv fn uniform(volume:u64,material:u8)->Chunk {
 
 pub fn stats(world:MicroWorld)->MicroStats {
     MicroStats { width:world.width*world.divisions,depth:world.depth*world.divisions,height:world.height*world.divisions,
-        cell_um:world.cell_mm*1000/world.divisions,cells_per_axis:world.divisions,logical_capacity:world.width*world.depth*world.height*world.volume,
+        cell_um:world.edge_dmm.to_f64()*100.0/world.divisions.to_f64(),cells_per_axis:world.divisions,logical_capacity:world.width*world.depth*world.height*world.volume,
         occupied:world.occupied,allocated_chunks:world.chunks.len(),edited_chunks:world.edited_chunks,
         overrides:world.overrides,max_chunks:world.max_chunks,max_overrides:world.max_overrides,
         active_particles:world.particles.len(),settled_particles:world.sleepers.len(),physics_ticks:world.physics_ticks,
-        physics_hz:240,quota_stalls:world.quota_stalls }
+        physics_hz:rate(world.edge_dmm)*8,quota_stalls:world.quota_stalls }
 }
 
 // Set one complete coarse block, discarding exceptions inside only that block.
@@ -226,7 +226,7 @@ pub fn from_runs(width:u64,depth:u64,height:u64,runs:Vec<u64>,max_chunks:u64,max
 
 pub fn from_runs_at(width:u64,depth:u64,height:u64,runs:Vec<u64>,max_chunks:u64,max_overrides:u64,divisions:u64)->Option<MicroWorld> {
     let .Some(world)=new(width,depth,height,max_chunks,max_overrides) else { return .None }
-    if divisions!=100 && divisions!=1000 { return .None }
+    if divisions<1 || divisions>10000 { return .None }
     world.divisions=divisions
     world.volume=divisions*divisions*divisions
     let capacity=width*depth*height
@@ -307,8 +307,9 @@ priv fn advance_grain(mut world:MicroWorld,p:Grain)->GrainAdvance {
     if p.z==0 { return rest_contact(world,p) }
     if blocked_below(world,p) { return rest_contact(world,p) }
     // Acceleration in Q8 fine cells at 240 Hz. Keep integer remainder.
-    let denominator=world.cell_mm*240*240
-    let remainder=p.gravity_r+world.gravity_mm*world.divisions*256
+    let hz=rate(world.edge_dmm)*8
+    let denominator=world.edge_dmm*hz*hz
+    let remainder=p.gravity_r+world.gravity_mm*world.divisions*2560
     let velocity=std.num.min(8192,p.velocity_q+remainder/denominator)
     let pos=p.position_q+velocity
     let g=Grain { id:p.id,x:p.x,y:p.y,z:p.z,velocity_q:velocity,position_q:pos%256,gravity_r:remainder%denominator }
@@ -467,7 +468,7 @@ test "micro gravity stalls at allocation quota without losing occupied matter" {
 test "uniform blocks preserve fine cell count and independent addresses" {
     let .Some(w)=new(2,2,2,8,20) else { assert false }
     assert stats(w).logical_capacity==8000000
-    assert stats(w).cell_um==2500
+    assert stats(w).cell_um==2500.0
     assert stats(w).allocated_chunks==0
     assert set_block(mut w,0,0,0,4)
     assert set_block(mut w,1,0,0,6)
@@ -656,9 +657,22 @@ pub fn grain_id(w:MicroWorld,x:u64,y:u64,z:u64)->u64 {
     0
 }
 
+// Base pitch in tenths of a millimetre. Shorten the simulated time step
+// on small worlds, maintaining eight fine steps per coarse step.
+pub fn rate(edge_dmm:u64)->u64 {
+    let hz:u64=30
+    while edge_dmm>0 && edge_dmm*hz*hz<450000 { hz*=2 }
+    hz
+}
+
 pub fn configure(mut w:MicroWorld,cell_mm:u64,gravity_mm:u64)->bool {
-    if w.physics_ticks!=0 || cell_mm<50 || cell_mm>1000 || gravity_mm<1000 || gravity_mm>25000 { return false }
-    w.cell_mm=cell_mm
+    if cell_mm<50 || cell_mm>1000 { return false }
+    configure_edge(mut w,cell_mm*10,gravity_mm)
+}
+
+pub fn configure_edge(mut w:MicroWorld,edge_dmm:u64,gravity_mm:u64)->bool {
+    if w.physics_ticks!=0 || edge_dmm<1 || edge_dmm>10000 || gravity_mm<1000 || gravity_mm>25000 { return false }
+    w.edge_dmm=edge_dmm
     w.gravity_mm=gravity_mm
     true
 }
@@ -666,7 +680,7 @@ pub fn configure(mut w:MicroWorld,cell_mm:u64,gravity_mm:u64)->bool {
 test "fine gravity uses configured physical edge length" {
     let .Some(w)=new(1,1,2,2,10) else { assert false }
     assert configure(mut w,500,9810)
-    assert stats(w).cell_um==5000
+    assert stats(w).cell_um==5000.0
     assert set_cell(mut w,1,1,150,2)
     assert activate(mut w,1,1,150)
     assert step_gravity(mut w,20)

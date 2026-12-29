@@ -121,3 +121,8 @@ The validation script also runs vloodx.environment_benchmark.main. The
 32 × 16 × 16 fixture times 40 native ticks including local hydro and CFD,
 a storm, bank failure, heat exchange and linked 1000× material detail.
 Construction, snapshots, drawing and transport are outside the timer.
+
+The environment benchmark also measures 48 native ticks on a 32 × 32 × 24
+grid after a hand move, four drops and four concurrent fields at 0.01 m.
+It checks four contacts, 1,600 occupied cells and zero net wave displacement.
+The 2500 subdivisions per edge describe logical capacity, not work per tick.

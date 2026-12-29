@@ -14,6 +14,7 @@ pub struct WaterField {
     priv next_surface:Vec<u64>
     priv resistance:i64
     priv transfers:u64
+    priv open_sea:bool
     priv seeded:bool
 }
 
@@ -21,7 +22,7 @@ pub fn water_new(width:u64,depth:u64)->WaterField {
     let n=width*depth
     WaterField { resistance:0,transfers:0,
         height_q:Vec.filled(n,0),east_q:Vec.filled(n,0),north_q:Vec.filled(n,0),
-        surface:Vec.filled(n,0),next_surface:Vec.filled(n,0),seeded:false
+        surface:Vec.filled(n,0),next_surface:Vec.filled(n,0),open_sea:false,seeded:false
     }
 }
 
@@ -145,6 +146,16 @@ priv fn wave_edge(mut f:WaterField,a:u64,b:u64,north:bool) {
     // Damped edge momentum and pressure gradient; integer fixed-point
     // timestep. 1/16 gradient coefficient gives a nominal wave speed of
     // 1/4 cell/tick, and remains well below the 2D stability limit.
+    if f.open_sea {
+        // Keep eight extra fractional bits of momentum. Rounding the
+        // pressure gradient first used to stall small waves after ~60 ticks.
+        let velocity=wave_clamp(v*254/256+(f.height_q[a]-f.height_q[b])*16,-8192,8192)
+        let requested=velocity/256
+        let moved=wave_transfer(mut f,a,b,requested)
+        let retained=if moved==requested { velocity } else { moved*256 }
+        if north { f.north_q[a]=retained } else { f.east_q[a]=retained }
+        return
+    }
     let desired=wave_clamp(v*248/256 + (f.height_q[a]-f.height_q[b])/16,-32,32)
     let moved=wave_transfer(mut f,a,b,desired)
     if north { f.north_q[a]=moved } else { f.east_q[a]=moved }
@@ -153,11 +164,12 @@ priv fn wave_edge(mut f:WaterField,a:u64,b:u64,north:bool) {
 priv fn ripple_at(mut f:WaterField,x:u64,y:u64,width:u64,depth:u64)->bool {
     let i=y*width+x
     if f.surface[i]==0 { return false }
+    let impulse:i64=if f.height_q[i]>64 { -24 } else { 24 }
     let moved:i64=0
-    if x>0 && wave_connected(f,i,i-1) { moved+=wave_transfer(mut f,i-1,i,24) }
-    if x+1<width && wave_connected(f,i,i+1) { moved+=wave_transfer(mut f,i+1,i,24) }
-    if y>0 && wave_connected(f,i,i-width) { moved+=wave_transfer(mut f,i-width,i,24) }
-    if y+1<depth && wave_connected(f,i,i+width) { moved+=wave_transfer(mut f,i+width,i,24) }
+    if x>0 && wave_connected(f,i,i-1) { moved+=wave_transfer(mut f,i-1,i,impulse) }
+    if x+1<width && wave_connected(f,i,i+1) { moved+=wave_transfer(mut f,i+1,i,impulse) }
+    if y>0 && wave_connected(f,i,i-width) { moved+=wave_transfer(mut f,i-width,i,impulse) }
+    if y+1<depth && wave_connected(f,i,i+width) { moved+=wave_transfer(mut f,i+width,i,impulse) }
     moved!=0
 }
 
@@ -173,16 +185,28 @@ pub fn water_step(mut w:World) {
     if w.depth==1 { return }
     let wet=water_refresh(mut w)
     if wet==0 { w.env.report.projected=false; w.env.report.divergence=0.0; w.env.report.wet=0; return }
-    // Seed gentle natural waves in broad open water. Zero-sum local
-    // pressure impulses approximate periodic wind stirring, not animation
-    // by the renderer. Small closed pools can be rippled interactively.
-    if wet>=256 && (!w.water.seeded || w.tick%45==1) {
-        let n=w.width*w.depth
-        for i in 0..n {
-            let x=i%w.width
-            let y=i/w.width
-            if (x+7*(w.tick%17))%23==3 && y%17==8 && w.water.surface[i]>0 {
-                let _=ripple_at(mut w.water,x,y,w.width,w.depth)
+    if w.water.open_sea {
+        // Wind stress on the exposed incoming boundary. No height playback.
+        // Pressure gradients, edge inertia and reflecting shores propagate it.
+        for y in 0..w.depth {
+            let end=(y+1)*w.width-1
+            if !wave_connected(w.water,end,end-1) { continue }
+            // Seeded, spatially coherent changes of wind load. Only stress
+            // is prescribed. The field determines the resulting wave motion.
+            let gust=((w.tick/13*1103515245+y/17*3253+12345)%65521).to_i64()
+            // Spread wind stress over the exposed strip so a one-cell
+            // boundary cannot absorb it entirely as a static pressure head.
+            for distance in 1..std.num.min(w.width,6) {
+                let i=end-distance
+                if !wave_connected(w.water,i,i+1) { break }
+                let stress=(gust-36000)*(6-distance.to_i64())/240
+                w.water.east_q[i]=wave_clamp(w.water.east_q[i]+stress,-6144,6144)
+            }
+        }
+    } else if wet>=256 && !w.water.seeded {
+        for i in 0..w.width*w.depth {
+            if i%w.width%23==3 && i/w.width%17==8 && w.water.surface[i]>0 {
+                let _=ripple_at(mut w.water,i%w.width,i/w.width,w.width,w.depth)
             }
         }
         w.water.seeded=true
@@ -447,8 +471,8 @@ test "spillway waterfall and flooding conserve identities with exact dense parit
 // Moving water undercuts adjacent authored turf. At most one parcel per
 // tick enters the vacated channel. Released material keeps its original ID.
 priv fn entrain(mut w:World,x:i64,y:i64,z:i64) {
-    let forced=w.effect_running && w.effect_kind==6 && w.effect_moves==0
-    if z==0 || (!forced && w.env.report.soil_mm3==0) { return }
+    let forced=w.fields[6]>0 && w.effect_moves==0
+    if z==0 || (!forced && w.env.report.soil_nl==0) { return }
     for k in 0..4 {
         let tx=x+(if k==0 { 1 } else if k==1 { -1 } else { 0 })
         let ty=y+(if k==2 { 1 } else if k==3 { -1 } else { 0 })
@@ -456,7 +480,7 @@ priv fn entrain(mut w:World,x:i64,y:i64,z:i64) {
         let i=ix(w,tx,ty,z)
         if w.cells[i].material!=8 || !authored(w.cells[i]) { continue }
         if !forced {
-            let wet=w.cells[i].moisture.to_f64()/(parcel_mm3(w)/4).to_f64()
+            let wet=w.cells[i].moisture.to_f64()/std.num.max(1,parcel_nl(w)/4).to_f64()
             if w.cells[i].heat<=0 || !vloodx.granular_earth.bank_slips(false,wet,0.5) { continue }
         }
         if transfer(mut w,i,x,y,z) {
@@ -480,4 +504,54 @@ test "flow releases bank soil without deleting its material or identity" {
     assert w.cells[ix(w,0,0,1)].id==id
     assert w.effect_total==1 && w.live==4
     assert w.cells[ix(w,0,0,1)].mode==2
+}
+
+// Initial swell, made from paired trough/crest transfers over wet faces.
+// Subsequent movement is driven exclusively by the momentum solver.
+priv fn ocean(mut w:World) {
+    w.water.open_sea=true
+    let _=water_refresh(mut w)
+    for y in 0..w.depth {
+        let bend=1.1*std.f64.sin(y.to_f64()*0.13)+y.to_f64()*0.058
+        for x in 1..w.width {
+            let i=y*w.width+x
+            if !wave_connected(w.water,i,i-1) { continue }
+            let phase=(x.to_f64()+bend)*0.53
+            let cross=x.to_f64()*0.32-y.to_f64()*0.26
+            let short=x.to_f64()*0.83+y.to_f64()*0.57
+            let long=x.to_f64()*0.21-y.to_f64()*0.11
+            let q=(32.0*std.f64.sin(phase)+47.0*std.f64.sin(cross)
+                +13.0*std.f64.sin(short)+52.0*std.f64.sin(long)).to_i64()
+            let _=wave_transfer(mut w.water,i-1,i,q)
+            w.water.east_q[i-1]=(960.0*std.f64.cos(phase)+820.0*std.f64.cos(cross)
+                +480.0*std.f64.cos(short)+660.0*std.f64.cos(long)).to_i64()
+        }
+    }
+    w.water.seeded=true
+}
+
+test "native ocean swell changes slopes and preserves volume without browser time" {
+    let .Some(w)=scenario(12) else { assert false }
+    let initial=water_runs(w)
+    let live=w.live
+    assert water_amplitude(w)>32 && water_balance(w)==0
+    for _ in 0..35 { step(mut w,true) }
+    assert water_runs(w)!=initial && water_balance(w)==0 && w.live==live
+    assert water_amplitude(w)<=128
+}
+
+test "late swell keeps propagating into the interior without net surface gain" {
+    let .Some(w)=new(32,20,6) else { assert false }
+    floor(mut w,1)
+    box_fill(mut w,0,0,1,32,20,2,3)
+    ocean(mut w)
+    for _ in 0..300 { step(mut w,true) }
+    let mid=w.water.height_q[10*32+16]
+    let changed=false
+    for _ in 0..30 {
+        step(mut w,true)
+        assert water_balance(w)==0
+        if magnitude(w.water.height_q[10*32+16]-mid)>4 { changed=true }
+    }
+    assert changed
 }

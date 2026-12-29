@@ -39,7 +39,14 @@ native Blood state, draws scalar field heights/velocities or particle
 positions, and sends constrained user actions. No physics is advanced by
 JavaScript, Python, WebGPU, Three.js or pre-rendered media.
 
-## Unifying the material world (next integration)
+## Coupling in Matter Lab
+
+The live world exchanges shallow-water flux on an 8 × 8 patch and can
+project velocities on a fully wet level patch. Rain deposits into storage,
+soil and runoff. Heat brushes act on local matter. These bounded exchanges
+do not turn the landscape into a full-resolution 3D fluid or heat solver.
+
+## Unifying the material world
 
 The reference solvers are intentionally independent so each numerical method
 can be checked before coupling. They **do not yet share a unified physical

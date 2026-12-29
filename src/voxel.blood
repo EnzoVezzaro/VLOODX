@@ -25,7 +25,7 @@ pub struct World {
     priv rigid:vloodx.rigid.Scene
     pub fine:vloodx.microcells.MicroWorld
     priv linked:bool
-    priv cell_mm:u64
+    priv edge_dmm:u64
     priv gravity_mm:u64
     priv physical: bool
     priv width: u64
@@ -64,15 +64,15 @@ pub struct World {
     priv assembly_moves: u64
     priv fracture_tick: u64
     priv water: WaterField
-    priv orb_drop:bool
+    priv fields:Vec<u64>
+    priv pulses:u64
+    priv impacts:u64
+    priv drops:Vec<Drop>
     priv orb_state: u64
     priv orb_age: u64
     priv orb_x: i64
     priv orb_y: i64
     priv orb_z: i64
-    priv orb_target_x: i64
-    priv orb_target_y: i64
-    priv orb_target_z: i64
     priv orb_hit_id:u64
 }
 
@@ -86,7 +86,7 @@ pub fn new(width: u64, depth: u64, height: u64) -> Option<World> {
     if size>1048576 { return .None }
     let .Some(fine)=vloodx.microcells.new(width,depth,height,size,1048576) else { return .None }
     .Some(World { env:environment_new(),author:0,mesh:mesh_new(width,depth,height),rigid:vloodx.rigid.new(),fine:move fine,linked:false,
-        cell_mm:250,gravity_mm:9810,physical:false, width, depth, height,
+        edge_dmm:2500,gravity_mm:9810,physical:false, width, depth, height,
         cells: Vec.filled(size, empty()), supported: Vec.filled(size, 0),
         dynamic_ix: [], dynamic_slots: Vec.filled(size, 0),
         dirty: true, unsupported: 0, released_total:0,released_step:0,contacts:0,contact_id:0,dynamic: 0, live: 0, next_id: 1,
@@ -94,8 +94,8 @@ pub fn new(width: u64, depth: u64, height: u64) -> Option<World> {
         effect_kind: 0, effect_age: 0, effect_duration: 0, effect_running:false,effect_x: 0, effect_y: 0,
         effect_z: 0, effect_moves: 0, effect_total: 0,
         assembly: [], assembly_state: 0, assembly_fragments: 0, assembly_moves: 0, fracture_tick: 0,
-        water:water_new(width,depth),orb_drop:false,orb_state: 0, orb_age: 0, orb_x: 0, orb_y: 0, orb_z: 0,
-        orb_target_x: 0, orb_target_y: 0, orb_target_z: 0, orb_hit_id:0
+        water:water_new(width,depth),fields:Vec.filled(11,0),pulses:0,impacts:0,drops:[],orb_state: 0, orb_age: 0, orb_x: 0, orb_y: 0, orb_z: 0,
+        orb_hit_id:0
     })
 }
 
@@ -144,8 +144,8 @@ pub fn erase(mut w: World, x: i64, y: i64, z: i64) -> bool {
     if was_structural { clear_bonds(mut w,i) }
     invalidate(mut w,i)
     if w.cells[i].moisture>0 {
-        w.env.report.soil_mm3-=w.cells[i].moisture
-        w.env.report.removed_soil_mm3+=w.cells[i].moisture
+        w.env.report.soil_nl-=w.cells[i].moisture
+        w.env.report.removed_soil_nl+=w.cells[i].moisture
     }
     w.cells[i] = empty()
     w.live -= 1
@@ -191,6 +191,7 @@ priv fn liquid_side_open(w:World,x:i64,y:i64,z:i64)->bool {
 }
 
 priv fn dynamic_move(mut w: World, i: u64, x: i64, y: i64, z: i64, sign: i64, liquid: bool) {
+    if w.cells[i].mode==5 { integrate_loose(mut w,i,sign); return }
     if liquid && w.cells[i].mode>=3 {
         let dz:i64=if w.cells[i].mode==4 { 1 } else { -1 }
         let _=transfer(mut w,i,x,y,z+dz)
@@ -229,7 +230,6 @@ pub fn step(mut w: World, cached: bool) {
     }
     environment_step(mut w)
     advance_assembly(mut w)
-    advance_orb(mut w)
     affect(mut w)
     if w.dirty || !cached { support(mut w) }
     let sign:i64=if w.tick%2==0 { -1 } else { 1 }
@@ -290,7 +290,7 @@ pub struct Snapshot {
     pub rigid_ticks:u64
     pub physical:bool
     pub gravity_mm:u64
-    pub cell_mm:u64
+    pub cell_mm:f64
     pub physics_hz:u64
     pub width: u64
     pub depth: u64
@@ -320,6 +320,8 @@ pub struct Snapshot {
     pub assembly_fragments: u64
     pub assembly_moves: u64
     pub fracture_tick: u64
+    pub drops:Vec<Drop>
+    pub impacts:u64
     pub orb_state: u64
     pub orb_age: u64
     pub orb_x: i64
@@ -344,6 +346,8 @@ priv fn pack_snapshot(w:World,cached:bool)->Snapshot {
     let runs: Vec<u64> = []
     let material: u8 = w.cells[0].material
     let n: u64 = 0
+    let drops:Vec<Drop>=[]
+    for d in w.drops { drops.push(d) }
     let hits:Vec<u64>=[]
     for hit in w.env.rain_hits { hits.push(hit) }
     let marks:Vec<u64>=[]
@@ -352,7 +356,7 @@ priv fn pack_snapshot(w:World,cached:bool)->Snapshot {
     let plane=w.width*w.depth
     for i in 0..w.cells.len() {
         let c=w.cells[i]
-        if c.mode>=3 || c.moisture>0 {
+        if c.mode==3 || c.mode==4 || c.moisture>0 {
             marks.push(i)
             marks.push(if c.moisture>0 { 5 } else { c.mode.to_u64() })
         }
@@ -377,10 +381,10 @@ priv fn pack_snapshot(w:World,cached:bool)->Snapshot {
     for body in w.rigid.bodies { bodies.push(vloodx.rigid.copy_body(body)) }
     for p in w.rigid.planes { planes.push(p) }
     Snapshot {
-        flow_samples:flow_samples(w),rain_hits:move hits,
+        impacts:w.impacts,drops:move drops,flow_samples:flow_samples(w),rain_hits:move hits,
         environment:report_environment(w.env.report),phase_marks:move marks,water_transfers:w.water.transfers,water_resistance:w.water.resistance,
         bodies:move bodies,planes:move planes,rigid_ticks:w.rigid.ticks,
-        physical:w.physical,gravity_mm:if w.physical { w.gravity_mm } else { 0 },cell_mm:if w.physical { w.cell_mm } else { 0 },physics_hz:if w.physical { 30 } else { 0 },
+        physical:w.physical,gravity_mm:if w.physical { w.gravity_mm } else { 0 },cell_mm:if w.physical { w.edge_dmm.to_f64()/10.0 } else { 0.0 },physics_hz:if w.physical { vloodx.microcells.rate(w.edge_dmm) } else { 0 },
         width: w.width, depth: w.depth, height: w.height, tick: w.tick,
         occupied: w.live, removed: w.removed, moves: w.last_moves, scanned: w.scanned,
         step_ns: w.step_ns,released_total:w.released_total,released_step:w.released_step,loose_cells,airborne_loose,contacts:w.contacts,contact_id:w.contact_id,effect_kind: w.effect_kind, effect_age: w.effect_age,
@@ -411,7 +415,7 @@ pub fn refine_at(mut w:World,n:u64)->bool {
     if w.linked { return vloodx.microcells.stats(w.fine).cells_per_axis==n }
     let packet=snapshot(w)
     let .Some(fine)=vloodx.microcells.from_runs_at(w.width,w.depth,w.height,packet.runs,w.cells.len(),1048576,n) else { return false }
-    if !vloodx.microcells.configure(mut fine,w.cell_mm,w.gravity_mm) { return false }
+    if !vloodx.microcells.configure_edge(mut fine,w.edge_dmm,w.gravity_mm) { return false }
     vloodx.microcells.link(mut fine)
     w.fine=move fine
     w.linked=true
@@ -455,11 +459,11 @@ test "1000 subdivisions preserve extent, exact edits, grain identity and swept f
         let .Some(w)=new(2,1,4) else { assert false }
         assert put(mut w,0,0,0,1)
         assert put(mut w,1,0,0,1)
-        assert !refine_at(mut w,999)
+        assert !refine_at(mut w,10001)
         assert refine_at(mut w,1000)
         assert !refine_at(mut w,100)
         let s=vloodx.microcells.stats(w.fine)
-        assert s.width*s.cell_um==500000 && s.height*s.cell_um==1000000
+        assert s.width.to_f64()*s.cell_um==500000.0 && s.height.to_f64()*s.cell_um==1000000.0
         assert s.logical_capacity==8000000000 && s.occupied==2000000000 && s.allocated_chunks==2
         assert vloodx.microcells.set_cell(mut w.fine,999,999,999,0)
         assert vloodx.microcells.material_at(w.fine,899,999,999)==.Some(1)

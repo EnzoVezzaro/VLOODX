@@ -23,7 +23,7 @@ fs.mkdirSync("build/controls",{recursive:true});
   const data=await r.json().catch(()=>({}));
   if(data.error)errors.push([args,data.error]);
   const s=data.state||{};
-  events.push({op:args.op,tick:s.tick,hit:s.orb_hit_id,fx:s.effect_total,cached:args.cached,kind:s.effect_kind});
+  events.push({op:args.op,tick:s.tick,hit:s.orb_hit_id,fx:s.effect_total,cached:args.cached,kind:s.effect_kind,impacts:s.impacts,drops:s.drops?.length});
  });
  const click=id=>p.click("#"+id);
  const select=(id,v)=>p.selectOption("#"+id,String(v));
@@ -74,6 +74,19 @@ fs.mkdirSync("build/controls",{recursive:true});
  assert.equal(detail.stats.occupied,top.stats.occupied+1);
  await waitText("microStats","1 exact");await shot("fine-1000");
  await click("microClose");console.log("PASS 1000x persistent settings and sparse edit");
+ for(const [metres,sub] of [["0.01",25],["0.0001",2500],["0.0123",137]]){
+  await click("settings");await select("cubeSize","custom");await p.fill("#customEdge",metres);
+  await select("divisions","custom");await p.fill("#customDivisions",String(sub));
+  const tiny=await post("reset",()=>click("saveSettings"));
+  assert.equal(tiny.cell_mm,Number(metres)*1000);
+  await tool("micro_open");
+  const tile=await post("micro_open",()=>point(.5,.62));
+  assert.equal(tile.stats.cells_per_axis,sub);
+  assert(Math.abs(tile.stats.cell_um-Number(metres)*1e6/sub)<1e-8);
+  assert.equal(tile.width,Math.min(sub,100));
+  await p.waitForSelector("#microDialog[open]");await click("microClose");
+ }
+ console.log("PASS custom physical pitch and independent subdivision");
  await click("settings");await click("defaults");await post("reset",()=>click("saveSettings"));await waitText("removed","25 cm");
  console.log("PASS settings, persistence, cancel, defaults, native scale");
  await select("batch",2);await select("solver","full");await select("tickRate",60);
@@ -86,12 +99,28 @@ fs.mkdirSync("build/controls",{recursive:true});
  await select("renderer","gpu");await waitText("viewBadge","WEBGL2");
  await click("focus");assert(await p.locator("body.focus-lab").count());await click("focus");
  console.log("PASS playback settings, reference, GPU, view controls");
+ const work=await scene(14);
+ assert.equal(await p.getAttribute("#hand","aria-pressed"),"true");
+ const dragAcross=async()=>{
+  const box=await p.locator("#view").boundingBox();
+  await p.mouse.move(box.x+box.width*.45,box.y+box.height*.67);
+  await p.mouse.down();await p.mouse.move(box.x+box.width*.55,box.y+box.height*.67,{steps:7});await p.mouse.up();
+ };
+ const carried=await post("move",dragAcross);await pause();
+ assert.equal(carried.occupied,work.occupied);assert.notDeepEqual(carried.runs,work.runs);
+ await click("pan");const beforePan=events.length;await dragAcross();assert.equal(events.length,beforePan);
+ await click("hand");await click("fit");console.log("PASS default hand carry and Move camera");
+ await scene(12);await click("throw");
+ for(const x of [.43,.5,.58])await post("drop",()=>point(x,.54));
+ await p.waitForFunction(()=>document.querySelector("#status").textContent.includes("Prism contact"));
+ assert(events.some(e=>e.impacts===3&&e.drops===0));await pause();
+ console.log("PASS three successive independent native impacts");
  await scene(12);
  const dropped=await post("drop",()=>click("bomb"));
  assert.equal(dropped.orb_state,1);await waitText("status","Prism contact");
  await shot("impact");await p.waitForFunction(()=>parseInt(document.querySelector("#effectMoves").textContent)>0);
  const stopped=await post("stop_effect",()=>click("stopFx"));assert(stopped.effect_total>0);assert.equal(stopped.occupied,dropped.occupied);
- console.log("PASS one-click prism",stopped.effect_total,"transfers");
+ console.log("PASS one-click prism",stopped.effect_total,"force inputs");
  await scene(12);await click("throw");await p.keyboard.press("Escape");assert.equal(await read("throw"),"Aim bomb");
  await click("throw");lag=true;
  const inFlight=p.waitForRequest(r=>r.url().endsWith("/api/lab")&&r.postDataJSON().op==="step");
@@ -110,7 +139,7 @@ fs.mkdirSync("build/controls",{recursive:true});
   }
  }
  console.log("PASS all 18 scenes");
- for(const [id,kind] of [[6,1],[7,2],[8,3],[12,4],[15,5],[17,6]]){
+ for(const [id,kind] of [[6,1],[7,2],[8,3],[12,4],[15,5],[17,6],[12,7],[4,8],[12,9],[13,10]]){
   await scene(id);await select("weather",kind);
   const fx=await post("effect",()=>click("effect"));assert.equal(fx.effect_kind,kind);
   await p.waitForFunction(()=>parseInt(document.querySelector("#effectMoves").textContent)>0);
@@ -156,6 +185,18 @@ fs.mkdirSync("build/controls",{recursive:true});
  assert(rain.environment.runoff_cells>0&&rain.rain_hits.length>0);
  assert.equal(rain.occupied,liquid.occupied+rain.environment.runoff_cells);
  await waitText("climateReport","Runoff");await shot("environment");
+ const sea=await scene(12);await click("fit");
+ const box=await p.locator("#view").boundingBox();
+ for(let n=0;n<5;n++)await click("zoomIn");
+ await p.keyboard.down("Shift");
+ await p.mouse.move(box.x+.88*box.width,box.y+.83*box.height);
+ await p.mouse.down();await p.mouse.move(box.x+.49*box.width,box.y+.31*box.height,{steps:6});
+ await p.mouse.up();await p.keyboard.up("Shift");
+ await shot("swell-start");
+ let wave;
+ for(let i=0;i<12;i++)wave=await post("step",()=>click("step"));
+ assert.equal(wave.water_balance_q,0);assert.notDeepEqual(wave.water_runs,sea.water_runs);
+ await shot("swell-end");
  console.log("PASS live hydro, CFD, all phase tools and precipitation");
  assert.deepEqual(errors,[]);console.log("PASS ripple and resistance, no page or API errors");
  }catch(e){console.error(e);throw e}finally{await browser.close()}
