@@ -38,3 +38,5 @@ original handle remained usable after that thread's retirement. It could not
 borrow the original thread's world. No caller-owned pointer crosses the
 native strip-task boundary. The test proves native pixel parity, bounded
 fallback and lifecycle, not general concurrent simulation or GPU rendering.
+
+Integrated source d35106f repeated on the same M2 with exact packed RGB/owner hashes: scalar median 18.829ms / p95 19.555ms, eight-worker readback median 7.577ms / p95 8.182ms (122.2 equivalent fixed-state readbacks/s). Both separate native registered-thread tests and the scalar fallbacks passed on M2 and independent Linux x86_64 (nine actual pooled workers on its hardware). See [integrated external benchmark record](../benchmarks/results/m2-native-external-contract-d351-2026-12-29.json). The latest strict external hardware capture separately verified 420 frames in seven seconds, zero late deadlines, 181 actual native RGB state changes at model 30Hz; no resize/upscale.
