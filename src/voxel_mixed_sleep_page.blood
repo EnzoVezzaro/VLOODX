@@ -1,6 +1,6 @@
 namespace vloodx.voxel
 
-// One outstanding occupied page reservation. Receipt contains IDs and
+// Up to eight disjoint occupied page reservations. Receipt contains IDs and
 // conservation metadata only, never positions or native solver records.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -38,19 +38,54 @@ priv fn page_selection(w:World,l:StreamLayout,region_id:u64)->Option<Vec<u64>> {
     if ids.len()==0 {return .None}
     .Some(move ids)
 }
-priv fn occupied_receipt_valid(s:StreamedMixedWorld,p:OccupiedPageReceipt)->bool {
-    if p.region_id<1||p.region_id>stream_count(s.layout)||s.available[p.region_id-1]||p.packet_bytes<1||p.packet_bytes>65536||
-        std.bytes.of_str(p.packet_sha256).len()!=64||!std.enc.is_lower_hex(p.packet_sha256)||p.evicted_tick>s.world.tick||
-        p.scanned_before>s.world.live+p.info.ids.len() || s.world.live+p.info.ids.len()>s.world.width*s.world.depth*s.world.height {return false}
-    for id in p.info.ids {if id>=s.world.next_id {return false}}
-    vloodx.mixed_world.sleep_page_receipt_matches(s.world.mixed,p.info)
+priv fn stream_page_infos(pages:Vec<OccupiedPageReceipt>)->Vec<vloodx.mixed_world.SleepPageInfo> {
+    let out:Vec<vloodx.mixed_world.SleepPageInfo>=[]
+    for p in pages {out.push(p.info.clone())}
+    out
+}
+priv fn stream_first_page(pages:Vec<OccupiedPageReceipt>)->Option<OccupiedPageReceipt> {
+    if pages.len()==0 {return .None}
+    .Some(pages[0].clone())
+}
+priv fn stream_insert_page(pages:Vec<OccupiedPageReceipt>,p:OccupiedPageReceipt)->Vec<OccupiedPageReceipt> {
+    let out:Vec<OccupiedPageReceipt>=[];let added=false
+    for a in pages {
+        if !added&&p.region_id<a.region_id {out.push(p.clone());added=true}
+        out.push(a.clone())
+    }
+    if !added {out.push(p.clone())}
+    out
+}
+priv fn stream_logical_scanned(s:StreamedMixedWorld)->u64 {
+    if s.pages.len()==0 {return s.world.scanned}
+    for p in s.pages {if p.evicted_tick==s.world.tick {return p.scanned_before}}
+    let n=s.world.live
+    for p in s.pages {n+=p.info.ids.len()}
+    n
+}
+priv fn occupied_receipts_valid(s:StreamedMixedWorld)->bool {
+    if s.pages.len()==0 {return true}
+    if s.pages.len()>vloodx.mixed_world.SLEEP_PAGE_LIMIT {return false}
+    let .Some(t)=vloodx.mixed_world.sleep_page_totals(stream_page_infos(s.pages)) else {return false}
+    let logical=s.world.live+t.ids.len()
+    if logical>s.world.width*s.world.depth*s.world.height {return false}
+    let last=0u64;let bytes=0u64
+    for i in 0..s.pages.len() {
+        let p=s.pages[i]
+        if p.region_id<=last||p.region_id>stream_count(s.layout)||s.available[p.region_id-1]||p.packet_bytes<1||p.packet_bytes>65536||
+            std.bytes.of_str(p.packet_sha256).len()!=64||!std.enc.is_lower_hex(p.packet_sha256)||p.evicted_tick>s.world.tick||p.scanned_before>logical {return false}
+        for id in p.info.ids {if id>=s.world.next_id {return false}}
+        for j in 0..i {if s.pages[j].packet_sha256==p.packet_sha256||(s.pages[j].evicted_tick==p.evicted_tick&&s.pages[j].scanned_before!=p.scanned_before) {return false}}
+        last=p.region_id;bytes+=p.packet_bytes
+    }
+    bytes<=524288 && vloodx.mixed_world.sleep_page_receipts_match(s.world.mixed,stream_page_infos(s.pages))
 }
 pub fn prepare_mixed_occupied_page(s:StreamedMixedWorld,region_id:u64)->Option<OccupiedPagePlan> {
-    if !stream_all_available(s)||region_id<1||region_id>stream_count(s.layout) {return .None}
+    if region_id<1||region_id>stream_count(s.layout)||!s.available[region_id-1]||s.pages.len()>=vloodx.mixed_world.SLEEP_PAGE_LIMIT||!occupied_receipts_valid(s) {return .None}
     let .Some(ids)=page_selection(s.world,s.layout,region_id) else {return .None}
-    let .Some(p)=vloodx.mixed_world.prepare_sleep_page(s.world.mixed,ids) else {return .None}
+    let .Some(p)=vloodx.mixed_world.prepare_sleep_page_set(s.world.mixed,ids,stream_page_infos(s.pages)) else {return .None}
     let .Some(checkpoint)=save_mixed_stream(s) else {return .None}
-    let receipt=OccupiedPageReceipt{region_id,packet_sha256:grid_digest(p.text),packet_bytes:std.bytes.of_str(p.text).len(),evicted_tick:s.world.tick,scanned_before:s.world.scanned,info:move p.info}
+    let receipt=OccupiedPageReceipt{region_id,packet_sha256:grid_digest(p.text),packet_bytes:std.bytes.of_str(p.text).len(),evicted_tick:s.world.tick,scanned_before:stream_logical_scanned(s),info:move p.info}
     let digest=grid_digest(checkpoint)
     let text=std.json.encode(receipt)
     let token=grid_digest("vloodx-sleep-page-1:$digest:$text")
@@ -66,7 +101,7 @@ pub fn evict_mixed_occupied_page(mut s:StreamedMixedWorld,region_id:u64,token:st
     let .Some(checkpoint)=save_world(s.world) else {return false}
     let .Some(candidate)=load_world(checkpoint) else {return false}
     let source=move candidate.mixed
-    let .Ok(reduced)=vloodx.mixed_world.consume_sleep_removal(move source,plan.receipt.info.ids,readback) else {return false}
+    let .Ok(reduced)=vloodx.mixed_world.consume_sleep_removal_set(move source,plan.receipt.info.ids,readback,stream_page_infos(s.pages)) else {return false}
     candidate.mixed=move reduced
     candidate.live-=plan.receipt.info.ids.len()
     candidate.scanned=std.num.min(candidate.scanned,candidate.live)
@@ -75,19 +110,22 @@ pub fn evict_mixed_occupied_page(mut s:StreamedMixedWorld,region_id:u64,token:st
     for b in vloodx.mixed_world.stream_boxes(candidate.mixed) {if stream_box_hits(s.layout,b,halo,region_id) {return false}}
     s.world=move candidate
     s.available[region_id-1]=false
-    s.paged=.Some(move plan.receipt)
+    s.pages=stream_insert_page(s.pages,plan.receipt)
     true
 }
 pub fn restore_mixed_occupied_page(mut s:StreamedMixedWorld,readback:str)->bool {
-    let .Some(p)=s.paged else {return false}
-    if !occupied_receipt_valid(s,p)||std.bytes.of_str(readback).len()!=p.packet_bytes||grid_digest(readback)!=p.packet_sha256 {return false}
+    if std.bytes.of_str(readback).len()>65536||!occupied_receipts_valid(s) {return false}
+    let hash=grid_digest(readback);let chosen:Option<OccupiedPageReceipt>=.None
+    for a in s.pages {if std.bytes.of_str(readback).len()==a.packet_bytes&&hash==a.packet_sha256 {chosen=.Some(a.clone());break}}
+    let .Some(p)=chosen else {return false}
+    let logical_scanned=stream_logical_scanned(s)
     let .Some(checkpoint)=save_world(s.world) else {return false}
     let .Some(candidate)=load_world(checkpoint) else {return false}
     let source=move candidate.mixed
-    let .Ok(full)=vloodx.mixed_world.consume_sleep_restore(move source,readback,p.info) else {return false}
+    let .Ok(full)=vloodx.mixed_world.consume_sleep_restore_set(move source,readback,p.info,stream_page_infos(s.pages)) else {return false}
     candidate.mixed=move full
     candidate.live+=p.info.ids.len()
-    candidate.scanned=if candidate.tick==p.evicted_tick {p.scanned_before}else{candidate.live}
+    candidate.scanned=std.num.min(logical_scanned,candidate.live)
     let .Some(ids)=page_selection(candidate,s.layout,p.region_id) else {return false}
     if ids.len()!=p.info.ids.len() {return false}
     for id in ids {if !page_has_id(p.info.ids,id) {return false}}
@@ -100,7 +138,9 @@ pub fn restore_mixed_occupied_page(mut s:StreamedMixedWorld,readback:str)->bool 
     }
     s.world=move candidate
     s.available[p.region_id-1]=true
-    s.paged=.None
+    let keep:Vec<OccupiedPageReceipt>=[]
+    for a in s.pages {if a.region_id!=p.region_id {keep.push(a.clone())}}
+    s.pages=move keep
     true
 }
 
@@ -131,7 +171,7 @@ test "native occupied sleeping page retires actual stone records and preserves e
     assert m2.matter_count==3 && m2.resident_matter==2 && m2.paged_matter==1 && m2.regions[0].owner_ids==[2] && !m2.regions[0].available
     assert std.f64.abs(m2.mass_kg-m.mass_kg)<0.000000001 && std.f64.abs(m2.energy_j-m.energy_j)<0.000001
     assert std.f64.abs(m2.mass_residual_kg)<0.000000001 && std.f64.abs(m2.energy_residual_j)<0.000001
-    assert prepare_mixed_stream_region(s,1,true).is_none() && prepare_mixed_occupied_page(s,4).is_none()
+    assert prepare_mixed_stream_region(s,1,true).is_none() && prepare_mixed_occupied_page(s,1).is_none() && prepare_mixed_occupied_page(s,4).is_some()
     let .Err(s)=exit_mixed_stream(move s) else {assert false;return}
     let .Some(manifest)=save_mixed_stream(s) else {assert false;return}
     let .Some(reloaded)=load_mixed_stream(manifest) else {assert false;return}
@@ -205,4 +245,105 @@ test "native occupied sleeping page rehydrates multiple exact nonadjacent array 
     let .Some(reloaded)=load_mixed_stream(saved) else {assert false;return}
     assert restore_mixed_occupied_page(mut reloaded,plan.packet)
     assert mixed_stream_world_checkpoint(reloaded)==.Some(cp.clone())
+}
+
+test "native multiple occupied sleeping pages preserve canonical native order across reverse eviction restore and restart" {
+    let .Some(w)=new(40,40,40) else {assert false;return}
+    assert configure_edge(mut w,1000,9810)
+    assert put(mut w,4,4,25,3) && migrate_mixed(mut w,1000)
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(0.45,0.45,0.05),0.1)==2
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(3.55,3.55,0.05),0.1)==3
+    assert mixed_add_solid(mut w,1,vloodx.contact3d.v(2.45,0.45,0.05),0.1)==4
+    let .Some(cp)=save_world(w) else {assert false;return}
+    let .Some(control)=load_world(cp) else {assert false;return}
+    let .Some(copy)=load_world(cp) else {assert false;return}
+    let .Some(clock)=vloodx.scheduler.exact_clock(120,2) else {assert false;return}
+    let .Ok(a)=consume_mixed_stream(move w,clock,10) else {assert false;return}
+    let .Ok(b)=consume_mixed_stream(move copy,clock,10) else {assert false;return}
+    let before=mixed_stream_manifest(a)
+    let .Some(stale)=prepare_mixed_occupied_page(a,3) else {assert false;return}
+    let .Some(p1)=prepare_mixed_occupied_page(a,1) else {assert false;return}
+    assert evict_mixed_occupied_page(mut a,1,p1.token,p1.packet)
+    assert !evict_mixed_occupied_page(mut a,3,stale.token,stale.packet)
+    let .Some(p3)=prepare_mixed_occupied_page(a,3) else {assert false;return}
+    assert evict_mixed_occupied_page(mut a,3,p3.token,p3.packet)
+    let .Some(q3)=prepare_mixed_occupied_page(b,3) else {assert false;return}
+    assert q3.packet==p3.packet && evict_mixed_occupied_page(mut b,3,q3.token,q3.packet)
+    let .Some(q1)=prepare_mixed_occupied_page(b,1) else {assert false;return}
+    assert q1.packet==p1.packet && evict_mixed_occupied_page(mut b,1,q1.token,q1.packet)
+    assert save_mixed_stream(a)==save_mixed_stream(b)
+    assert !evict_mixed_occupied_page(mut a,1,p1.token,p1.packet)
+    let m=mixed_stream_manifest(a)
+    assert m.pages.len()==2 && m.pages[0].region_id==1 && m.pages[1].region_id==3 && m.resident_matter==2 && m.paged_matter==2 && m.matter_count==4
+    assert m.regions[0].owner_ids==[2] && m.regions[2].owner_ids==[4] && !m.regions[0].available && !m.regions[2].available
+    assert std.f64.abs(m.mass_kg-before.mass_kg)<0.000000001 && std.f64.abs(m.energy_j-before.energy_j)<0.000001
+    let .Some(state)=mixed_snapshot(a.world) else {assert false;return}
+    assert state.solids.len()==1 && state.solids[0].id==3
+    let .Some(saved)=save_mixed_stream(a) else {assert false;return}
+    let .Some(a)=load_mixed_stream(saved) else {assert false;return}
+    assert save_mixed_stream(a)==.Some(saved.clone())
+    // Rehashed duplicate receipt must reject, not overwrite another page.
+    let e=try {std.json.decode<StreamCheckpointEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let forged=try {std.json.decode<StreamCheckpointPayload>(e.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    forged.pages[1]=forged.pages[0].clone()
+    let payload=std.json.encode(forged)
+    let text=std.json.encode(StreamCheckpointEnvelope{sha256:grid_digest(payload),payload:move payload})
+    assert load_mixed_stream(text).is_none()
+    assert !restore_mixed_occupied_page(mut a,"${p1.packet}x") && save_mixed_stream(a)==.Some(saved.clone())
+    let blocked=false
+    for _ in 0..120 {
+        let .Some(aa)=advance_mixed_stream(mut a,8333334) else {assert false;return}
+        let .Some(bb)=advance_mixed_stream(mut b,8333334) else {assert false;return}
+        assert std.json.encode(aa)==std.json.encode(bb)
+        for _ in 0..aa.steps {step(mut control,true)}
+        assert save_mixed_stream(a)==save_mixed_stream(b)
+        if aa.blocked {blocked=true;break}
+    }
+    assert blocked
+    // Restore page 3 first, even though page 1 was evacuated first. That
+    // cannot make page 1 available or allow water into its halo.
+    assert restore_mixed_occupied_page(mut a,p3.packet)
+    assert !restore_mixed_occupied_page(mut a,p3.packet)
+    assert mixed_stream_manifest(a).pages.len()==1 && !mixed_stream_manifest(a).regions[0].available
+    let prior=mixed_stream_world_checkpoint(a)
+    let .Some(r)=advance_mixed_stream(mut a,0) else {assert false;return}
+    assert r.steps==0 && r.blocked && mixed_stream_world_checkpoint(a)==prior
+    assert restore_mixed_occupied_page(mut a,p1.packet)
+    // The other stream uses reverse restore order; both must equal the
+    // actual unwrapped engine at the very same committed physical tick.
+    assert restore_mixed_occupied_page(mut b,p1.packet) && restore_mixed_occupied_page(mut b,p3.packet)
+    assert save_mixed_stream(a)==save_mixed_stream(b)
+    assert mixed_stream_world_checkpoint(a)==save_world(control)
+    let .Some(next)=advance_mixed_stream(mut a,0) else {assert false;return}
+    assert next.steps>0 && !next.blocked
+    for _ in 0..next.steps {step(mut control,true)}
+    assert mixed_stream_world_checkpoint(a)==save_world(control)
+}
+
+test "native multiple occupied sleeping page quota counts real parked identities without admitting extra pages" {
+    let .Some(w)=new(40,40,40) else {assert false;return}
+    assert configure_edge(mut w,1000,9810)
+    assert put(mut w,35,35,35,3) && migrate_mixed(mut w,1000)
+    let expected=2u64
+    for y in 0..3 {for x in 0..3 {
+        assert mixed_add_solid(mut w,1,vloodx.contact3d.v(x.to_f64()+0.45,y.to_f64()+0.45,0.05),0.1)==expected
+        expected+=1
+    }}
+    let .Some(cp)=save_world(w) else {assert false;return}
+    let .Some(clock)=vloodx.scheduler.exact_clock(120,2) else {assert false;return}
+    let .Ok(s)=consume_mixed_stream(move w,clock,10) else {assert false;return}
+    let packets:Vec<str>=[]
+    for id in [1u64,2,3,5,6,7,9,10] {
+        let .Some(p)=prepare_mixed_occupied_page(s,id) else {assert false;return}
+        assert evict_mixed_occupied_page(mut s,id,p.token,p.packet)
+        packets.push(p.packet.clone())
+    }
+    let m=mixed_stream_manifest(s)
+    assert m.pages.len()==8 && m.paged_matter==8 && m.resident_matter==2 && m.matter_count==10
+    let before=save_mixed_stream(s)
+    assert prepare_mixed_occupied_page(s,11).is_none() && save_mixed_stream(s)==before
+    // Restore in a deliberate noncanonical order; no time has passed and
+    // scanned counters/global starting ledger must remain byte-identical.
+    for i in [3u64,7,0,5,1,6,2,4] {assert restore_mixed_occupied_page(mut s,packets[i])}
+    assert mixed_stream_world_checkpoint(s)==.Some(cp)
 }

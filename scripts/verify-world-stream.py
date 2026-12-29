@@ -121,6 +121,15 @@ try:
         assert eject(s,1,*arg(p['token']),*arg(p['packet']))==1
         q=m.s('occupied_evict',region_id=1,token=p['token'],text=p['packet']);assert q==obj(manifest,s) and q['resident_matter']==2 and q['paged_matter']==1 and q['matter_count']==3
         assert not q['regions'][0]['available'] and q['regions'][0]['owner_ids']==[2]
+        # Old schema 2 stored only the first receipt; test its exact migration
+        # after all current live handles have been retired.
+        old=json.loads(get(checkpoint,s));legacy=json.loads(old['payload']);legacy['schema_version']=2;legacy.pop('pages')
+        old_payload=json.dumps(legacy,separators=(',',':'),ensure_ascii=True)
+        legacy_text=json.dumps(dict(payload=old_payload,sha256=sha(old_payload)),separators=(',',':'))
+        p2=obj(page_plan,s,4);assert p2==m.s('occupied_prepare',region_id=4)
+        assert eject(s,4,*arg(p2['token']),*arg(p2['packet']))==1
+        q=m.s('occupied_evict',region_id=4,token=p2['token'],text=p2['packet'])
+        assert q==obj(manifest,s) and q['resident_matter']==1 and q['paged_matter']==2 and len(q['pages'])==2
         cb=(C.c_uint8*256)();written=(u64*1)()
         assert exit_stream(h,s,cb,256,written,1)==0;m.s('exit',False)
         raw=get(checkpoint,s);assert advance(s,50000001,None,0)==0 and get(checkpoint,s)==raw
@@ -138,6 +147,9 @@ try:
         t=fresh.upload(text);fresh.w('create',False);assert fresh.s('load_commit',transfer_id=t)['active']
         assert obj(manifest,s2)==fresh.s('manifest') and fresh.download()==text
         assert restore(s2,*arg(p['packet']+'x'))==0;fresh.s('occupied_restore',False,text=p['packet']+'x')
+        assert restore(s2,*arg(p2['packet']))==1
+        q=fresh.s('occupied_restore',text=p2['packet']);assert q==obj(manifest,s2) and q['paged_matter']==1 and len(q['pages'])==1
+        assert restore(s2,*arg(p2['packet']))==0;fresh.s('occupied_restore',False,text=p2['packet'])
         assert restore(s2,*arg(p['packet']))==1
         q=fresh.s('occupied_restore',text=p['packet']);assert q==obj(manifest,s2) and q['resident_matter']==3 and q['paged_matter']==0
         a=clock_step(s2,0);assert a==fresh.s('advance',elapsed_ns=0) and a['clock']['credit_units']==2000000120
@@ -146,7 +158,10 @@ try:
         assert get(world_save,w2).decode()==fresh.w('checkpoint')['text']
         fresh.w('advance_time',elapsed_ns=0);assert step(w2,2)==1
         end=fresh.w('checkpoint')['text'];assert get(world_save,w2).decode()==end
-    print('PASS native C/MCP managed stream ownership/quota and exact region + occupied page readback, retired handle, fresh restart and exact clock/native continuation SHA256='+sha(end))
+    assert close(h2)==1;h2=ctx(1,1052672);assert h2
+    legacy_handle=load(h2,*arg(legacy_text));assert legacy_handle and obj(manifest,legacy_handle)['paged_matter']==1
+    assert restore(legacy_handle,*arg(p['packet']))==1 and obj(manifest,legacy_handle)['paged_matter']==0
+    print('PASS native C/MCP managed stream ownership/quota and exact region + multiple occupied page readback, retired handle, fresh restart and exact clock/native continuation SHA256='+sha(end))
 finally:
     if small:close(small)
     if h:close(h)
