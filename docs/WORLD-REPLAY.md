@@ -72,3 +72,35 @@ movement, gravity, freezing, natural precipitation, byte-identical save
 round-trips, full per-cell payload equality, continued simulation after
 restore, matching environment state and water accounting, invalid versions,
 malformed and corrupt saves, rejected mutations, and work-budget rejection.
+
+## Direct checkpoint for the standalone sparse backend
+
+`vloodx.chunks.save_checkpoint(world)` and `vloodx.chunks.load_checkpoint(json)`
+provide a separate direct checkpoint for the existing **standalone sparse 16³
+storage prototype**. This format preserves occupied local cell records,
+stable IDs, material, moved tick, the monotonic next-ID sequence, world/chunk
+dirty versions, chunk sleep state and last activity, granular active-cell
+worklist, and simulation tick. It restores a new sparse world without
+replaying history or allocating all logical coordinates. The slot maps are
+rebuilt from validated canonical keys and the host owns persistence IO.
+
+The digest checks accidental corruption. The loader rejects invalid
+dimensions, chunk quotas, duplicate chunk/local records and cell identities,
+out-of-world partial edge cells, invalid active-cell keys, impossible
+materials and counters, unknown schema versions, excessive input and bad
+digests. The format is bounded to 256 resident chunks, 65,536 occupied
+cells and 16 MiB encoded bytes. These bounds differ from the command
+journal. They are not a claim that all large sparse scenes fit a checkpoint.
+
+```sh
+blood test -k "sparse checkpoint" --show-output
+```
+
+Two native tests pass on Apple Silicon with Blood 0.0.26. The round trip
+uses a logical 1,000,000 × 16 × 32 world, ordinary sand/gravity across
+chunk boundaries, sleeping chunks and retired IDs. Twenty post-restore
+granular steps produce byte-identical checkpoints and the same conserved
+occupancy. A deliberately hash-valid duplicated stable ID is rejected.
+The prototype is still not integrated as the authoritative
+`voxel.World` backend; these checkpoints do not establish coupled
+landscape paging, streaming, or complete world persistence.

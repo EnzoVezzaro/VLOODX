@@ -1,0 +1,180 @@
+namespace vloodx.chunks
+
+// Portable checkpoint for the bounded standalone sparse storage backend.
+// Coordinates and cells are canonical; active indexes are rebuilt, not saved
+// as implementation-specific slots. Host applications store the returned JSON.
+pub const CHECKPOINT_SCHEMA:u64=1
+pub const CHECKPOINT_CHUNKS:u64=256
+pub const CHECKPOINT_CELLS:u64=65536
+pub const CHECKPOINT_BYTES:u64=16777216
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CellRecord {
+    index:u64
+    cell:Cell
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChunkRecord {
+    key:u64
+    dirty:u64
+    state:u8
+    last_active:u64
+    occupied:Vec<CellRecord>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Checkpoint {
+    version:u64
+    width:u64
+    depth:u64
+    height:u64
+    max_chunks:u64
+    dirty:u64
+    tick:u64
+    next_id:u64
+    last_moves:u64
+    scanned:u64
+    active_cells:Vec<u64>
+    chunks:Vec<ChunkRecord>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CheckpointEnvelope {
+    payload:str
+    sha256:str
+}
+priv fn checkpoint_digest(payload:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload)))}
+
+pub fn save_checkpoint(w:World)->Option<str> {
+    if w.chunks.len()>CHECKPOINT_CHUNKS || w.occupied>CHECKPOINT_CELLS || w.dirty_version>9223372036854775807 {return .None}
+    let keys=w.chunks.keys()
+    keys.sort()
+    let records:Vec<ChunkRecord>=[]
+    for key in keys {
+        let .Some(chunk)=w.chunks.get_view(key) else {return .None}
+        let occupied:Vec<CellRecord>=[]
+        for i in 0..chunk.cells.len() {
+            let c=chunk.cells[i]
+            if c.material!=0 {occupied.push(CellRecord{index:i,cell:c})}
+        }
+        records.push(ChunkRecord{key,dirty:chunk.dirty_version,state:chunk.state,last_active:chunk.last_active_tick,occupied:move occupied})
+    }
+    let active:Vec<u64>=[]
+    for key in w.active_cells {active.push(key)}
+    active.sort()
+    let payload=std.json.encode(Checkpoint{version:CHECKPOINT_SCHEMA,width:w.width,depth:w.depth,height:w.height,max_chunks:w.max_chunks,dirty:w.dirty_version,tick:w.tick,next_id:w.next_id,last_moves:w.last_moves,scanned:w.scanned,active_cells:move active,chunks:move records})
+    let encoded=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
+    if std.bytes.of_str(encoded).len()>CHECKPOINT_BYTES {return .None}
+    .Some(move encoded)
+}
+
+pub fn load_checkpoint(text:str)->Option<World> {
+    if std.bytes.of_str(text).len()>CHECKPOINT_BYTES {return .None}
+    let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..} => return .None}
+    if checkpoint_digest(env.payload)!=env.sha256 {return .None}
+    let p=try {std.json.decode<Checkpoint>(env.payload)?} catch {std.json.Bad{..} => return .None}
+    if p.version!=CHECKPOINT_SCHEMA || p.chunks.len()>CHECKPOINT_CHUNKS || p.chunks.len()>p.max_chunks || p.active_cells.len()>CHECKPOINT_CELLS || p.next_id<1 || p.dirty>9223372036854775807 || p.last_moves>p.scanned {return .None}
+    let .Some(w)=new(p.width,p.depth,p.height,p.max_chunks) else {return .None}
+    let ids:Map<u64,bool>=Map.new()
+    let total:u64=0
+    let previous:u64=0
+    let first=true
+    for record in p.chunks {
+        if (!first && record.key<=previous) || record.key>=w.chunks_x*w.chunks_y*w.chunks_z || record.state>1 || record.dirty==0 || record.dirty>p.dirty || record.last_active>p.tick || record.occupied.len()==0 || record.occupied.len()>CHUNK_CELLS || total+record.occupied.len()>CHECKPOINT_CELLS {return .None}
+        first=false
+        previous=record.key
+        let chunk=empty_chunk()
+        let cx=record.key%w.chunks_x
+        let yz=record.key/w.chunks_x
+        let cy=yz%w.chunks_y
+        let cz=yz/w.chunks_y
+        let last:u64=0
+        let first_cell=true
+        for r in record.occupied {
+            let c=r.cell
+            if (!first_cell && r.index<=last) || r.index>=CHUNK_CELLS || c.id==0 || c.id>=p.next_id || c.material<1 || c.material>12 || c.moved_tick>p.tick || ids.contains(c.id) {return .None}
+            first_cell=false
+            last=r.index
+            let x=cx*16+r.index%16
+            let y=cy*16+r.index/16%16
+            let z=cz*16+r.index/256
+            if !in_bounds(w,x,y,z) {return .None}
+            ids.insert(c.id,true)
+            chunk.cells[r.index]=c
+            chunk.occupied+=1
+            total+=1
+        }
+        chunk.dirty_version=record.dirty
+        chunk.state=record.state
+        chunk.last_active_tick=record.last_active
+        if record.state==1 {
+            add_active(mut w,record.key)
+            w.active_chunks+=1
+        }
+        w.chunks.insert(record.key,move chunk)
+    }
+    let recent:u64=0
+    let first_active=true
+    let plane=w.width*w.depth
+    for key in p.active_cells {
+        if (!first_active && key<=recent) || key>=plane*w.height {return .None}
+        first_active=false
+        recent=key
+        let x=key%w.width
+        let y=key/ w.width %w.depth
+        let z=key/plane
+        let .Some(c)=get(w,x,y,z) else {return .None}
+        if c.material!=2 {return .None}
+        activate_cell(mut w,x,y,z)
+    }
+    if p.scanned>w.width*w.depth*w.height {return .None}
+    // One successful write increments the version and a new ID only ever
+    // follows a successful write. Retired cells cannot be resurrected.
+    if total>p.dirty || p.next_id-1>p.dirty {return .None}
+    w.occupied=total
+    w.dirty_version=p.dirty
+    w.tick=p.tick
+    w.next_id=p.next_id
+    w.scanned=p.scanned
+    w.last_moves=p.last_moves
+    .Some(move w)
+}
+
+test "sparse checkpoint preserves scene identity, chunk seams, sleep and replay" {
+    let .Some(a)=new(1000000,16,32,32) else {assert false;return}
+    assert put(mut a,15,1,15,2)
+    assert put(mut a,16,1,16,2)
+    assert put(mut a,1000,4,2,4)
+    assert put(mut a,999999,0,0,8)
+    assert erase(mut a,999999,0,0)
+    assert sleep(mut a,1000,4,2)
+    assert step_granular(mut a)
+    let .Some(encoded)=save_checkpoint(a) else {assert false;return}
+    let .Some(b)=load_checkpoint(encoded) else {assert false;return}
+    assert save_checkpoint(b)==.Some(encoded)
+    assert std.json.encode(stats(a))==std.json.encode(stats(b))
+    assert get(a,1000,4,2)==get(b,1000,4,2)
+    assert std.json.encode(active_chunks(a))==std.json.encode(active_chunks(b))
+    assert put(mut a,17,1,1,4)
+    assert put(mut b,17,1,1,4)
+    let .Some(new_id)=get(b,17,1,1) else {assert false;return}
+    assert new_id.id==5
+    for _ in 0..20 {
+        assert step_granular(mut a) && step_granular(mut b)
+        assert save_checkpoint(a)==save_checkpoint(b)
+    }
+    assert stats(b).occupied==4
+}
+
+test "sparse checkpoint rejects corrupt payload and hash-valid duplicated identities" {
+    assert load_checkpoint("broken").is_none()
+    assert load_checkpoint("{\"sha256\":\"bad\",\"payload\":\"{}\"}").is_none()
+    let p=Checkpoint{version:CHECKPOINT_SCHEMA,width:17,depth:1,height:1,max_chunks:2,dirty:2,tick:0,next_id:3,last_moves:0,scanned:0,active_cells:[],chunks:[
+        ChunkRecord{key:0,dirty:1,state:1,last_active:0,occupied:[CellRecord{index:0,cell:Cell{id:1,material:4,moved_tick:0}}]},
+        ChunkRecord{key:1,dirty:2,state:1,last_active:0,occupied:[CellRecord{index:0,cell:Cell{id:1,material:4,moved_tick:0}}]}
+    ]}
+    let payload=std.json.encode(p)
+    assert load_checkpoint(std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})).is_none()
+}
