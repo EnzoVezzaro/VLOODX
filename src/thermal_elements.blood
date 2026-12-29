@@ -1,0 +1,464 @@
+namespace vloodx.thermal_elements
+
+// Native bounded enthalpy reference. Water phase equilibrium at ~1 atm;
+// mass in grams, stored enthalpy in mJ, displayed phase mass in mg, T in mC,
+// fixed 1 s step. Reference H=0: solid ice at 0 C; dirt reference T=0 C.
+// Rounded cp and latent heats, not the pressure-dependent IAPWS equation.
+// NIST ice fusion data:
+// https://nvlpubs.nist.gov/nistpubs/jres/23/jresv23n6p643_A1b.pdf
+// USGS water heat capacity:
+// https://www.usgs.gov/water-science-school/science/specific-heat-capacity-and-water
+// NIST saturated water/steam at 100 C:
+// https://nvlpubs.nist.gov/nistpubs/jres/18/jresv18n4p389_A1b.pdf
+// IAPWS phase equilibrium discussion: https://iapws.org/faqs/faq1
+// Water phase changes remain in their cell; there is no steam transport,
+// pressure buildup, expansion, soil hydrology, combustion or ignition model.
+// Dirt is an inert illustrative thermal material. Contact conductance is a
+// bounded reference parameter, not calibrated to real terrain or structures.
+// Decorative game heater tokens are fictional counters, never real fuels.
+
+@derive(Copy,std.Json)
+pub struct Cell {
+    pub kind:u8
+    pub mass_g:u64
+    pub enthalpy_mj:i64
+    pub heater_tokens:u64
+    pub heater_active:bool
+}
+
+@derive(Copy,std.Json)
+pub struct Phase {
+    pub temperature_mc:i64
+    pub ice_mg:u64
+    pub liquid_mg:u64
+    pub vapor_mg:u64
+    pub dirt_mg:u64
+}
+
+@derive(std.Json)
+pub struct CellView {
+    pub kind:u8
+    pub mass_g:u64
+    pub enthalpy_mj:i64
+    pub temperature_mc:i64
+    pub ice_mg:u64
+    pub liquid_mg:u64
+    pub vapor_mg:u64
+    pub dirt_mg:u64
+    pub heater_tokens:u64
+    pub heater_active:bool
+}
+
+pub struct ThermalWorld {
+    pub width:u64
+    pub height:u64
+    pub ticks:u64
+    priv cells:Vec<Cell>
+    priv placed_energy_mj:i64
+    priv placed_mass_mg:u64
+    priv placed_water_mg:u64
+    priv source_mj:u64
+    priv sink_mj:u64
+    priv used_tokens:u64
+}
+
+@derive(std.Json)
+pub struct Stats {
+    pub width:u64
+    pub height:u64
+    pub dt_ms:u64
+    pub ticks:u64
+    pub stored_energy_mj:i64
+    pub placed_energy_mj:i64
+    pub source_mj:u64
+    pub sink_mj:u64
+    pub energy_residual_mj:i64
+    pub ice_mg:u64
+    pub liquid_mg:u64
+    pub vapor_mg:u64
+    pub dirt_mg:u64
+    pub total_water_mg:u64
+    pub total_mass_mg:u64
+    pub placed_water_mg:u64
+    pub placed_mass_mg:u64
+    pub heater_tokens:u64
+    pub used_tokens:u64
+    pub active_heaters:u64
+    pub min_temperature_mc:i64
+    pub max_temperature_mc:i64
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub summary:Stats
+    pub cells:Vec<CellView>
+}
+
+priv fn empty()->Cell {
+    Cell {kind:0,mass_g:0,enthalpy_mj:0,heater_tokens:0,heater_active:false}
+}
+
+pub fn new(width:u64,height:u64)->Option<ThermalWorld> {
+    if width<2||width>128||height<2||height>128 { return .None }
+    .Some(ThermalWorld {
+        width,height,ticks:0,cells:Vec.filled(width*height,empty()),
+        placed_energy_mj:0,placed_mass_mg:0,placed_water_mg:0,
+        source_mj:0,sink_mj:0,used_tokens:0
+    })
+}
+
+// 334 kJ/kg fusion (334000 mJ/g), 418.4 kJ/kg water sensible heating
+// from 0 to 100 C, 2257 kJ/kg vaporization at 100 C.
+priv fn fusion(mass:u64)->i64 { mass.to_i64()*334000 }
+priv fn boiling(mass:u64)->i64 { mass.to_i64()*752400 }
+priv fn fully_vapor(mass:u64)->i64 { mass.to_i64()*3009400 }
+
+priv fn low_energy(kind:u8,mass:u64)->i64 {
+    if kind==1 { -105000*mass.to_i64() } else { -40000*mass.to_i64() }
+}
+priv fn high_energy(kind:u8,mass:u64)->i64 {
+    if kind==1 { 3209000*mass.to_i64() } else { 160000*mass.to_i64() }
+}
+
+// Exact integer mass partitions. Quantized mC/mg view does not mutate or
+// rederive authoritative enthalpy, so the latent interval cannot lose heat.
+pub fn phase(c:Cell)->Phase {
+    if c.kind==0||c.mass_g==0 {
+        return Phase {temperature_mc:0,ice_mg:0,liquid_mg:0,vapor_mg:0,dirt_mg:0}
+    }
+    let mass=c.mass_g*1000
+    let h=c.enthalpy_mj
+    let m=c.mass_g.to_i64()
+    if c.kind==2 {
+        return Phase {temperature_mc:h*1000/(m*800),ice_mg:0,liquid_mg:0,vapor_mg:0,dirt_mg:mass}
+    }
+    if h<0 {
+        return Phase {temperature_mc:h*1000/(m*2100),ice_mg:mass,liquid_mg:0,vapor_mg:0,dirt_mg:0}
+    }
+    if h<fusion(c.mass_g) {
+        let liquid=h.to_u64()*1000/334000
+        return Phase {temperature_mc:0,ice_mg:mass-liquid,liquid_mg:liquid,vapor_mg:0,dirt_mg:0}
+    }
+    if h<boiling(c.mass_g) {
+        return Phase {temperature_mc:(h-fusion(c.mass_g))*1000/(m*4184),ice_mg:0,liquid_mg:mass,vapor_mg:0,dirt_mg:0}
+    }
+    if h<fully_vapor(c.mass_g) {
+        let vapor=(h-boiling(c.mass_g)).to_u64()*1000/2257000
+        return Phase {temperature_mc:100000,ice_mg:0,liquid_mg:mass-vapor,vapor_mg:vapor,dirt_mg:0}
+    }
+    Phase {temperature_mc:100000+(h-fully_vapor(c.mass_g))*1000/(m*1996),ice_mg:0,liquid_mg:0,vapor_mg:mass,dirt_mg:0}
+}
+
+priv fn put(mut w:ThermalWorld,x:u64,y:u64,kind:u8,mass_g:u64,energy_mj:i64)->bool {
+    if x>=w.width||y>=w.height||mass_g==0||mass_g>10000 { return false }
+    if energy_mj<low_energy(kind,mass_g)||energy_mj>high_energy(kind,mass_g) { return false }
+    let i=y*w.width+x
+    if w.cells[i].kind!=0 { return false }
+    w.cells[i]=Cell {kind,mass_g,enthalpy_mj:energy_mj,heater_tokens:0,heater_active:false}
+    w.placed_energy_mj+=energy_mj
+    w.placed_mass_mg+=mass_g*1000
+    if kind==1 { w.placed_water_mg+=mass_g*1000 }
+    true
+}
+
+pub fn put_water(mut w:ThermalWorld,x:u64,y:u64,mass_g:u64,energy_mj:i64)->bool {
+    put(mut w,x,y,1,mass_g,energy_mj)
+}
+
+pub fn put_dirt(mut w:ThermalWorld,x:u64,y:u64,mass_g:u64,energy_mj:i64)->bool {
+    put(mut w,x,y,2,mass_g,energy_mj)
+}
+
+pub fn cell_at(w:ThermalWorld,x:u64,y:u64)->Option<Cell> {
+    if x>=w.width||y>=w.height { return .None }
+    .Some(w.cells[y*w.width+x])
+}
+
+priv fn view(c:Cell)->CellView {
+    let p=phase(c)
+    CellView {
+        kind:c.kind,mass_g:c.mass_g,enthalpy_mj:c.enthalpy_mj,
+        temperature_mc:p.temperature_mc,ice_mg:p.ice_mg,liquid_mg:p.liquid_mg,
+        vapor_mg:p.vapor_mg,dirt_mg:p.dirt_mg,
+        heater_tokens:c.heater_tokens,heater_active:c.heater_active
+    }
+}
+
+pub fn at(w:ThermalWorld,x:u64,y:u64)->Option<CellView> {
+    let .Some(c)=cell_at(w,x,y) else { return .None }
+    .Some(view(c))
+}
+
+priv fn force_heat(mut w:ThermalWorld,i:u64,delta_mj:i64)->bool {
+    let c=w.cells[i]
+    if c.kind==0 { return false }
+    // Bound delta and lifetime ledgers before adding, including adversarial
+    // user inputs, so the signed accounting expression remains representable.
+    let lo=low_energy(c.kind,c.mass_g)-c.enthalpy_mj
+    let hi=high_energy(c.kind,c.mass_g)-c.enthalpy_mj
+    if delta_mj<lo||delta_mj>hi { return false }
+    if delta_mj>=0 {
+        let amount=delta_mj.to_u64()
+        if w.source_mj>1000000000000000-amount { return false }
+        w.source_mj+=amount
+    } else {
+        let amount=(-delta_mj).to_u64()
+        if w.sink_mj>1000000000000000-amount { return false }
+        w.sink_mj+=amount
+    }
+    w.cells[i].enthalpy_mj+=delta_mj
+    true
+}
+
+// Explicit supplied/removed heat, accounted exactly. Not a flame model.
+pub fn apply_heat(mut w:ThermalWorld,x:u64,y:u64,delta_mj:i64)->bool {
+    if x>=w.width||y>=w.height { return false }
+    force_heat(mut w,y*w.width+x,delta_mj)
+}
+
+// Fictional fireplace/arcade heat marker. Tokens are arbitrary inputs,
+// have no material/fuel identity, do not spread, and are never derived
+// from chemical energy, ignition, or flame physics.
+pub fn set_game_heater(mut w:ThermalWorld,x:u64,y:u64,tokens:u64)->bool {
+    if x>=w.width||y>=w.height||tokens>10000 { return false }
+    let i=y*w.width+x
+    if w.cells[i].kind==0 {return false}
+    w.cells[i].heater_tokens=tokens
+    w.cells[i].heater_active=false
+    true
+}
+
+priv fn run_heaters(mut w:ThermalWorld) {
+    for i in 0..w.cells.len() {
+        w.cells[i].heater_active=false
+        if w.cells[i].heater_tokens>0 {
+            // Fixed fictional budget per marker tick, not a material fuel
+            // conversion. Only a successful supplied heat is charged.
+            if force_heat(mut w,i,50000) {
+                w.cells[i].heater_tokens-=1
+                w.cells[i].heater_active=true
+                w.used_tokens+=1
+            }
+        }
+    }
+}
+
+// Conductive contact with an illustrative 0.25 W/K conductance and 1 s
+// step, on equal metadata-grid neighbors. Heat moves down T gradients.
+// Limit transfers at the exact no-crossing equilibrium including phase
+// plateaus; each mJ leaves one cell and enters the other.
+priv fn conduct(mut w:ThermalWorld,ia:u64,ib:u64) {
+    let ca=w.cells[ia]
+    let cb=w.cells[ib]
+    if ca.kind==0||cb.kind==0 { return }
+    let ta=phase(ca).temperature_mc
+    let tb=phase(cb).temperature_mc
+    if ta==tb { return }
+    let hot_i=if ta>tb { ia } else { ib }
+    let cold_i=if ta>tb { ib } else { ia }
+    let hot=w.cells[hot_i]
+    let cold=w.cells[cold_i]
+    let grad=(if ta>tb { ta-tb } else { tb-ta })
+    let flux=std.num.min(grad/4,std.num.min(hot.enthalpy_mj-low_energy(hot.kind,hot.mass_g),high_energy(cold.kind,cold.mass_g)-cold.enthalpy_mj))
+    if flux==0 { return }
+    let h=hot
+    let l=cold
+    h.enthalpy_mj-=flux
+    l.enthalpy_mj+=flux
+    let amount=flux
+    if phase(h).temperature_mc<phase(l).temperature_mc {
+        let lo:i64=0
+        let hi=flux
+        while lo<hi {
+            let mid=lo+(hi-lo+1)/2
+            h.enthalpy_mj=hot.enthalpy_mj-mid
+            l.enthalpy_mj=cold.enthalpy_mj+mid
+            if phase(h).temperature_mc>=phase(l).temperature_mc { lo=mid }
+            else { hi=mid-1 }
+        }
+        amount=lo
+    }
+    w.cells[hot_i].enthalpy_mj-=amount
+    w.cells[cold_i].enthalpy_mj+=amount
+}
+
+pub fn step(mut w:ThermalWorld) {
+    if w.ticks==std.u64.MAX { return }
+    run_heaters(mut w)
+    // Alternating independent horizontal/vertical checkerboard sweeps.
+    let first=w.ticks%2
+    for p in 0..2 {
+        let parity=(first+p)%2
+        for y in 0..w.height {
+            for x in 0..w.width-1 {
+                if x%2==parity { conduct(mut w,y*w.width+x,y*w.width+x+1) }
+            }
+        }
+        for y in 0..w.height-1 {
+            if y%2==parity {
+                for x in 0..w.width { conduct(mut w,y*w.width+x,(y+1)*w.width+x) }
+            }
+        }
+    }
+    w.ticks+=1
+}
+
+pub fn stats(w:ThermalWorld)->Stats {
+    let energy:i64=0
+    let ice:u64=0
+    let liquid:u64=0
+    let vapor:u64=0
+    let dirt:u64=0
+    let tokens:u64=0
+    let active:u64=0
+    let min_t:i64=200000
+    let max_t:i64=-50000
+    let count:u64=0
+    for c in w.cells {
+        if c.kind==0 { continue }
+        let p=phase(c)
+        count+=1
+        energy+=c.enthalpy_mj
+        ice+=p.ice_mg
+        liquid+=p.liquid_mg
+        vapor+=p.vapor_mg
+        dirt+=p.dirt_mg
+        tokens+=c.heater_tokens
+        if c.heater_active { active+=1 }
+        min_t=std.num.min(min_t,p.temperature_mc)
+        max_t=std.num.max(max_t,p.temperature_mc)
+    }
+    Stats {
+        width:w.width,height:w.height,dt_ms:1000,ticks:w.ticks,
+        stored_energy_mj:energy,placed_energy_mj:w.placed_energy_mj,
+        source_mj:w.source_mj,sink_mj:w.sink_mj,
+        energy_residual_mj:energy-w.placed_energy_mj-w.source_mj.to_i64()+w.sink_mj.to_i64(),
+        ice_mg:ice,liquid_mg:liquid,vapor_mg:vapor,dirt_mg:dirt,
+        total_water_mg:ice+liquid+vapor,total_mass_mg:ice+liquid+vapor+dirt,
+        placed_water_mg:w.placed_water_mg,placed_mass_mg:w.placed_mass_mg,
+        heater_tokens:tokens,used_tokens:w.used_tokens,active_heaters:active,
+        min_temperature_mc:if count>0 { min_t } else { 0 },
+        max_temperature_mc:if count>0 { max_t } else { 0 }
+    }
+}
+
+pub fn snapshot(w:ThermalWorld)->Snapshot {
+    let cells:Vec<CellView>=[]
+    for c in w.cells { cells.push(view(c)) }
+    Snapshot {summary:stats(w),cells:move cells}
+}
+
+pub fn demo(width:u64,height:u64)->Option<ThermalWorld> {
+    let .Some(w)=new(width,height) else { return .None }
+    // Explicitly authored cold ice, room-temperature water, warm water,
+    // steam, inert dirt. Decorative heater markers only in water cells.
+    for y in 0..height {
+        for x in 0..width {
+            if y>=height*3/4 {
+                let _=put_dirt(mut w,x,y,4,4*800*12)
+            } else {
+                let mass:u64=2
+                let h:i64=if x<width/4 { -21000*mass.to_i64() }
+                    else if x<width/2 { fusion(mass)+4184*15*mass.to_i64() }
+                    else if x<width*3/4 { boiling(mass)-4184*5*mass.to_i64() }
+                    else { fully_vapor(mass)+1996*10*mass.to_i64() }
+                let _=put_water(mut w,x,y,mass,h)
+                if y==height/2&&x>=width/4&&x<width/2 {
+                    let _=set_game_heater(mut w,x,y,200)
+                }
+            }
+        }
+    }
+    .Some(move w)
+}
+
+test "melting and boiling plateaus partition mass exactly" {
+    let .Some(w)=new(3,3) else { assert false; return }
+    assert put_water(mut w,1,1,100,-2100000)
+    let .Some(c)=at(w,1,1) else { assert false; return }
+    assert c.temperature_mc==-10000&&c.ice_mg==100000
+    assert apply_heat(mut w,1,1,2100000+16700000)
+    let .Some(m)=at(w,1,1) else { assert false; return }
+    assert m.temperature_mc==0&&m.ice_mg==50000&&m.liquid_mg==50000
+    assert apply_heat(mut w,1,1,16700000+41840000+112850000)
+    let .Some(b)=at(w,1,1) else { assert false; return }
+    assert b.temperature_mc==100000&&b.liquid_mg==50000&&b.vapor_mg==50000
+    assert apply_heat(mut w,1,1,-112850000-41840000-33400000-2100000)
+    let .Some(back)=at(w,1,1) else { assert false; return }
+    assert back.temperature_mc==-10000&&back.ice_mg==100000
+    assert stats(w).energy_residual_mj==0&&stats(w).total_water_mg==100000
+}
+
+test "local contact conducts toward thermal equilibrium without losing heat" {
+    let .Some(w)=new(2,2) else { assert false; return }
+    assert put_dirt(mut w,0,0,1,64000)
+    assert put_dirt(mut w,1,0,1,0)
+    for _ in 0..100 { step(mut w) }
+    let .Some(a)=at(w,0,0) else { assert false; return }
+    let .Some(b)=at(w,1,0) else { assert false; return }
+    assert a.temperature_mc>=b.temperature_mc
+    assert a.temperature_mc-b.temperature_mc<10
+    assert stats(w).stored_energy_mj==64000&&stats(w).energy_residual_mj==0
+}
+
+test "inert dirt and water exchange sensible heat and preserve mass" {
+    let .Some(w)=new(2,2) else { assert false; return }
+    assert put_dirt(mut w,0,0,3,60000)
+    assert put_water(mut w,1,0,1,-21000)
+    let start=stats(w)
+    for _ in 0..200 { step(mut w) }
+    let end=stats(w)
+    assert end.stored_energy_mj==start.stored_energy_mj
+    assert end.total_water_mg==1000&&end.dirt_mg==3000
+    assert end.liquid_mg>0&&end.energy_residual_mj==0
+}
+
+test "fictional heater only charges successful fixed game marker budget" {
+    let .Some(w)=new(2,2) else { assert false; return }
+    assert put_water(mut w,0,0,2,0)
+    assert set_game_heater(mut w,0,0,3)
+    for _ in 0..10 { step(mut w) }
+    let m=stats(w)
+    assert m.used_tokens==3&&m.heater_tokens==0&&m.active_heaters==0
+    assert m.source_mj==150000&&m.stored_energy_mj==150000
+    assert m.energy_residual_mj==0&&m.total_water_mg==2000
+}
+
+test "bounds reject invalid matter and explicit heat forcing safely" {
+    assert new(0,10).is_none()&&new(129,10).is_none()
+    let .Some(w)=new(2,2) else { assert false; return }
+    assert !put_water(mut w,0,0,0,0)
+    assert !put_water(mut w,0,0,1,-105001)
+    assert put_water(mut w,0,0,1,0)
+    assert !put_dirt(mut w,0,0,1,0)
+    assert !apply_heat(mut w,0,0,3209001)
+    assert !apply_heat(mut w,1,0,1)
+    assert !set_game_heater(mut w,1,0,1)
+    assert !set_game_heater(mut w,0,0,10001)
+    assert stats(w).total_mass_mg==1000&&stats(w).energy_residual_mj==0
+}
+
+test "thermal demo remains deterministic and conserves mass and energy" {
+    let .Some(a)=demo(16,12) else { assert false; return }
+    let .Some(b)=demo(16,12) else { assert false; return }
+    for _ in 0..120 {
+        step(mut a)
+        step(mut b)
+        let s=stats(a)
+        assert s.total_mass_mg==s.placed_mass_mg&&s.total_water_mg==s.placed_water_mg
+        assert s.energy_residual_mj==0
+    }
+    assert std.json.encode(snapshot(a))==std.json.encode(snapshot(b))
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    let .Some(w)=demo(64,48) else { return 1 }
+    let start=std.json.encode(stats(w))
+    let begin=std.perf.now_ns()
+    for _ in 0..240 { step(mut w) }
+    let elapsed=std.perf.now_ns()-begin
+    let result=stats(w)
+    let final=std.json.encode(result)
+    std.sys.Stdio.write_out("{\"elapsed_ns\":$elapsed,\"initial\":$start,\"final\":$final}\n") ?? ()
+    if result.energy_residual_mj==0&&result.total_mass_mg==result.placed_mass_mg&&result.total_water_mg==result.placed_water_mg { 0 } else { 2 }
+}

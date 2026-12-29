@@ -1,0 +1,420 @@
+namespace vloodx.voxel
+
+@derive(Copy, std.Json)
+pub struct Voxel {
+    pub id: u64
+    pub material: u8
+    pub moved: u64
+    pub mode: u8
+    pub bonds: u8
+    pub vx: i16
+    pub vy: i16
+    pub vz: i16
+    pub rx: i16
+    pub ry: i16
+    pub rz: i16
+}
+
+pub struct World {
+    priv mesh:MeshCache
+    priv rigid:vloodx.rigid.Scene
+    pub fine:vloodx.microcells.MicroWorld
+    priv linked:bool
+    priv cell_mm:u64
+    priv gravity_mm:u64
+    priv physical: bool
+    priv width: u64
+    priv depth: u64
+    priv height: u64
+    priv cells: Vec<Voxel>
+    priv supported: Vec<u8>
+    priv dynamic_ix: Vec<u64>
+    priv dynamic_slots: Vec<u64>
+    priv dirty: bool
+    priv unsupported: u64
+    priv released_total:u64
+    priv released_step:u64
+    priv contacts:u64
+    priv contact_id:u64
+    priv dynamic: u64
+    priv live: u64
+    priv next_id: u64
+    priv tick: u64
+    priv removed: u64
+    priv last_moves: u64
+    priv scanned: u64
+    priv step_ns: u64
+    priv effect_kind: u64
+    priv effect_age: u64
+    priv effect_duration: u64
+    priv effect_running:bool
+    priv effect_x: i64
+    priv effect_y: i64
+    priv effect_z: i64
+    priv effect_moves: u64
+    priv effect_total: u64
+    priv assembly: Vec<u64>
+    priv assembly_state: u64
+    priv assembly_fragments: u64
+    priv assembly_moves: u64
+    priv fracture_tick: u64
+    priv water: WaterField
+    priv orb_drop:bool
+    priv orb_state: u64
+    priv orb_age: u64
+    priv orb_x: i64
+    priv orb_y: i64
+    priv orb_z: i64
+    priv orb_target_x: i64
+    priv orb_target_y: i64
+    priv orb_target_z: i64
+    priv orb_hit_id:u64
+}
+
+priv fn empty() -> Voxel { Voxel { id: 0, material: 0, moved: 0, mode: 0, bonds:0, vx:0,vy:0,vz:0,rx:0,ry:0,rz:0 } }
+
+pub fn new(width: u64, depth: u64, height: u64) -> Option<World> {
+    if width < 1 || depth < 1 || height < 1 || width > 192 || depth > 128 || height > 96 {
+        return .None
+    }
+    let size = width * depth * height
+    if size>1048576 { return .None }
+    let .Some(fine)=vloodx.microcells.new(width,depth,height,size,1048576) else { return .None }
+    .Some(World { mesh:mesh_new(width,depth,height),rigid:vloodx.rigid.new(),fine:move fine,linked:false,
+        cell_mm:250,gravity_mm:9810,physical:false, width, depth, height,
+        cells: Vec.filled(size, empty()), supported: Vec.filled(size, 0),
+        dynamic_ix: [], dynamic_slots: Vec.filled(size, 0),
+        dirty: true, unsupported: 0, released_total:0,released_step:0,contacts:0,contact_id:0,dynamic: 0, live: 0, next_id: 1,
+        tick: 0, removed: 0, last_moves: 0, scanned: 0, step_ns: 0,
+        effect_kind: 0, effect_age: 0, effect_duration: 0, effect_running:false,effect_x: 0, effect_y: 0,
+        effect_z: 0, effect_moves: 0, effect_total: 0,
+        assembly: [], assembly_state: 0, assembly_fragments: 0, assembly_moves: 0, fracture_tick: 0,
+        water:water_new(width,depth),orb_drop:false,orb_state: 0, orb_age: 0, orb_x: 0, orb_y: 0, orb_z: 0,
+        orb_target_x: 0, orb_target_y: 0, orb_target_z: 0, orb_hit_id:0
+    })
+}
+
+priv fn in_bounds(w: World, x: i64, y: i64, z: i64) -> bool {
+    x >= 0 && y >= 0 && z >= 0 && x.to_u64() < w.width && y.to_u64() < w.depth && z.to_u64() < w.height
+}
+
+priv fn ix(w: World, x: i64, y: i64, z: i64) -> u64 {
+    (z.to_u64() * w.depth + y.to_u64()) * w.width + x.to_u64()
+}
+
+priv fn solid(m: u8) -> bool { m != 0 && m != 2 && m != 3 }
+priv fn structural(c: Voxel) -> bool { solid(c.material) && c.mode!=2 }
+priv fn authored(c:Voxel)->bool { solid(c.material) && c.mode==0 }
+
+pub fn at(w: World, x: i64, y: i64, z: i64) -> Option<Voxel> {
+    if !in_bounds(w, x, y, z) { return .None }
+    .Some(w.cells[ix(w, x, y, z)])
+}
+
+pub fn put(mut w: World, x: i64, y: i64, z: i64, material: u8) -> bool {
+    if !in_bounds(w,x,y,z) || material == 0 || material > 12 || w.next_id == std.u64.MAX { return false }
+    let i = ix(w,x,y,z)
+    if w.cells[i].material != 0 { return false }
+    if w.linked && (vloodx.microcells.reserved(w.fine,i) || !vloodx.microcells.set_block(mut w.fine,x.to_u64(),y.to_u64(),z.to_u64(),material)) { return false }
+    invalidate(mut w,i)
+    w.cells[i] = Voxel { id: w.next_id, material, moved: w.tick, mode: 0, bonds:0, vx:0,vy:0,vz:0,rx:0,ry:0,rz:0 }
+    w.next_id += 1
+    w.live += 1
+    if solid(material) { link_neighbors(mut w,i); w.dirty = true } else {
+        w.dynamic_ix.push(i)
+        w.dynamic += 1
+        w.dynamic_slots[i] = w.dynamic
+    }
+    true
+}
+
+pub fn erase(mut w: World, x: i64, y: i64, z: i64) -> bool {
+    if !in_bounds(w,x,y,z) { return false }
+    let i = ix(w,x,y,z)
+    let material = w.cells[i].material
+    if material == 0 { return false }
+    if w.linked && !vloodx.microcells.set_block(mut w.fine,x.to_u64(),y.to_u64(),z.to_u64(),0) { return false }
+    if w.cells[i].mode==1 { fracture_assembly(mut w) }
+    let was_structural=structural(w.cells[i])
+    if was_structural { clear_bonds(mut w,i) }
+    invalidate(mut w,i)
+    w.cells[i] = empty()
+    w.live -= 1
+    w.removed += 1
+    if was_structural { w.dirty = true } else {
+        let slot=w.dynamic_slots[i]-1
+        let last=w.dynamic_ix[w.dynamic-1]
+        w.dynamic_ix[slot]=last
+        w.dynamic_slots[last]=slot+1
+        let _=w.dynamic_ix.pop() ?? 0
+        w.dynamic_slots[i]=0
+        w.dynamic-=1
+    }
+    true
+}
+
+priv fn transfer(mut w: World, i: u64, x: i64, y: i64, z: i64) -> bool {
+    if !in_bounds(w,x,y,z) { return false }
+    let dst = ix(w,x,y,z)
+    if w.cells[dst].material != 0 { return false }
+    if w.linked && !vloodx.microcells.relocate(mut w.fine,i,dst) { return false }
+    // A structural voxel moved by an authored edit/event is no longer a welded
+    // member. Contact at its destination must not recreate its original bonds.
+    if authored(w.cells[i]) { release_cell(mut w,i,0,0,0) }
+    let c = w.cells[i]
+    invalidate(mut w,dst)
+    w.cells[dst] = Voxel { id: c.id, material: c.material, moved: w.tick, mode:c.mode,bonds:c.bonds,
+        vx:c.vx,vy:c.vy,vz:c.vz,rx:c.rx,ry:c.ry,rz:c.rz }
+    invalidate(mut w,i)
+    w.cells[i] = empty()
+    w.last_moves += 1
+    if !structural(c) {
+        let slot=w.dynamic_slots[i]
+        w.dynamic_ix[slot-1]=dst
+        w.dynamic_slots[dst]=slot
+        w.dynamic_slots[i]=0
+    }
+    true
+}
+
+priv fn liquid_side_open(w:World,x:i64,y:i64,z:i64)->bool {
+    in_bounds(w,x,y,z) && w.cells[ix(w,x,y,z)].material==0
+}
+
+priv fn dynamic_move(mut w: World, i: u64, x: i64, y: i64, z: i64, sign: i64, liquid: bool) {
+    if w.cells[i].mode==2 { integrate_loose(mut w,i,sign); return }
+    if liquid && w.water.resistance>0 { hydraulic_move(mut w,i,x,y,z,sign); return }
+    if transfer(mut w,i,x,y,z-1) { return }
+    if (!liquid || liquid_side_open(w,x+sign,y,z)) && transfer(mut w,i,x+sign,y,z-1) { return }
+    if (!liquid || liquid_side_open(w,x-sign,y,z)) && transfer(mut w,i,x-sign,y,z-1) { return }
+    if (!liquid || liquid_side_open(w,x,y+sign,z)) && transfer(mut w,i,x,y+sign,z-1) { return }
+    if (!liquid || liquid_side_open(w,x,y-sign,z)) && transfer(mut w,i,x,y-sign,z-1) { return }
+    // Whole-cell liquid pressure proxy: only a loaded column flows sideways
+    // on level ground. Gravity still moves water into lower empty cells.
+    // A flat one-cell layer no longer oscillates forever on alternating scans.
+    if liquid && in_bounds(w,x,y,z+1) && w.cells[ix(w,x,y,z+1)].material==3 {
+        if transfer(mut w,i,x+sign,y,z) { return }
+        if transfer(mut w,i,x-sign,y,z) { return }
+        if transfer(mut w,i,x,y+sign,z) { return }
+        let _ = transfer(mut w,i,x,y-sign,z)
+    }
+}
+
+pub fn step(mut w: World, cached: bool) {
+    if w.tick == std.u64.MAX { return }
+    let begin = std.perf.now_ns()
+    w.tick += 1
+    w.last_moves = 0
+    w.released_step=0
+    w.scanned = 0
+    if w.rigid.bodies.len()>0 {
+        for _ in 0..8 { if !vloodx.rigid.step(mut w.rigid,9.81) { break } }
+        w.scanned=w.rigid.bodies.len()
+        w.step_ns=std.perf.now_ns()-begin
+        return
+    }
+    advance_assembly(mut w)
+    advance_orb(mut w)
+    affect(mut w)
+    if w.dirty || !cached { support(mut w) }
+    let sign:i64=if w.tick%2==0 { -1 } else { 1 }
+    if !cached || w.unsupported > 0 {
+        for z in 0..w.height {
+            for row in 0..w.depth {
+                let y = (if sign == 1 { row } else { w.depth - 1 - row }).to_i64()
+                for col in 0..w.width {
+                    let x = (if sign == 1 { col } else { w.width - 1 - col }).to_i64()
+                    let i = ix(w,x,y,z.to_i64())
+                    let c = w.cells[i]
+                    if c.material != 0 && c.moved != w.tick && c.mode!=1 {
+                        if !structural(c) {
+                            dynamic_move(mut w,i,x,y,z.to_i64(),sign,c.material == 3)
+                        }
+                    }
+                }
+            }
+        }
+        w.scanned = w.cells.len()
+    } else if w.dynamic>0 {
+        // Rank active cells in the exact same order as the full grid traversal.
+        // A cell moved into an old ranked location is skipped by the tick stamp.
+        let plane=w.width*w.depth
+        let order:Vec<u64>=[]
+        for i in w.dynamic_ix {
+            let z=i/plane
+            let xy=i%plane
+            order.push(z*plane+(if sign==1 { xy } else { plane-1-xy }))
+        }
+        order.sort()
+        for rank in order {
+            let z=rank/plane
+            let xy=rank%plane
+            let i=z*plane+(if sign==1 { xy } else { plane-1-xy })
+            let c=w.cells[i]
+            if c.material!=0 && !structural(c) {
+                if c.moved!=w.tick {
+                    dynamic_move(mut w,i,(i%w.width).to_i64(),((i/w.width)%w.depth).to_i64(),z.to_i64(),sign,c.material==3)
+                }
+            }
+        }
+        w.scanned=w.dynamic
+    }
+    water_step(mut w)
+    if w.linked { let _=vloodx.microcells.step_gravity(mut w.fine,8) }
+    w.step_ns = std.perf.now_ns() - begin
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub bodies:Vec<vloodx.rigid.Body>
+    pub planes:Vec<vloodx.rigid.Plane>
+    pub rigid_ticks:u64
+    pub physical:bool
+    pub gravity_mm:u64
+    pub cell_mm:u64
+    pub physics_hz:u64
+    pub width: u64
+    pub depth: u64
+    pub height: u64
+    pub tick: u64
+    pub occupied: u64
+    pub removed: u64
+    pub moves: u64
+    pub scanned: u64
+    pub step_ns: u64
+    pub released_total:u64
+    pub released_step:u64
+    pub loose_cells:u64
+    pub airborne_loose:u64
+    pub contacts:u64
+    pub contact_id:u64
+    pub effect_kind: u64
+    pub effect_age: u64
+    pub effect_duration: u64
+    pub effect_running:bool
+    pub effect_x: i64
+    pub effect_y: i64
+    pub effect_z: i64
+    pub effect_moves: u64
+    pub effect_total: u64
+    pub assembly_state: u64
+    pub assembly_fragments: u64
+    pub assembly_moves: u64
+    pub fracture_tick: u64
+    pub orb_state: u64
+    pub orb_age: u64
+    pub orb_x: i64
+    pub orb_y: i64
+    pub orb_z: i64
+    pub orb_hit_id:u64
+    pub runs: Vec<u64>
+    pub surface_runs: Vec<u64>
+    pub mesh_tiles:u64
+    pub surface_ns:u64
+    pub water_transfers:u64
+    pub water_resistance:i64
+    pub water_runs:Vec<i64>
+    pub water_balance_q:i64
+    pub water_amplitude_q:i64
+}
+
+// Material run-length encoding: alternating count and material. No IDs leaked.
+pub fn snapshot(w:World)->Snapshot { pack_snapshot(w,false) }
+
+priv fn pack_snapshot(w:World,cached:bool)->Snapshot {
+    let runs: Vec<u64> = []
+    let material: u8 = w.cells[0].material
+    let n: u64 = 0
+    let loose_cells:u64=0
+    let airborne_loose:u64=0
+    let plane=w.width*w.depth
+    for i in 0..w.cells.len() {
+        let c=w.cells[i]
+        if c.mode==2 {
+            loose_cells+=1
+            if i>=plane && w.cells[i-plane].material==0 { airborne_loose+=1 }
+        }
+        if c.material == material { n += 1 } else {
+            runs.push(n)
+            runs.push(material.to_u64())
+            material = c.material
+            n = 1
+        }
+    }
+    runs.push(n)
+    runs.push(material.to_u64())
+    let mesh_begin=std.perf.now_ns()
+    let mesh=encode_mesh(w,cached)
+    let surface_ns=std.perf.now_ns()-mesh_begin
+    let bodies:Vec<vloodx.rigid.Body>=[]
+    let planes:Vec<vloodx.rigid.Plane>=[]
+    for body in w.rigid.bodies { bodies.push(vloodx.rigid.copy_body(body)) }
+    for p in w.rigid.planes { planes.push(p) }
+    Snapshot {
+        water_transfers:w.water.transfers,water_resistance:w.water.resistance,
+        bodies:move bodies,planes:move planes,rigid_ticks:w.rigid.ticks,
+        physical:w.physical,gravity_mm:if w.physical { w.gravity_mm } else { 0 },cell_mm:if w.physical { w.cell_mm } else { 0 },physics_hz:if w.physical { 30 } else { 0 },
+        width: w.width, depth: w.depth, height: w.height, tick: w.tick,
+        occupied: w.live, removed: w.removed, moves: w.last_moves, scanned: w.scanned,
+        step_ns: w.step_ns,released_total:w.released_total,released_step:w.released_step,loose_cells,airborne_loose,contacts:w.contacts,contact_id:w.contact_id,effect_kind: w.effect_kind, effect_age: w.effect_age,
+        effect_duration: w.effect_duration, effect_running:w.effect_running,effect_x: w.effect_x, effect_y: w.effect_y,
+        effect_z: w.effect_z, effect_moves: w.effect_moves, effect_total: w.effect_total,
+        assembly_state: w.assembly_state, assembly_fragments: w.assembly_fragments, assembly_moves: w.assembly_moves, fracture_tick: w.fracture_tick,
+        orb_state: w.orb_state, orb_age: w.orb_age, orb_x: w.orb_x, orb_y: w.orb_y, orb_z: w.orb_z,orb_hit_id:w.orb_hit_id,
+        mesh_tiles:0,runs: move runs,surface_runs:move mesh,surface_ns,water_runs:water_runs(w),water_balance_q:water_balance(w),water_amplitude_q:water_amplitude(w)
+    }
+}
+
+pub fn box_fill(mut w: World, x0:u64, y0:u64, z0:u64, sx:u64, sy:u64, sz:u64, material:u8) {
+    if x0>=w.width || y0>=w.depth || z0>=w.height { return }
+    for z in z0..z0+std.num.min(sz,w.height-z0) {
+        for y in y0..y0+std.num.min(sy,w.depth-y0) {
+            for x in x0..x0+std.num.min(sx,w.width-x0) {
+                let _ = put(mut w,x.to_i64(),y.to_i64(),z.to_i64(),material)
+            }
+        }
+    }
+}
+
+pub fn refine(mut w:World)->bool {
+    if w.linked { return true }
+    let packet=snapshot(w)
+    let .Some(fine)=vloodx.microcells.from_runs(w.width,w.depth,w.height,packet.runs,w.cells.len(),1048576) else { return false }
+    if !vloodx.microcells.configure(mut fine,w.cell_mm,w.gravity_mm) { return false }
+    vloodx.microcells.link(mut fine)
+    w.fine=move fine
+    w.linked=true
+    true
+}
+
+test "coarse support loss wakes fine stack across regions with original IDs" {
+    let .Some(w)=new(1,1,4) else { assert false }
+    assert put(mut w,0,0,0,1)
+    assert refine(mut w)
+    for z in 300..302 {
+        assert vloodx.microcells.set_cell(mut w.fine,5,6,z,2)
+        assert vloodx.microcells.activate(mut w.fine,5,6,z)
+    }
+    for _ in 0..16 { step(mut w,true) }
+    assert vloodx.microcells.grain_id(w.fine,5,6,100)==1
+    assert vloodx.microcells.stats(w.fine).settled_particles==2
+    assert !put(mut w,0,0,1,4)
+    assert erase(mut w,0,0,0)
+    for _ in 0..16 { step(mut w,false) }
+    assert vloodx.microcells.grain_id(w.fine,5,6,0)==1
+    assert vloodx.microcells.grain_id(w.fine,5,6,1)==2
+    assert vloodx.microcells.stats(w.fine).occupied==2
+    assert vloodx.microcells.stats(w.fine).allocated_chunks==1
+}
+
+test "coarse movement carries sparse detail and leaves empty source" {
+    let .Some(w)=new(1,1,3) else { assert false }
+    assert put(mut w,0,0,2,2)
+    assert refine(mut w)
+    assert vloodx.microcells.set_cell(mut w.fine,1,2,203,6)
+    step(mut w,true)
+    assert vloodx.microcells.material_at(w.fine,1,2,103)==.Some(6)
+    assert vloodx.microcells.material_at(w.fine,1,2,203)==.Some(0)
+    assert vloodx.microcells.stats(w.fine).occupied==1000000
+}
+pub fn rigid_scene(w:World)->bool { w.rigid.bodies.len()>0 }

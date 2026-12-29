@@ -1,0 +1,178 @@
+namespace vloodx.voxel
+
+// Bond graph is authored, persistent, reciprocal and separate from touching.
+// Six face constraints model connectivity only; no real-world stress calculation.
+priv fn link_pair(mut w:World,i:u64,x:i64,y:i64,z:i64,bit:u8,reverse:u8) {
+    if !in_bounds(w,x,y,z) { return }
+    let j=ix(w,x,y,z)
+    let a=w.cells[i].material
+    let b=w.cells[j].material
+    if bit<=8 && ((a==11 && b!=11 && b!=12)||(b==11 && a!=11 && a!=12)) { return }
+    if authored(w.cells[i]) && authored(w.cells[j]) {
+        w.cells[i].bonds=w.cells[i].bonds | bit
+        w.cells[j].bonds=w.cells[j].bonds | reverse
+    }
+}
+
+priv fn link_neighbors(mut w:World,i:u64) {
+    let x=(i%w.width).to_i64()
+    let y=((i/w.width)%w.depth).to_i64()
+    let z=(i/(w.width*w.depth)).to_i64()
+    link_pair(mut w,i,x+1,y,z,1,2)
+    link_pair(mut w,i,x-1,y,z,2,1)
+    link_pair(mut w,i,x,y+1,z,4,8)
+    link_pair(mut w,i,x,y-1,z,8,4)
+    link_pair(mut w,i,x,y,z+1,16,32)
+    link_pair(mut w,i,x,y,z-1,32,16)
+}
+
+priv fn unlink_pair(mut w:World,x:i64,y:i64,z:i64,reverse:u8) {
+    if !in_bounds(w,x,y,z) { return }
+    let j=ix(w,x,y,z)
+    if (w.cells[j].bonds & reverse)!=0 { w.cells[j].bonds-=reverse }
+}
+
+priv fn clear_bonds(mut w:World,i:u64) {
+    let b=w.cells[i].bonds
+    if b==0 { return }
+    let x=(i%w.width).to_i64()
+    let y=((i/w.width)%w.depth).to_i64()
+    let z=(i/(w.width*w.depth)).to_i64()
+    if (b&1)!=0 { unlink_pair(mut w,x+1,y,z,2) }
+    if (b&2)!=0 { unlink_pair(mut w,x-1,y,z,1) }
+    if (b&4)!=0 { unlink_pair(mut w,x,y+1,z,8) }
+    if (b&8)!=0 { unlink_pair(mut w,x,y-1,z,4) }
+    if (b&16)!=0 { unlink_pair(mut w,x,y,z+1,32) }
+    if (b&32)!=0 { unlink_pair(mut w,x,y,z-1,16) }
+    w.cells[i].bonds=0
+    w.dirty=true
+}
+
+// An authored tree is one object, not every other object its fronds touch.
+// Keep the intentional bottom root connection; sever reciprocal external
+// bonds everywhere else. Later scenery cannot weld leaf material to masonry.
+priv fn sever_external(mut w:World,i:u64,x:i64,y:i64,z:i64,bit:u8,reverse:u8,first:u64) {
+    if !in_bounds(w,x,y,z) || (w.cells[i].bonds&bit)==0 { return }
+    let j=ix(w,x,y,z)
+    if w.cells[j].id>=first { return }
+    w.cells[i].bonds-=bit
+    if (w.cells[j].bonds&reverse)!=0 { w.cells[j].bonds-=reverse }
+    w.dirty=true
+}
+
+priv fn tree_neighbor(w:World,mut seen:Map<u64,bool>,mut queue:Vec<u64>,i:u64,first:u64) {
+    if w.cells[i].id>=first && !seen.contains(i) {
+        seen.insert(i,true)
+        queue.push(i)
+    }
+}
+
+priv fn isolate_tree(mut w:World,x:u64,y:u64,z:u64,first:u64) {
+    // Bounds cover both palm and broadleaf generators and cap scene work.
+    let x0=if x>=9 { x-9 } else { 0 }
+    let y0=if y>=9 { y-9 } else { 0 }
+    let nodes:Vec<u64>=[]
+    let queue:Vec<u64>=[]
+    let seen:Map<u64,bool>=Map.new()
+    for zz in z..std.num.min(z+18,w.height) {
+        for yy in y0..std.num.min(y+10,w.depth) {
+            for xx in x0..std.num.min(x+10,w.width) {
+                let a=xx.to_i64()
+                let b=yy.to_i64()
+                let c=zz.to_i64()
+                let i=ix(w,a,b,c)
+                if w.cells[i].id<first { continue }
+                nodes.push(i)
+                sever_external(mut w,i,a+1,b,c,1,2,first)
+                sever_external(mut w,i,a-1,b,c,2,1,first)
+                sever_external(mut w,i,a,b+1,c,4,8,first)
+                sever_external(mut w,i,a,b-1,c,8,4,first)
+                sever_external(mut w,i,a,b,c+1,16,32,first)
+                if zz!=z { sever_external(mut w,i,a,b,c-1,32,16,first) }
+                else if z==0 || (w.cells[i].bonds&32)!=0 {
+                    tree_neighbor(w,mut seen,mut queue,i,first)
+                }
+            }
+        }
+    }
+    let cursor:u64=0
+    let plane=w.width*w.depth
+    while cursor<queue.len() {
+        let i=queue[cursor]
+        cursor+=1
+        let mask=w.cells[i].bonds
+        if (mask&1)!=0 { tree_neighbor(w,mut seen,mut queue,i+1,first) }
+        if (mask&2)!=0 { tree_neighbor(w,mut seen,mut queue,i-1,first) }
+        if (mask&4)!=0 { tree_neighbor(w,mut seen,mut queue,i+w.width,first) }
+        if (mask&8)!=0 { tree_neighbor(w,mut seen,mut queue,i-w.width,first) }
+        if (mask&16)!=0 { tree_neighbor(w,mut seen,mut queue,i+plane,first) }
+        if (mask&32)!=0 { tree_neighbor(w,mut seen,mut queue,i-plane,first) }
+    }
+    // Overlapping authored geometry can prevent a branch segment being
+    // inserted. Omit disconnected author-time leaves, rather than relying
+    // on accidental attachment to another object. This is construction,
+    // not removal of material during a running simulation.
+    for i in nodes {
+        if !seen.contains(i) {
+            let _=erase(mut w,(i%w.width).to_i64(),((i/w.width)%w.depth).to_i64(),(i/plane).to_i64())
+            w.removed-=1
+        }
+    }
+}
+
+// Preserve material and ID. Released pixels remain dynamic even when touching
+// an intact wall; only a deliberate authoring operation can establish bonds.
+priv fn release_cell(mut w:World,i:u64,vx:i64,vy:i64,vz:i64) {
+    if !structural(w.cells[i]) { return }
+    clear_bonds(mut w,i)
+    w.cells[i].mode=2
+    w.cells[i].vx=std.num.max(-768,std.num.min(768,vx)).to_i16()
+    w.cells[i].vy=std.num.max(-768,std.num.min(768,vy)).to_i16()
+    w.cells[i].vz=std.num.max(-768,std.num.min(768,vz)).to_i16()
+    w.dynamic_ix.push(i)
+    w.dynamic+=1
+    w.dynamic_slots[i]=w.dynamic
+    w.dirty=true
+    w.released_total+=1
+    w.released_step+=1
+}
+
+priv fn mark_anchor(mut w:World,mut queue:Vec<u64>,i:u64) {
+    if w.supported[i]==0 && authored(w.cells[i]) {
+        w.supported[i]=1
+        queue.push(i)
+    }
+}
+
+priv fn mark_link(mut w:World,mut queue:Vec<u64>,i:u64,x:i64,y:i64,z:i64,bit:u8,reverse:u8) {
+    if (w.cells[i].bonds&bit)==0 || !in_bounds(w,x,y,z) { return }
+    let other=ix(w,x,y,z)
+    if (w.cells[other].bonds&reverse)!=0 { mark_anchor(mut w,mut queue,other) }
+}
+
+priv fn support(mut w:World) {
+    w.supported=Vec.filled(w.cells.len(),0)
+    let queue:Vec<u64>=[]
+    for i in 0..w.width*w.depth { mark_anchor(mut w,mut queue,i) }
+    let cursor:u64=0
+    while cursor<queue.len() {
+        let i=queue[cursor]
+        cursor+=1
+        let x=(i%w.width).to_i64()
+        let y=((i/w.width)%w.depth).to_i64()
+        let z=(i/(w.width*w.depth)).to_i64()
+        mark_link(mut w,mut queue,i,x+1,y,z,1,2)
+        mark_link(mut w,mut queue,i,x-1,y,z,2,1)
+        mark_link(mut w,mut queue,i,x,y+1,z,4,8)
+        mark_link(mut w,mut queue,i,x,y-1,z,8,4)
+        mark_link(mut w,mut queue,i,x,y,z+1,16,32)
+        mark_link(mut w,mut queue,i,x,y,z-1,32,16)
+    }
+    // Any authored island with no reciprocal constraint path to ground becomes
+    // dynamic. Ordinary contacts then support it vertically without welding.
+    for i in 0..w.cells.len() {
+        if authored(w.cells[i]) && w.supported[i]==0 { release_cell(mut w,i,0,0,0) }
+    }
+    w.unsupported=0
+    w.dirty=false
+}

@@ -1,0 +1,214 @@
+namespace vloodx.physics
+
+priv fn add_test_material(mut world: World, id: u16, density: f64, restitution: f64) fails { PhysicsError } {
+    world.register_material(Material { id, density, restitution })?
+}
+
+test "vector addition and scaling" {
+    let sum = add(Vec2 { x: 1.0, y: -2.0 }, Vec2 { x: 3.0, y: 5.0 })
+    let scaled = scale(sum, 0.5)
+    assert scaled.x == 2.0
+    assert scaled.y == 1.5
+}
+
+test "free pixel advances with semi implicit gravity" {
+    let pixel = PhysicalPixel {
+        id: 7
+        material_id: 3
+        position: Vec2 { x: 0.0, y: 0.0 }
+        velocity: Vec2 { x: 0.0, y: 0.0 }
+        mode: .Free
+    }
+    let next = advance_free_pixel(pixel, Vec2 { x: 0.0, y: 10.0 }, 0.5)
+    assert next.id == 7
+    assert next.material_id == 3
+    assert next.velocity.x == 0.0
+    assert next.velocity.y == 5.0
+    assert next.position.x == 0.0
+    assert next.position.y == 2.5
+}
+
+test "zero timestep preserves free pixel state" {
+    let pixel = PhysicalPixel {
+        id: 9
+        material_id: 4
+        position: Vec2 { x: 2.0, y: 6.0 }
+        velocity: Vec2 { x: -1.0, y: 3.0 }
+        mode: .Free
+    }
+    let next = advance_free_pixel(pixel, Vec2 { x: 0.0, y: 10.0 }, 0.0)
+    assert next.position.x == pixel.position.x
+    assert next.position.y == pixel.position.y
+    assert next.velocity.x == pixel.velocity.x
+    assert next.velocity.y == pixel.velocity.y
+}
+
+test "non free modes are not advanced by the free particle solver" {
+    let pixel = PhysicalPixel {
+        id: 11
+        material_id: 5
+        position: Vec2 { x: 2.0, y: 6.0 }
+        velocity: Vec2 { x: -1.0, y: 3.0 }
+        mode: .Connected
+    }
+    let next = advance_free_pixel(pixel, Vec2 { x: 0.0, y: 10.0 }, 1.0)
+    assert next.position.x == pixel.position.x
+    assert next.position.y == pixel.position.y
+    assert next.velocity.x == pixel.velocity.x
+    assert next.velocity.y == pixel.velocity.y
+    assert next.mode == .Connected
+}
+
+test "world stores pixels in structure of arrays and finds stable IDs" {
+    let world = World.new()
+    add_test_material(mut world, 2, 1.0, 1.0)?
+    add_test_material(mut world, 5, 1.0, 1.0)?
+    let first_id = world.add_pixel(
+        2,
+        Vec2 { x: 1.0, y: 2.0 },
+        Vec2 { x: 0.0, y: 0.0 },
+        .Free,
+    )?
+    let second_id = world.add_pixel(
+        5,
+        Vec2 { x: 4.0, y: 8.0 },
+        Vec2 { x: 1.0, y: 0.0 },
+        .Connected,
+    )?
+    assert World.count(world) == 2
+    assert World.material_count(world) == 2
+    assert first_id == 1
+    assert second_id == 2
+    assert world.get_pixel_by_id(first_id).is_some()
+    assert world.get_pixel_by_id(999).is_none()
+    let .Some(first) = world.get_pixel_by_id(first_id) else { return }
+    assert first.material_id == 2
+    assert first.position.x == 1.0
+    assert first.position.y == 2.0
+}
+
+test "world step advances free pixels and preserves connected pixels" {
+    let world = World.new()
+    add_test_material(mut world, 2, 1.0, 1.0)?
+    add_test_material(mut world, 5, 1.0, 1.0)?
+    let free_id = world.add_pixel(
+        2,
+        Vec2 { x: 0.0, y: 0.0 },
+        Vec2 { x: 0.0, y: 0.0 },
+        .Free,
+    )?
+    let connected_id = world.add_pixel(
+        5,
+        Vec2 { x: 4.0, y: 8.0 },
+        Vec2 { x: 1.0, y: 0.0 },
+        .Connected,
+    )?
+    world.step_free(Vec2 { x: 0.0, y: 10.0 }, 0.5)?
+    let .Some(free) = world.get_pixel_by_id(free_id) else { return }
+    let .Some(connected) = world.get_pixel_by_id(connected_id) else { return }
+    assert free.velocity.y == 5.0
+    assert free.position.y == 2.5
+    assert connected.velocity.x == 1.0
+    assert connected.position.x == 4.0
+}
+
+test "uniform grid broadphase separates colliding free pixels" {
+    let world = World.new()
+    add_test_material(mut world, 1, 1.0, 1.0)?
+    let first_id = world.add_pixel(
+        1,
+        Vec2 { x: -0.5, y: 1.0 },
+        Vec2 { x: 1.0, y: 0.0 },
+        .Free,
+    )?
+    let second_id = world.add_pixel(
+        1,
+        Vec2 { x: 0.25, y: 1.0 },
+        Vec2 { x: -1.0, y: 0.0 },
+        .Free,
+    )?
+    world.resolve_free_collisions()?
+    let .Some(first) = world.get_pixel_by_id(first_id) else { return }
+    let .Some(second) = world.get_pixel_by_id(second_id) else { return }
+    assert second.position.x - first.position.x == 1.0
+    assert first.velocity.x == -1.0
+    assert second.velocity.x == 1.0
+}
+
+test "unequal density collision conserves momentum" {
+    let world = World.new()
+    add_test_material(mut world, 1, 1.0, 1.0)?
+    add_test_material(mut world, 2, 3.0, 1.0)?
+    let first_id = world.add_pixel(
+        1,
+        Vec2 { x: 1.0, y: 1.0 },
+        Vec2 { x: 3.0, y: 0.0 },
+        .Free,
+    )?
+    let second_id = world.add_pixel(
+        2,
+        Vec2 { x: 1.75, y: 1.0 },
+        Vec2 { x: -1.0, y: 0.0 },
+        .Free,
+    )?
+    world.resolve_free_collisions()?
+    let .Some(first) = world.get_pixel_by_id(first_id) else { return }
+    let .Some(second) = world.get_pixel_by_id(second_id) else { return }
+    assert first.velocity.x == -3.0
+    assert second.velocity.x == 1.0
+    assert second.position.x - first.position.x == 1.0
+}
+
+test "separating overlap does not exchange normal velocity" {
+    let world = World.new()
+    add_test_material(mut world, 1, 1.0, 1.0)?
+    let first_id = world.add_pixel(
+        1,
+        Vec2 { x: 1.0, y: 1.0 },
+        Vec2 { x: -1.0, y: 0.0 },
+        .Free,
+    )?
+    let second_id = world.add_pixel(
+        1,
+        Vec2 { x: 1.75, y: 1.0 },
+        Vec2 { x: 1.0, y: 0.0 },
+        .Free,
+    )?
+    world.resolve_free_collisions()?
+    let .Some(first) = world.get_pixel_by_id(first_id) else { return }
+    let .Some(second) = world.get_pixel_by_id(second_id) else { return }
+    assert first.velocity.x == -1.0
+    assert second.velocity.x == 1.0
+    assert second.position.x - first.position.x == 1.0
+}
+
+test "world rejects invalid material properties" {
+    let world = World.new()
+    let rejected = try {
+        world.register_material(Material { id: 0, density: 1.0, restitution: 1.0 })?
+        false
+    } catch {
+        PhysicsError.InvalidMaterial => true,
+        PhysicsError.DuplicateMaterial => false,
+        PhysicsError.UnknownMaterial => false,
+    }
+    assert rejected
+}
+
+test "world rejects pixels with unknown materials" {
+    let world = World.new()
+    let rejected = try {
+        let _ = world.add_pixel(
+            99,
+            Vec2 { x: 0.0, y: 0.0 },
+            Vec2 { x: 0.0, y: 0.0 },
+            .Free,
+        )?
+        false
+    } catch {
+        PhysicsError.InvalidMaterial => false,
+        PhysicsError.DuplicateMaterial => false,
+        PhysicsError.UnknownMaterial => true,
+    }
+    assert rejected
+}

@@ -1,0 +1,113 @@
+# Vloodx MCP architecture
+
+## Purpose
+
+The official Vloodx MCP server provides a typed, discoverable interface for AI agents and MCP-compatible clients. It is part of the project architecture and must evolve with the public SDK.
+
+## MCP surfaces
+
+- **Tools** perform bounded, documented operations.
+- **Resources** expose documentation, API references, material catalogs, project metadata, benchmark results, and diagnostics.
+- **Prompts** provide reusable task workflows for world construction, debugging, profiling, and extension development.
+
+## Architectural boundary
+
+MCP is an adapter, not a physics engine. Every operation delegates to the same validated application services used by the SDK or CLI. The MCP server must not directly mutate private memory layouts or duplicate simulation algorithms.
+
+## Proposed tool domains
+
+| Domain | Intended operations |
+| --- | --- |
+| Projects | inspect, validate, initialize supported project metadata |
+| Worlds | create, inspect, snapshot, validate |
+| Pixels | inspect and perform supported edits |
+| Materials | list, inspect, validate definitions |
+| Physics | configure supported parameters and inspect diagnostics |
+| Structures | inspect connectivity and request validated fracture operations |
+| Simulation | step, run bounded headless scenarios, capture results |
+| Rendering | inspect configuration and request supported render outputs |
+| Assets | validate and inspect supported assets |
+| Debugging | inspect events, invariants, and structured errors |
+| Profiling | capture bounded profiles and summarize bottlenecks |
+| Testing | list and run named test scenarios |
+| Documentation | search and retrieve versioned references |
+
+Illustrative names such as `vloodx.world.inspect` are design examples only. Do not treat them as implemented tools until their schemas and tests exist.
+
+## Safety model
+
+- Read-only inspection is the default.
+- Mutations require explicit scope and authorization.
+- Destructive operations must describe their impact before execution.
+- Apply limits to world dimensions, element counts, step counts, wall time, and profile size.
+- Validate all arguments at the boundary.
+- Never expose arbitrary native code execution, unrestricted shell commands, or raw memory editing.
+- Return structured errors with stable categories and actionable messages.
+- Log operation identity and outcome without recording secrets or unnecessary user data.
+
+## Schema requirements
+
+Every tool schema must define required and optional fields, bounds, defaults, side effects, authorization requirements, determinism guarantees, and error categories. Outputs must be machine-readable and include enough context for an agent to verify the result.
+
+## Compatibility and testing
+
+Pin supported MCP protocol behavior and test:
+- schema validity;
+- invalid and oversized requests;
+- authorization and denied mutations;
+- cancellation and timeouts;
+- deterministic scenario results;
+- compatibility with the SDK service layer;
+- version negotiation and deprecation.
+
+## Lifecycle
+
+A tool is not ready merely because it is listed in a manifest. It is ready when the underlying engine operation exists, authorization and limits are enforced, integration tests pass, and documentation/skills are updated.
+
+## Working native server
+
+The first native server uses Blood's pinned MCP/stdIO package:
+`blood build vloodx.mcp_server.main -o build/vloodx-mcp`.
+It implements a bounded, read-only isolated scenario. It shares
+`vloodx.run_demo` with the CLI; no agent commands execute arbitrary code or
+read/write paths.
+
+| Actual tool | Parameters | Result |
+| --- | --- | --- |
+| `vloodx_simulate` | integer width, height (12..128), steps (0..600) | Structured snapshot, raster and counts |
+| Resource `vloodx://engine/contracts` | none | Verified world semantics |
+| Prompt `verify-world` | none | Determinism/conservation verification workflow |
+
+Example MCP client configuration (replace the absolute path):
+
+```json
+{"mcpServers":{"vloodx":{"command":"/absolute/path/VLOODX/build/vloodx-mcp","args":[]}}}
+```
+
+For Codex, from the checkout: `codex mcp add vloodx -- "$(pwd)/build/vloodx-mcp"`.
+For Claude Code, use the same native executable in its MCP configuration.
+The transport handshake and tools are tested over real stdio using
+`python3 scripts/verify-mcp.py`. No live client installation is automatic.
+Project mutation, persisted worlds, custom materials and profiling tools remain
+future work. The server bounds each scenario but does not implement interruptible
+mid-step cancellation or concurrent session scheduling yet.
+
+In the ephemeral lab, micro_open links fine storage to the world. Use micro_set
+in an empty coarse block followed by micro_activate with the same local x,y,z
+(0..99). Step the world and read micro_slice. Activation is bounded to 10,000
+tracked grains including sleepers. Coarse reset destroys the refinement.
+
+Scenario 16 is a planar rigid workshop. Read bodies (meters, kilograms,
+radians), planes (unit normals and offsets) and rigid_ticks (240 Hz) from
+snapshots. Step runs eight rigid ticks per world tick. Voxel edits are disabled.
+
+Scenario 17 starts hydraulic transport at resistance 128. Operation
+resistance accepts viscosity 64..1024. Snapshots report water_resistance
+and cumulative horizontal water_transfers. Effect kind 6 enables bank
+erosion. Reset clears the coefficient and counters to the scenario defaults.
+
+Reset accepts optional cell_mm (50..1000) and gravity_mm (1000..25000 mm/s²,
+default 9810) for voxel scenes. Omit both for scene defaults. A custom gravity
+requires a metric edge. Scenario 16 has fixed SI geometry. Invalid profiles
+leave the current world intact. The drop operation sweeps the selected
+column to its first native contact, even when the selected material moves.

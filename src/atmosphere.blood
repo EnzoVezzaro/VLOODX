@@ -1,0 +1,438 @@
+namespace vloodx.atmosphere
+
+// A native, bounded, conservative warm-rain weather reference, not a forecast.
+// Vertical 2-D slice, 100 m x 100 m cells of unit depth, 5 s time step.
+// Equal cell volumes (10000 m^3), water concentrations in integer mg/m^3;
+// each integer water quantum corresponds to 10 g of physical water.
+// Temperatures: millidegrees Celsius. Wind: prescribed mm/s, periodic x.
+// Original donor-cell finite volume transport; no browser-side solver.
+// Physical process references:
+// NOAA, https://www.noaa.gov/education/resource-collections/freshwater/water-cycle
+// NOAA, https://www.noaa.gov/jetstream/atmosphere/hydro
+// ECMWF Tetens water coefficients:
+// https://confluence.ecmwf.int/spaces/METV/pages/131372490/Thermodynamic+Functions
+// rho_v = e_s / (461.5 J/(kg K) T). The liquid-phase saturation table below
+// approximates that formula at integer Celsius, with linear interpolation.
+// Fixed dry air density 1 kg/m^3, Cp ~1000 J/kg/K, Lv ~2.5 MJ/kg.
+// No pressure, buoyancy/Navier-Stokes, ice phase, or terrain coupling; rates
+// for evaporation, mixing and cloud conversion are illustrative closures.
+
+@derive(Copy,std.Json)
+pub struct Air {
+    pub temperature_mc:i64
+    pub vapor:u64
+    pub cloud:u64
+    pub rain:u64
+}
+
+pub struct Atmosphere {
+    pub width:u64
+    pub height:u64
+    pub ticks:u64
+    priv wind_mm_s:i64
+    priv air:Vec<Air>
+    priv scratch:Vec<Air>
+    priv ground:Vec<u64>
+    priv evaporated:u64
+    priv condensed:u64
+    priv precipitation:u64
+}
+
+@derive(std.Json)
+pub struct Stats {
+    pub width:u64
+    pub height:u64
+    pub cell_mm:u64
+    pub dt_ms:u64
+    pub ticks:u64
+    pub wind_mm_s:i64
+    pub vapor:u64
+    pub cloud:u64
+    pub rain:u64
+    pub ground:u64
+    pub total_water:u64
+    pub evaporated:u64
+    pub condensed:u64
+    pub precipitation:u64
+    pub min_temperature_mc:i64
+    pub max_temperature_mc:i64
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub summary:Stats
+    pub air:Vec<Air>
+    pub ground:Vec<u64>
+}
+
+pub fn saturation(temperature_mc:i64)->u64 {
+    let t=std.num.max(-40000,std.num.min(70000,temperature_mc))+40000
+    let values=[174u64,192u64,212u64,234u64,258u64,284u64,312u64,343u64,376u64,412u64,452u64,494u64,541u64,591u64,645u64,703u64,766u64,834u64,908u64,987u64,1072u64,1164u64,1263u64,1368u64,1482u64,1604u64,1735u64,1875u64,2025u64,2185u64,2357u64,2541u64,2736u64,2945u64,3168u64,3406u64,3659u64,3929u64,4216u64,4521u64,4845u64,5190u64,5555u64,5943u64,6355u64,6791u64,7253u64,7743u64,8261u64,8809u64,9388u64,10000u64,10647u64,11330u64,12050u64,12810u64,13611u64,14455u64,15344u64,16280u64,17266u64,18302u64,19391u64,20537u64,21740u64,23003u64,24329u64,25721u64,27180u64,28711u64,30314u64,31994u64,33754u64,35595u64,37522u64,39538u64,41646u64,43850u64,46152u64,48557u64,51068u64,53689u64,56423u64,59276u64,62251u64,65351u64,68582u64,71948u64,75453u64,79102u64,82899u64,86850u64,90959u64,95232u64,99673u64,104288u64,109082u64,114060u64,119229u64,124594u64,130161u64,135936u64,141925u64,148134u64,154570u64,161238u64,168147u64,175301u64,182709u64,190378u64,198313u64]
+    let i=(t/1000).to_u64()
+    let frac=(t%1000).to_u64()
+    if i>=110 { return values[110] }
+    (values[i]*(1000-frac)+values[i+1]*frac+500)/1000
+}
+
+pub fn new(width:u64,height:u64)->Option<Atmosphere> {
+    if width<2 || width>256 || height<2 || height>64 { return .None }
+    let n=width*height
+    let empty=Air {temperature_mc:20000,vapor:0,cloud:0,rain:0}
+    .Some(Atmosphere {
+        width,height,ticks:0,wind_mm_s:4000,
+        air:Vec.filled(n,empty),scratch:Vec.filled(n,empty),
+        ground:Vec.filled(width,0),evaporated:0,condensed:0,precipitation:0
+    })
+}
+
+pub fn set_wind(mut w:Atmosphere,speed_mm_s:i64)->bool {
+    // Courant number at max permitted speed is 0.5, below explicit limit.
+    if speed_mm_s < -10000 || speed_mm_s > 10000 { return false }
+    w.wind_mm_s=speed_mm_s
+    true
+}
+
+pub fn at(w:Atmosphere,x:u64,z:u64)->Option<Air> {
+    if x>=w.width||z>=w.height { return .None }
+    .Some(w.air[z*w.width+x])
+}
+
+pub fn at_ground(w:Atmosphere,x:u64)->Option<u64> {
+    if x>=w.width { return .None }
+    .Some(w.ground[x])
+}
+
+// Explicit initial/input boundary operations. They change system inventory;
+// step itself never creates/deletes water. Bound values before arithmetic.
+pub fn set_air(mut w:Atmosphere,x:u64,z:u64,a:Air)->bool {
+    if x>=w.width||z>=w.height||a.temperature_mc<0||a.temperature_mc>40000 { return false }
+    if a.vapor>50000||a.cloud>20000||a.rain>20000 { return false }
+    w.air[z*w.width+x]=a
+    true
+}
+
+// Optional explicit thermal boundary forcing, without altering water mass.
+pub fn set_temperature(mut w:Atmosphere,x:u64,z:u64,temperature_mc:i64)->bool {
+    if x>=w.width||z>=w.height||temperature_mc<0||temperature_mc>40000 { return false }
+    w.air[z*w.width+x].temperature_mc=temperature_mc
+    true
+}
+
+pub fn set_ground(mut w:Atmosphere,x:u64,amount:u64)->bool {
+    if x>=w.width||amount>100000000 { return false }
+    w.ground[x]=amount
+    true
+}
+
+priv fn move_q(value:u64,numerator:u64,denominator:u64)->u64 {
+    value*numerator/denominator
+}
+
+// Wind advects vapor, cloud, rain and sensible heat using equal-volume
+// donor-cell fluxes. The outgoing quantized flux is subtracted and incoming
+// flux added, exactly conserving water even when a cell contains just 1 unit.
+priv fn horizontal(mut w:Atmosphere) {
+    if w.wind_mm_s==0 { return }
+    let positive=w.wind_mm_s>0
+    let speed=if positive { w.wind_mm_s.to_u64() } else { (-w.wind_mm_s).to_u64() }
+    let n=speed*5
+    for z in 0..w.height {
+        for x in 0..w.width {
+            let i=z*w.width+x
+            let up_x=if positive { (x+w.width-1)%w.width } else { (x+1)%w.width }
+            let a=w.air[i]
+            let b=w.air[z*w.width+up_x]
+            w.scratch[i]=Air {
+                temperature_mc:a.temperature_mc-a.temperature_mc*n.to_i64()/100000+b.temperature_mc*n.to_i64()/100000,
+                vapor:a.vapor-move_q(a.vapor,n,100000)+move_q(b.vapor,n,100000),
+                cloud:a.cloud-move_q(a.cloud,n,100000)+move_q(b.cloud,n,100000),
+                rain:a.rain-move_q(a.rain,n,100000)+move_q(b.rain,n,100000)
+            }
+        }
+    }
+    for i in 0..w.air.len() { w.air[i]=w.scratch[i] }
+}
+
+priv fn exchange(a:u64,b:u64)->i64 {
+    (a.to_i64()-b.to_i64())/100
+}
+
+// Vertical turbulent exchange K ~= 20 m^2/s (K dt / dz^2 = .01).
+// No-normal-flux bottom and top, conservative pair exchanges. Alternating
+// parity avoids a persistent preferred order. Diffusion is not buoyancy.
+priv fn vertical_mix(mut w:Atmosphere) {
+    let first=w.ticks%2
+    for parity in 0..2 {
+        let selected=(first+parity)%2
+        for z in 0..w.height-1 {
+            if z%2!=selected { continue }
+            for x in 0..w.width {
+                let i=z*w.width+x
+                let j=i+w.width
+                let a=w.air[i]
+                let b=w.air[j]
+                let dq=exchange(a.vapor,b.vapor)
+                let dc=exchange(a.cloud,b.cloud)
+                let dt=(a.temperature_mc-b.temperature_mc)/100
+                w.air[i].vapor=(a.vapor.to_i64()-dq).to_u64()
+                w.air[j].vapor=(b.vapor.to_i64()+dq).to_u64()
+                w.air[i].cloud=(a.cloud.to_i64()-dc).to_u64()
+                w.air[j].cloud=(b.cloud.to_i64()+dc).to_u64()
+                w.air[i].temperature_mc-=dt
+                w.air[j].temperature_mc+=dt
+            }
+        }
+    }
+}
+
+// Approximate latent heat for 1 kg/m^3 dry air and 1000 J/(kg K) Cp:
+// 1 mg/m^3 vapor->liquid changes temperature by ~2.5 millikelvin.
+priv fn latent(amount:u64)->i64 { (amount*5/2).to_i64() }
+
+// Binary solve the phase equilibrium because condensation heats the cell
+// and evaporation cools it, both altering saturation during the exchange.
+priv fn condensation_amount(a:Air)->u64 {
+    let saturated=saturation(a.temperature_mc)
+    if a.vapor<=saturated { return 0 }
+    let lo:u64=0
+    let hi=a.vapor-saturated
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        if a.vapor-mid<=saturation(a.temperature_mc+latent(mid)) {
+            hi=mid
+        } else { lo=mid+1 }
+    }
+    lo
+}
+
+priv fn evaporation_amount(a:Air,available:u64)->u64 {
+    let saturated=saturation(a.temperature_mc)
+    if a.vapor>=saturated||available==0 { return 0 }
+    let lo:u64=0
+    let hi=std.num.min(saturated-a.vapor,available)
+    while lo<hi {
+        let mid=lo+(hi-lo+1)/2
+        if a.vapor+mid<=saturation(a.temperature_mc-latent(mid)) {
+            lo=mid
+        } else { hi=mid-1 }
+    }
+    lo
+}
+
+priv fn phase_change(mut w:Atmosphere,i:u64) {
+    let a=w.air[i]
+    let q=condensation_amount(a)
+    if q>0 {
+        w.air[i].vapor-=q
+        w.air[i].cloud+=q
+        w.air[i].temperature_mc+=latent(q)
+        w.condensed+=q
+    } else {
+        // Cloud evaporates first, then rain if air remains undersaturated.
+        let e=evaporation_amount(a,a.cloud+a.rain)
+        let cloud=std.num.min(e,a.cloud)
+        w.air[i].cloud-=cloud
+        w.air[i].rain-=e-cloud
+        w.air[i].vapor+=e
+        w.air[i].temperature_mc-=latent(e)
+    }
+    // Warm-rain bulk autoconversion: excess cloud above 0.5 g/m^3
+    // relaxes toward rain over 120 s. Closure, not droplet microphysics.
+    if w.air[i].cloud>500 {
+        let converted=(w.air[i].cloud-500+23)/24
+        w.air[i].cloud-=converted
+        w.air[i].rain+=converted
+    }
+}
+
+priv fn evaporate_ground(mut w:Atmosphere) {
+    for x in 0..w.width {
+        let a=w.air[x]
+        let max_allowed=evaporation_amount(a,w.ground[x])
+        // A simple surface-transfer closure: ~9000 s relaxation under
+        // ordinary conditions, capped by available water and humidity.
+        let evaporated=if max_allowed>0 { (max_allowed+1799)/1800 } else { 0 }
+        w.ground[x]-=evaporated
+        w.air[x].vapor+=evaporated
+        w.air[x].temperature_mc-=latent(evaporated)
+        w.evaporated+=evaporated
+    }
+}
+
+// Sedimenting rain: representative 3 m/s terminal velocity gives Courant
+// number 0.15 for 5 s, 100 m layers. Bottom-up sweep transfers once per tick,
+// and rain actually enters the receiving column's ground-water reservoir.
+priv fn rain_fall(mut w:Atmosphere) {
+    for z in 0..w.height {
+        for x in 0..w.width {
+            let i=z*w.width+x
+            let fall=(w.air[i].rain*15+99)/100
+            w.air[i].rain-=fall
+            if z==0 {
+                w.ground[x]+=fall
+                w.precipitation+=fall
+            } else {
+                w.air[i-w.width].rain+=fall
+            }
+        }
+    }
+}
+
+pub fn step(mut w:Atmosphere) {
+    if w.ticks==std.u64.MAX { return }
+    horizontal(mut w)
+    vertical_mix(mut w)
+    evaporate_ground(mut w)
+    for i in 0..w.air.len() { phase_change(mut w,i) }
+    rain_fall(mut w)
+    w.ticks+=1
+}
+
+pub fn stats(w:Atmosphere)->Stats {
+    let vapor:u64=0
+    let cloud:u64=0
+    let rain:u64=0
+    let ground:u64=0
+    let min_t=w.air[0].temperature_mc
+    let max_t=min_t
+    for a in w.air {
+        vapor+=a.vapor
+        cloud+=a.cloud
+        rain+=a.rain
+        min_t=std.num.min(min_t,a.temperature_mc)
+        max_t=std.num.max(max_t,a.temperature_mc)
+    }
+    for water in w.ground { ground+=water }
+    Stats {
+        width:w.width,height:w.height,cell_mm:100000,dt_ms:5000,
+        ticks:w.ticks,wind_mm_s:w.wind_mm_s,vapor,cloud,rain,ground,
+        total_water:vapor+cloud+rain+ground,evaporated:w.evaporated,
+        condensed:w.condensed,precipitation:w.precipitation,
+        min_temperature_mc:min_t,max_temperature_mc:max_t
+    }
+}
+
+pub fn snapshot(w:Atmosphere)->Snapshot {
+    let air:Vec<Air>=[]
+    let ground:Vec<u64>=[]
+    for a in w.air { air.push(a) }
+    for g in w.ground { ground.push(g) }
+    Snapshot {summary:stats(w),air:move air,ground:move ground}
+}
+
+pub fn demo(width:u64,height:u64)->Option<Atmosphere> {
+    let .Some(w)=new(width,height) else { return .None }
+    // Warm moist air with a cool upper-layer cloud-forming lobe. Ground
+    // reservoir at the west boundary supplies evaporating liquid water.
+    for z in 0..height {
+        for x in 0..width {
+            let temperature=std.num.max(5000,28000-z.to_i64()*650)
+            let sat=saturation(temperature)
+            let wet=x>=width/4&&x<width*3/4&&z>=height/3&&z<height*3/4
+            let humid=if wet { sat+7000 } else if x<width/8&&z<3 { sat*9/10 } else { sat }
+            w.air[z*width+x]=Air {temperature_mc:temperature,vapor:humid,cloud:0,rain:0}
+        }
+    }
+    for x in 0..width { w.ground[x]=if x<width/2 { 50000 } else { 1000 } }
+    .Some(move w)
+}
+
+test "saturation rises with temperature and matches reference density" {
+    assert saturation(0)>=4840&&saturation(0)<=4860
+    assert saturation(20000)>=17200&&saturation(20000)<=17400
+    assert saturation(30000)>saturation(20000)
+    assert saturation(20500)>saturation(20000)
+}
+
+test "quantized horizontal wind advects water and sensible heat conservatively" {
+    let .Some(w)=new(8,3) else { assert false; return }
+    let _=set_wind(mut w,10000)
+    assert set_air(mut w,1,1,Air {temperature_mc:24000,vapor:10000,cloud:600,rain:400})
+    let before=stats(w).total_water
+    horizontal(mut w)
+    let .Some(a)=at(w,1,1) else { assert false; return }
+    let .Some(b)=at(w,2,1) else { assert false; return }
+    assert a.vapor==5000&&b.vapor==5000
+    assert a.temperature_mc==22000&&b.temperature_mc==22000
+    assert a.cloud+b.cloud==600&&a.rain+b.rain==400
+    assert stats(w).total_water==before
+    assert !set_wind(mut w,10001)
+}
+
+test "negative wind wraps across periodic boundary and preserves exact inventory" {
+    let .Some(w)=new(8,3) else { assert false; return }
+    assert set_wind(mut w,-10000)
+    assert set_air(mut w,0,1,Air {temperature_mc:30000,vapor:10000,cloud:0,rain:0})
+    horizontal(mut w)
+    let .Some(a)=at(w,7,1) else { assert false; return }
+    assert a.vapor==5000&&a.temperature_mc==25000
+    assert stats(w).total_water==10000
+    assert stats(w).wind_mm_s==-10000
+}
+
+test "dry closed domain remains dry and external thermal forcing conserves water" {
+    let .Some(w)=new(8,4) else { assert false; return }
+    assert set_temperature(mut w,2,1,35000)
+    assert !set_temperature(mut w,2,1,41000)
+    for _ in 0..100 { step(mut w) }
+    let m=stats(w)
+    assert m.total_water==0&&m.condensed==0&&m.precipitation==0&&m.evaporated==0
+}
+
+test "condensation and evaporation conserve water with latent heat feedback" {
+    let .Some(w)=new(4,4) else { assert false; return }
+    let a=Air {temperature_mc:20000,vapor:21000,cloud:0,rain:0}
+    assert set_air(mut w,1,1,a)
+    let before=stats(w).total_water
+    phase_change(mut w,5)
+    let .Some(c)=at(w,1,1) else { assert false; return }
+    assert c.temperature_mc>a.temperature_mc
+    assert c.vapor<=saturation(c.temperature_mc)
+    assert c.cloud+c.rain>0
+    assert stats(w).total_water==before
+    let dry=Air {temperature_mc:20000,vapor:10000,cloud:3000,rain:500}
+    assert set_air(mut w,2,1,dry)
+    let before=stats(w).total_water
+    phase_change(mut w,6)
+    let .Some(e)=at(w,2,1) else { assert false; return }
+    assert e.temperature_mc<dry.temperature_mc
+    assert e.vapor>dry.vapor&&e.vapor<=saturation(e.temperature_mc)
+    assert stats(w).total_water==before
+}
+
+test "rain actually falls through layers and reaches ground reservoir" {
+    let .Some(w)=new(3,4) else { assert false; return }
+    assert set_air(mut w,1,3,Air {temperature_mc:20000,vapor:0,cloud:0,rain:1000})
+    rain_fall(mut w)
+    let .Some(a)=at(w,1,2) else { assert false; return }
+    assert a.rain==150
+    assert stats(w).ground==0
+    for _ in 0..300 { rain_fall(mut w) }
+    assert stats(w).ground==1000&&stats(w).rain==0&&stats(w).precipitation==1000
+}
+
+test "closed weather cycle is exactly conserving and deterministic" {
+    let .Some(a)=demo(32,12) else { assert false; return }
+    let .Some(b)=demo(32,12) else { assert false; return }
+    let before=stats(a).total_water
+    for _ in 0..280 {
+        step(mut a)
+        step(mut b)
+        assert stats(a).total_water==before
+    }
+    let m=stats(a)
+    assert m.evaporated>0&&m.condensed>0&&m.precipitation>0
+    assert std.json.encode(snapshot(a))==std.json.encode(snapshot(b))
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    let .Some(w)=demo(96,24) else { return 1 }
+    let start=stats(w).total_water
+    let begin=std.perf.now_ns()
+    for _ in 0..480 { step(mut w) }
+    let elapsed=std.perf.now_ns()-begin
+    let final=stats(w)
+    let evidence=std.json.encode(final)
+    std.sys.Stdio.write_out("{\"elapsed_ns\":$elapsed,\"initial_water\":$start,\"final\":$evidence}\n") ?? ()
+    if final.total_water==start&&final.evaporated>0&&final.condensed>0&&final.precipitation>0 { 0 } else { 2 }
+}

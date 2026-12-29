@@ -1,0 +1,84 @@
+namespace vloodx.mcp_server
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DemoArgs {
+    pub width: u64
+    pub height: u64
+    pub steps: u64
+}
+
+priv fn execute(call: mcp.Tool.Call) -> mcp.Tool.Result {
+    if call.name != "vloodx_simulate" { return mcp.Tool.Result.error("unknown_tool") }
+    match try call.decode<DemoArgs>() {
+        .Ok(args) => {
+            if args.width > 128 || args.height > 128 || args.steps > 600 {
+                return mcp.Tool.Result.error("MCP scenario limit: 12..128 cells per side, 0..600 steps")
+            }
+            let .Some(result) = vloodx.run_demo(args.width, args.height, args.steps) else {
+                return mcp.Tool.Result.error("invalid_or_oversized_scenario")
+            }
+            mcp.Tool.Result.structured(result) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
+        },
+        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let schema = mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"width":{"type":"integer","minimum":12,"maximum":128},"height":{"type":"integer","minimum":12,"maximum":128},"steps":{"type":"integer","minimum":0,"maximum":600}},"required":["width","height","steps"]}"#)?
+        let tool = mcp.Tool.new("vloodx_simulate", "Run an isolated deterministic scalar CPU scene; return actual cell raster and material counts.", move schema)
+        let catalog = mcp.Catalog.new(
+            tools: [tool.with_annotations(mcp.Tool.Annotations {
+                read_only_hint: .Some(true), destructive_hint: .Some(false),
+                idempotent_hint: .Some(true), open_world_hint: .Some(false)
+            })],
+            resources: .Static([mcp.Resource {
+                uri: "vloodx://engine/contracts",
+                name: "Scalar world contracts",
+                mime_type: .Some("text/plain")
+            }]),
+            prompts: .Static([mcp.Prompt {
+                name: "verify-world",
+                description: .Some("Verify deterministic world behavior using bounded scenarios.")
+            }])
+        )?
+        let session = mcp.Session.new(mcp.Session.Config.new("vloodx", "0.1.0"), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let result = execute(call)
+                    let _ = session.reply_tool(call.id, move result)
+                },
+                .ReadResource(request) => {
+                    if request.uri != "vloodx://engine/contracts" {
+                        let _ = session.reply_error(request.id, jsonrpc.RpcError.new(-32002, "Unknown resource"))
+                        continue
+                    }
+                    let _ = session.reply_resource_contents(request.id, [.Text {
+                        uri: "vloodx://engine/contracts", mime_type: .Some("text/plain"),
+                        text: "Grid cells are authoritative. 0 empty, 1 stone, 2 sand, 3 water. Bottom-up deterministic scan, alternating horizontal direction, at most one cell transfer per tick. No persistent world changes. This is a CPU reference, not Navier-Stokes."
+                    }])
+                },
+                .GetPrompt(request) => {
+                    if request.name != "verify-world" || request.arguments.len() != 0 {
+                        let _ = session.reply_error(request.id, jsonrpc.RpcError.new(-32602, "Unknown prompt or invalid arguments"))
+                        continue
+                    }
+                    let _ = session.reply_prompt(request.id, mcp.Prompt.Result {
+                        messages: [mcp.Prompt.Message {
+                            role: .User,
+                            content: .Text("Run vloodx_simulate twice with the same dimensions and step count; compare exact snapshots. Then compare the material counts before and after steps. Report observed results and limits; never infer GPU performance.")
+                        }]
+                    })
+                },
+                _ => (),
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("vloodx: $message"); 1 },
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("vloodx: $message"); 1 },
+    }
+}

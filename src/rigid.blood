@@ -1,0 +1,212 @@
+namespace vloodx.rigid
+
+// SI planar rigid bodies, positive Y up. Spin and angle are radians.
+// A disk has I = m*r²/2. A plane is n dot p >= offset with a unit normal.
+@derive(std.Json)
+pub struct Body {
+    pub id:u64
+    pub x:f64
+    pub y:f64
+    pub vx:f64
+    pub vy:f64
+    pub angle:f64
+    pub spin:f64
+    pub mass:f64
+    pub radius:f64
+    pub friction:f64
+    pub bounce:f64
+}
+
+@derive(Copy,std.Json)
+pub struct Plane {
+    pub nx:f64
+    pub ny:f64
+    pub offset:f64
+}
+
+pub fn copy_body(a:Body)->Body {
+    Body { id:a.id,x:a.x,y:a.y,vx:a.vx,vy:a.vy,angle:a.angle,spin:a.spin,mass:a.mass,radius:a.radius,friction:a.friction,bounce:a.bounce }
+}
+
+pub struct Scene {
+    pub bodies:Vec<Body>
+    pub planes:Vec<Plane>
+    pub ticks:u64
+}
+
+pub fn new()->Scene { Scene { bodies:[],planes:[],ticks:0 } }
+
+pub fn disk(mut s:Scene,x:f64,y:f64,r:f64,m:f64,mu:f64,e:f64)->bool {
+    if s.bodies.len()>=128 || !(r>=0.01 && r<=100.0 && m>=0.001 && m<=1000000.0 &&
+        mu>=0.0 && mu<=2.0 && e>=0.0 && e<=1.0 && x>=-100000.0 && x<=100000.0 && y>=-100000.0 && y<=100000.0) { return false }
+    let id=s.bodies.len()+1
+    s.bodies.push(Body { id,x,y,vx:0.0,vy:0.0,spin:0.0,angle:0.0,radius:r,mass:m,friction:mu,bounce:e })
+    true
+}
+
+priv fn limit(v:f64,b:f64)->f64 { if v>b { b } else if v< -b { -b } else { v } }
+priv fn restitution(v:f64,e:f64)->f64 { if v< -0.2 { e } else { 0.0 } }
+
+priv fn wall(mut a:Body,p:Plane) {
+    let d=p.offset+a.radius-a.x*p.nx-a.y*p.ny
+    if d<0.0 { return }
+    a.x+=p.nx*d
+    a.y+=p.ny*d
+    let vn=a.vx*p.nx+a.vy*p.ny
+    if vn>=0.0 { return }
+    let j= -vn*(1.0+restitution(vn,a.bounce))
+    let slip= -a.vx*p.ny+a.vy*p.nx-a.spin*a.radius
+    let f=limit(-slip/3.0,a.friction*j)
+    a.vx+=j*p.nx-f*p.ny
+    a.vy+=j*p.ny+f*p.nx
+    a.spin-=2.0*f/a.radius
+}
+
+priv fn pair(mut a:Body,mut b:Body) {
+    let x=b.x-a.x
+    let y=b.y-a.y
+    let r=a.radius+b.radius
+    let dd=x*x+y*y
+    if dd>r*r { return }
+    let d=std.f64.sqrt(dd)
+    let nx=if d>0.0 { x/d } else { 1.0 }
+    let ny=if d>0.0 { y/d } else { 0.0 }
+    let ia=1.0/a.mass
+    let ib=1.0/b.mass
+    let inv=1.0/(ia+ib)
+    let fix=(r-d)*inv
+    a.x-=nx*fix*ia
+    a.y-=ny*fix*ia
+    b.x+=nx*fix*ib
+    b.y+=ny*fix*ib
+    let dx=b.vx-a.vx
+    let dy=b.vy-a.vy
+    let vn=dx*nx+dy*ny
+    if vn>=0.0 { return }
+    let e=if a.bounce<b.bounce { a.bounce } else { b.bounce }
+    let j= -vn*(1.0+restitution(vn,e))*inv
+    let slip=dy*nx-dx*ny-a.spin*a.radius-b.spin*b.radius
+    let mu=if a.friction<b.friction { a.friction } else { b.friction }
+    let f=limit(-slip*inv/3.0,mu*j)
+    let px=j*nx-f*ny
+    let py=j*ny+f*nx
+    a.vx-=px*ia
+    a.vy-=py*ia
+    b.vx+=px*ib
+    b.vy+=py*ib
+    a.spin-=2.0*f*ia/a.radius
+    b.spin-=2.0*f*ib/b.radius
+}
+
+// Bound per-body travel even after elastic energy exchange. Reject excess
+// before integration using an energy bound for the entire tick.
+pub fn step(mut s:Scene,gravity:f64)->bool {
+    if !(gravity>=0.0 && gravity<=100.0) || s.ticks==std.u64.MAX { return false }
+    let dt=1.0/240.0
+    let min_r=100.0
+    let min_m=1000000.0
+    let energy=0.0
+    for a in s.bodies {
+        if a.radius<min_r { min_r=a.radius }
+        if a.mass<min_m { min_m=a.mass }
+        let vy=if a.vy<0.0 { -a.vy } else { a.vy }
+        let v=vy+gravity*dt
+        energy+=a.mass*(a.vx*a.vx+v*v+0.5*a.spin*a.spin*a.radius*a.radius)
+    }
+    let travel=std.f64.sqrt(energy/min_m)*dt
+    if !(travel<=min_r*32.0) { return false }
+    let n:u64=1
+    while n.to_f64()*min_r<4.0*travel { n+=1 }
+    let h=dt/n.to_f64()
+    for _ in 0..n {
+        for i in 0..s.bodies.len() {
+            let a=copy_body(s.bodies[i])
+            a.vy-=gravity*h
+            a.x+=a.vx*h
+            a.y+=a.vy*h
+            a.angle+=a.spin*h
+            s.bodies[i]=move a
+        }
+        for _ in 0..24 {
+            for i in 0..s.bodies.len() {
+                let a=copy_body(s.bodies[i])
+                for p in s.planes { wall(mut a,p) }
+                for k in i+1..s.bodies.len() {
+                    let b=copy_body(s.bodies[k])
+                    pair(mut a,mut b)
+                    s.bodies[k]=move b
+                }
+                s.bodies[i]=move a
+            }
+        }
+    }
+    s.ticks+=1
+    true
+}
+
+priv fn close(a:f64,b:f64,t:f64)->bool { a-b<t && b-a<t }
+
+test "free drop follows analytic trajectory independent of mass" {
+    let s=new()
+    assert disk(mut s,0.0,8.0,0.25,1.0,0.5,0.0)
+    assert disk(mut s,2.0,8.0,0.25,20.0,0.5,0.0)
+    for _ in 0..240 { assert step(mut s,9.81) }
+    assert close(s.bodies[0].y,3.095,0.021)
+    assert s.bodies[1].y==s.bodies[0].y
+    assert close(s.bodies[0].vy,-9.81,0.00001)
+}
+
+test "solid disk rolls down 3:4 incline at two thirds tangential gravity" {
+    let s=new()
+    s.planes.push(Plane { nx:0.6,ny:0.8,offset:0.0 })
+    assert disk(mut s,0.3,0.4,0.5,1.0,0.8,0.0)
+    for _ in 0..240 { assert step(mut s,9.81) }
+    let a=s.bodies[0]
+    let v=a.vx*0.8-a.vy*0.6
+    assert close(v,3.924,0.001)
+    assert close(a.spin*a.radius,-v,0.001)
+    assert close(a.angle,-3.924,0.02)
+}
+
+test "fast unequal mass impact preserves momentum without crossing" {
+    let s=new()
+    assert disk(mut s,-0.3,0.0,0.05,1.0,0.0,1.0)
+    assert disk(mut s,0.0,0.0,0.05,3.0,0.0,1.0)
+    s.bodies[0].vx=180.0
+    assert step(mut s,0.0)
+    assert s.bodies[0].x<s.bodies[1].x
+    assert close(s.bodies[0].vx,-90.0,0.0001)
+    assert close(s.bodies[1].vx,90.0,0.0001)
+}
+
+test "three disks settle on floor without creeping" {
+    let s=new()
+    s.planes.push(Plane { nx:0.0,ny:1.0,offset:0.0 })
+    for i in 0..3 { assert disk(mut s,0.0,1.0+i.to_f64(),0.25,1.0,0.6,0.0) }
+    for _ in 0..960 { assert step(mut s,9.81) }
+    for i in 0..3 {
+        assert close(s.bodies[i].y,0.25+0.5*i.to_f64(),0.00001)
+        assert close(s.bodies[i].vy,0.0,0.0001)
+    }
+}
+
+pub fn workshop()->Scene {
+    let s=new()
+    s.planes.push(Plane { nx:0.6,ny:0.8,offset:4.0 })
+    s.planes.push(Plane { nx:0.0,ny:1.0,offset:0.0 })
+    s.planes.push(Plane { nx:1.0,ny:0.0,offset:0.0 })
+    s.planes.push(Plane { nx:-1.0,ny:0.0,offset:-16.0 })
+    let _=disk(mut s,1.0,6.0,0.625,4.0,0.65,0.25)
+    for k in 0..3 { let _=disk(mut s,11.0,1.0+1.6*k.to_f64(),0.5,1.0,0.5,0.15) }
+    move s
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    let s=workshop()
+    let start=std.perf.now_ns()
+    for _ in 0..2400 { if !step(mut s,9.81) { return 1 } }
+    let ns=std.perf.now_ns()-start
+    let bodies=std.json.encode(s.bodies)
+    std.sys.Stdio.write_out("rigid ticks=2400 ns=$ns final=$bodies\n") ?? ()
+    0
+}

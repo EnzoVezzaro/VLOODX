@@ -1,0 +1,271 @@
+# Vloodx Matter Lab
+
+A working browser front end for the **native Blood** voxel solver. It is not a
+JavaScript simulation or a pre-rendered sequence. Every edit and step passes
+to a persistent native executable through the official MCP stdio package.
+The browser only decodes authoritative snapshots, projects visible faces,
+renders, and picks a voxel under the pointer.
+
+## Start
+
+From the root with Blood 0.0.26 on PATH:
+
+```sh
+./scripts/validate.sh
+python3 studio/serve.py --port 4193
+```
+
+Visit http://127.0.0.1:4193/. The server binds loopback, checks host, origin
+and an ephemeral session token on POST, and accepts bounded JSON commands.
+There are no filesystem, shell or arbitrary-code tools. It has one ephemeral
+lab world per server; closing it discards that state. It is a local development
+tool, not an authenticated hosted service.
+
+## Controls
+
+- Eighteen scenarios: granular sandbox (2D), fluid barrier
+  (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase, gravity and contacts, Caribbean coastal plaza, river highlands, calibrated cube workshop, tidal archipelago, rolling and impacts, and lake spillway.
+- Play/pause, single-step, reset, 1/2/5 steps per request.
+- Dense reference solver or active-cell optimized solver.
+- WebGL2 batched visible faces or Canvas reference; the optional voxel grid
+  uses Canvas for individual edge overlays. Rotate, fit, zoom, pan; Focus expands the viewport. The 1 px control sets one device pixel of projected cell width, not world scale.
+- Erase exactly one cell by default, or select a bounded spherical brush.
+  Paint adjacent cells of any supported material. Inspect stable identity.
+
+Every occupied voxel, including assembly glass/ceramic, roads, ground, walls, windows, roofs, leaves
+and internal floors, is individually stored, removable and replaceable.
+Occluded cells become selectable once exposed. Removing support can detach
+structures and trigger actual cell movement; the boundary at z=0 is the floor.
+No building is a rigid sprite or a baked image.
+
+## Physical contract
+
+Grid coordinates are x/y horizontal, z up, integer positions. Worlds are bounded to 192×128×96 and at most 1,048,576 cells.
+Materials: 0 empty, 1 stone, 2 sand, 3 water-like material, 4 brick, 5 stucco,
+6 glass, 7 asphalt, 8 grass, 9 roof, 10 trim, 11 leaves, 12 wood.
+
+The dense reference solver visits every grid cell, with deterministic
+bottom-up z order and alternating x/y scan direction. Granular and liquid material attempt neighboring empty cells; loose solids traverse each intermediate cell during a step. Solids use persistent reciprocal authored bonds to z=0; disconnected cells become loose, translating with fixed-point velocity and swept occupancy contact. This is a connectivity-based collapse model,
+not a stress/bending/fracture or full fluid solver.
+
+The optimized solver caches connected support until a structural edit or
+solid movement. When no unsupported solids remain, it traverses an indexed
+list of granular/liquid cells ranked in **exactly** the same order as the
+dense sweep. When unsupported solids exist, it falls back to full sweep.
+Tests compare material rasters and stable identity across the two modes.
+
+Native snapshots contain dimensions, tick, occupied count, removed count,
+motion transfers, motion visits, native step time in ns and material RLE
+pairs (count, material), physical profile metadata and native exposed-face RLE. Rendering is derived from state; snapshots are
+not persistence files. CPU step time excludes native snapshot encoding,
+IPC, browser mesh building, and GPU work. UI shows round-trip and CPU draw
+submission separately; neither is display FPS. WebGL2 renders the actual
+exposed faces in a batch; the solver remains native CPU. No GPU physics claim.
+
+## Native MCP lab
+
+`blood build vloodx.lab.main --release -o build/vloodx-lab`
+runs the native MCP server standalone. It exposes one tool
+`vloodx_lab` with op reset/step/erase/paint/inspect/snapshot/effect/stop_effect/throw/drop/ripple/cut_column/resistance and the micro operations in agent/mcp/README.md. Reset requires
+scenario 0..17; step 1..5; erase radius 0..3; coords bounded by world; material
+1..12. Changes affect only the ephemeral world, never project files.
+The original read-only `vloodx-mcp` server remains available for isolated
+2D scenario calls.
+
+## Evidence
+
+`scripts/verify-lab.py` tests the six original scenarios and rigid replay with real native MCP calls:
+252 steps, dense/optimized exact raster parity, matter conservation, edit
+and new stable ID, removing support from a voxel bridge, and input rejection.
+The bridge fixture records 1,734 voxel transfers on its first unsupported
+step after 70 individual editable cells are removed, with no spontaneous
+loss of remaining material.
+
+
+## Native animated effects and micro-pixel objects
+
+Matter Lab 0.2 adds five scenes. They exercise actual native cell transfers,
+not pre-rendered video. The three effects are deliberately dimensionless,
+stylized artistic choreography, not meteorological, pressure, energy or
+real-world fracture models:
+
+- **Prism burst** disperses decorative glass/trim cells out of a crystalline
+  sculpture. Use Burst for a centered effect, or **Throw orb**, then click a
+  visible voxel. The native marker travels along a fixed stylized grid arc,
+  checks occupancy, and starts the visual burst at contact. It is not an
+  engineered projectile or explosive simulation.
+- **Storm vortex** moves the center of a spiral of loose grains, water and
+  decorative foliage/roof cells; the same occupancy rules govern transfers.
+- **Living fountain** recirculates water cells, creating a continuously
+  animated material column.
+- **Micro glass workshop** and **Micro ceramic vase** store the intact object
+  as a group of original identifiable cells. An atomic grid translation moves
+  the whole assembly, then a blocked translation releases the originals as
+  independently moving fragments. A bounded artistic drift varies each
+  cell's motion before the regular granular settle behavior. No cell is
+  replaced, duplicated, or converted to a different material.
+  Voxel modes are 0 normal, 1 intact assembly, 2 loose fragment.
+
+The 1 px control changes display scale, not the physics; zoom and Fit permit
+inspection of individual cells. A 2D cell spans one device pixel in that mode;
+an isometric top face has one device pixel of projected horizontal width.
+Atmospheric wisps, trails, glows and sparks are cosmetic browser layers keyed
+to native event state; they do not participate in collision and are not counted
+as simulated voxels. Renderer selection, Focus and grid controls are explicit.
+
+Tests can be repeated using `scripts/validate.sh`: 27 Blood tests,
+252 original lab comparison steps and 760 additional effects/assembly/throw
+steps. Native cached and dense traces are identical for all compared states,
+including material conservation and object IDs. See
+[effects measurement data](../benchmarks/results/m2-effects-2026-12-29.json).
+
+## Matter Lab 0.3: physics correctness
+
+- Persistent reciprocal authored bonds, not automatic attachment by adjacency.
+- Unanchored bonded islands transition to loose rigid material cells. Stable IDs,
+  fixed-point linear velocity and subcell remainders, gravity, occupied-grid
+  sweeps, material rebound and damping. This is translational game-cell physics,
+  not a general rotational rigid-body, calibrated stress or fluid solver.
+- Point-like game marker records first observed grid contact, or a miss;
+  visual choreography consumes that event. No real-world weapon model.
+- Scene 12 is a regression fixture with three independent adjacent pixels
+  that fall from a column, while an actually bonded beam remains attached.
+- Native diagnostics report released, loose, airborne-loose and contact ID
+  separately. The browser has a fixed clock with capped catch-up.
+- See [engine research playbook](physics/ENGINE-PLAYBOOK.md) and
+  [visual target](VISUAL-TARGET.md).
+
+## Matter Lab 0.4: finer worlds and explicit physical scale
+
+- Caribbean coastal plaza: 192 × 128 × 40, 139,796 occupied cells.
+- River highlands: 144 × 96 × 72, 197,638 occupied cells.
+- Calibrated cube workshop: 48 × 36 × 32. Individually identifiable stone,
+  glass and wood cubes fall, a separate cube slides, and a cube lands on
+  another cube. These are ordinary game-physics fixtures.
+- The three new scenes select 0.25 m cubic cells and a 30 Hz native tick.
+  Fixed-point acceleration approximates 9.81 m/s² using 11 or 12 subcell
+  units per tick, with a deterministic fractional carry over 625 ticks.
+  Gravity is independent of material. Ground friction uses a bounded
+  tangential deceleration proxy (coefficient 0.5); restitution coefficients
+  remain illustrative game-material values. The profile removes automatic
+  downhill sliding for a supported cube. Earlier scenes retain their
+  unitless game timing and artistic behavior; no real-world calibration
+  is claimed for them.
+- Tests check half-second free fall against the analytical distance within
+  grid quantization, equal acceleration for unlike materials, stable
+  stacking, sliding to rest, no spontaneous creation or loss of matter.
+- Native Blood extracts the exposed face mask; the renderer decodes
+  native surface runs and uses a real depth buffer or CPU z-buffer.
+  Fixed-point cell coordinates remain the authoritative physical state.
+- Water lateral transfer requires a loaded column, with corner blocking;
+  the fountain pump runs continuously until stopped. Whole-cell water
+  equilibrium is a cellular approximation, not Navier–Stokes.
+
+Limitations: no continuous rotational rigid-body solver, angular inertia,
+density-dependent 3D impulse exchange, calibrated pairwise friction,
+deformable stress, or continuous fluids. Geometry remains stylized; the
+quarter-meter scale is separate from the projected screen-pixel size.
+
+## Matter Lab 0.5: microscopic material editing, water and weather
+
+- Native sparse material address space: each 25 cm block represents
+  100 × 100 × 100 fine cells of 2.5 mm. Exact individual edits are sparse
+  overrides. This avoids allocating roughly one trillion dense cells for
+  a complete landscape. Opening **Microscope 100×** captures a native
+  coarse-state material snapshot. Click a cell to inspect its 100 × 100
+  horizontal slice at a chosen sublayer, and paint or erase one fine cell.
+  The microscope tracks sparse overrides in the live world. See linked
+  refinement below.
+- Native water stores signed surface displacement and edge momentum.
+  Conservative pairwise flux, damping, reflecting dry/solid boundaries and
+  same-level basin connectivity produce evolving waves. They are seeded in
+  broad water and can be disturbed using **Ripple water**. Subcell rendering
+  interpolates native surface heights at shared corners. The solver remains
+  a shallow-surface approximation, not a complete 3D fluid simulation.
+- Coastal architecture has varied roofs, balconies, masonry, wooden
+  waterfront structures, paving, planted areas and market details. River
+  highlands has more varied terrain strata, forest, field walls and a
+  smoother river. These are actual occupied native voxels, not textures.
+- The new **Wind gust** and **Rain recirculation** controls transfer existing
+  material through native occupancy rules, not a meteorological solver.
+  **Cut column** is an explicit material edit with normal support settling.
+  **Drop bomb** is a fictional arcade spectacle with a scripted vertical
+  appearance, not a physical weapon or energy/damage model.
+- **Micro lab** is a separate native 2.5 mm grain workshop. Activated individual grains move through contiguous fine cells under fixed-point gravity at 240 Hz, stop on occupied material, and conserve occupancy; up to 10,000 may be activated in the bounded fine solver. The vertical slice is rendered from native state. It is not linked to coarse-world edits.
+- Tidal archipelago provides broad ocean wave surfaces, rocky islands, beaches, native foliage and a lighthouse.
+- Full-world 100×-finer independent collision, rotation and fracture are
+  not implemented yet. Sparse logical resolution is distinct from active
+  physics and visual detail, so the lab reports them separately.
+
+Validation includes exact one-microcell edits, slice isolation, occupancy
+accounting, time-varying volume-balanced native waves, basin boundaries,
+weather identity conservation and native landscape benchmarks.
+
+### Linked refinement
+
+Opening the microscope now links sparse detail to the current world until reset.
+Coarse transfers carry local overrides, erasures discard the selected block,
+and an air block containing fine material rejects whole-block insertion.
+Partial carvings retain the coarse collision envelope. The main view shows
+coarse geometry only. Use Shift-click on a face to open adjacent air, paint,
+then Alt-click the painted cell to activate vertical gravity. Close and step.
+Each coarse tick advances eight fine ticks. Sleeping grains retain their IDs
+and recheck support on changes. Reset clears all IDs. The separate workshop
+still runs independently. The 10,000 grain budget includes sleepers.
+
+### Lake spillway (scenario 17)
+
+Press Play to drain the upper lake over stepped bedrock into the dry plain.
+Flow resistance enables whole-parcel transport in any voxel scene. Reset to
+restore scene defaults. Gravity takes precedence over lateral head. Each
+horizontal move traverses one empty face neighbor. Credit accumulates from
+the submerged depth and open drop, while drag limits travel on flat ground.
+Resistance 64..1024 is a dimensionless game coefficient, not measured viscosity.
+Surface waves remain a separate volume-balanced displacement field.
+Bank erosion enables this flow and transfers at most one adjacent bonded
+turf cell per tick into a vacated channel as loose matter. It preserves the
+soil ID and does not estimate physical sediment loads. Ordinary storms and
+fictional effects remain authored movements.
+
+## Matter Lab 0.6 rendering and diagnostics
+
+Coastal plaza now includes an editable portico, tiled canopy, cypresses and
+striped quay shades. WebGL adds procedural tile, wood, glass and masonry
+patterns. Both views sample one directional light ray per surface cell
+from the received occupancy. Shadow edges are voxel approximations. Water
+color reads depth, shoreline neighbors and the native displacement gradient.
+The CPU reference checks geometry without the shader textures.
+
+The lab counts native surface cells, rebuilt 8³ tiles and submitted faces
+separately. GPU draw uses the optional WebGL2 disjoint timer extension and
+excludes upload and presentation. A dash indicates no valid sample.
+Unchanged land vertices stay resident during wave-only redraws.
+
+Actual Chrome captures from the native lab show the [market](evidence/market.png),
+[rolling workshop at tick 60](evidence/rigid-60.png) and
+[spillway at tick 100](evidence/flood-end.png).
+
+## Controls and settings
+
+**Drop bomb** sends one arcade prism down a visible column near the center.
+**Aim bomb** arms the pointer for repeated targeted drops. Click a voxel to
+choose its column. Escape cancels aiming. Stop FX cancels an in-flight prism
+and pauses playback. Native contact chooses the first occupied cell. A
+completely empty column is a miss. The base layer remains fixed. The
+fictional transfer pattern is not a real-world weapon model.
+
+Settings saves the cube edge, gravity, starting zoom, sun shadows and
+play-after-edit preference in this browser. Changing a physical profile
+resets the scene. View settings leave material edits intact. The edge changes
+world dimensions and calibrated loose-body gravity at fixed cell count.
+Fine cells inherit 1/100 of the edge. The separate grain test remains at
+2.5 mm. Playback rate changes wall-clock pacing. It does not recalibrate
+gravity, the grid transport rules, arcade effects or the rigid SI workshop.
+Select Scene default to restore each scene's original clock and scale.
+
+Run `node scripts/browser-controls.cjs PORT` with Playwright and Chrome on
+a disposable Matter Lab and `node scripts/browser-physics.cjs PORT` on the
+separate reference lab. Both reset ephemeral worlds. The controls test
+delays one step and verifies that drop, stop and reset still arrive in order.
+
+[Settings screenshot](evidence/settings.png) · [Native prism impact](evidence/impact.png)

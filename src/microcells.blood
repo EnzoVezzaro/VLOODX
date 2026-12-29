@@ -1,0 +1,664 @@
+namespace vloodx.microcells
+
+// Sparse editable spatial storage at 100× finer linear resolution than the
+// calibrated 25 cm grid. Each occupied uniform block represents 1,000,000
+// material cells; only exceptions allocate entries. This module stores exact
+// material occupancy. Opted-in local grains advance independently under
+// bounded vertical gravity/contact. Uniform inactive matter remains compact.
+pub struct MicroWorld {
+    priv width:u64
+    priv depth:u64
+    priv height:u64
+    priv chunks:Map<u64,Chunk>
+    priv occupied:u64
+    priv overrides:u64
+    priv edited_chunks:u64
+    priv max_chunks:u64
+    priv max_overrides:u64
+    priv particles:Vec<Grain>
+    priv active:Map<u64,bool>
+    priv sleepers:Vec<Grain>
+    priv next_id:u64
+    priv check_support:bool
+    priv cell_mm:u64
+    priv gravity_mm:u64
+    priv linked:bool
+    priv physics_ticks:u64
+    priv quota_stalls:u64
+}
+
+@derive(Copy)
+priv struct Grain {
+    priv id:u64
+    priv x:u64
+    priv y:u64
+    priv z:u64
+    priv velocity_q:u64
+    priv position_q:u64
+    priv gravity_r:u64
+}
+
+@derive(Copy)
+priv struct GrainAdvance {
+    priv grain:Grain
+    priv resting:bool
+}
+
+priv struct Chunk {
+    priv base:u8
+    priv edits:Map<u64,u8>
+    priv occupied:u64
+}
+
+@derive(std.Json)
+pub struct MicroStats {
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+    pub cell_um:u64
+    pub cells_per_axis:u64
+    pub logical_capacity:u64
+    pub occupied:u64
+    pub allocated_chunks:u64
+    pub edited_chunks:u64
+    pub overrides:u64
+    pub max_chunks:u64
+    pub max_overrides:u64
+    pub active_particles:u64
+    pub settled_particles:u64
+    pub physics_ticks:u64
+    pub physics_hz:u64
+    pub quota_stalls:u64
+}
+
+@derive(std.Json)
+pub struct MicroSlice {
+    pub x0:u64
+    pub y0:u64
+    pub z:u64
+    pub width:u64
+    pub height:u64
+    pub runs:Vec<u64>
+    pub stats:MicroStats
+}
+
+pub fn new(width:u64,depth:u64,height:u64,max_chunks:u64,max_overrides:u64)->Option<MicroWorld> {
+    // Coarse address capacity and storage ceilings bound all arithmetic and
+    // allocation. An empty world allocates no fine cells.
+    if width<1 || depth<1 || height<1 || width>192 || depth>128 || height>96 {
+        return .None
+    }
+    let capacity=width*depth*height
+    if capacity>1048576 || max_chunks>1048576 || max_overrides>1048576 { return .None }
+    .Some(MicroWorld { width,depth,height,chunks:Map.new(),occupied:0,overrides:0,edited_chunks:0,
+        max_chunks:std.num.min(max_chunks,capacity),max_overrides,particles:[],active:Map.new(),
+        sleepers:[],next_id:1,check_support:false,linked:false,cell_mm:250,gravity_mm:9810,physics_ticks:0,quota_stalls:0 })
+}
+
+priv fn block_bounds(world:MicroWorld,x:u64,y:u64,z:u64)->bool {
+    x<world.width && y<world.depth && z<world.height
+}
+
+priv fn block_key(world:MicroWorld,x:u64,y:u64,z:u64)->u64 {
+    (z*world.depth+y)*world.width+x
+}
+
+priv fn cell_key(x:u64,y:u64,z:u64)->u64 {
+    ((z%100)*100+y%100)*100+x%100
+}
+
+priv fn fine_key(world:MicroWorld,x:u64,y:u64,z:u64)->u64 {
+    (z*world.depth*100+y)*world.width*100+x
+}
+
+priv fn cell_bounds(world:MicroWorld,x:u64,y:u64,z:u64)->bool {
+    x<world.width*100 && y<world.depth*100 && z<world.height*100
+}
+
+priv fn uniform(material:u8)->Chunk {
+    Chunk { base:material,edits:Map.new(),occupied:if material==0 { 0 } else { 1000000 } }
+}
+
+pub fn stats(world:MicroWorld)->MicroStats {
+    MicroStats { width:world.width*100,depth:world.depth*100,height:world.height*100,
+        cell_um:world.cell_mm*10,cells_per_axis:100,logical_capacity:world.width*world.depth*world.height*1000000,
+        occupied:world.occupied,allocated_chunks:world.chunks.len(),edited_chunks:world.edited_chunks,
+        overrides:world.overrides,max_chunks:world.max_chunks,max_overrides:world.max_overrides,
+        active_particles:world.particles.len(),settled_particles:world.sleepers.len(),physics_ticks:world.physics_ticks,
+        physics_hz:240,quota_stalls:world.quota_stalls }
+}
+
+// Set one complete coarse block, discarding exceptions inside only that block.
+pub fn set_block(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
+    if !block_bounds(world,x,y,z) || material>12 { return false }
+    for p in world.sleepers {
+        if p.x/100==x && p.y/100==y && p.z/100==z { return false }
+    }
+    for p in world.particles {
+        if p.x/100==x && p.y/100==y && p.z/100==z { return false }
+    }
+    let key=block_key(world,x,y,z)
+    if material!=0 && !world.chunks.contains(key) && world.chunks.len()>=world.max_chunks {
+        return false
+    }
+    world.check_support=true
+    if world.chunks.remove(key) is .Some(old) {
+        world.occupied-=old.occupied
+        world.overrides-=old.edits.len()
+        if old.edits.len()!=0 { world.edited_chunks-=1 }
+    }
+    if material!=0 {
+        world.chunks.insert(key,uniform(material))
+        world.occupied+=1000000
+    }
+    true
+}
+
+pub fn material_at(world:MicroWorld,x:u64,y:u64,z:u64)->Option<u8> {
+    if !cell_bounds(world,x,y,z) { return .None }
+    let key=block_key(world,x/100,y/100,z/100)
+    if world.chunks.get_view(key) is .Some(chunk) {
+        return .Some(chunk.edits.lookup(cell_key(x,y,z)) ?? chunk.base)
+    }
+    .Some(0)
+}
+
+// Edit exactly one microcell. A zero material is an erasure; repainting the
+// underlying uniform material drops the exception. Quota failures are atomic.
+pub fn set_cell(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
+    if !cell_bounds(world,x,y,z) || material>12 { return false }
+    if world.active.contains(fine_key(world,x,y,z)) {
+        return material_at(world,x,y,z)==.Some(material)
+    }
+    for p in world.sleepers {
+        if p.x==x && p.y==y && p.z==z { return material_at(world,x,y,z)==.Some(material) }
+    }
+    if material==0 { world.check_support=true }
+    set_cell_raw(mut world,x,y,z,material)
+}
+
+priv fn set_cell_raw(mut world:MicroWorld,x:u64,y:u64,z:u64,material:u8)->bool {
+    if !cell_bounds(world,x,y,z) || material>12 { return false }
+    let key=block_key(world,x/100,y/100,z/100)
+    let local=cell_key(x,y,z)
+    let base:u8=0
+    let old:u8=0
+    let had_edit:bool=false
+    if world.chunks.get_view(key) is .Some(chunk) {
+        base=chunk.base
+        old=chunk.edits.lookup(local) ?? base
+        had_edit=chunk.edits.contains(local)
+    }
+    if old==material { return true }
+    if !world.chunks.contains(key) && world.chunks.len()>=world.max_chunks { return false }
+    if !had_edit && material!=base && world.overrides>=world.max_overrides { return false }
+    let chunk=world.chunks.remove(key) ?? uniform(0)
+    let old_edits=chunk.edits.len()
+    if had_edit {
+        let _=chunk.edits.remove(local)
+        world.overrides-=1
+    }
+    if material!=base {
+        chunk.edits.insert(local,material)
+        world.overrides+=1
+    }
+    if old==0 {
+        chunk.occupied+=1
+        world.occupied+=1
+    }
+    if material==0 {
+        chunk.occupied-=1
+        world.occupied-=1
+    }
+    if old_edits==0 && chunk.edits.len()>0 { world.edited_chunks+=1 }
+    if old_edits>0 && chunk.edits.len()==0 { world.edited_chunks-=1 }
+    if chunk.base!=0 || chunk.edits.len()>0 { world.chunks.insert(key,move chunk) }
+    true
+}
+
+// Import authoritative coarse material runs in X-major order. Reject malformed
+// runs and partial coverage. Empty runs are skipped rather than expanded.
+pub fn from_runs(width:u64,depth:u64,height:u64,runs:Vec<u64>,max_chunks:u64,max_overrides:u64)->Option<MicroWorld> {
+    let .Some(world)=new(width,depth,height,max_chunks,max_overrides) else { return .None }
+    let capacity=width*depth*height
+    if runs.len()%2!=0 { return .None }
+    let cursor:u64=0
+    for pair in 0..runs.len()/2 {
+        let count=runs[pair*2]
+        let material=runs[pair*2+1]
+        if count==0 || count>capacity-cursor || material>12 { return .None }
+        if material!=0 {
+            if count>world.max_chunks-world.chunks.len() { return .None }
+            for offset in 0..count {
+                world.chunks.insert(cursor+offset,uniform(material.to_u8()))
+                world.occupied+=1000000
+            }
+        }
+        cursor+=count
+    }
+    if cursor!=capacity { return .None }
+    .Some(move world)
+}
+
+// Bounded XY microscope at a fixed fine Z. Each row advances X first; packet
+// runs are alternating [count, material]. Native queries do all expansion.
+pub fn slice(world:MicroWorld,x0:u64,y0:u64,z:u64,width:u64,height:u64)->Option<MicroSlice> {
+    if width<1 || height<1 || width>100 || height>100 || !cell_bounds(world,x0,y0,z) {
+        return .None
+    }
+    if width>world.width*100-x0 || height>world.depth*100-y0 { return .None }
+    let runs:Vec<u64>=[]
+    let current=material_at(world,x0,y0,z) ?? 0
+    let count:u64=0
+    for y in 0..height {
+        for x in 0..width {
+            let material=material_at(world,x0+x,y0+y,z) ?? 0
+            if material==current { count+=1 } else {
+                runs.push(count)
+                runs.push(current.to_u64())
+                current=material
+                count=1
+            }
+        }
+    }
+    runs.push(count)
+    runs.push(current.to_u64())
+    .Some(MicroSlice { x0,y0,z,width,height,runs:move runs,stats:stats(world) })
+}
+
+// Activate one existing material cell. Its occupied address remains in the
+// sparse store; the active table tracks only bounded local dynamic state.
+pub fn activate(mut world:MicroWorld,x:u64,y:u64,z:u64)->bool {
+    if !cell_bounds(world,x,y,z) || world.particles.len()+world.sleepers.len()>=10000 || world.next_id==std.u64.MAX { return false }
+    if material_at(world,x,y,z)==.Some(0) { return false }
+    let key=fine_key(world,x,y,z)
+    if world.active.contains(key) { return false }
+    if world.linked && coarse_solid(world,x,y,z) { return false }
+    for p in world.sleepers {
+        if p.x==x && p.y==y && p.z==z { return false }
+    }
+    world.active.insert(key,true)
+    world.particles.push(Grain { id:world.next_id,x,y,z,velocity_q:0,position_q:0,gravity_r:0 })
+    world.next_id+=1
+    true
+}
+
+priv fn reset_velocity(g:Grain)->Grain {
+    Grain { id:g.id,x:g.x,y:g.y,z:g.z,velocity_q:0,position_q:0,gravity_r:0 }
+}
+
+// Inelastic contact. Grains waiting on another active grain remain active;
+// after the lower grain moves, they can follow rather than falsely levitate.
+priv fn rest_contact(world:MicroWorld,g:Grain)->GrainAdvance {
+    let resting=g.z==0 || !world.active.contains(fine_key(world,g.x,g.y,g.z-1))
+    GrainAdvance { grain:reset_velocity(g),resting }
+}
+
+priv fn advance_grain(mut world:MicroWorld,p:Grain)->GrainAdvance {
+    if p.z==0 { return rest_contact(world,p) }
+    if blocked_below(world,p) { return rest_contact(world,p) }
+    // 100 fine cells per coarse edge, 240 Hz. Keep integer remainder.
+    let denominator=world.cell_mm*240*240
+    let remainder=p.gravity_r+world.gravity_mm*100*256
+    let velocity=std.num.min(8192,p.velocity_q+remainder/denominator)
+    let pos=p.position_q+velocity
+    let g=Grain { id:p.id,x:p.x,y:p.y,z:p.z,velocity_q:velocity,position_q:pos%256,gravity_r:remainder%denominator }
+    let target=p.z
+    for _ in 0..pos/256 {
+        if target==0 || blocked(world,p.x,p.y,target-1) { break }
+        target-=1
+    }
+    if target!=p.z {
+        let material=material_at(world,p.x,p.y,p.z) ?? 0
+        // Raw edits are individually atomic. Clear the source, then place
+        // at destination; if storage quota rejects the place, restore the
+        // untouched source exactly. No grain is silently removed by quotas.
+        if !set_cell_raw(mut world,p.x,p.y,p.z,0) {
+            world.quota_stalls+=1
+            return GrainAdvance { grain:reset_velocity(p),resting:false }
+        }
+        if !set_cell_raw(mut world,p.x,p.y,target,material) {
+            let _=set_cell_raw(mut world,p.x,p.y,p.z,material)
+            world.quota_stalls+=1
+            return GrainAdvance { grain:reset_velocity(p),resting:false }
+        }
+        world.check_support=true
+        let _=world.active.remove(fine_key(world,p.x,p.y,p.z))
+        world.active.insert(fine_key(world,p.x,p.y,target),true)
+        g.z=target
+    }
+    if g.z==0 || blocked_below(world,g) { return rest_contact(world,g) }
+    GrainAdvance { grain:g,resting:false }
+}
+
+// Step the active local grain set at 240 Hz. Never expand uniform chunks.
+// Velocity is capped to 32 cells per tick; every traversed cell is checked.
+// Contact is inelastic and vertical only: no rotation, cohesion or lateral forces.
+pub fn step_gravity(mut world:MicroWorld,steps:u64)->bool {
+    if steps<1 || steps>240 || world.physics_ticks>std.u64.MAX-steps { return false }
+    for _ in 0..steps {
+        if world.check_support { wake(mut world) }
+        let i:u64=0
+        while i<world.particles.len() {
+            let grain=world.particles[i]
+            let progress=advance_grain(mut world,grain)
+            if progress.resting {
+                let g=progress.grain
+                let _=world.active.remove(fine_key(world,g.x,g.y,g.z))
+                let last=world.particles.pop() ?? g
+                if i<world.particles.len() { world.particles[i]=last }
+                world.sleepers.push(g)
+            } else {
+                world.particles[i]=progress.grain
+                i+=1
+            }
+        }
+        world.physics_ticks+=1
+    }
+    true
+}
+
+// Bounded XZ microscope at fixed fine Y, starting from the lower Z row.
+// Packet y0 holds its Z origin and packet z holds its fixed Y coordinate.
+pub fn vertical_slice(world:MicroWorld,x0:u64,z0:u64,y:u64,width:u64,height:u64)->Option<MicroSlice> {
+    if width<1 || height<1 || width>100 || height>100 || !cell_bounds(world,x0,y,z0) {
+        return .None
+    }
+    if width>world.width*100-x0 || height>world.height*100-z0 { return .None }
+    let runs:Vec<u64>=[]
+    let current=material_at(world,x0,y,z0) ?? 0
+    let count:u64=0
+    for z in 0..height {
+        for x in 0..width {
+            let material=material_at(world,x0+x,y,z0+z) ?? 0
+            if material==current { count+=1 } else {
+                runs.push(count)
+                runs.push(current.to_u64())
+                current=material
+                count=1
+            }
+        }
+    }
+    runs.push(count)
+    runs.push(current.to_u64())
+    .Some(MicroSlice { x0,y0:z0,z:y,width,height,runs:move runs,stats:stats(world) })
+}
+
+test "micro grain gravity follows fixed SI drop and settles without tunneling" {
+    let .Some(w)=new(1,1,2,2,100) else { assert false }
+    assert set_cell(mut w,10,10,150,4)
+    assert set_cell(mut w,10,10,20,6)
+    assert activate(mut w,10,10,150)
+    assert !activate(mut w,10,10,150)
+    assert !set_cell(mut w,10,10,150,0)
+    assert !set_block(mut w,0,0,1,4)
+    assert step_gravity(mut w,20)
+    // Analytic drop in 20/240s is 13.625 fine cells. Semi-implicit
+    // fixed integration lands in this bounded 13..15 cell range.
+    let found:bool=false
+    for z in 135..138 { if material_at(w,10,10,z)==.Some(4) { found=true } }
+    assert found
+    assert stats(w).active_particles==1
+    assert stats(w).occupied==2
+    assert step_gravity(mut w,240)
+    assert stats(w).active_particles==0
+    assert stats(w).settled_particles==1
+    assert stats(w).occupied==2
+    assert material_at(w,10,10,21)==.Some(4)
+    assert material_at(w,10,10,20)==.Some(6)
+    assert step_gravity(mut w,240)
+    assert material_at(w,10,10,21)==.Some(4)
+    assert stats(w).physics_ticks==500
+    assert stats(w).physics_hz==240
+}
+
+test "moving vertical grain stack follows its support without permanent suspension" {
+    let .Some(w)=new(1,1,1,1,100) else { assert false }
+    assert set_cell(mut w,10,10,61,4)
+    assert set_cell(mut w,10,10,60,6)
+    assert activate(mut w,10,10,61)
+    assert activate(mut w,10,10,60)
+    assert step_gravity(mut w,240)
+    assert stats(w).active_particles==0
+    assert stats(w).settled_particles==2
+    assert stats(w).occupied==2
+    assert material_at(w,10,10,0)==.Some(6)
+    assert material_at(w,10,10,1)==.Some(4)
+    let .Some(packet)=vertical_slice(w,10,0,10,1,3) else { assert false }
+    assert packet.runs.len()==6
+    assert packet.runs[0]==1 && packet.runs[1]==6
+    assert packet.runs[2]==1 && packet.runs[3]==4
+    assert packet.runs[4]==1 && packet.runs[5]==0
+}
+
+test "micro gravity stalls at allocation quota without losing occupied matter" {
+    let .Some(w)=new(1,1,2,2,0) else { assert false }
+    assert set_block(mut w,0,0,1,5)
+    assert activate(mut w,10,10,100)
+    assert !step_gravity(mut w,0)
+    assert !step_gravity(mut w,241)
+    assert step_gravity(mut w,30)
+    assert stats(w).occupied==1000000
+    assert material_at(w,10,10,100)==.Some(5)
+    assert stats(w).quota_stalls>0
+    assert stats(w).active_particles==1
+    // One slot permits source erasure, but not a new destination override.
+    // This exercises the transactional restoration path independently.
+    let .Some(q)=new(1,1,2,2,1) else { assert false }
+    assert set_block(mut q,0,0,1,5)
+    assert activate(mut q,10,10,100)
+    assert step_gravity(mut q,30)
+    assert stats(q).occupied==1000000
+    assert stats(q).overrides==0
+    assert material_at(q,10,10,100)==.Some(5)
+    assert material_at(q,10,10,99)==.Some(0)
+    assert stats(q).quota_stalls>0
+}
+
+test "uniform blocks preserve fine cell count and independent addresses" {
+    let .Some(w)=new(2,2,2,8,20) else { assert false }
+    assert stats(w).logical_capacity==8000000
+    assert stats(w).cell_um==2500
+    assert stats(w).allocated_chunks==0
+    assert set_block(mut w,0,0,0,4)
+    assert set_block(mut w,1,0,0,6)
+    assert stats(w).occupied==2000000
+    assert set_cell(mut w,99,10,20,0)
+    assert material_at(w,99,10,20)==.Some(0)
+    assert material_at(w,98,10,20)==.Some(4)
+    assert material_at(w,100,10,20)==.Some(6)
+    assert stats(w).occupied==1999999
+    assert stats(w).overrides==1
+    assert set_cell(mut w,99,10,20,4)
+    assert stats(w).occupied==2000000
+    assert stats(w).overrides==0
+    assert stats(w).edited_chunks==0
+}
+
+test "sparse empty block releases allocation and enforces atomic quotas" {
+    let .Some(w)=new(2,2,2,1,1) else { assert false }
+    assert set_cell(mut w,5,5,5,3)
+    assert stats(w).occupied==1
+    assert stats(w).allocated_chunks==1
+    assert !set_cell(mut w,6,5,5,3)
+    assert !set_cell(mut w,100,0,0,3)
+    assert !set_block(mut w,1,0,0,4)
+    assert material_at(w,6,5,5)==.Some(0)
+    assert set_cell(mut w,5,5,5,4)
+    assert stats(w).overrides==1
+    assert stats(w).occupied==1
+    assert set_cell(mut w,5,5,5,0)
+    assert stats(w).occupied==0
+    assert stats(w).allocated_chunks==0
+    assert stats(w).overrides==0
+    assert stats(w).edited_chunks==0
+    assert set_block(mut w,1,0,0,4)
+    assert stats(w).occupied==1000000
+}
+
+test "uniform repaint discards only local edits and counts exactly" {
+    let .Some(w)=new(2,1,1,2,2) else { assert false }
+    assert set_block(mut w,0,0,0,4)
+    assert set_block(mut w,1,0,0,6)
+    assert set_cell(mut w,99,0,0,0)
+    assert set_cell(mut w,100,0,0,0)
+    assert stats(w).edited_chunks==2
+    assert set_block(mut w,0,0,0,5)
+    assert stats(w).occupied==1999999
+    assert stats(w).overrides==1
+    assert stats(w).edited_chunks==1
+    assert material_at(w,99,0,0)==.Some(5)
+    assert material_at(w,100,0,0)==.Some(0)
+    assert set_block(mut w,1,0,0,0)
+    assert stats(w).occupied==1000000
+    assert stats(w).allocated_chunks==1
+    assert stats(w).edited_chunks==0
+}
+
+test "run import bounds and cross-chunk slice are deterministic" {
+    let .Some(w)=from_runs(2,2,1,[1u64,4u64,1u64,6u64,2u64,0u64],4,1) else { assert false }
+    assert stats(w).occupied==2000000
+    let .Some(packet)=slice(w,98,0,0,4,2) else { assert false }
+    assert packet.runs.len()==8
+    assert packet.runs[0]==2 && packet.runs[1]==4
+    assert packet.runs[2]==2 && packet.runs[3]==6
+    assert packet.runs[4]==2 && packet.runs[5]==4
+    assert packet.runs[6]==2 && packet.runs[7]==6
+    assert material_at(w,200,0,0).is_none()
+    assert !set_cell(mut w,200,0,0,1)
+    assert !set_cell(mut w,0,0,0,13)
+    assert slice(w,199,0,0,2,1).is_none()
+    assert slice(w,0,0,0,101,1).is_none()
+    assert from_runs(1,1,1,[2u64,4u64],1,0).is_none()
+    assert from_runs(2,1,1,[1u64,4u64],2,0).is_none()
+    assert from_runs(1,1,1,[1u64,13u64],1,0).is_none()
+    assert from_runs(1,1,1,[0u64,4u64],1,0).is_none()
+    assert from_runs(2,1,1,[2u64,4u64],1,0).is_none()
+    assert new(192,128,96,1,1).is_none()
+}
+
+@derive(std.Json)
+pub struct Measurement {
+    pub scenario:u64
+    pub import_ns:u64
+    pub edit_ns:u64
+    pub slice_ns:u64
+    pub edit_count:u64
+    pub before:MicroStats
+    pub after:MicroStats
+}
+
+priv fn measure(id:u64)->Option<Measurement> {
+    let .Some(coarse)=vloodx.voxel.scenario(id) else { return .None }
+    let packet=vloodx.voxel.snapshot(coarse)
+    let start=std.perf.now_ns()
+    let .Some(world)=from_runs(packet.width,packet.depth,packet.height,packet.runs,1048576,100000) else { return .None }
+    let import_ns=std.perf.now_ns()-start
+    let before=stats(world)
+    let count:u64=0
+    let edit_start=std.perf.now_ns()
+    // Sample one supported bottom block, editing a bounded 100×100 slice.
+    // This is ordinary interactive material editing, not dynamics.
+    for y in 0..100 {
+        for x in 0..100 {
+            if material_at(world,x,y,0)==.Some(0) { continue }
+            if !set_cell(mut world,x,y,0,0) { return .None }
+            count+=1
+        }
+    }
+    let edit_ns=std.perf.now_ns()-edit_start
+    let slice_start=std.perf.now_ns()
+    let .Some(data)=slice(world,0,0,0,100,100) else { return .None }
+    let slice_ns=std.perf.now_ns()-slice_start
+    if before.occupied!=packet.occupied*1000000 || data.stats.occupied+count!=before.occupied { return .None }
+    .Some(Measurement { scenario:id,import_ns,edit_ns,slice_ns,edit_count:count,before:move before,after:move data.stats })
+}
+
+pub fn main()->u8 needs { std.sys.Stdio } {
+    let .Some(testbed)=new(1,1,4,4,4096) else { return 1 }
+    for n in 0..1024 {
+        if !set_cell(mut testbed,n%32,n/32,350,2) || !activate(mut testbed,n%32,n/32,350) { return 1 }
+    }
+    let start=std.perf.now_ns()
+    if !step_gravity(mut testbed,120) || stats(testbed).settled_particles!=1024 { return 1 }
+    let elapsed=std.perf.now_ns()-start
+    let idle=std.perf.now_ns()
+    if !step_gravity(mut testbed,120) || stats(testbed).occupied!=1024 { return 1 }
+    let sleep_ns=std.perf.now_ns()-idle
+    std.sys.Stdio.write_out("1024 grains 120 ticks drop_ns=$elapsed sleeping_ns=$sleep_ns\n") ?? ()
+    let results:Vec<Measurement>=[]
+    for id in 12..14 {
+        let .Some(m)=measure(id) else { return 1 }
+        results.push(move m)
+    }
+    let output=std.json.encode(results)
+    std.sys.Stdio.write_out("$output\n") ?? ()
+    0
+}
+
+// A linked coarse body owns its entire collision envelope, including carved
+// details. Independent grains occupy air chunks and obstruct coarse entry.
+priv fn coarse_solid(w:MicroWorld,x:u64,y:u64,z:u64)->bool {
+    if w.chunks.get_view(block_key(w,x/100,y/100,z/100)) is .Some(c) { return c.base!=0 }
+    false
+}
+
+priv fn blocked(w:MicroWorld,x:u64,y:u64,z:u64)->bool {
+    material_at(w,x,y,z)!=.Some(0) || (w.linked && coarse_solid(w,x,y,z))
+}
+
+priv fn blocked_below(w:MicroWorld,g:Grain)->bool {
+    g.z==0 || blocked(w,g.x,g.y,g.z-1)
+}
+
+priv fn wake(mut w:MicroWorld) {
+    w.check_support=false
+    let i:u64=0
+    while i<w.sleepers.len() {
+        let g=w.sleepers[i]
+        if blocked_below(w,g) { i+=1; continue }
+        let last=w.sleepers.pop() ?? g
+        if i<w.sleepers.len() { w.sleepers[i]=last }
+        w.active.insert(fine_key(w,g.x,g.y,g.z),true)
+        w.particles.push(g)
+    }
+}
+
+pub fn link(mut w:MicroWorld) { w.linked=true }
+
+pub fn reserved(w:MicroWorld,key:u64)->bool { w.chunks.contains(key) }
+
+pub fn relocate(mut w:MicroWorld,src:u64,dst:u64)->bool {
+    if !w.linked || dst>=w.width*w.depth*w.height || w.chunks.contains(dst) { return false }
+    if w.chunks.get_view(src) is .Some(c) {
+        if c.base==0 { return false }
+    }
+    let .Some(chunk)=w.chunks.remove(src) else { return false }
+    w.chunks.insert(dst,move chunk)
+    w.check_support=true
+    true
+}
+
+pub fn grain_id(w:MicroWorld,x:u64,y:u64,z:u64)->u64 {
+    for g in w.particles { if g.x==x && g.y==y && g.z==z { return g.id } }
+    for g in w.sleepers { if g.x==x && g.y==y && g.z==z { return g.id } }
+    0
+}
+
+pub fn configure(mut w:MicroWorld,cell_mm:u64,gravity_mm:u64)->bool {
+    if w.physics_ticks!=0 || cell_mm<50 || cell_mm>1000 || gravity_mm<1000 || gravity_mm>25000 { return false }
+    w.cell_mm=cell_mm
+    w.gravity_mm=gravity_mm
+    true
+}
+
+test "fine gravity uses configured physical edge length" {
+    let .Some(w)=new(1,1,2,2,10) else { assert false }
+    assert configure(mut w,500,9810)
+    assert stats(w).cell_um==5000
+    assert set_cell(mut w,1,1,150,2)
+    assert activate(mut w,1,1,150)
+    assert step_gravity(mut w,20)
+    assert grain_id(w,1,1,143)==1
+    assert !configure(mut w,250,9810)
+}
