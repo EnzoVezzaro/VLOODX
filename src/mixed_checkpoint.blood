@@ -1,0 +1,159 @@
+namespace vloodx.mixed_world
+
+// Schema 1: exact authoritative state, preserving array order and angular
+// velocity as well as positions, thermal ledgers and scheduler time.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SolidSave {
+    id:u64
+    material:u8
+    density:f64
+    position:vloodx.particle_fluid.Vec3
+    velocity:vloodx.particle_fluid.Vec3
+    omega:vloodx.particle_fluid.Vec3
+    edge:f64
+    inv_mass:f64
+    inv_inertia:f64
+    energy:f64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MixedSave {
+    version:u64
+    fluid:vloodx.particle_fluid.Checkpoint
+    water_ids:Vec<u64>
+    water_energy:Vec<f64>
+    solids:Vec<SolidSave>
+    thermal_active:bool
+    placed_energy_j:f64
+    external_heat_j:f64
+    resize_energy_j:f64
+    freeze_count:u64
+    thaw_count:u64
+    thermal_contacts:u64
+    ticks:u64
+    edit_mass_kg:f64
+    initial_mass_kg:f64
+    solid_contacts:u64
+    fluid_contacts:u64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MixedEnvelope {payload:str,sha256:str}
+
+priv fn digest(s:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))}
+priv fn cv(p:vloodx.particle_fluid.Vec3)->vloodx.contact3d.Vec3 {vloodx.contact3d.v(p.x,p.y,p.z)}
+priv fn finite_vec(v:vloodx.particle_fluid.Vec3)->bool {std.f64.is_finite(v.x)&&std.f64.is_finite(v.y)&&std.f64.is_finite(v.z)}
+priv fn capture(w:World)->MixedSave {
+    let solids:Vec<SolidSave>=[]
+    for i in 0..w.solids.len() {
+        let c=w.solids[i]
+        solids.push(SolidSave{id:c.id,material:c.material,density:c.density,position:pvec(c.body.position),velocity:pvec(c.body.velocity),omega:pvec(c.body.omega),edge:vloodx.contact3d.cube_edge(c),inv_mass:c.body.inv_mass,inv_inertia:c.body.inv_inertia,energy:w.solid_energy[i]})
+    }
+    MixedSave{version:1,fluid:vloodx.particle_fluid.checkpoint(w.water),water_ids:w.water_ids.clone(),water_energy:w.water_energy.clone(),solids:move solids,
+       thermal_active:w.thermal_active,placed_energy_j:w.placed_energy_j,external_heat_j:w.external_heat_j,resize_energy_j:w.resize_energy_j,freeze_count:w.freeze_count,thaw_count:w.thaw_count,thermal_contacts:w.thermal_contacts,ticks:w.ticks,edit_mass_kg:w.edit_mass_kg,initial_mass_kg:w.initial_mass_kg,solid_contacts:w.solid_contacts,fluid_contacts:w.fluid_contacts}
+}
+
+priv fn restore(p:MixedSave)->Option<World> {
+    if p.version!=1 || p.ticks!=p.fluid.tick || p.water_ids.len()!=p.fluid.positions.len() || p.water_energy.len()!=p.water_ids.len() || p.solids.len()>vloodx.cube_broadphase.solid_capacity() {return .None}
+    for x in [p.placed_energy_j,p.external_heat_j,p.resize_energy_j,p.edit_mass_kg,p.initial_mass_kg] {if !std.f64.is_finite(x) {return .None}}
+    for n in [p.freeze_count,p.thaw_count,p.thermal_contacts,p.solid_contacts,p.fluid_contacts] {if n>1000000000000000000 {return .None}}
+    if p.initial_mass_kg<0.0 || p.thaw_count>p.freeze_count {return .None}
+    let .Some(w)=new(cv(p.fluid.bounds),p.fluid.spacing) else {return .None}
+    let .Some(fluid)=vloodx.particle_fluid.restore_checkpoint(p.fluid) else {return .None}
+    w.water=move fluid
+    for i in 0..p.water_ids.len() {
+        let id=p.water_ids[i]
+        if contains_id(w,id) || !std.f64.is_finite(p.water_energy[i]) {return .None}
+        w.water_ids.push(id); w.water_energy.push(p.water_energy[i]); index_identity(mut w,id,true,i)
+        let a=water_sample(w,i)
+        let (lo,hi)=energy_limits(a)
+        if a.energy<lo-0.000001 || a.energy>hi+0.000001 {return .None}
+    }
+    for i in 0..p.solids.len() {
+        let s=p.solids[i]
+        if contains_id(w,s.id) || !finite_vec(s.omega) || !std.f64.is_finite(s.energy) ||
+           s.edge<0.02 || s.edge>0.42 || vloodx.contact3d.norm(cv(s.omega))>1000000.0 {return .None}
+        let .Some(c)=vloodx.contact3d.cube_body(s.id,s.material,cv(s.position),cv(s.velocity),s.edge,s.density) else {return .None}
+        if c.body.inv_mass!=s.inv_mass || c.body.inv_inertia!=s.inv_inertia {return .None}
+        if s.material==3 {
+            if s.density!=917.0 || std.f64.abs(s.edge-ice_edge(p.fluid.spacing))>0.000000001 {return .None}
+            // A freshly frozen parcel can be at its former fluid radius
+            // before the next solid boundary projection. Preserve that
+            // legitimate transitional pose rather than correcting it here.
+            let r=nominal_edge(w)*0.35
+            let v=s.position
+            if v.x<r || v.y<r || v.z<r || v.x>w.bounds.x-r || v.y>w.bounds.y-r || v.z>w.bounds.z-r {return .None}
+        } else {if s.edge>0.4 || !cube_inside(w,c) {return .None}}
+        c.body.omega=cv(s.omega)
+        w.solids.push(move c);w.solid_energy.push(s.energy);index_identity(mut w,s.id,false,i)
+        let a=solid_sample(w,i)
+        let (lo,hi)=energy_limits(a)
+        if a.energy<lo-0.000001 || a.energy>hi+0.000001 {return .None}
+    }
+    w.thermal_active=p.thermal_active
+    w.placed_energy_j=p.placed_energy_j;w.external_heat_j=p.external_heat_j;w.resize_energy_j=p.resize_energy_j
+    w.freeze_count=p.freeze_count;w.thaw_count=p.thaw_count;w.thermal_contacts=p.thermal_contacts
+    w.ticks=p.ticks;w.edit_mass_kg=p.edit_mass_kg;w.initial_mass_kg=p.initial_mass_kg
+    w.solid_contacts=p.solid_contacts;w.fluid_contacts=p.fluid_contacts
+    let m=solid_mass(w)+water_mass(w)
+    let e=energy_total(w)
+    if std.f64.abs(m-w.initial_mass_kg-w.edit_mass_kg)>0.000000001*std.num.max(1.0,m) ||
+       std.f64.abs(e-w.placed_energy_j-w.external_heat_j-w.resize_energy_j)>0.000000001*std.num.max(1.0,std.f64.abs(e)) {return .None}
+    .Some(move w)
+}
+
+pub fn save_checkpoint(w:World)->Option<str> {
+    let p=capture(w)
+    if !restore(p).is_some() {return .None}
+    let payload=std.json.encode(p)
+    .Some(std.json.encode(MixedEnvelope{sha256:digest(payload),payload:move payload}))
+}
+
+pub fn load_checkpoint(text:str)->Option<World> {
+    if std.bytes.of_str(text).len()>4194304 {return .None}
+    let e=try {std.json.decode<MixedEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if e.sha256!=digest(e.payload) {return .None}
+    let p=try {std.json.decode<MixedSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    restore(p)
+}
+
+test "mixed checkpoint preserves exact live continuation through freeze resize and thaw" {
+    let .Some(a)=new(vloodx.contact3d.v(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_solid(mut a,101,4,vloodx.contact3d.v(0.6,0.6,0.45),zero,0.1,1800.0)
+    assert add_water(mut a,201,vloodx.contact3d.v(1.2,1.2,0.65),zero)
+    assert add_water(mut a,202,vloodx.contact3d.v(0.6,0.6,0.75),zero)
+    assert apply_heat(mut a,201,-430000.0)
+    assert step(mut a,3)
+    assert a.freeze_count==1 && a.solids.len()==2
+    assert resize_all(mut a,0.08)
+    let .Some(text)=save_checkpoint(a) else {assert false;return}
+    let .Some(b)=load_checkpoint(text) else {assert false;return}
+    let .Some(roundtrip)=save_checkpoint(b) else {assert false;return}
+    assert roundtrip==text
+    let slot=identity_slot(a,201)
+    let .Some(s)=slot else {assert false;return}
+    let mass=1.0/a.solids[s.index].body.inv_mass
+    assert apply_heat(mut a,201,mass*440000.0)
+    assert apply_heat(mut b,201,mass*440000.0)
+    assert step(mut a,20) && step(mut b,20)
+    assert a.thaw_count==1 && b.thaw_count==1
+    let .Some(aa)=save_checkpoint(a) else {assert false;return}
+    let .Some(bb)=save_checkpoint(b) else {assert false;return}
+    assert aa==bb
+    assert std.f64.abs(snapshot(b).mass_residual_kg)<0.000000001
+    assert std.f64.abs(snapshot(b).energy_residual_j)<0.000001
+}
+
+test "mixed checkpoint rejects changed checksum and duplicate identities" {
+    let .Some(a)=new(vloodx.contact3d.v(1.0,1.0,1.0),0.1) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_solid(mut a,101,4,vloodx.contact3d.v(0.4,0.4,0.2),zero,0.1,1800.0)
+    assert add_water(mut a,201,vloodx.contact3d.v(0.8,0.8,0.6),zero)
+    let p=capture(a)
+    p.water_ids[0]=101
+    let payload=std.json.encode(p)
+    assert !load_checkpoint(std.json.encode(MixedEnvelope{payload:payload.clone(),sha256:digest(payload)})).is_some()
+    assert !load_checkpoint(std.json.encode(MixedEnvelope{payload,sha256:"invalid"})).is_some()
+}

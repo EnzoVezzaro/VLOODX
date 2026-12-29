@@ -1,0 +1,96 @@
+namespace vloodx.voxel
+
+// Schema 4 reserves all lattice dimensions as domain metadata only. The
+// coupled checkpoint owns the entire physical state, rather than grid cells.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MixedWorldCheckpoint {
+    version:u64
+    width:u64
+    depth:u64
+    height:u64
+    physical:bool
+    edge_dmm:u64
+    next_id:u64
+    tick:u64
+    origin_tick:u64
+    origin_hz:u64
+    removed:u64
+    released_total:u64
+    contact_id:u64
+    contacts:u64
+    scanned:u64
+    last_moves:u64
+    coupled:str
+}
+
+priv fn can_checkpoint_mixed(w:World)->bool {
+    w.mixed_mode && !w.cube_mode && !w.linked && w.cells.len()==0 && w.dynamic_ix.len()==0 && w.dynamic_slots.len()==0 &&
+        w.supported.len()==0 && w.width*w.depth*w.height<=1048576 && w.tick>=w.mixed_origin_tick &&
+        w.tick-w.mixed_origin_tick==vloodx.mixed_world.ticks(w.mixed) && w.gravity_mm==9810 &&
+        w.live==vloodx.mixed_world.solid_count(w.mixed)+vloodx.mixed_world.liquid_count(w.mixed)
+}
+priv fn save_mixed_checkpoint(w:World)->Option<str> {
+    if !can_checkpoint_mixed(w) {return .None}
+    let .Some(coupled)=vloodx.mixed_world.save_checkpoint(w.mixed) else {return .None}
+    let p=MixedWorldCheckpoint{version:4,width:w.width,depth:w.depth,height:w.height,physical:w.physical,edge_dmm:w.edge_dmm,next_id:w.next_id,tick:w.tick,origin_tick:w.mixed_origin_tick,origin_hz:w.mixed_origin_hz,removed:w.removed,released_total:w.released_total,contact_id:w.contact_id,contacts:w.contacts,scanned:w.scanned,last_moves:w.last_moves,coupled:move coupled}
+    let payload=std.json.encode(p)
+    let text=std.json.encode(GridEnvelope{sha256:grid_digest(payload),payload:move payload})
+    if std.bytes.of_str(text).len()>WORLD_CHECKPOINT_BYTES {return .None}
+    .Some(move text)
+}
+
+priv fn load_mixed_checkpoint(payload:str)->Option<World> {
+    let p=try {std.json.decode<MixedWorldCheckpoint>(payload)?} catch {std.json.Bad{..}=>return .None}
+    if p.version!=4 || p.width<1 || p.width>192 || p.depth<2 || p.depth>128 || p.height<1 || p.height>96 || p.width*p.depth*p.height>1048576 || p.edge_dmm<200 || p.edge_dmm>4000 || p.tick>1000000000 ||
+        p.origin_tick>p.tick || (p.origin_hz!=(if p.physical {vloodx.microcells.rate(p.edge_dmm)} else {60})) || p.next_id==0 || p.contact_id>=p.next_id ||
+        p.removed>COUNTER_LIMIT || p.released_total>COUNTER_LIMIT || p.contacts>COUNTER_LIMIT {return .None}
+    let .Some(m)=vloodx.mixed_world.load_checkpoint(p.coupled) else {return .None}
+    let q=vloodx.mixed_world.snapshot(m)
+    let pitch=p.edge_dmm.to_f64()/10000.0
+    if p.tick-p.origin_tick!=q.ticks || q.bounds.x!=p.width.to_f64()*pitch ||
+        q.bounds.y!=p.depth.to_f64()*pitch || q.bounds.z!=p.height.to_f64()*pitch {return .None}
+    let count=q.solids.len()+q.water.len()
+    if count==0 || count>p.width*p.depth*p.height || p.scanned>count || p.last_moves>count {return .None}
+    for c in q.solids {if c.id>=p.next_id {return .None}}
+    for f in q.water {if f.id>=p.next_id {return .None}}
+    let .Some(w)=new(p.width,p.depth,p.height) else {return .None}
+    w.mixed=move m
+    w.mixed_mode=true; w.physical=p.physical
+    w.mixed_origin_tick=p.origin_tick;w.mixed_origin_hz=p.origin_hz
+    w.edge_dmm=p.edge_dmm;w.tick=p.tick;w.next_id=p.next_id;w.live=count
+    w.removed=p.removed;w.released_total=p.released_total;w.contact_id=p.contact_id;w.contacts=p.contacts;w.scanned=p.scanned;w.last_moves=p.last_moves
+    w.cells=[];w.dynamic_ix=[];w.dynamic_slots=[];w.supported=[];w.dynamic=0;w.unsupported=0;w.dirty=false;w.resting=false
+    .Some(move w)
+}
+
+test "mixed checkpoint owning voxel restores native clock and continues exactly" {
+    let .Some(a)=new(12,12,12) else {assert false;return}
+    assert configure(mut a,200,9810)
+    assert put(mut a,3,3,2,4) && put(mut a,8,8,4,3)
+    assert migrate_mixed(mut a,800)
+    for _ in 0..4 {step(mut a,true)}
+    let .Some(saved)=save_mixed_checkpoint(a) else {assert false;return}
+    let e=try {std.json.decode<GridEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let .Some(b)=load_mixed_checkpoint(e.payload) else {assert false;return}
+    assert b.mixed_mode && b.cells.len()==0 && b.tick==a.tick && b.live==2
+    for _ in 0..20 {step(mut a,true);step(mut b,true)}
+    let .Some(aa)=save_mixed_checkpoint(a) else {assert false;return}
+    let .Some(bb)=save_mixed_checkpoint(b) else {assert false;return}
+    assert aa==bb
+}
+
+test "mixed checkpoint preserves wide terrain phase and subsequent physical continuation" {
+    let .Some(a)=mixed_terraces() else {assert false;return}
+    assert chill_terrace(mut a)
+    for _ in 0..4 {step(mut a,true)}
+    let .Some(saved)=save_mixed_checkpoint(a) else {assert false;return}
+    let e=try {std.json.decode<GridEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let .Some(b)=load_mixed_checkpoint(e.payload) else {assert false;return}
+    let .Some(q)=mixed_snapshot(b) else {assert false;return}
+    assert q.solids.len()==321 && q.water.len()==1279 && q.ticks==4
+    for _ in 0..4 {step(mut a,true);step(mut b,true)}
+    let .Some(aa)=save_mixed_checkpoint(a) else {assert false;return}
+    let .Some(bb)=save_mixed_checkpoint(b) else {assert false;return}
+    assert aa==bb
+}
