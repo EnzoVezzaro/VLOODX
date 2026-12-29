@@ -18,7 +18,7 @@ fs.mkdirSync("build/quality",{recursive:true});
  const click=id=>p.click("#"+id);
  const run=async(op,fn)=>{const response=reply(op);await fn();const result=await(await response).json();assert(result.state,result.error);return result.state};
  const scene=i=>run("reset",()=>p.click('[data-scenario="'+i+'"]'));
- const ready=()=>p.waitForSelector('#view[data-renderer="native"][aria-busy="false"]');
+ const ready=()=>p.waitForSelector('#view[data-renderer="native"][aria-busy="false"]:not([data-camera-preview="true"])');
  const shot=async name=>{await ready();await p.screenshot({path:"build/quality/"+name+".png"})};
  await p.goto(origin);await p.waitForSelector(".scene.active");
  const headers={Origin:origin,"X-Vloodx-Token":await p.locator('meta[name="vloodx-token"]').getAttribute("content")};
@@ -208,8 +208,9 @@ fs.mkdirSync("build/quality",{recursive:true});
  for(let n=0;n<18;n++){
   const s=await scene(n);
   if(n===16){
-   assert.equal(await p.inputValue("#renderer"),"canvas");
-   assert((await p.textContent("#viewBadge")).includes("LEGACY"));
+   await ready();
+   assert.equal(await p.inputValue("#renderer"),"native");
+   assert((await p.textContent("#viewBadge")).includes("BLOOD CPU"));
   }else{
    await ready();
    assert.equal(await p.inputValue("#renderer"),"native");
@@ -223,9 +224,7 @@ fs.mkdirSync("build/quality",{recursive:true});
   }
  }
  const coast=await scene(12);await ready();
- await p.selectOption("#renderer","canvas");await p.waitForFunction(()=>document.querySelector("#viewBadge").textContent.includes("LEGACY"));
- await p.selectOption("#renderer","gpu");await p.waitForFunction(()=>document.querySelector("#viewBadge").textContent.includes("WEBGL2"));
- await p.selectOption("#renderer","native");await ready();
+ assert.deepEqual(await p.locator("#renderer option").evaluateAll(xs=>xs.map(x=>x.value)),["native"]);await ready();
  const timings=[];
  let prior;
  const resetPacket=await run("frame",()=>click("rotate"));
@@ -249,7 +248,7 @@ fs.mkdirSync("build/quality",{recursive:true});
  assert(Buffer.from(exact.owners.buffer).equals(Buffer.from(prior.owners.buffer)));
  const recovered=await run("frame",()=>click("step"));await ready();assert(!recovered.delta);
  console.log("PASS 12 incremental frames match independent full pixels and picking, stale client recovered");
- console.log("PASS 18 scenes, legacy switch, live native ticks, median step-click to displayed frame ms",timings.sort((a,b)=>a-b)[5]);
+ console.log("PASS 18 scenes, native-only renderer, live native ticks, median step-click to displayed frame ms",timings.sort((a,b)=>a-b)[5]);
  assert.deepEqual(errors,[]);
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

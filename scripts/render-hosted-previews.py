@@ -10,10 +10,7 @@ dest.mkdir(exist_ok=True)
 lab=NativeLab()
 records=[]
 try:
- for i in (8,12,13,15,17):
-  # Planar rigid workshop has a separate legacy presentation; use a
-  # distinct text card in the UI instead of mislabeling it native.
-  if i==16:continue
+ for i in (8,12,13,15,16,17):
   state=lab.command({"op":"reset","scenario":i,"divisions":4})["state"]
   f=lab.command({"op":"frame","fw":1024,"fh":576,"zoom":1000,"detail":4,"base":0})["state"]
   assert f["tick"]==0 and not f["delta"] and f["width"]==1024 and f["height"]==576

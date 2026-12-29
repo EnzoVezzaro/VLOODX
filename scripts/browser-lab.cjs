@@ -47,9 +47,8 @@ fs.mkdirSync(dir,{recursive:true});
   for(let i=0;i<3;i++)await click("#zoomIn");
   await screenshot("market");
   await click("#fit");
-  await page.selectOption("#renderer","canvas");
-  await screenshot("reference");
-  await page.selectOption("#renderer","gpu");
+  await page.waitForSelector('#view[data-renderer="native"][aria-busy="false"]');
+  await screenshot("native");
   await page.evaluate(()=>{
    window.intervals=[];
    let last=performance.now();
