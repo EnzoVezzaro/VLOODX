@@ -150,7 +150,22 @@ priv fn write_cell(mut w:World,x:u64,y:u64,z:u64,cell:Cell)->bool {
         // Empty chunks are reclaimed immediately; dirty_version remains a
         // world-level monotonic sequence for change detection.
     } else {
+        if chunk.state==0 {
+            chunk.state=1
+            w.active_chunks+=1
+            add_active(mut w,key)
+        }
+        chunk.last_active_tick=w.tick
         w.chunks.insert(key,move chunk)
+    }
+    // Avoid neighbor work when the entire resident set is already awake.
+    if w.active_chunks<w.chunks.len() {
+        if x%16==0 && x>0 { let _=wake(mut w,x-1,y,z) }
+        if x%16==15 { let _=wake(mut w,x+1,y,z) }
+        if y%16==0 && y>0 { let _=wake(mut w,x,y-1,z) }
+        if y%16==15 { let _=wake(mut w,x,y+1,z) }
+        if z%16==0 && z>0 { let _=wake(mut w,x,y,z-1) }
+        if z%16==15 { let _=wake(mut w,x,y,z+1) }
     }
     true
 }
@@ -288,17 +303,16 @@ pub fn step_granular(mut w:World)->bool {
             [x.to_i64(),y.to_i64()+sign,z.to_i64()-1],
             [x.to_i64(),y.to_i64()-sign,z.to_i64()-1]
         ]
-        let moved:bool=false
-        for candidate in candidates {
+        let moved=for candidate in candidates {
             if candidate[0]<0 || candidate[1]<0 || candidate[2]<0 { continue }
             let dx=candidate[0].to_u64()
             let dy=candidate[1].to_u64()
             let dz=candidate[2].to_u64()
             let .Some(target)=get(w,dx,dy,dz) else { continue }
             if target.material==0 {
-                if move_cell(mut w,x,y,z,dx,dy,dz) { w.last_moves+=1; moved=true; break }
+                if move_cell(mut w,x,y,z,dx,dy,dz) { w.last_moves+=1; break true }
             }
-        }
+        } else { false }
         if !moved { deactivate_cell(mut w,key) }
     }
     true
@@ -329,6 +343,18 @@ pub struct ChunkCoord {
 pub fn active_chunks(w:World)->Vec<ChunkCoord> {
     let keys:Vec<u64>=[]
     for key in w.active_keys { keys.push(key) }
+    sorted_coords(w,mut keys)
+}
+
+// A renderer reconciles its coordinate keys with this complete resident
+// set after a world version change. Missing coordinates retire old packets.
+// Sleeping chunks must remain visible. No unbounded tombstone log is kept.
+pub fn resident_chunks(w:World)->Vec<ChunkCoord> {
+    let keys=w.chunks.keys()
+    sorted_coords(w,mut keys)
+}
+
+priv fn sorted_coords(w:World,mut keys:Vec<u64>)->Vec<ChunkCoord> {
     keys.sort()
     let coords:Vec<ChunkCoord>=[]
     for key in keys {
@@ -466,4 +492,22 @@ test "invalid edits, duplicate insertion and tick advancement are safe" {
     assert stats(w).tick==1
     assert new(0,1,1,1).is_none()
     assert new(1,1,1,0).is_none()
+}
+
+test "sparse seam edits wake sleeping neighbors and retire the last source packet" {
+    let .Some(w)=new(32,16,16,2) else { assert false }
+    assert put(mut w,15,2,2,8) && put(mut w,17,2,2,1)
+    assert sleep(mut w,15,2,2) && sleep(mut w,17,2,2)
+    assert active_chunks(w).len()==0 && resident_chunks(w).len()==2
+    assert put(mut w,16,1,2,11)
+    assert active_chunks(w).len()==2
+    let before=get(w,15,2,2)
+    let epoch=stats(w).dirty_version
+    assert move_cell(mut w,15,2,2,16,2,2)
+    assert get(w,16,2,2)==before && stats(w).occupied==3
+    assert stats(w).dirty_version>epoch && dirty_version(w,15,2,2)==.Some(0)
+    let resident=resident_chunks(w)
+    assert resident.len()==1 && resident[0].x==1
+    assert erase(mut w,16,1,2) && erase(mut w,16,2,2) && erase(mut w,17,2,2)
+    assert resident_chunks(w).len()==0
 }

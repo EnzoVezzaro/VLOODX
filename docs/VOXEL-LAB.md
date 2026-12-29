@@ -411,3 +411,14 @@ Snell refraction. Rays sample solid pigment at half-cell intervals for
 up to 12 cells. Sky radiance and attenuation are approximations. The
 floor inlay is editable material. No clock enters the optics. See
 [rest](evidence/native/pool-still.png) and [pump disturbance](evidence/native/pool-flow.png).
+
+### Standalone sparse chunk contract
+
+The separate `vloodx.chunks` API wakes an edited resident chunk and
+resident face neighbors across touched 16-cell seams. Granular activity
+has its own cell worklist. A renderer must compare `stats.dirty_version`
+with its last synchronized epoch. On change, reconcile coordinate keys
+against `resident_chunks`, evict missing keys and remesh changed chunks
+and their face neighbors, including neighbors of deletions. The sorted
+resident list includes sleeping chunks. An empty in-bounds coordinate
+returns dirty version zero, so polling just the active list is insufficient.
