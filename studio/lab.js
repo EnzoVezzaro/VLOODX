@@ -115,7 +115,7 @@ const unitLabel=u=>u==="um"?"µm":u;
 let edgeUnit="mm",edgeEditUnit="mm",edgeApplying=false;
 const currentEdge=s=>s?.cube_size_mm||s?.cell_mm||250;
 const edgeText=(mm,unit=edgeUnit)=>metric(mm/edgeUnits[unit])+" "+unitLabel(unit);
-function edgeLimits(){return state?.mixed_mode?[20,400]:[1,1000]}
+function edgeLimits(){return state?.mixed_mode||state?.cube_resize_hz===120?[20,400]:[1,1000]}
 function formatEdgeEditor(mm,unit){
  const input=$("physicalSizeInput"), [min,max]=edgeLimits(),factor=edgeUnits[unit];
  input.min=String(min/factor);input.max=String(max/factor);
