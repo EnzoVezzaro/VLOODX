@@ -1,0 +1,41 @@
+# Native oriented cuboid world (experimental)
+
+`vloodx.cuboid.OrientedWorld` is a bounded standalone native Blood rigid-body
+authority, rather than a visual rotation or a pairwise diagnostic. The existing
+voxel grid, mixed water model, renderer and public foreign handle APIs are
+unchanged. This does not make all voxel landscapes oriented rigid bodies.
+
+Create with `oriented_new(gravity,floor)`, add validated oriented cuboids with
+`oriented_add(world,id,body,fixed,friction,restitution)`, advance at 120 Hz by
+`oriented_step(world)`, query a stable ID via `oriented_body(world,id)`, and
+read `oriented_report(world)` for completed ticks, actual contact count,
+penetration residual, kinetic energy and total mobile-body momenta. All spatial
+and physical quantities use SI units. A failed step leaves the prior world
+unchanged. This source-level API is currently independent of MCP/SDK.
+
+- At most 32 bodies, half-extents 0.01–2 m, mass 0.001–100,000 kg, bounded
+  initial velocity/angular velocity, gravity magnitude ≤25 m/s². Fixed bodies
+  must be stationary. Duplicate or zero IDs and invalid inertias are rejected.
+- Complete 15-axis OBB SAT; intersection vertices from actual box edges clipped
+  against the opposing rotated slabs, projected onto the shared overlap contact
+  patch, at most eight deterministic extremal contact samples per pair.
+- Native midpoint quaternion integration with anisotropic physical inertia and
+  world angular momentum; equal/opposite impulses at the same world point use
+  each body's mass and rotated inverse inertia. Nonnegative accumulated normal
+  impulses and clamped Coulomb tangential impulses are iterated 32 times.
+- Optional stationary floor and fixed oriented box supports. Separate 12-pass
+  mass-weighted geometric overlap correction avoids adding velocity; it may
+  slightly alter orbital angular momentum and is not a fully geometric
+  constraint solver. Restitution is calculated from pre-solve closing speed.
+- Tests exercise real oblique contact and linear momentum conservation, a
+  rotating box descending onto fixed support, and a rotated two-box stack
+  over repeated native steps. The latter runs independently twice and compares
+  exact tick/energy/penetration each step. Near-zero physical angular speed is
+  normalized before axis-angle calculation, avoiding a previous invalid-axis
+  failure after friction settles a body.
+
+Scope: bounded CPU reference with direct pair search, no continuous collision
+detection, warm-start cache, arbitrary mesh colliders, large-scene broadphase,
+fluid coupling, joints, general fracture or GPU claim. High-speed tunneling and
+deeply interpenetrating initial conditions remain limitations; the documented
+stack tolerance is 0.1 mm penetration, not a universal guarantee.
