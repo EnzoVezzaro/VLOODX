@@ -212,3 +212,17 @@ then Alt-click the painted cell to activate vertical gravity. Close and step.
 Each coarse tick advances eight fine ticks. Sleeping grains retain their IDs
 and recheck support on changes. Reset clears all IDs. The separate workshop
 still runs independently. The 10,000 grain budget includes sleepers.
+
+### Lake spillway (scenario 17)
+
+Press Play to drain the upper lake over stepped bedrock into the dry plain.
+Flow resistance enables whole-parcel transport in any voxel scene. Reset to
+restore scene defaults. Gravity takes precedence over lateral head. Each
+horizontal move traverses one empty face neighbor. Credit accumulates from
+the submerged depth and open drop, while drag limits travel on flat ground.
+Resistance 64..1024 is a dimensionless game coefficient, not measured viscosity.
+Surface waves remain a separate volume-balanced displacement field.
+Bank erosion enables this flow and transfers at most one adjacent bonded
+turf cell per tick into a vacated channel as loose matter. It preserves the
+soil ID and does not estimate physical sediment loads. Ordinary storms and
+fictional effects remain authored movements.

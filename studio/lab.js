@@ -22,6 +22,7 @@ const scenarios=[
  ["15","Calibrated cube workshop","48 × 36 × 32","Quarter-meter loose cubes, 30 Hz native gravity, controlled drop, slide and stacking."],
  ["16","Tidal archipelago","160 × 120 × 40","Three tropical islands with broad native wave fields, beaches, rock shelves, foliage and a lighthouse."],
  ["17","Rolling & impacts","16 × 8 m","Planar disks · 240 Hz. A heavy wheel rolls down the incline into three lighter bodies. Step or play to see momentum transfer."],
+ ["18","Lake spillway","72 × 32 × 22","A raised lake drains through a notch into a stepped waterfall. Watch the dry plain flood, adjust resistance or release bank soil."],
 ];
 const baseColors=["#000000","#667787","#dfab53","#3bb9d4","#c37f59","#d8c0a0","#76b4c4","#4a5560","#647e57","#9b5044","#e2d6bd","#59875c","#8b6b4b"];
 let colors=baseColors;
@@ -132,6 +133,8 @@ function decodeWater(s){
 }
 function updateStats(result){
  const s=result.state;
+ $("viscosity").value=String(s.water_resistance||0);
+ $("viscosity").disabled=!!s.bodies?.length;
  $("occupied").textContent=fmt(s.occupied);$("capacity").textContent=fmt(s.width*s.depth*s.height);
  if(s.physical){$("tickRate").value="30"}
  $("tick").textContent=fmt(s.tick);$("nativeMs").textContent=(s.step_ns/1e6).toFixed(3)+" ms";
@@ -172,7 +175,7 @@ async function load(i){
   $("viewBadge").textContent=result.state.depth===1?"ORTHOGRAPHIC 2D":"ISOMETRIC 3D";$("rotate").disabled=result.state.depth===1;
   $("effect").hidden=result.state.depth===1||result.state.assembly_state!==0;
   $("weather").hidden=$("effect").hidden;$("stopFx").hidden=result.state.depth===1||(i>=9&&i<=11);$("throw").hidden=result.state.depth===1||(i>=9&&i<=11);
-  $("weather").value=String(i===6?1:i===7?2:i===8?3:4);$("effect").textContent="Run native FX";
+  $("weather").value=String(i===6?1:i===7?2:i===8?3:i===17?6:4);$("effect").textContent="Run native FX";
   $("inspector").textContent="No selection";apply(result,true);status("Native engine ready · click a voxel to edit");
  }catch(e){status(e.message)}finally{busy=false}
 }
@@ -199,6 +202,12 @@ $("effect").onclick=async()=>{if(busy||!state||state.depth===1||state.assembly_s
 };
 $("stopFx").onclick=async()=>{if(busy)return;setPlaying(false);busy=true;try{apply(await call({op:"stop_effect"}));status("Effect stopped; world preserved")}catch(e){status(e.message)}finally{busy=false}};
 $("throw").onclick=()=>{if(!state||state.depth===1||(scene>=9&&scene<=11))return;mode=mode==="drop"?"erase":"drop";$("throw").setAttribute("aria-pressed",String(mode==="drop"));document.querySelectorAll("[data-mode]").forEach(b=>b.classList.toggle("active",b.dataset.mode===mode));status(mode==="drop"?"Click a visible cell to drop a fictional sky prism":"Tool: erase")};
+$("viscosity").onchange=async()=>{
+ if(!state||busy){$("viscosity").value=String(state?.water_resistance||0);return}
+ busy=true;
+ try{apply(await call({op:"resistance",viscosity:Number($("viscosity").value)}));status("Native flow resistance updated")}
+ catch(e){status(e.message)}finally{busy=false}
+};
 $("renderer").onchange=()=>render();
 $("solver").onchange=()=>status($("solver").value==="cached"?"Support cached; only active granular/liquid cells are traversed when structures are grounded.":"Reference full scan; same movement rules.");
 $("tools").onclick=e=>{const b=e.target.closest("button[data-mode]");if(!b)return;mode=b.dataset.mode;$("throw").setAttribute("aria-pressed","false");document.querySelectorAll("[data-mode]").forEach(el=>el.classList.toggle("active",el===b));status("Tool: "+mode)};

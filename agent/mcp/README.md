@@ -100,3 +100,8 @@ tracked grains including sleepers. Coarse reset destroys the refinement.
 Scenario 16 is a planar rigid workshop. Read bodies (meters, kilograms,
 radians), planes (unit normals and offsets) and rigid_ticks (240 Hz) from
 snapshots. Step runs eight rigid ticks per world tick. Voxel edits are disabled.
+
+Scenario 17 starts hydraulic transport at resistance 128. Operation
+resistance accepts viscosity 64..1024. Snapshots report water_resistance
+and cumulative horizontal water_transfers. Effect kind 6 enables bank
+erosion. Reset clears the coefficient and counters to the scenario defaults.
