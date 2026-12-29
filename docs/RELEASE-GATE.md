@@ -2,7 +2,7 @@
 
 This is the ordered release contract for the reusable native Blood world engine, not approval to publish an incomplete version. Keep the existing pre-alpha release unchanged until the agreed production criteria are met. Run `python3 scripts/report-production-gate.py --require-ready` for the fail-closed audit of checked-in evidence; a report is not a substitute for actual exact-candidate tests and release artifacts.
 
-## 1. Qualify the engine before merging
+## 1. Qualify each engine increment before merging
 
 - Finish the outstanding native world integration, physical material/contact and persistence capabilities, including native water/ice/vapor phase transitions with preserved mass/identity/enthalpy, and actual earth, metal and crystalline solid material behavior described in [production readiness](PRODUCTION-READINESS.md) and the [matter state gate](MATERIAL-WORLD-GATE.md).
 - Keep scientific and functional tests mandatory: ordinary collisions, contact/momentum/energy, support/rotation/constraints, material identity/density, fluid/thermal conservation, exact clocks, region recovery and cross-host checkpoints. Rendering must not mutate the physical state. `scripts/validate.sh` is the repository gate; the scientific seeded and cross-feature tests are required evidence, not substitutes for runtime tests.
@@ -11,9 +11,9 @@ This is the ordered release contract for the reusable native Blood world engine,
 
 ## 2. Reconcile all open PRs
 
-At the December 29 engineering checkpoint, open PRs were [#12](https://github.com/EnzoVezzaro/vloodx/pull/12) and [#14](https://github.com/EnzoVezzaro/vloodx/pull/14). #12's `0796bb7` patch is already represented by `8cea848` in #14; both have stable patch ID `589b769e28e83b34654084039cd3bac6ae225ebe`. Verify all current heads and open PRs again at release time. Preserve the work and reconcile ancestry/content without applying the same physical change twice. Do not merge a conflicting or stale PR merely to close it: verify it against the exact integrated main candidate.
+At the earlier December 29 engineering checkpoint, open PRs were [#12](https://github.com/EnzoVezzaro/vloodx/pull/12) and [#14](https://github.com/EnzoVezzaro/vloodx/pull/14). #12's `0796bb7` patch is already represented by `8cea848` in #14; both have stable patch ID `589b769e28e83b34654084039cd3bac6ae225ebe`. Verify all current heads and open PRs again at release time. Preserve the work and reconcile ancestry/content without applying the same physical change twice. Do not merge a conflicting or stale PR merely to close it: verify it against the exact integrated main candidate.
 
-After approval of the final gates, merge the reconciled PRs to `main`, ensure no unintended open work remains, and rerun full CI on the exact main SHA before tagging. No production release claim while qualification remains open.
+Incrementally merge independently verified, green PRs to `main` as soon as possible, preserving their exact head and avoiding duplicated patches. PRs #12, #14, #15 and #16 were merged after their integration checks; production qualification remains open. At final release, reconcile any remaining PRs, ensure no unintended open work remains, and rerun full CI on the exact main SHA before tagging. Incremental main merges do not imply production readiness.
 
 ## 3. Product documentation and distribution
 
