@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import http.server
 import json
+import os
 import pathlib
 import secrets
 import select
@@ -19,6 +20,7 @@ class NativeLab:
         self.proc = subprocess.Popen([ROOT / "build/vloodx-lab"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         self.lock = threading.Lock()
         self.n = 0
+        self.output = bytearray()
         self.rpc("initialize", {"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"vloodx-studio","version":"0.1"}})
         self.send({"jsonrpc":"2.0","method":"notifications/initialized"})
 
@@ -29,12 +31,28 @@ class NativeLab:
     def rpc(self,method,params):
         self.n += 1
         self.send({"jsonrpc":"2.0","id":self.n,"method":method,"params":params})
-        if not select.select([self.proc.stdout],[],[],10)[0]:
-            self.proc.kill()
-            raise RuntimeError("Native engine response timed out")
-        line=self.proc.stdout.readline()
-        if not line:
-            raise RuntimeError("Native engine stopped")
+        deadline=time.monotonic()+10.0
+        limit=64*1024*1024
+        while True:
+            end=self.output.find(b"\n")
+            if end>=0:
+                if end>limit:
+                    self.proc.kill()
+                    raise RuntimeError("Native response exceeds limit")
+                line=bytes(self.output[:end])
+                del self.output[:end+1]
+                break
+            remaining=deadline-time.monotonic()
+            if remaining<=0 or not select.select([self.proc.stdout],[],[],remaining)[0]:
+                self.proc.kill()
+                raise RuntimeError("Native engine response timed out")
+            chunk=os.read(self.proc.stdout.fileno(),65536)
+            if not chunk:
+                raise RuntimeError("Native engine stopped")
+            self.output.extend(chunk)
+            if len(self.output)>limit:
+                self.proc.kill()
+                raise RuntimeError("Native response exceeds limit")
         reply=json.loads(line)
         if reply.get("id")!=self.n:
             raise RuntimeError("Unexpected native protocol response")
@@ -43,19 +61,55 @@ class NativeLab:
         return reply["result"]
 
     def command(self,args):
-        with self.lock:
+        if not self.lock.acquire(timeout=2):
+            raise RuntimeError("Native engine busy; retry after the current operation")
+        try:
             started=time.perf_counter_ns()
             result=self.rpc("tools/call",{"name":"vloodx_lab","arguments":args})
             elapsed=(time.perf_counter_ns()-started)/1e6
             if result.get("isError"):
                 raise ValueError(result["content"][0]["text"])
             return {"state":result["structuredContent"],"roundtrip_ms":elapsed}
+        finally:
+            self.lock.release()
 
     def close(self):
         if self.proc.poll() is None:
             self.proc.stdin.close()
             try: self.proc.wait(timeout=3)
             except subprocess.TimeoutExpired: self.proc.kill();self.proc.wait()
+
+class BoundedHTTPServer(http.server.ThreadingHTTPServer):
+    # Loopback only: independent of native simulation scheduling. Limit
+    # concurrent socket handlers so a slow local client cannot accumulate
+    # unbounded waiting threads, memory, or native commands.
+    daemon_threads=True
+    request_queue_size=16
+    def __init__(self,*args,**kwargs):
+        self.slots=threading.BoundedSemaphore(16)
+        super().__init__(*args,**kwargs)
+    def get_request(self):
+        sock,client=super().get_request()
+        sock.settimeout(5)
+        return sock,client
+    def process_request(self,request,client_address):
+        if not self.slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request,client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+    def process_request_thread(self,request,client_address):
+        try:
+            super().process_request_thread(request,client_address)
+        finally:
+            self.slots.release()
 
 def main():
     parser=argparse.ArgumentParser()
@@ -136,7 +190,7 @@ def main():
             if args and str(args[0]).startswith("POST") and len(args)>1 and str(args[1])=="200":return
             super().log_message(fmt,*args)
     try:
-        with http.server.ThreadingHTTPServer(("127.0.0.1",args.port),Handler) as server:
+        with BoundedHTTPServer(("127.0.0.1",args.port),Handler) as server:
             print(f"Vloodx native studio: http://127.0.0.1:{args.port}",flush=True)
             if args.allow_pages:
                 print(f"PAIRING TOKEN (paste only into https://enzovezzaro.github.io/vloodx/lab/): {token}",flush=True)
