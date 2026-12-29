@@ -1,0 +1,104 @@
+namespace vloodx.chunk_halo
+
+// A bounded read-only view of a 16³ chunk plus a one-cell border.
+// Geometry and solver readers get the same coordinate system. Outside-world
+// samples are distinguished from valid, unallocated (empty) cells.
+pub const EDGE:u64=18
+pub const SAMPLE_COUNT:u64=5832
+
+@derive(Copy,std.Json,std.Eq)
+pub struct Sample {
+    pub inside_world:bool
+    pub cell:vloodx.chunks.Cell
+}
+
+pub struct Halo {
+    pub coordinate:vloodx.chunks.ChunkCoord
+    pub world_version:u64
+    pub samples:Vec<Sample>
+}
+
+priv fn empty_sample(inside:bool)->Sample {
+    Sample { inside_world:inside,cell:vloodx.chunks.Cell { id:0,material:0,moved_tick:0 } }
+}
+
+// A halo is valid for a logical chunk coordinate, including allocated,
+// sleeping, and not-yet-allocated chunks. Read only; never allocates a chunk.
+pub fn snapshot(w:vloodx.chunks.World,coordinate:vloodx.chunks.ChunkCoord)->Option<Halo> {
+    let s=vloodx.chunks.stats(w)
+    if coordinate.x>=(s.width+15)/16 || coordinate.y>=(s.depth+15)/16 || coordinate.z>=(s.height+15)/16 {
+        return .None
+    }
+    let bx=(coordinate.x*16).to_i64()-1
+    let by=(coordinate.y*16).to_i64()-1
+    let bz=(coordinate.z*16).to_i64()-1
+    let samples:Vec<Sample>=[]
+    for z in 0..18 { for y in 0..18 { for x in 0..18 {
+        let wx=bx+x.to_i64()
+        let wy=by+y.to_i64()
+        let wz=bz+z.to_i64()
+        if wx<0 || wy<0 || wz<0 {
+            samples.push(empty_sample(false))
+            continue
+        }
+        if vloodx.chunks.get(w,wx.to_u64(),wy.to_u64(),wz.to_u64()) is .Some(cell) {
+            samples.push(Sample { inside_world:true,cell })
+        } else {
+            samples.push(empty_sample(false))
+        }
+    }}}
+    .Some(Halo { coordinate,world_version:s.dirty_version,samples:move samples })
+}
+
+// Relative positions use -1 through 16 on each axis.
+pub fn at(h:Halo,x:i64,y:i64,z:i64)->Option<Sample> {
+    if x< -1 || y< -1 || z< -1 || x>16 || y>16 || z>16 { return .None }
+    let i=((z+1).to_u64()*18+(y+1).to_u64())*18+(x+1).to_u64()
+    .Some(h.samples[i])
+}
+
+test "read-only halo sees stable identities across three chunk seams" {
+    let .Some(w)=vloodx.chunks.new(33,33,33,8) else { assert false }
+    assert vloodx.chunks.put(mut w,15,15,15,4)
+    assert vloodx.chunks.put(mut w,16,15,15,5)
+    assert vloodx.chunks.put(mut w,15,16,15,6)
+    assert vloodx.chunks.put(mut w,15,15,16,7)
+    assert vloodx.chunks.put(mut w,16,16,16,8)
+    let before=vloodx.chunks.stats(w)
+    let .Some(h)=snapshot(w,vloodx.chunks.ChunkCoord { x:0,y:0,z:0 }) else { assert false }
+    assert h.samples.len()==SAMPLE_COUNT
+    assert h.world_version==before.dirty_version
+    let .Some(center)=at(h,15,15,15) else { assert false }
+    let .Some(east)=at(h,16,15,15) else { assert false }
+    let .Some(north)=at(h,15,16,15) else { assert false }
+    let .Some(top)=at(h,15,15,16) else { assert false }
+    let .Some(corner)=at(h,16,16,16) else { assert false }
+    assert center.inside_world && center.cell.id==1
+    assert east.inside_world && east.cell.id==2
+    assert north.inside_world && north.cell.id==3
+    assert top.inside_world && top.cell.id==4
+    assert corner.inside_world && corner.cell.id==5
+    assert vloodx.chunks.stats(w).allocated_chunks==before.allocated_chunks
+    assert vloodx.chunks.stats(w).occupied==before.occupied
+    assert at(h,17,0,0).is_none()
+}
+
+test "halo handles partial world bounds, sleeping and erased chunks" {
+    let .Some(w)=vloodx.chunks.new(17,17,17,8) else { assert false }
+    assert vloodx.chunks.put(mut w,16,16,16,4)
+    assert vloodx.chunks.sleep(mut w,16,16,16)
+    let .Some(a)=snapshot(w,vloodx.chunks.ChunkCoord { x:1,y:1,z:1 }) else { assert false }
+    let .Some(c)=at(a,0,0,0) else { assert false }
+    let .Some(edge)=at(a,1,0,0) else { assert false }
+    let .Some(unallocated)=at(a,-1,-1,-1) else { assert false }
+    assert c.inside_world && c.cell.id==1
+    assert !edge.inside_world && edge.cell.id==0
+    assert unallocated.inside_world && unallocated.cell.id==0
+    assert snapshot(w,vloodx.chunks.ChunkCoord { x:2,y:0,z:0 }).is_none()
+    assert vloodx.chunks.erase(mut w,16,16,16)
+    let .Some(b)=snapshot(w,vloodx.chunks.ChunkCoord { x:1,y:1,z:1 }) else { assert false }
+    assert b.world_version>a.world_version
+    let .Some(gone)=at(b,0,0,0) else { assert false }
+    assert gone.inside_world && gone.cell.id==0
+    assert vloodx.chunks.stats(w).allocated_chunks==0
+}
