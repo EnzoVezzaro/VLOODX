@@ -43,7 +43,7 @@ The product MCP exposes thirteen implemented tools:
 - `vloodx_journal`: separate deterministic native GRID session with ordinary edits and steps, caller-owned save/restore JSON, and explicit publish of a reconstructed copy into the active world. It does not capture arbitrary existing scenarios/cube states.
 - `vloodx_microcells`: ordinary sparse fine-cell storage, reads, slices, grain activation and gravity. Choose separate scratch or explicitly linked active world; linked grains advance only through the active world step.
 - `vloodx_rigid`: separate native planar ordinary disks, unit planes, fixed-step gravity, pose/spin snapshots; not coupled to the voxel world.
-- `vloodx_mixed`: independent native bounded continuous solid/water world, shared 120 Hz scheduler with fluid/solid contact, stable identities, real physical resize and explicit mass ledger. Not yet the large landscape backend; no renderer or arbitrary checkpoint.
+- `vloodx_mixed`: independent native bounded continuous solid/water world, shared 120 Hz scheduler with fluid/solid contact, stable identities, real physical resize and explicit mass ledger. Native domains up to 80 m each, with bounded 512 solids and 2,048 liquid parcels; not unrestricted dense landscape physics. No standalone renderer.
 - `vloodx_hydro`: separate bounded shallow-water columns, physical spacing/depth/velocity/bed and native CFL-controlled time.
 - `vloodx_thermal`: separate ordinary water/dirt conductive thermal reference and actual phase/energy ledger.
 - `vloodx_materials`: read-only native built-in catalogue, ordinary names and physical metadata.
@@ -86,7 +86,7 @@ cc -Iinclude examples/sdk/native_consumer.c -Llib -lvloodx \
 | ABI 1 function | Contract |
 |---|---|
 | `vloodx_sdk_version()` | 1, experimental ABI revision |
-| `vloodx_sdk_capabilities()` | 4095: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission; additive ABI 1 exports |
+| `vloodx_sdk_capabilities()` | 16383: bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission, bit 12 native dry cube constraints, bit 13 atomic sparse region transitions; additive ABI 1 exports |
 | `vloodx_world_create(w,d,h)` | uint64 handle or 0; bounded by native core |
 | `vloodx_world_destroy(handle)` | 1 success, 0 invalid/retired/wrong-thread |
 | `vloodx_world_put/erase(...)` | 1 success; 0 rejected; single voxel |
