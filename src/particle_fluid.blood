@@ -176,16 +176,6 @@ priv fn kernel(f:Fluid,r2:f64)->f64 {
     coeff*q*q*q
 }
 
-// Derivative of the same normalized Poly6 kernel, not a copied Spiky kernel.
-// The gradient is in inverse meters. It points toward the neighbor.
-priv fn gradient(f:Fluid,r:Vec3)->Vec3 {
-    let h2=f.h*f.h
-    let q=1.0-length2(r)/h2
-    if q<=0.0 { return vec(0.0,0.0,0.0) }
-    let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
-    scaled(r,-6.0*coeff*q*q/h2)
-}
-
 // Support radius is the neighborhood bucket edge. The insertion threshold
 // uses smaller 0.16×spacing buckets. At 80m and minimum 20mm spacing the
 // largest bucket coordinate is 25,000, so 16 bits per axis (including
@@ -286,33 +276,47 @@ priv fn bounded(mut f:Fluid,p:Vec3)->Vec3 {
 // toward neighbors. The positive regularization has dimensions m^-2.
 priv fn project(mut f:Fluid) {
     let near=neighbors(f)
-    project_from(mut f,near)
+    let _=project_from(mut f,near)
 }
 
-priv fn project_from(mut f:Fluid,near:Vec<Vec<u64>>) {
+// Evaluate the same Poly6 and its analytic derivative from one normalized
+// radius per pair. The first projection also returns its input compression
+// diagnostic, avoiding a second density pass; correction order is unchanged.
+priv fn project_from(mut f:Fluid,near:Vec<Vec<u64>>)->f64 {
     let n=f.positions.len()
     let lambdas:Vec<f64>=[]
+    let h2=f.h*f.h
+    let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
+    let regular=0.01/h2
+    let compression=0.0
     for i in 0..n {
         let rho=kernel(f,0.0)
         let grad_i=vec(0.0,0.0,0.0)
         let sum_grad=0.0
         for j in near[i] {
             let r=minus(f.positions[i],f.positions[j])
-            rho+=kernel(f,length2(r))
-            let g=gradient(f,r)
+            let q=1.0-length2(r)/h2
+            let contribution=if q<=0.0 {0.0} else {coeff*q*q*q}
+            rho+=contribution
+            let g=if q<=0.0 {vec(0.0,0.0,0.0)} else {scaled(r,-6.0*coeff*q*q/h2)}
             grad_i=plus(grad_i,g)
             sum_grad+=length2(g)
         }
         let c=std.num.max(0.0,rho-1.0)
-        let denominator=sum_grad+length2(grad_i)+0.01/(f.h*f.h)
+        compression+=c
+        let denominator=sum_grad+length2(grad_i)+regular
         lambdas.push(-c/denominator)
     }
     let delta:Vec<Vec3>=[]
     for i in 0..n {
         let corr=vec(0.0,0.0,0.0)
         for j in near[i] {
+            let sum=lambdas[i]+lambdas[j]
+            if sum==0.0 {continue}
             let r=minus(f.positions[i],f.positions[j])
-            corr=plus(corr,scaled(gradient(f,r),lambdas[i]+lambdas[j]))
+            let q=1.0-length2(r)/h2
+            let g=if q<=0.0 {vec(0.0,0.0,0.0)} else {scaled(r,-6.0*coeff*q*q/h2)}
+            corr=plus(corr,scaled(g,sum))
         }
         // Bound the magnitude of one correction for a stable reference step.
         delta.push(limit(corr,f.spacing*0.2))
@@ -321,6 +325,7 @@ priv fn project_from(mut f:Fluid,near:Vec<Vec<u64>>) {
         let p=plus(f.positions[i],delta[i])
         f.positions[i]=bounded(mut f,p)
     }
+    if n==0 {0.0} else {compression/n.to_f64()}
 }
 
 priv fn damp_walls(f:Fluid,p:Vec3,v:Vec3)->Vec3 {
@@ -349,8 +354,7 @@ priv fn tick(mut f:Fluid) {
         f.positions[i]=bounded(mut f,predicted)
     }
     let near=neighbors(f)
-    f.pressure_before=density_from(f,near).mean_compression
-    project_from(mut f,near)
+    f.pressure_before=project_from(mut f,near)
     for _ in 0..3 { project(mut f) }
     let final_neighbors=neighbors(f)
     f.pressure_after=density_from(f,final_neighbors).mean_compression
@@ -411,6 +415,7 @@ pub fn step_with_cubes_deferred(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeB
 }
 
 pub fn refresh_contact_density(mut f:Fluid) {f.pressure_after=density(f).mean_compression}
+pub fn refresh_contact_density_from(mut f:Fluid,near:Vec<Vec<u64>>) {f.pressure_after=density_from(f,near).mean_compression}
 
 // Additional shared contact projection without a second gravity/density tick.
 // A mixed scheduler may interleave this with solid support constraints.
@@ -752,4 +757,19 @@ test "large sparse liquid domain keeps distant bucket keys unique and rebuilds i
     let .Some(q)=position_at(f,0) else {assert false;return}
     assert !add(mut f,vec(q.x+0.004,q.y,q.z),vec(0.0,0.0,0.0))
     assert f.positions.len()==64
+}
+
+test "fused native projection reports identical input compression without a separate density pass" {
+    let .Some(f)=new(vec(1.0,1.0,1.0),0.1) else {assert false;return}
+    for y in 0..10 {
+        for x in 0..10 {
+            assert add(mut f,vec(0.25+x.to_f64()*0.035,0.25+y.to_f64()*0.035,0.5),vec(0.0,0.0,0.0))
+        }
+    }
+    let near=neighbors(f)
+    let before=density_from(f,near).mean_compression
+    assert before>0.0
+    let fused=project_from(mut f,near)
+    assert fused==before
+    assert density(f).mean_compression<before
 }
