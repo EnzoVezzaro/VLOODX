@@ -40,10 +40,11 @@ function frameRequest(){
  const live=playing, moving=cameraMoving;
  const maxW=moving?672:live?(liveTier===1?768:960):1920;
  const maxH=moving?400:live?(liveTier===1?432:540):1280;
- const factor=Math.min(devicePixelRatio||1,maxW/width,maxH/height,Math.sqrt(2073600/(width*height)));
+ const fullFactor=Math.min(devicePixelRatio||1,1920/width,1280/height,Math.sqrt(2073600/(width*height)));
+ const factor=Math.min(fullFactor,maxW/width,maxH/height);
  const requested=Number($("detail").value);
  const limit=moving?2:live?liveTier:16;
- return {op:"frame",fw:Math.max(96,Math.floor(width*factor)),fh:Math.max(96,Math.floor(height*factor)),
+ return {op:"frame",fw:Math.max(96,Math.floor(width*factor)),fh:Math.max(96,Math.floor(height*factor)),fit_width:Math.max(96,Math.floor(width*fullFactor)),fit_height:Math.max(96,Math.floor(height*fullFactor)),
   pan_x:Math.round(panX*factor),pan_y:Math.round(panY*factor),turn:rotation,
   zoom:Math.max(1,Math.min(16000,Math.round(zoom*1000))),grid:showGrid,shadows:prefs.shadows,detail:(live||moving)?Math.min(limit,requested||limit):requested};
 }

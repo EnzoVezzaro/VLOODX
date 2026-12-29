@@ -18,13 +18,13 @@ Download the matching **versioned** archive and SHA-256 checksums from [Releases
 For a user-local install, inspect the version-pinned installer first, then run it:
 
 ```sh
-curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.7.3/install.sh
+curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.7.4/install.sh
 bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 vloodx doctor
 ```
 
-The installer downloads only the named platform archive, compares its SHA-256 against the release manifest, extracts into `~/.local/share/vloodx/v0.7.3`, and adds the three executable links to `~/.local/bin`. It refuses to replace unrelated files. Set `VLOODX_PREFIX` to choose another user-owned location. It does not modify shell startup files, register MCP, install dependencies or start a server. macOS binaries are unsigned developer builds. The binary archive does not require the Blood compiler to run; Python 3 is used for the optional configuration and lab helper.
+The installer downloads only the named platform archive, compares its SHA-256 against the release manifest, extracts into `~/.local/share/vloodx/v0.7.4`, and adds the three executable links to `~/.local/bin`. It refuses to replace unrelated files. Set `VLOODX_PREFIX` to choose another user-owned location. It does not modify shell startup files, register MCP, install dependencies or start a server. macOS binaries are unsigned developer builds. The binary archive does not require the Blood compiler to run; Python 3 is used for the optional configuration and lab helper.
 
 ## 2. Make an agent ready
 
