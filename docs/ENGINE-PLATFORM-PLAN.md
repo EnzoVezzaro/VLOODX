@@ -19,7 +19,7 @@ Support both grid-native worlds (2D pixels, 3D voxels, sparse microcells) and hy
 |---|---|---|
 | Blood 0.0.26 toolchain / CI | Implemented | Native check, test, lint, build and integration workflows. |
 | 2D pixel world | Partial | Bounded grid, stable IDs, stone/sand/water-like movement and conservation tests. |
-| 3D voxel world | Partial | Individually editable cells, authored bonds, connectivity support release and limited loose-cell motion. |
+| Sparse granular solver | Partial | Native Blood cell-granular step with deterministic active-cell order, gravity/diagonal movement, settled-cell sleep and local neighbor wake-up; no continuous contact, fluid coupling or general granular friction model. |\n| 3D voxel world | Partial | Individually editable cells, authored bonds, connectivity support release and limited loose-cell motion. |
 | Fine microcells | Partial | Sparse microcell prototype and Matter Lab microscope; not a general world storage backend. |
 | Materials | Partial | 24 typed starter material definitions; not yet wired into every solver. |
 | Continuous motion | Partial | SoA and uniform-grid collision prototype; limited contacts, not unified with grid solver. |
