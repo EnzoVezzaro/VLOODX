@@ -40,12 +40,13 @@ function cameraMotion(){
 function nativeView(){return true}
 // Fixed quality: neither playback state nor an active gesture can change
 // the selected native framebuffer sampling or material LOD.
+function materialSurfaceAvailable(s){return !!s&&s.depth>1&&!s.cube_mode&&!s.mixed_mode&&!s.oriented_mode&&!s.bodies?.length}
 function frameRequest(){
  const factor=Math.min(devicePixelRatio||1,1920/width,1280/height,Math.sqrt(2073600/(width*height)));
  const fw=Math.max(96,Math.floor(width*factor)),fh=Math.max(96,Math.floor(height*factor));
  return {op:"frame",fw,fh,fit_width:fw,fit_height:fh,
    pan_x:Math.round(panX*factor),pan_y:Math.round(panY*factor),turn:rotation,
-   zoom:1000,grid:showGrid,shadows:prefs.shadows,detail:Number($("detail").value)};
+   zoom:1000,grid:showGrid,shadows:prefs.shadows,detail:Number($("detail").value),...(materialSurfaceAvailable(state)&&$("surfaceMaterials").value==="recipe"?{surface_materials:true}:{})};
 }
 function requestFrame(advanceSteps=0){
  frameSerial++;
@@ -408,6 +409,7 @@ $("viscosity").onchange=()=>{
  enqueue(async()=>{apply(await call({op:"resistance",viscosity}));status("Native flow resistance updated")});
 };
 $("detail").onchange=()=>render();
+$("surfaceMaterials").onchange=()=>render();
 $("solver").onchange=()=>status($("solver").value==="cached"?"Active-cell traversal enabled":"Dense reference traversal enabled");
 for(const id of ["tools","climateTools","belt"])$(id).onclick=e=>{
  const b=e.target.closest("button[data-mode]");if(!b||b.disabled)return;
@@ -499,6 +501,7 @@ new ResizeObserver(resize).observe(canvas);
 function render(){
  if(!state||!grid||width<1||height<1)return;
  $("detail").disabled=state.depth===1||state.cube_mode||state.mixed_mode;
+ $("surfaceMaterials").disabled=!materialSurfaceAvailable(state);
  requestFrame();
 }
 function pick(px,py){

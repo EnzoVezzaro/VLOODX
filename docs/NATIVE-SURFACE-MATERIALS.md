@@ -33,3 +33,8 @@ Observed at source c522d78 + this patch: 960×540, 96,863 actual face primitives
 Future: use cached mip/average sampling for minified surfaces, extend material coverage to independent/mixed/rotated authorities with equivalent owner/depth and physical invariance tests, then measure with the same 1080p camera and world on actual supported hardware. No new GPU/photorealistic claim.
 
 Independent target M2 actual 960×540 city recheck: all 138,354 changed RGB pixels, 96,863 faces, depth/ownership and physical state checks reproduced; alternating cold medians basic 24.927 ms vs material quality 26.584 ms (+6.65%). This remains explicit opt-in, not a faster renderer. [M2 raw six-pair evidence](../benchmarks/results/m2-native-surface-study-2026-12-29.json).
+
+## Public opt-in (additive ABI 1)
+The C SDK global capability bit 32 advertises the feature. Existing callers pass unchanged flags and retain default quality. In scalar and pooled `vloodx_world_render_pixels[_parallel]`, flags bit 2 opts into native material detail (e.g. 5 shadows+material, 1 standard shadows); bits 3 and above reject. `vloodx_world_surface_materials_supported(handle)` reports accepted 3D native grid authority, and returns 0 for unsupported, invalid or retired handles. Unsupported requests fail even on size queries and do not write buffers.
+
+Local MCP `vloodx_world` accepts `surface_materials:true` on `frame` and `frame_full` only. Other operations and unsupported worlds reject before mutation. Matter Lab offers a separate explicit selector, Standard by default and disabled for unsupported authority; no automatic changes in LOD, physical size or clock. Run `python3 scripts/verify-surface-material-adapters.py` with native SDK/MCP.
