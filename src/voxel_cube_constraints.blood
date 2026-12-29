@@ -1,0 +1,371 @@
+namespace vloodx.voxel
+
+// Bounded dry independent cube constraints. Only link topology, pins
+// and warm-within-substep multipliers are stored here. CubeBody position,
+// velocity, mass and material in World remain the single authority.
+@derive(Copy)
+priv struct CubeDistanceLink {
+    priv id:u64
+    priv first:u64
+    priv second:u64
+    priv rest_m:f64
+    priv compliance_m_per_n:f64
+    priv lambda:f64
+}
+@derive(std.Json)
+pub struct CubeDistanceState {
+    pub id:u64
+    pub first_id:u64
+    pub second_id:u64
+    pub rest_m:f64
+    pub compliance_m_per_n:f64
+    pub length_m:f64
+    pub residual_m:f64
+    pub signed_force_n:f64
+}
+@derive(std.Json)
+pub struct CubeConstraintReport {
+    pub pins:u64
+    pub links:u64
+    pub iterations:u64
+    pub singular:u64
+    pub max_extension_m:f64
+    pub max_residual_m:f64
+    pub max_pair_overlap_m:f64
+    pub max_pair_closing_mps:f64
+    pub elastic_energy_j:f64
+}
+priv fn reset_cube_link_multipliers(mut w:World) {
+    for i in 0..w.cube_links.len() {w.cube_links[i].lambda=0.0}
+}
+pub fn constrained_cube_authority(w:World)->bool {
+    w.cube_mode && (w.cube_pins.len()>0 || w.cube_links.len()>0)
+}
+priv fn cube_index(w:World,id:u64)->Option<u64> {
+    if id==0 {return .None}
+    for i in 0..w.cube_bodies.len() {if w.cube_bodies[i].id==id {return .Some(i)}}
+    .None
+}
+pub fn cube_pinned(w:World,id:u64)->bool {
+    for p in w.cube_pins {if p==id {return true}}
+    false
+}
+pub fn pin_cube(mut w:World,id:u64,pinned:bool)->bool {
+    if !w.cube_mode || w.cube_bodies.len()>128 {return false}
+    let .Some(i)=cube_index(w,id) else {return false}
+    if cube_pinned(w,id)==pinned {return true}
+    if pinned {
+        let body=w.cube_bodies[i]
+        let r=body.body.radius
+        let p=body.body.position
+        let pitch=w.edge_dmm.to_f64()/10000.0
+        if !(p.x>=r&&p.y>=r&&p.z>=r&&p.x<=w.width.to_f64()*pitch-r&&p.y<=w.depth.to_f64()*pitch-r) {return false}
+        // Do not turn an unresolved overlap between two ordinary cubes
+        // into an immovable incompatible constraint.
+        for k in 0..w.cube_bodies.len() {
+            if k==i || !cube_pinned(w,w.cube_bodies[k].id) {continue}
+            if cube_pair_residual(body,w.cube_bodies[k]).penetration_m>0.0000001 {return false}
+        }
+        w.cube_pins.push(id)
+        w.cube_bodies[i].body.velocity=vloodx.contact3d.v(0.0,0.0,0.0)
+        w.cube_bodies[i].body.omega=vloodx.contact3d.v(0.0,0.0,0.0)
+    } else {
+        let remaining:Vec<u64>=[]
+        for p in w.cube_pins {if p!=id {remaining.push(p)}}
+        w.cube_pins=move remaining
+    }
+    reset_cube_link_multipliers(mut w)
+    w.resting=false
+    true
+}
+pub fn add_cube_distance(mut w:World,id:u64,first_id:u64,second_id:u64,rest_m:f64,compliance_m_per_n:f64)->bool {
+    if !w.cube_mode || w.cube_bodies.len()>128 || w.cube_links.len()>=512||id==0||first_id==second_id||
+        !((compliance_m_per_n==0.0||compliance_m_per_n>=0.000000000001)&&compliance_m_per_n<=1000000.0) {return false}
+    let .Some(a)=cube_index(w,first_id) else {return false}
+    let .Some(b)=cube_index(w,second_id) else {return false}
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let extent=vloodx.contact3d.v(w.width.to_f64()*pitch,w.depth.to_f64()*pitch,w.height.to_f64()*pitch)
+    let minrest=w.cube_bodies[a].body.radius+w.cube_bodies[b].body.radius
+    if !(rest_m>=minrest&&rest_m<=vloodx.contact3d.norm(extent)) {return false}
+    for link in w.cube_links {if link.id==id {return false}}
+    w.cube_links.push(CubeDistanceLink{id,first:a,second:b,rest_m,compliance_m_per_n,lambda:0.0})
+    reset_cube_link_multipliers(mut w)
+    w.resting=false
+    true
+}
+pub fn remove_cube_distance(mut w:World,id:u64)->bool {
+    let remaining:Vec<CubeDistanceLink>=[]
+    let found=false
+    for link in w.cube_links {
+        if link.id==id {found=true}
+        else {remaining.push(link)}
+    }
+    if !found {return false}
+    w.cube_links=move remaining
+    reset_cube_link_multipliers(mut w)
+    w.resting=false
+    true
+}
+priv fn link_length(w:World,c:CubeDistanceLink)->f64 {
+    vloodx.contact3d.norm(vloodx.contact3d.sub(w.cube_bodies[c.first].body.position,w.cube_bodies[c.second].body.position))
+}
+pub fn cube_constraint(w:World,id:u64)->Option<CubeDistanceState> {
+    if !w.cube_mode {return .None}
+    for c in w.cube_links {
+        if c.id!=id {continue}
+        let length=link_length(w,c)
+        // All constrained world substeps use 120Hz.
+        let force=c.lambda*14400.0
+        return .Some(CubeDistanceState{id,first_id:w.cube_bodies[c.first].id,second_id:w.cube_bodies[c.second].id,
+            rest_m:c.rest_m,compliance_m_per_n:c.compliance_m_per_n,length_m:length,
+            residual_m:std.f64.abs(length-c.rest_m+c.compliance_m_per_n*force),signed_force_n:force})
+    }
+    .None
+}
+pub fn cube_constraint_report(w:World)->Option<CubeConstraintReport> {
+    if !w.cube_mode || w.cube_bodies.len()>128 {return .None}
+    let r=CubeConstraintReport{pins:w.cube_pins.len(),links:w.cube_links.len(),iterations:if constrained_cube_authority(w) {32} else {0},singular:0,
+        max_extension_m:0.0,max_residual_m:0.0,max_pair_overlap_m:0.0,max_pair_closing_mps:0.0,elastic_energy_j:0.0}
+    for c in w.cube_links {
+        let length=link_length(w,c)
+        if length<0.0000000001 {r.singular+=1}
+        let error=length-c.rest_m
+        r.max_extension_m=std.num.max(r.max_extension_m,std.f64.abs(error))
+        r.max_residual_m=std.num.max(r.max_residual_m,std.f64.abs(error+c.compliance_m_per_n*c.lambda*14400.0))
+        if c.compliance_m_per_n>0.0 {r.elastic_energy_j+=0.5*error*error/c.compliance_m_per_n}
+    }
+    let contact=small_cube_residual(w)
+    r.max_pair_overlap_m=contact.penetration_m
+    r.max_pair_closing_mps=contact.closing_mps
+    .Some(r)
+}
+priv fn cube_constraints_allow_resize(w:World,edge:f64)->bool {
+    if w.cube_links.len()==0 && w.cube_pins.len()==0 {return true}
+    for c in w.cube_links {if edge>c.rest_m {return false}}
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let radius=edge*0.5
+    for i in 0..w.cube_bodies.len() {
+        let a=w.cube_bodies[i]
+        if !cube_pinned(w,a.id) {continue}
+        let p=a.body.position
+        if !(p.x>=radius&&p.y>=radius&&p.z>=radius&&p.x<=w.width.to_f64()*pitch-radius&&p.y<=w.depth.to_f64()*pitch-radius) {return false}
+        for j in i+1..w.cube_bodies.len() {
+            let b=w.cube_bodies[j]
+            if !cube_pinned(w,b.id) {continue}
+            let d=vloodx.contact3d.sub(p,b.body.position)
+            if std.f64.abs(d.x)<edge-0.0000001&&std.f64.abs(d.y)<edge-0.0000001&&std.f64.abs(d.z)<edge-0.0000001 {return false}
+        }
+    }
+    true
+}
+priv fn constrained_position_boundary(mut c:vloodx.contact3d.CubeBody,xmax:f64,ymax:f64) {
+    if c.body.inv_mass==0.0 {return}
+    let r=c.body.radius
+    c.body.position.x=std.num.max(r,std.num.min(xmax-r,c.body.position.x))
+    c.body.position.y=std.num.max(r,std.num.min(ymax-r,c.body.position.y))
+    c.body.position.z=std.num.max(r,c.body.position.z)
+}
+// Use the same native AABB contact resolver's geometric correction with
+// zero velocities on the temporary contact copies. Applying this to the
+// actual cube centers interleaves positional contacts and elastic links;
+// angular and velocity impulses are resolved once from the reconstructed
+// velocities after the positional sweeps.
+priv fn constrained_position_contacts(mut w:World,xmax:f64,ymax:f64) {
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    for i in 0..w.cube_bodies.len() {constrained_position_boundary(mut w.cube_bodies[i],xmax,ymax)}
+    for i in 0..w.cube_bodies.len() {
+        for j in i+1..w.cube_bodies.len() {
+            if cube_pair_residual(w.cube_bodies[i],w.cube_bodies[j]).penetration_m<=0.000000001 {continue}
+            let a=vloodx.contact3d.copy_cube(w.cube_bodies[i])
+            let b=vloodx.contact3d.copy_cube(w.cube_bodies[j])
+            a.body.velocity=zero
+            a.body.omega=zero
+            b.body.velocity=zero
+            b.body.omega=zero
+            let .Some(hit)=vloodx.contact3d.cube_contact(a,b,0.0,0.0) else {continue}
+            w.cube_bodies[i].body.position=hit.a.body.position
+            w.cube_bodies[j].body.position=hit.b.body.position
+            constrained_position_boundary(mut w.cube_bodies[i],xmax,ymax)
+            constrained_position_boundary(mut w.cube_bodies[j],xmax,ymax)
+        }
+    }
+}
+priv fn constrained_substep(mut w:World,dt:f64,xmax:f64,ymax:f64)->bool {
+    let start:Vec<vloodx.contact3d.Vec3>=[]
+    let gravity=w.gravity_mm.to_f64()/1000.0
+    for i in 0..w.cube_bodies.len() {
+        let b=w.cube_bodies[i].body
+        start.push(b.position)
+        if b.inv_mass==0.0 {continue}
+        w.cube_bodies[i].body.velocity.z-=gravity*dt
+        w.cube_bodies[i].body.position=vloodx.contact3d.add(b.position,vloodx.contact3d.mul(w.cube_bodies[i].body.velocity,dt))
+    }
+    for i in 0..w.cube_links.len() {w.cube_links[i].lambda=0.0}
+    for _ in 0..32 {
+        for i in 0..w.cube_links.len() {
+            let c=w.cube_links[i]
+            let a=w.cube_bodies[c.first].body
+            let b=w.cube_bodies[c.second].body
+            let .Some(p)=vloodx.xpbd.project_distance(a.position,b.position,a.inv_mass,b.inv_mass,
+                c.rest_m,c.compliance_m_per_n,c.lambda,dt) else {return false}
+            w.cube_bodies[c.first].body.position=p.first
+            w.cube_bodies[c.second].body.position=p.second
+            w.cube_links[i].lambda=p.lambda
+        }
+        constrained_position_contacts(mut w,xmax,ymax)
+    }
+    for i in 0..w.cube_bodies.len() {
+        let b=w.cube_bodies[i].body
+        if b.inv_mass>0.0 {w.cube_bodies[i].body.velocity=vloodx.contact3d.mul(vloodx.contact3d.sub(b.position,start[i]),1.0/dt)}
+    }
+    let _=solve_small_cube_contacts(mut w,xmax,ymax)
+    true
+}
+priv fn step_constrained_cube_bodies(mut w:World)->bool {
+    let count=w.cube_bodies.len()
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let xmax=w.width.to_f64()*pitch
+    let ymax=w.depth.to_f64()*pitch
+    let dt=1.0/120.0
+    let saved:Vec<vloodx.contact3d.CubeBody>=[]
+    let saved_links=w.cube_links.clone()
+    // Static inverse mass is temporary only during constraint/contact
+    // solving. The authoritative material density and physical mass
+    // remain the original body's properties after the substep.
+    for i in 0..count {
+        let c=vloodx.contact3d.copy_cube(w.cube_bodies[i])
+        saved.push(move c)
+        if cube_pinned(w,w.cube_bodies[i].id) {
+            w.cube_bodies[i].body.inv_mass=0.0
+            w.cube_bodies[i].body.inv_inertia=0.0
+        }
+    }
+    let valid=constrained_substep(mut w,dt,xmax,ymax)
+    if valid {valid=constrained_substep(mut w,dt,xmax,ymax)}
+    let moved:u64=0
+    for i in 0..count {
+        let b=w.cube_bodies[i].body
+        if !(b.position.x>=-1000000.0&&b.position.x<=1000000.0&&b.position.y>=-1000000.0&&b.position.y<=1000000.0&&
+            b.position.z>=-1000000.0&&b.position.z<=1000000.0&&b.velocity.x>=-1000000.0&&b.velocity.x<=1000000.0&&
+            b.velocity.y>=-1000000.0&&b.velocity.y<=1000000.0&&b.velocity.z>=-1000000.0&&b.velocity.z<=1000000.0&&
+            b.omega.x>=-1000000.0&&b.omega.x<=1000000.0&&b.omega.y>=-1000000.0&&b.omega.y<=1000000.0&&
+            b.omega.z>=-1000000.0&&b.omega.z<=1000000.0) {valid=false}
+        if vloodx.contact3d.norm(vloodx.contact3d.sub(b.position,saved[i].body.position))>0.00001 {moved+=1}
+        w.cube_bodies[i].body.inv_mass=saved[i].body.inv_mass
+        w.cube_bodies[i].body.inv_inertia=saved[i].body.inv_inertia
+    }
+    if !valid {
+        w.cube_bodies=move saved
+        w.cube_links=move saved_links
+        return false
+    }
+    w.scanned=count
+    w.last_moves=moved
+    true
+}
+
+test "authoritative constrained cubes retain identity and match ordinary hanging spring equilibrium" {
+    let .Some(w)=new(8,8,16) else {assert false;return}
+    assert configure(mut w,250,9810)
+    assert put(mut w,3,3,5,4) && put(mut w,3,3,6,1)
+    let bottom=w.cells[ix(w,3,3,5)].id
+    let top=w.cells[ix(w,3,3,6)].id
+    assert resize_blocks(mut w,1250)
+    let mass=1.0/w.cube_bodies[0].body.inv_mass
+    let weight=mass*9.81
+    let alpha=0.001
+    let rest=0.25-alpha*weight
+    assert pin_cube(mut w,top,true)
+    assert constrained_cube_authority(w)
+    assert add_cube_distance(mut w,111,top,bottom,rest,alpha)
+    assert !add_cube_distance(mut w,111,top,bottom,rest,alpha)
+    assert move_cube_center(mut w,1,top,875.0,875.0,1800.0).is_none()
+    let bottom_start=w.cube_bodies[0].body.position
+    let top_start=w.cube_bodies[1].body.position
+    for _ in 0..240 {
+        step(mut w,true)
+        let .Some(link)=cube_constraint(w,111) else {assert false;return}
+        assert std.f64.abs(link.length_m-0.25)<0.00000001
+        assert std.f64.abs(-link.signed_force_n-weight)<0.00000001
+        assert link.residual_m<0.00000001
+    }
+    assert w.tick==240 && w.live==2
+    assert vloodx.contact3d.norm(vloodx.contact3d.sub(w.cube_bodies[0].body.position,bottom_start))<0.00000001
+    assert vloodx.contact3d.norm(vloodx.contact3d.sub(w.cube_bodies[1].body.position,top_start))<0.00000001
+    assert w.cube_bodies[0].id==bottom && w.cube_bodies[0].material==4 && w.cube_bodies[1].id==top
+    assert std.f64.abs(1.0/w.cube_bodies[0].body.inv_mass-mass)<0.00000001
+    let .Some(r)=cube_constraint_report(w) else {assert false;return}
+    assert r.pins==1 && r.links==1 && r.max_residual_m<0.00000001 && r.singular==0
+    // Physical resize retains pins, link topology and fixed centers.
+    assert !resize_blocks(mut w,2500)
+    assert resize_blocks(mut w,1000)
+    let .Some(after)=cube_constraint(w,111) else {assert false;return}
+    assert after.rest_m==rest && after.first_id==top && after.second_id==bottom && after.signed_force_n==0.0
+    assert cube_pinned(w,top)
+    assert remove_cube_distance(mut w,111) && pin_cube(mut w,top,false)
+    assert !cube_pinned(w,top) && !constrained_cube_authority(w)
+}
+
+priv fn ordinary_tether_fixture()->Option<World> {
+    let .Some(w)=new(12,12,20) else {return .None}
+    if !configure(mut w,250,9810) || !put(mut w,5,5,0,1)||!put(mut w,5,5,2,4)||!put(mut w,5,5,5,12) {return .None}
+    let base=w.cells[ix(w,5,5,0)].id
+    let bob=w.cells[ix(w,5,5,2)].id
+    let anchor=w.cells[ix(w,5,5,5)].id
+    if !resize_blocks(mut w,1250)||!pin_cube(mut w,base,true)||!pin_cube(mut w,anchor,true)||
+        !add_cube_distance(mut w,200,anchor,bob,1.25,0.005) {return .None}
+    .Some(move w)
+}
+test "authoritative tethered ordinary cube contacts fixed solid and native raster follows actual motion" {
+    let .Some(w)=ordinary_tether_fixture() else {assert false;return}
+    let .Some(replay)=ordinary_tether_fixture() else {assert false;return}
+    let view=View{width:240,height:160,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:false,detail:1}
+    let .Some(before)=raster_buffer(mut w,view) else {assert false;return}
+    let id=w.cube_bodies[1].id
+    let material=w.cube_bodies[1].material
+    let base=w.cube_bodies[0].body.position
+    let anchor=w.cube_bodies[2].body.position
+    let initial=w.cube_bodies[1].body.position.z
+    for _ in 0..180 {
+        step(mut w,true)
+        step(mut replay,true)
+    }
+    let .Some(r)=cube_constraint_report(w) else {assert false;return}
+    let .Some(link)=cube_constraint(w,200) else {assert false;return}
+    let b=w.cube_bodies[1].body
+    assert w.tick==180 && w.live==3 && w.cube_bodies[1].id==id && w.cube_bodies[1].material==material
+    assert b.position.z<initial-0.2
+    assert std.f64.abs(b.position.z-(base.z+0.125))<0.000001
+    assert r.max_pair_overlap_m<0.000001 && r.max_pair_closing_mps<0.00001
+    assert vloodx.contact3d.norm(b.velocity)<0.00001
+    assert vloodx.contact3d.norm(vloodx.contact3d.sub(w.cube_bodies[0].body.position,base))<0.00000001
+    assert vloodx.contact3d.norm(vloodx.contact3d.sub(w.cube_bodies[2].body.position,anchor))<0.00000001
+    assert std.f64.abs(link.length_m-(anchor.z-base.z-0.125))<0.000001
+    // Contact compression is a physical nonzero strain, not a missed
+    // constraint; multiplier residual remains explicit.
+    assert r.max_extension_m>0.05 && r.max_residual_m<0.000001
+    assert w.cube_links[0].lambda==replay.cube_links[0].lambda
+    assert b.position.z==replay.cube_bodies[1].body.position.z && b.velocity.z==replay.cube_bodies[1].body.velocity.z
+    let .Some(after)=raster_buffer(mut w,view) else {assert false;return}
+    assert before.pixels!=after.pixels
+    let packet=snapshot(w)
+    assert packet.cube_mode&&packet.cube_count==3&&packet.tick==180
+}
+
+// A short actual native World benchmark of the same ordinary tether/contact
+// fixture used by the deterministic and raster test, not a separate solver.
+pub fn benchmark_constrained_world()->u8 needs {std.sys.Stdio} {
+    let .Some(w)=ordinary_tether_fixture() else {return 1}
+    let initial=w.cube_bodies[1].body.position.z
+    let times:Vec<u64>=[]
+    for i in 0..181 {step(mut w,true);if i>0 {times.push(w.step_ns)}}
+    let .Some(r)=cube_constraint_report(w) else {return 1}
+    let .Some(c)=cube_constraint(w,200) else {return 1}
+    let z=w.cube_bodies[1].body.position.z
+    let velocity=vloodx.contact3d.norm(w.cube_bodies[1].body.velocity)
+    times.sort()
+    let median=times[90].to_f64()/1000.0
+    let p95=times[170].to_f64()/1000.0
+    std.sys.Stdio.write_out("ordinary constrained World ticks=${w.tick} bodies=${w.live} pins=${r.pins} links=${r.links} initial_height_m=$initial final_height_m=$z velocity_mps=$velocity max_overlap_m=${r.max_pair_overlap_m} max_closing_mps=${r.max_pair_closing_mps} elastic_compression_m=${r.max_extension_m} link_residual_m=${r.max_residual_m} force_n=${c.signed_force_n} median_step_us=$median p95_step_us=$p95\n") ?? ()
+    if r.max_pair_overlap_m<0.000001 && velocity<0.00001 && r.max_residual_m<0.000001 {0} else {1}
+}
