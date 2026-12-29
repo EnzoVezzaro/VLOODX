@@ -51,6 +51,8 @@ python3 studio/serve.py --port 4193
 
 Open [localhost:4193](http://127.0.0.1:4193/). The local HTTP adapter forwards bounded commands to the compiled native Blood process. The UI presents simulation results, not a second physics engine.
 
+The v0.7.0 developer preview includes the five-world/thirteen-lab library, actual Blood-rendered thumbnails, accessible tools, live resolution, and a reproducibly verified [same-world integration test](docs/evidence/2026-12-29-v070-integrated/README.md). This is still a bounded experimental engine.
+
 Explore the native voxel scenes, granular and liquid fixtures, gravity and supports, island landscapes, hand editing, sparse fine detail, graphical diagnostics and weather controls. The default 3D view uses Blood for projection, shading, depth, picking and rasterization. The browser displays the frame and forwards controls. The legacy reference views, grain microscope and rigid workshop use separate presentation paths. See [Matter Lab contract](docs/VOXEL-LAB.md) for the exact supported details.
 
 ![Native Matter Lab with the coastal plaza](docs/evidence/native/fine-fit.png)

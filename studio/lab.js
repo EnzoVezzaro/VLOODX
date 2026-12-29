@@ -257,12 +257,37 @@ let playing=false,mode="hand",width=0,height=0,transform=null,drag=null,renderMs
 let requestCount=0,showGrid=false,loopToken=0,clockLast=0,clockDebt=0;
 const fmt=n=>typeof n==="string"&&/^\d{16,}$/.test(n)?BigInt(n).toLocaleString("en-US"):Number(n).toLocaleString("en-US");
 const metric=n=>Number(n.toPrecision(9));
+const worlds=new Set([8,12,13,15,17]);
+const sceneKinds=["Granular · 2D","Fluid · 2D","Structures","Structures","City","Stress test","Sandbox","Atmosphere","Water","Micro · 2D","Micro · 3D","Contacts","Coast","Highlands","Contacts","Islands","Planar · legacy view","Lake"];
 scenarios.forEach((s,i)=>{
  const b=document.createElement("button");b.className="scene";b.dataset.scenario=i;
- const num=document.createElement("em");num.textContent=s[0];const body=document.createElement("div");
- const label=document.createElement("b");label.textContent=s[1];const dimensions=document.createElement("small");dimensions.textContent=s[2];
- body.append(label,dimensions);b.append(num,body);b.onclick=()=>load(i);$("scenes").append(b);
+ b.setAttribute("aria-label",s[1]+" · "+s[2]+" · "+sceneKinds[i]);
+ b.setAttribute("aria-current","false");
+ const preview=document.createElement("span");preview.className="scene-preview";
+ if(i===16) {const tag=document.createElement("span");tag.className="scene-planar";tag.textContent="2D";preview.append(tag)}
+ else{const img=document.createElement("img");img.src="/thumbnails/"+String(i).padStart(2,"0")+".webp";img.alt="";img.loading="lazy";img.width=256;img.height=144;preview.append(img)}
+ const num=document.createElement("em");num.textContent=s[0];preview.append(num);
+ const body=document.createElement("div");body.className="scene-info";
+ const label=document.createElement("b");label.textContent=s[1];
+ const kind=document.createElement("span");kind.className="scene-kind";kind.textContent=sceneKinds[i];
+ const dimensions=document.createElement("small");dimensions.textContent=s[2];
+ body.append(kind,label,dimensions);b.append(preview,body);b.onclick=()=>load(i);$("scenes").append(b);
 });
+function filterScenes(filter){
+ let count=0;
+ for(const b of $("sceneFilter").children)b.setAttribute("aria-pressed",String(b.dataset.filter===filter));
+ for(const button of $("scenes").children){
+  const nature=worlds.has(Number(button.dataset.scenario));
+  button.hidden=filter!=="all"&&nature!==(filter==="nature");
+  if(!button.hidden)count++;
+ }
+ $("sceneCount").textContent=count+" "+(filter==="nature"?"worlds":filter==="labs"?"physics labs":"scenes")+" · native frame previews";
+}
+$("sceneFilter").onclick=e=>{
+ const option=e.target.closest("button[data-filter]");
+ if(option)filterScenes(option.dataset.filter);
+};
+filterScenes("nature");
 function status(text){$("status").textContent=text}
 function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?1000/Number($("tickRate").value):0}playing=value;$("play").querySelector("span").textContent=value?"Pause":"Play";
  $("play").title=value?"Pause simulation":"Play simulation";
@@ -270,7 +295,7 @@ function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance
 async function call(args){
  const response=await fetch("/api/lab",{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)});
  // Preserve exact u64 counts beyond the JavaScript safe integer range.
- const result=args.op.startsWith("micro_")?JSON.parse((await response.text()).replace(/("(?:occupied|logical_capacity)"\s*:\s*)(\d{16,})/g,'$1"$2"')):await response.json();
+ const result=(args.op.startsWith("micro_")||args.op==="resolution")?JSON.parse((await response.text()).replace(/("(?:occupied|logical_capacity)"\s*:\s*)(\d{16,})/g,'$1"$2"')):await response.json();
  if(!response.ok)throw new Error(result.error||"Native engine error");
  requestCount++; return result;
 }
@@ -411,7 +436,8 @@ function tool(next){
  $("throw").title=aiming?"Cancel aiming (Esc)":"Select a target in the world";
  $("throw").querySelector("span").textContent=aiming?"Cancel aim":"Aim bomb";
  document.body.classList.toggle("aiming",aiming);
- document.querySelector(".hint").textContent=aiming?"Click a voxel to drop · Esc cancels":mode==="hand"?"Drag to lift · Wheel while holding for depth · Esc cancels":mode==="pan"?"Drag to move the camera · Wheel to zoom":"Click a pixel · Shift-drag to pan · Wheel to zoom";
+ const hints={paint:"Place "+$("material").selectedOptions[0].text+" on a face",erase:"Erase · "+$("radius").selectedOptions[0].text,inspect:"Click to inspect material and identity",ripple:"Click water to send a ripple",micro_open:"Select a block · Shift for adjacent air",cut_column:"Click to remove a vertical column"};
+ document.querySelector(".hint").textContent=hints[mode]||climateTips[mode]||(aiming?"Click a voxel to drop · Esc cancels":mode==="hand"?"Drag to lift · Wheel while holding for depth · Esc cancels":mode==="pan"?"Drag to move the camera · Wheel to zoom":"Click a pixel · Shift-drag to pan · Wheel to zoom");
  for(const button of document.querySelectorAll("[data-mode]")){
   const selected=button.dataset.mode===mode;
   button.classList.toggle("active",selected);button.setAttribute("aria-pressed",String(selected));
@@ -428,7 +454,8 @@ async function resetScene(i){
  document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
  nativeImage=null;scene=i;rotation=0;zoom=prefs.zoom;panX=panY=0;tool(rigid?"pan":"hand");setPalette(i);
  for(const b of document.querySelectorAll(".scene")){
-  b.classList.toggle("active",Number(b.dataset.scenario)===i);
+  const selected=Number(b.dataset.scenario)===i;
+  b.classList.toggle("active",selected);b.setAttribute("aria-current",String(selected));
   b.setAttribute("aria-pressed",String(b.classList.contains("active")));
  }
  $("sceneName").textContent=scenarios[i][1];$("description").textContent=scenarios[i][3];
@@ -460,8 +487,9 @@ async function loop(generation=loopToken){
  if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps))}
  if(playing&&generation===loopToken)setTimeout(()=>loop(generation),Math.max(2,quantum-clockDebt))
 }
-$("hand").onclick=()=>tool("hand");
-$("pan").onclick=()=>tool("pan");
+for(const id of ["radius","material"])$(id).addEventListener("change",()=>{
+ if(mode==="paint"||mode==="erase")tool(mode);
+});
 $("play").onclick=()=>{if(playing)setPlaying(false);else enqueue(resume)};
 $("step").onclick=()=>action(()=>advance());
 $("reset").onclick=()=>load(scene);
@@ -482,8 +510,15 @@ $("throw").onclick=()=>{
  status(mode==="drop"?"Choose a voxel for the arcade prism":"Aim cancelled");
 };
 document.addEventListener("keydown",e=>{
- if(e.key==="Escape"&&!document.querySelector("dialog[open]")){
-  cancelDrag();tool(state?.bodies?.length?"pan":"hand");
+ if(document.querySelector("dialog[open]")||e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||e.target.closest("input,select,textarea,[contenteditable]"))return;
+ if(e.key==="Escape"){
+  cancelDrag();tool(state?.bodies?.length?"pan":"hand");return;
+ }
+ if(!state||drag||e.repeat)return;
+ if(e.code==="Space"&&e.target.closest("button,summary,a"))return;
+ const button=e.code==="Space"?$("play"):e.key==="."?$("step"):/^[1-6]$/.test(e.key)?$("belt").children[Number(e.key)-1]:null;
+ if(button&&!button.disabled){
+  e.preventDefault();button.click();canvas.focus({preventScroll:true});
  }
 });
 $("bomb").onclick=()=>{
@@ -513,9 +548,9 @@ $("renderer").onchange=()=>{
  resize()
 };
 $("solver").onchange=()=>status($("solver").value==="cached"?"Active-cell traversal enabled":"Dense reference traversal enabled");
-for(const id of ["tools","climateTools"])$(id).onclick=e=>{
+for(const id of ["tools","climateTools","belt"])$(id).onclick=e=>{
  const b=e.target.closest("button[data-mode]");if(!b||b.disabled)return;
- tool(b.dataset.mode);status("Tool · "+b.textContent);
+ tool(b.dataset.mode);status("Tool · "+(b.querySelector("span")?.textContent||b.textContent));
 };
 const defaults={divisions:100,edge:0,gravity:9810,zoom:1,shadows:true,auto:true};
 const prefKey="vloodx.settings.v1";

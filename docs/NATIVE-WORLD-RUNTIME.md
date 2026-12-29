@@ -39,6 +39,10 @@ A headless example creates a sparse world, assigns materials, adds benign object
 - Run the native test selector `blood test -k halo --show-output`. Full CI must remain green after subsequent integration.
 - Every later change must keep a dense oracle for small worlds until full-payload parity is demonstrated; avoid introducing a second mutable source of truth. Physical pitch and render LOD are separate contracts.
 
+## Verified integrated preview
+
+The [v0.7.0 coastal-world verification](evidence/2026-12-29-v070-integrated/README.md) runs actual native gravity, live detail, water, phase change, heat contacts, weather and one fine edit in one unreset world, with reproducible state checks and browser pixel parity. It is a partial vertical slice, not acceptance of all eight gates.
+
 ## Benchmark and release rules
 
 Use the measured baseline from [independent CI artifact verification](evidence/benchmarks/2026-12-29-ci-artifact-verification.md). The sample results are for distinct runner environments; preserve them individually. Use `benchmarks/` for reproducible raw data and methodology. Update the README capability table and public SDK/MCP contracts only once the corresponding acceptance gate passes.

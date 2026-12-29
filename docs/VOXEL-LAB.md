@@ -422,3 +422,9 @@ against `resident_chunks`, evict missing keys and remesh changed chunks
 and their face neighbors, including neighbors of deletions. The sorted
 resident list includes sleeping chunks. An empty in-bounds coordinate
 returns dirty version zero, so polling just the active list is insufficient.
+
+### World library and integrated verification
+
+The World Library opens on five landscapes and separates thirteen focused labs. Seventeen thumbnails are captured from idle native Blood frames, then cropped for navigation; the planar rigid workshop is explicitly labelled as a separate presentation. The thumbnails do not substitute for the live scene. Use the six accessible tool slots, keys 1–6, period to step, and Space to play/pause. On mobile the tool belt remains touch-sized.
+
+Run `python3 scripts/verify-unified-world.py` after building the native lab to exercise the same coastal world without resetting it between gravity, resolution, waves, thermal phase changes, atmospheric sampling and microcell edits. Run `node scripts/browser-unified-world.cjs PORT` only in a disposable lab; it checks the actual browser framebuffer, filters, keyboard and mobile controls. See [v0.7.0 integrated verification](evidence/2026-12-29-v070-integrated/README.md).

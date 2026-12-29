@@ -25,6 +25,25 @@ fs.mkdirSync("build/quality",{recursive:true});
  const inspect=async({x,y,z})=>(await(await p.request.post(origin+"/api/lab",{headers,data:{op:"inspect",x,y,z}})).json()).state;
  await ready();assert.equal(await p.inputValue("#renderer"),"native");
  await click("settings");if(await p.isChecked("#autoPlay"))await click("autoPlay");await click("saveSettings");
+ await p.click('[data-filter="nature"]');
+ assert.equal(await p.locator(".scene:visible").count(),5);
+ await p.click('[data-filter="labs"]');assert.equal(await p.locator(".scene:visible").count(),13);
+ await p.click('[data-filter="all"]');assert.equal(await p.locator(".scene:visible").count(),18);
+ await p.locator("#view").focus();
+ for(const [i,mode] of ["hand","pan","inspect","paint","erase","ripple"].entries()){
+  await p.keyboard.press(String(i+1));
+  assert.equal(await p.getAttribute('#belt [aria-pressed=true]',"data-mode"),mode);
+ }
+ await p.keyboard.press("Escape");assert.equal(await p.getAttribute("#hand","aria-pressed"),"true");
+ await run("step",()=>p.keyboard.press("."));await ready();
+ await p.setViewportSize({width:390,height:844});await ready();
+ const fits=await p.locator("#belt").evaluate(el=>[...el.children].every(b=>{
+  const r=b.getBoundingClientRect();
+  return r.left>=0&&r.right<=innerWidth&&r.width>=40&&r.height>=44;
+ }));
+ assert(fits);await shot("mobile-belt");
+ await p.setViewportSize({width:1560,height:990});await ready();
+ console.log("PASS scene filters, keyboard and touch-sized tool slots");
  const about=p.locator("#aboutBlood summary");
  assert.equal(await p.locator("#brandFilm").getAttribute("src"),null);
  for(const [path,type] of [["brand.css","text/css"],["brand.svg","image/svg+xml"],["brand-motion.mp4","video/mp4"]]){

@@ -186,3 +186,7 @@ change to any allowed ratio. With exceptions use integer refinements
 or homogeneous integer reductions. The transaction rejects tracked grains,
 incompatible material edits and allocation overruns before replacing state.
 World dimensions, parent IDs and tick remain unchanged. A reset is separate.
+
+### Live world resolution and native LOD
+
+`vloodx_lab` accepts `{"op":"resolution","divisions":8}` without resetting the active world. Aligned edits and quotas are validated; an unsupported resize is rejected rather than discarded. A fine logical resolution is not a guarantee that every cell is physically resolved at full scene scale. Native `frame` detail supports adaptive 0, 1, 2, 4, 8, and 16; the actual selected LOD is returned as `detail`. A fit view may reduce the requested LOD when projected cells are too small.
