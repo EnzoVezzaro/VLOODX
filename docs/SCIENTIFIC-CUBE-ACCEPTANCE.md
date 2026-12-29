@@ -36,3 +36,7 @@ The standalone benchmark returns **1** if the declared stack gate fails. Test an
 The resize mass was 29.6875 kg → 3.7109375 kg, with zero mass, inertia, center and linear-velocity residuals against the stated model. Its editor mechanical energy discontinuity was −1,314.159 J; the modeled delta residual was 2.27e-13 J.
 
 The failing ordinary AABB stack is a real known limitation, not acceptable general stack fidelity. A single contact test alone would not reveal this. Angular dynamics, contact force accuracy for arbitrary arrangements, continuous collision detection, full structural constitutive laws and coupled fluids require separate evidence.
+
+## Aligned dispatch correction
+
+The native dispatcher now selects the exact separated-column projection at **any** eligible body count. The small aligned stack re-run measured zero overlap, zero center error and zero residual velocity; it now passes identically to the large aligned case. All eight selected scientific, resize, terrain and hand-release tests passed. This does not bypass genuine general motion: the explicitly off-grid fixture still reaches the AABB fallback and measured the same failing result above. The standalone engineering benchmark still returns **1**, intentionally.
