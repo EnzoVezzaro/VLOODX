@@ -25,12 +25,12 @@ tool, not an authenticated hosted service.
 
 ## Controls
 
-- Eighteen scenarios: granular sandbox (2D), fluid barrier
-  (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase, gravity and contacts, Caribbean coastal plaza, river highlands, calibrated cube workshop, tidal archipelago, rolling and impacts, and lake spillway.
+- Nineteen scenarios: granular sandbox (2D), fluid barrier
+  (2D), hollow voxel structures, support bridge, isometric city, city stress, prism burst, storm vortex, living fountain, micro glass workshop and micro ceramic vase, gravity and contacts, Caribbean coastal plaza, river highlands, calibrated cube workshop, tidal archipelago, rolling and impacts, lake spillway, and dry Highlands.
 - Play/pause, single-step, reset, 1/2/5 steps per request.
 - Dense reference solver or active-cell optimized solver.
 - Atmospheric selector: rain, wind, rainstorm, coastal long wave (tsunami approximation), and ember shower (bounded heat input, not a combustion or meteor-impact model). Each lasts ten seconds of native simulation time, then stops applying new environmental forcing; accepted water and resulting movement persist. Rain uses the existing native moisture/runoff ledger, and wind couples to the liquid surface. The models are bounded game-simulation approximations, not validated meteorological CFD.
-- The Blood CPU view has a depth-tested grid option, rotation, fit, pan and focus. Camera zoom controls are removed from Matter Lab. Click **Cube edge** and enter millimeters to change physical cuboid extents at unchanged centers in supported solid-only scenes (up to 4,096 independent axis-aligned bodies). The native solver subsequently moves the bodies through contact and gravity. Larger, liquid and linked fine-grid worlds reject the command; see [independent physical sizing](INDEPENDENT-CUBE-SIZE.md). Live and paused frames keep the same resolution and selected detail. Full-HD 60 FPS is not yet qualified. Automatic settling pauses after native activity stops; explicit Play continues.
+- The Blood CPU view has a depth-tested grid option, rotation, fit, pan and focus. Camera zoom controls are removed from Matter Lab. Click **Cube edge** and enter millimeters to change physical cuboid extents at unchanged centers in supported solid-only scenes (small arbitrary axis-aligned bodies or large aligned dry terrain with 60 Hz vertical contacts). The native solver subsequently moves the bodies through contact and gravity. Large lateral or enlarging edits beyond original pitch, liquids and linked fine-grid worlds reject unsupported commands; see [independent physical sizing](INDEPENDENT-CUBE-SIZE.md). Live and paused frames keep the same resolution and selected detail. Full-HD 60 FPS is not yet qualified. Automatic settling pauses after native activity stops; explicit Play continues.
 - Erase exactly one cell by default, or select a bounded spherical brush.
   Paint adjacent cells of any supported material. Inspect stable identity.
 

@@ -1,6 +1,6 @@
 # Independent physical cube sizing (implementation gate)
 
-**Status:** bounded solid-only native worlds now support live physical cube edge edits through Matter Lab. Large landscapes, liquids, linked fine edits, angular motion and full cross-material coupling remain unimplemented.
+**Status:** native solid-only worlds now support live physical cube edge edits. Large aligned dry landscapes support shrinking to at most their original pitch and 60 Hz independent vertical contacts. Mixed liquids, linked fine edits, arbitrary large-world lateral motion, angular motion and full cross-material coupling remain unimplemented.
 
 The physical act of resizing is distinct from camera projection, global lattice pitch, and microcell subdivision. Existing Vloodx voxel worlds still tie cell volume to address spacing. Changing only that spacing would move every object's center and therefore fails the requested behavior. Changing only surface dimensions would leave fake contacts. Neither is allowed.
 
@@ -18,4 +18,4 @@ The native `vloodx.contact3d.CubeBody` contract introduces independent center, e
 
 Native unit tests prove a resized ordinary cube keeps its center and material identity, has recalculated mass, and then falls to the new half-edge ground contact in native fixed steps. A two-cube contact test proves shrinking opens a gap and enlarging produces an AABB overlap that the existing native contact resolver separates without moving the cube during the resize transaction. These two tests passed alongside the full native suite (172/172) on Apple Silicon.
 
-Native integration adds exact per-body positions, fixed-step gravity, a spatial contact index, and a native body raster. Chrome verified two sequential edits of 1,734 cubes (250 → 125 → 175 mm), retaining identity count, time, and fixed framing; 175 native tests passed. Supported: bounded solid-only scenes with at most 4,096 bodies. An ineligible resize is rejected without changing the world. This is not yet landscape-wide coupled physics.
+Native integration adds exact per-body positions, fixed-step gravity, a spatial contact index, and a native body raster. Chrome verified two sequential edits of 1,734 cubes (250 → 125 → 175 mm), retaining identity count, time, and fixed framing; 175 native tests passed in that candidate; later tests cover native hand release and large dry worlds. Supported: small solid-only scenes allow general axis-aligned contact; the aligned large dry path has been benchmarked with 215,448 bodies at 60 Hz (median 4.494 ms solver time, p95 4.963 ms). Large worlds may shrink to the original pitch and support vertical hand releases. An ineligible resize is rejected without changing the world. This is not yet landscape-wide coupled physics.

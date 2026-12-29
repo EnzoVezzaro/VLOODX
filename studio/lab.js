@@ -168,6 +168,7 @@ function updateStats(result){
   const lines=[];
   if(flow)lines.push(flow,"Origin "+env.x0+", "+env.y0+" · "+env.wet+"/64 wet","Hydro "+fmt(env.hydro_steps)+" · CFD "+fmt(env.cfd_steps));
   if(env.supply_nl)lines.push("Rain · "+env.rain_ticks+" ticks left","Runoff "+fmt(env.runoff_cells)+" cells · Soil "+(env.soil_nl/1e9).toFixed(2)+" L","Stored "+(env.retained_nl/1e9).toFixed(2)+" L · Eroded "+fmt(env.eroded));
+  if(env.runoff_transport_nl)lines.push("Downhill runoff "+(env.runoff_transport_nl/1e9).toFixed(2)+" L · "+fmt(env.runoff_moves)+" moves");
   if(s.wind?.length)lines.push("Breeze · "+s.wind.length/2+" samples");
   if(env.thermal_contacts)lines.push("Heat exchanges "+fmt(env.thermal_contacts));
   $("climateReport").textContent=lines.join("\n");
