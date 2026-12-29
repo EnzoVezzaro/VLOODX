@@ -15,6 +15,8 @@ priv struct IdentitySlot { liquid:bool
 
 pub struct World {
     priv bounds:vloodx.contact3d.Vec3
+    priv baffle:Option<vloodx.cuboid.StaticBox>
+    priv baffle_contacts:u64
     priv identity_slots:Map<u64,IdentitySlot>
     priv seed_bins:Map<(i64,i64,i64),Vec<IdentitySlot>>
     priv seed_pitch:f64
@@ -110,7 +112,7 @@ priv fn pvec(p:vloodx.contact3d.Vec3)->vloodx.particle_fluid.Vec3 {
 
 pub fn new(bounds:vloodx.contact3d.Vec3,spacing:f64)->Option<World> {
     let .Some(water)=vloodx.particle_fluid.new(pvec(bounds),spacing) else {return .None}
-    .Some(World {bounds,identity_slots:Map.new(),seed_bins:Map.new(),seed_pitch:0.0,seed_valid:false,water:move water,water_ids:[],water_energy:[],vapor:[],moisture:[],absorbed_count:0,moisture_transfers:0,drained_count:0,drain_credits:[],max_soil_edge:0.0,vaporized_count:0,condensed_count:0,ambient_heat_j:0.0,solids:[],solid_energy:[],materials:vloodx.materials.defaults(),thermal_active:false,placed_energy_j:0.0,external_heat_j:0.0,resize_energy_j:0.0,freeze_count:0,thaw_count:0,thermal_contacts:0,ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
+    .Some(World {bounds,baffle:.None,baffle_contacts:0,identity_slots:Map.new(),seed_bins:Map.new(),seed_pitch:0.0,seed_valid:false,water:move water,water_ids:[],water_energy:[],vapor:[],moisture:[],absorbed_count:0,moisture_transfers:0,drained_count:0,drain_credits:[],max_soil_edge:0.0,vaporized_count:0,condensed_count:0,ambient_heat_j:0.0,solids:[],solid_energy:[],materials:vloodx.materials.defaults(),thermal_active:false,placed_energy_j:0.0,external_heat_j:0.0,resize_energy_j:0.0,freeze_count:0,thaw_count:0,thermal_contacts:0,ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
 }
 
 priv fn contains_id(w:World,id:u64)->bool {id==0 || w.identity_slots.contains(id)}
@@ -167,10 +169,10 @@ priv fn mixed_pair_coefficients(a:u8,b:u8)->(f64,f64) {
 }
 
 pub fn add_solid(mut w:World,id:u64,material:u8,position:vloodx.contact3d.Vec3,velocity:vloodx.contact3d.Vec3,edge:f64,density:f64)->bool {
-    if w.solids.len()>=vloodx.cube_broadphase.solid_capacity() || contains_id(w,id) || material==3 || edge<0.02 || edge>0.4 ||
+    if (w.baffle.is_some() && w.solids.len()>=64) || w.solids.len()>=vloodx.cube_broadphase.solid_capacity() || contains_id(w,id) || material==3 || edge<0.02 || edge>0.4 ||
        vloodx.contact3d.norm(velocity)>edge*48.0 {return false}
     let .Some(c)=mixed_cube_body(id,material,position,velocity,edge,density) else {return false}
-    if !cube_inside(w,c) {return false}
+    if !cube_inside(w,c) || baffle_blocks_cube(w,c) {return false}
     let radius=vloodx.particle_fluid.spacing(w.water)*0.35
     prepare_seed_index(mut w,edge)
     for slot in seed_candidates(w,c.body.position) {
@@ -193,11 +195,12 @@ pub fn add_solid(mut w:World,id:u64,material:u8,position:vloodx.contact3d.Vec3,v
 }
 
 pub fn add_water(mut w:World,id:u64,position:vloodx.contact3d.Vec3,velocity:vloodx.contact3d.Vec3)->bool {
-    if contains_id(w,id) || w.water_ids.len()+w.vapor.len()+w.moisture.len()>=vloodx.particle_fluid.liquid_capacity() {return false}
+    if (w.baffle.is_some() && w.water_ids.len()+w.vapor.len()+w.moisture.len()>=256) || contains_id(w,id) || w.water_ids.len()+w.vapor.len()+w.moisture.len()>=vloodx.particle_fluid.liquid_capacity() {return false}
     let p=pvec(position)
     let radius=vloodx.particle_fluid.spacing(w.water)*0.35
     if !std.f64.is_finite(position.x) || !std.f64.is_finite(position.y) || !std.f64.is_finite(position.z) ||
         position.x<0.0 || position.y<0.0 || position.z<0.0 || position.x>w.bounds.x || position.y>w.bounds.y || position.z>w.bounds.z {return false}
+    if baffle_blocks_sphere(w,position,radius) {return false}
     prepare_seed_index(mut w,0.0)
     for slot in seed_candidates(w,position) {
         if !slot.liquid && occupied_water(w.solids[slot.index],p,radius) {return false}
@@ -259,6 +262,7 @@ priv fn support_cached(mut w:World,passes:u64,mut index:vloodx.cube_broadphase.I
                 }
             }
         }
+        project_baffle_solids(mut w)
     }
 }
 
@@ -283,13 +287,19 @@ pub fn resize_all(mut w:World,edge:f64)->bool {
         // The slightly larger ice collider reflects its lower density.
         let actual=if c.material==3 {ice_edge(edge)} else {edge}
         let .Some(next)=vloodx.contact3d.resize_cube(c,actual) else {return false}
-        if !cube_inside(w,next) {return false}
+        if !cube_inside(w,next) || baffle_blocks_cube(w,next) {return false}
         replacement.push(move next)
     }
     let before=solid_mass(w)+water_mass(w)+vapor_mass(w)
     let energy_before=energy_total(w)
     let old_water_mass=vloodx.particle_fluid.parcel_mass(w.water)
     for parcel in w.vapor {if !vapor_inside(w,parcel.position,edge*0.35) {return false}}
+    if w.baffle.is_some() {
+        for i in 0..w.water_ids.len() {
+            let .Some(p)=vloodx.particle_fluid.position_at(w.water,i) else {return false}
+            if baffle_blocks_sphere(w,cv(p),edge*0.35) {return false}
+        }
+    }
     if !vloodx.particle_fluid.resize_spacing(mut w.water,edge) {return false}
     let water_ratio=vloodx.particle_fluid.parcel_mass(w.water)/old_water_mass
     for i in 0..w.water_energy.len() {w.water_energy[i]*=water_ratio}
@@ -319,13 +329,13 @@ pub fn step(mut w:World,steps:u64)->bool {
             constrain(mut w.solids[i],w.bounds)
         }
         support_cached(mut w,4,mut index)
-        let .Some(contacts)=vloodx.particle_fluid.step_with_cubes_deferred_cached(mut w.water,mut w.solids,mut index) else {return false}
+        let .Some(contacts)=step_boundary_water(mut w,mut index) else {return false}
         let touched=contacts>0
         w.fluid_contacts+=std.num.min(std.u64.MAX-w.fluid_contacts,contacts)
         for _ in 0..3 {
             for i in 0..w.solids.len() {constrain(mut w.solids[i],w.bounds)}
             support_cached(mut w,2,mut index)
-            let .Some(extra)=vloodx.particle_fluid.couple_cubes_deferred_cached(mut w.water,mut w.solids,mut index) else {return false}
+            let .Some(extra)=couple_boundary_water_cached(mut w,mut index) else {return false}
             if extra>0 {touched=true}
             w.fluid_contacts+=std.num.min(std.u64.MAX-w.fluid_contacts,extra)
         }

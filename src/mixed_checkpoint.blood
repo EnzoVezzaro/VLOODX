@@ -67,6 +67,9 @@ priv struct MixedDrainSave {
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct MixedBaffleSave {version:u64,base:str,baffle:vloodx.cuboid.StaticBox,contacts:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct MixedEnvelope {payload:str,sha256:str}
 
 priv fn digest(s:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))}
@@ -197,7 +200,7 @@ pub fn save_checkpoint(w:World)->Option<str> {
     let p=capture(w)
     let has_vapor=w.vaporized_count!=0
     if !restore_with_drainage(p,w.vapor,w.vaporized_count,w.condensed_count,w.ambient_heat_j,w.moisture,w.absorbed_count,w.moisture_transfers,w.drained_count,w.drain_credits).is_some() {return .None}
-    let payload=if w.drained_count>0 || w.drain_credits.len()>0 {
+    let base_payload=if w.drained_count>0 || w.drain_credits.len()>0 {
         let base=MixedVaporSave{version:2,base:move p,vapor:w.vapor.clone(),evaporated:w.vaporized_count,condensed:w.condensed_count,ambient_heat_j:w.ambient_heat_j}
         let wet=MixedMoistureSave{version:3,base:move base,retained:w.moisture.clone(),absorbed:w.absorbed_count,transfers:w.moisture_transfers}
         std.json.encode(MixedDrainSave{version:4,base:move wet,drained:w.drained_count,credits:w.drain_credits.clone()})
@@ -205,6 +208,10 @@ pub fn save_checkpoint(w:World)->Option<str> {
         let base=MixedVaporSave{version:2,base:move p,vapor:w.vapor.clone(),evaporated:w.vaporized_count,condensed:w.condensed_count,ambient_heat_j:w.ambient_heat_j}
         std.json.encode(MixedMoistureSave{version:3,base:move base,retained:w.moisture.clone(),absorbed:w.absorbed_count,transfers:w.moisture_transfers})
     } else if has_vapor {std.json.encode(MixedVaporSave{version:2,base:move p,vapor:w.vapor.clone(),evaporated:w.vaporized_count,condensed:w.condensed_count,ambient_heat_j:w.ambient_heat_j})} else {std.json.encode(p)}
+    let payload=if w.baffle is .Some(b) {
+        if !baffle_fits(w,b,w.bounds) {return .None}
+        std.json.encode(MixedBaffleSave{version:5,base:move base_payload,baffle:b,contacts:w.baffle_contacts})
+    } else {move base_payload}
     .Some(std.json.encode(MixedEnvelope{sha256:digest(payload),payload:move payload}))
 }
 
@@ -212,10 +219,19 @@ pub fn load_checkpoint(text:str)->Option<World> {
     if std.bytes.of_str(text).len()>4194304 {return .None}
     let e=try {std.json.decode<MixedEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
     if e.sha256!=digest(e.payload) {return .None}
-    let p=try {std.json.decode<MixedSave>(e.payload)?} catch {std.json.Bad{..}=>{
-        let extended=try {std.json.decode<MixedVaporSave>(e.payload)?} catch {std.json.Bad{..}=>{
-            let wet=try {std.json.decode<MixedMoistureSave>(e.payload)?} catch {std.json.Bad{..}=>{
-                let drain=try {std.json.decode<MixedDrainSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    let baffle=try {std.json.decode<MixedBaffleSave>(e.payload)?} catch {std.json.Bad{..}=>return restore_base_payload(e.payload)}
+    if baffle.version!=5 {return .None}
+    let .Some(w)=restore_base_payload(baffle.base) else {return .None}
+    if !set_baffle(mut w,baffle.baffle) {return .None}
+    w.baffle_contacts=baffle.contacts
+    .Some(move w)
+}
+
+priv fn restore_base_payload(payload:str)->Option<World> {
+    let p=try {std.json.decode<MixedSave>(payload)?} catch {std.json.Bad{..}=>{
+        let extended=try {std.json.decode<MixedVaporSave>(payload)?} catch {std.json.Bad{..}=>{
+            let wet=try {std.json.decode<MixedMoistureSave>(payload)?} catch {std.json.Bad{..}=>{
+                let drain=try {std.json.decode<MixedDrainSave>(payload)?} catch {std.json.Bad{..}=>return .None}
                 if drain.version!=4 || drain.base.version!=3 || drain.base.base.version!=2 ||
                     (drain.drained==0 && drain.credits.len()==0) {return .None}
                 let wet=drain.base

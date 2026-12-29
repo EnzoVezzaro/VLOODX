@@ -1,0 +1,203 @@
+namespace vloodx.cuboid
+
+// A stationary, adiabatic geometry boundary, not a free rigid material.
+// No inertial mass, thermal state or second stepped body authority is stored.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StaticBoxVector {pub x:f64,pub y:f64,pub z:f64}
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StaticBoxRotation {pub w:f64,pub x:f64,pub y:f64,pub z:f64}
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StaticBox {
+    pub id:u64
+    pub position:StaticBoxVector
+    pub half:StaticBoxVector
+    pub rotation:StaticBoxRotation
+}
+priv fn sb_vec(a:StaticBoxVector)->vloodx.contact3d.Vec3 {v(a.x,a.y,a.z)}
+priv fn sb_sv(a:vloodx.contact3d.Vec3)->StaticBoxVector {StaticBoxVector{x:a.x,y:a.y,z:a.z}}
+priv fn sb_rot(a:StaticBox)->Rotation {Rotation{w:a.rotation.w,x:a.rotation.x,y:a.rotation.y,z:a.rotation.z}}
+pub fn static_box_valid(a:StaticBox)->bool {
+    a.id!=0 && valid_vec(sb_vec(a.position)) &&
+    a.half.x>=0.05 && a.half.x<=2.0 && a.half.y>=0.05 && a.half.y<=2.0 && a.half.z>=0.05 && a.half.z<=2.0 &&
+    std.f64.abs(orientation_norm(sb_rot(a))-1.0)<0.000000001
+}
+pub fn static_box(id:u64,p:vloodx.contact3d.Vec3,h:vloodx.contact3d.Vec3,q:Rotation)->Option<StaticBox> {
+    let a=StaticBox{id,position:sb_sv(p),half:sb_sv(h),rotation:StaticBoxRotation{w:q.w,x:q.x,y:q.y,z:q.z}}
+    if !static_box_valid(a) {return .None}
+    .Some(a)
+}
+// Only used as a geometric argument to the existing SAT/manifold helpers;
+// unit dummy inertia never enters collision dynamics or a world ledger.
+priv fn sb_geometry(a:StaticBox)->RigidCuboid {
+    RigidCuboid{position:sb_vec(a.position),velocity:v(0.0,0.0,0.0),orientation:sb_rot(a),
+        angular_momentum:v(0.0,0.0,0.0),half:sb_vec(a.half),mass:1.0,inertia:v(1.0,1.0,1.0)}
+}
+pub fn static_box_inside(a:StaticBox,bounds:vloodx.contact3d.Vec3,margin:f64)->bool {
+    if !static_box_valid(a) {return false}
+    let b=sb_geometry(a)
+    for k in 0..8 {
+        let p=add(b.position,corner_offset(b,k))
+        if !(p.x>=margin && p.y>=margin && p.z>=margin && p.x<=bounds.x-margin && p.y<=bounds.y-margin && p.z<=bounds.z-margin) {return false}
+    }
+    true
+}
+priv fn sb_local(a:StaticBox,p:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {unrotate(sb_rot(a),sub(p,sb_vec(a.position)))}
+priv fn sb_clamp(p:vloodx.contact3d.Vec3,h:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {
+    v(std.num.max(-h.x,std.num.min(h.x,p.x)),std.num.max(-h.y,std.num.min(h.y,p.y)),std.num.max(-h.z,std.num.min(h.z,p.z)))
+}
+priv fn sb_dist2(p:vloodx.contact3d.Vec3,h:vloodx.contact3d.Vec3)->f64 {
+    let d=sub(p,sb_clamp(p,h))
+    dot(d,d)
+}
+pub fn static_box_sphere_depth(a:StaticBox,p:vloodx.contact3d.Vec3,r:f64)->f64 {
+    let p=sb_local(a,p)
+    let h=sb_vec(a.half)
+    let d=sb_dist2(p,h).sqrt()
+    if d>0.000000001 {return std.num.max(0.0,r-d)}
+    let face=std.num.min(h.x-std.f64.abs(p.x),std.num.min(h.y-std.f64.abs(p.y),h.z-std.f64.abs(p.z)))
+    std.num.max(0.0,r+face)
+}
+priv fn sb_segment_interval(a:vloodx.contact3d.Vec3,b:vloodx.contact3d.Vec3,h:vloodx.contact3d.Vec3)->Option<[f64;2]> {
+    let lo=0.0
+    let hi=1.0
+    let d=sub(b,a)
+    for k in 0..3 {
+        let p=coord(a,k);let s=coord(d,k);let r=coord(h,k)
+        if std.f64.abs(s)<0.000000000001 {
+            if p< -r || p>r {return .None}
+        } else {
+            let x=(-r-p)/s;let y=(r-p)/s
+            lo=std.num.max(lo,std.num.min(x,y));hi=std.num.min(hi,std.num.max(x,y))
+            if lo>hi {return .None}
+        }
+    }
+    .Some([lo,hi])
+}
+// Actual local-space slab obstruction for the existing point-vapor model.
+pub fn static_box_segment(a:StaticBox,first:vloodx.contact3d.Vec3,second:vloodx.contact3d.Vec3)->bool {
+    sb_segment_interval(sb_local(a,first),sb_local(a,second),sb_vec(a.half)).is_some()
+}
+// Squared distance to a box is convex along a line. Conservative slab
+// broadphase, bounded ternary closest-point search, then first-root bisection
+// against the true rounded sphere/box distance (not an inflated box face).
+// This bounds a straight net segment, not curved PBF intermediate paths.
+pub fn static_box_sweep(a:StaticBox,first:vloodx.contact3d.Vec3,second:vloodx.contact3d.Vec3,r:f64)->Option<vloodx.contact3d.Vec3> {
+    let s=sb_local(a,first);let e=sb_local(a,second);let h=sb_vec(a.half)
+    let rr=r*r
+    if sb_dist2(s,h)<rr-0.000000000001 {return .None}
+    let .Some(span)=sb_segment_interval(s,e,add(h,v(r,r,r))) else {return .None}
+    let d=sub(e,s)
+    let lo=span[0];let hi=span[1]
+    for _ in 0..32 {
+        let m=lo+(hi-lo)/3.0;let n=hi-(hi-lo)/3.0
+        if sb_dist2(add(s,mul(d,m)),h)<sb_dist2(add(s,mul(d,n)),h) {hi=n} else {lo=m}
+    }
+    let closest=(lo+hi)*0.5
+    if sb_dist2(add(s,mul(d,closest)),h)>=rr-0.000000000001 {return .None}
+    lo=span[0];hi=closest
+    for _ in 0..40 {
+        let m=(lo+hi)*0.5
+        if sb_dist2(add(s,mul(d,m)),h)>rr {lo=m} else {hi=m}
+    }
+    // Choose the contact-side root (hi), then actual sphere contact projects
+    // any finite rounding overlap out of the shape.
+    .Some(add(first,mul(sub(second,first),hi)))
+}
+
+pub fn static_box_sphere_outward(a:StaticBox,p:vloodx.contact3d.Vec3)->Option<vloodx.contact3d.Vec3> {
+    let local=sb_local(a,p)
+    let d=sub(local,sb_clamp(local,sb_vec(a.half)))
+    let length=norm(d)
+    if length<=0.000000001 {return .None}
+    .Some(rotate(sb_rot(a),mul(d,1.0/length)))
+}
+pub fn static_box_sphere_contact(a:StaticBox,p:vloodx.contact3d.Body)->Option<vloodx.contact3d.Body> {
+    let h=sb_vec(a.half)
+    let local=sb_local(a,p.position)
+    let nearest=sb_clamp(local,h)
+    let delta=sub(nearest,local)
+    let distance=norm(delta)
+    if distance>p.radius+0.00000001 {return .None}
+    let depth=std.num.max(0.0,p.radius-distance)
+    let inward=v(0.0,0.0,0.0)
+    let point=nearest
+    if distance>0.000000001 {inward=mul(delta,1.0/distance)}
+    else {
+        let dx=h.x-std.f64.abs(local.x);let dy=h.y-std.f64.abs(local.y);let dz=h.z-std.f64.abs(local.z)
+        let face=std.num.min(dx,std.num.min(dy,dz))
+        let outward=if face==dz {v(0.0,0.0,if local.z>=0.0 {1.0} else {-1.0})}
+            else if face==dy {v(0.0,if local.y>=0.0 {1.0} else {-1.0},0.0)}
+            else {v(if local.x>=0.0 {1.0} else {-1.0},0.0,0.0)}
+        inward=mul(outward,-1.0)
+        point=add(local,mul(outward,face))
+        depth=std.num.max(0.0,p.radius+face)
+    }
+    let q=sb_rot(a)
+    let .Some(hit)=vloodx.contact3d.resolve(p,vloodx.contact3d.static_body(sb_vec(a.position)),add(sb_vec(a.position),rotate(q,point)),rotate(q,inward),depth,0.0,0.0) else {return .None}
+    .Some(move hit.a)
+}
+priv fn sb_cube_geometry(c:vloodx.contact3d.CubeBody)->RigidCuboid {
+    let r=c.body.radius
+    RigidCuboid{position:c.body.position,velocity:c.body.velocity,orientation:identity(),angular_momentum:v(0.0,0.0,0.0),
+        half:v(r,r,r),mass:1.0,inertia:v(1.0,1.0,1.0)}
+}
+pub fn static_box_cube_depth(a:StaticBox,c:vloodx.contact3d.CubeBody)->f64 {
+    let .Some(g)=overlap(sb_cube_geometry(c),sb_geometry(a)) else {return 0.0}
+    std.num.max(0.0,g.penetration_m)
+}
+pub fn static_box_cube_contact(a:StaticBox,c:vloodx.contact3d.CubeBody)->Option<vloodx.contact3d.CubeBody> {
+    let first=sb_cube_geometry(c);let second=sb_geometry(a)
+    let .Some(g)=overlap(first,second) else {return .None}
+    let points=patch(first,second,g)
+    if points.len()==0 {return .None}
+    let point=v(0.0,0.0,0.0)
+    for p in points {point=add(point,p)}
+    point=mul(point,1.0/points.len().to_f64())
+    let .Some(hit)=vloodx.contact3d.resolve(c.body,vloodx.contact3d.static_body(sb_vec(a.position)),point,g.normal,std.num.max(0.0,g.penetration_m),0.0,0.0) else {return .None}
+    .Some(vloodx.contact3d.CubeBody{id:c.id,material:c.material,density:c.density,body:move hit.a})
+}
+
+test "native static rotated box uses rounded sphere geometry and catches a crossing segment" {
+    let q=axis_angle(v(0.0,1.0,0.0),0.6) ?? identity()
+    let .Some(a)=static_box(19,v(1.5,1.5,1.5),v(0.5,0.4,0.08),q) else {assert false;return}
+    let p=sb_vec(a.position)
+    let left=add(p,rotate(q,v(0.0,0.0,0.4)))
+    let right=add(p,rotate(q,v(0.0,0.0,-0.4)))
+    let .Some(hit)=static_box_sweep(a,left,right,0.035) else {assert false;return}
+    assert std.f64.abs(sb_local(a,hit).z-0.115)<0.000000001
+    let near=add(p,rotate(q,v(0.0,0.0,0.10)))
+    assert std.f64.abs(static_box_sphere_depth(a,near,0.035)-0.015)<0.000000001
+    // Inflated AABB corner would incorrectly report collision here.
+    let corner=add(p,rotate(q,v(0.53,0.43,0.08)))
+    assert static_box_sphere_depth(a,corner,0.035)==0.0
+    assert static_box_segment(a,left,right)
+}
+
+pub struct StaticBoxRay {
+    pub position:vloodx.contact3d.Vec3
+    pub normal:vloodx.contact3d.Vec3
+}
+pub fn static_box_corner(a:StaticBox,k:u64)->vloodx.contact3d.Vec3 {
+    let b=sb_geometry(a)
+    add(b.position,corner_offset(b,k))
+}
+// Same actual oriented slab used by the native oriented renderer. The
+// positive ray direction is toward camera, so the far slab is visible.
+pub fn static_box_ray(a:StaticBox,origin:vloodx.contact3d.Vec3,ray:vloodx.contact3d.Vec3)->Option<StaticBoxRay> {
+    let q=sb_rot(a)
+    let .Some(hit)=oriented_hit(sb_local(a,origin),unrotate(q,ray),sb_vec(a.half)) else {return .None}
+    let sign=if hit.face%2==0 {-1.0} else {1.0}
+    let n=if hit.face/2==0 {v(sign,0.0,0.0)} else if hit.face/2==1 {v(0.0,sign,0.0)} else {v(0.0,0.0,sign)}
+    .Some(StaticBoxRay{position:add(origin,mul(ray,hit.depth)),normal:rotate(q,n)})
+}
+
+// First forward entry for the public matter-selection query. Interior
+// origin returns zero; the geometry itself has no matter selection ID.
+pub fn static_box_entry(a:StaticBox,origin:vloodx.contact3d.Vec3,unit:vloodx.contact3d.Vec3,limit:f64)->Option<f64> {
+    let end=add(origin,mul(unit,limit))
+    let .Some(span)=sb_segment_interval(sb_local(a,origin),sb_local(a,end),sb_vec(a.half)) else {return .None}
+    .Some(span[0]*limit)
+}

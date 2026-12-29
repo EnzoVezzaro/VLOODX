@@ -1,0 +1,176 @@
+namespace vloodx.mixed_world
+
+@derive(std.Json)
+pub struct BaffleState {
+    pub boundary:Option<vloodx.cuboid.StaticBox>
+    pub contacts:u64
+}
+pub fn baffle_snapshot(w:World)->BaffleState {BaffleState{boundary:w.baffle,contacts:w.baffle_contacts}}
+
+// A single fixed, smooth, adiabatic OBB boundary. Keep at least the largest
+// admitted ice cube extent to every outer wall so a normal projection has
+// space; multiple interlocking obstacles and arbitrary narrow passages are
+// deliberately not in this initial qualified scope.
+priv fn baffle_fits(w:World,b:vloodx.cuboid.StaticBox,bounds:vloodx.contact3d.Vec3)->bool {
+    if w.solids.len()>64 || w.water_ids.len()+w.vapor.len()+w.moisture.len()>256 ||
+        !vloodx.cuboid.static_box_inside(b,bounds,0.42) {return false}
+    let r=nominal_edge(w)*0.35
+    for c in w.solids {if vloodx.cuboid.static_box_cube_depth(b,c)>0.000001 {return false}}
+    for i in 0..w.water_ids.len() {
+        let .Some(p)=vloodx.particle_fluid.position_at(w.water,i) else {return false}
+        if vloodx.cuboid.static_box_sphere_depth(b,cv(p),r)>0.000001 {return false}
+    }
+    for p in w.vapor {if vloodx.cuboid.static_box_sphere_depth(b,cv(p.position),0.0)>0.000001 {return false}}
+    true
+}
+pub fn set_baffle(mut w:World,b:vloodx.cuboid.StaticBox)->bool {
+    if w.baffle.is_some() || !baffle_fits(w,b,w.bounds) {return false}
+    w.baffle=.Some(b)
+    w.baffle_contacts=0
+    true
+}
+pub fn clear_baffle(mut w:World,id:u64)->bool {
+    let .Some(b)=w.baffle else {return false}
+    if b.id!=id {return false}
+    w.baffle=.None;w.baffle_contacts=0
+    true
+}
+priv fn baffle_blocks_sphere(w:World,p:vloodx.contact3d.Vec3,r:f64)->bool {
+    let .Some(b)=w.baffle else {return false}
+    vloodx.cuboid.static_box_sphere_depth(b,p,r)>0.00000001
+}
+priv fn baffle_blocks_cube(w:World,c:vloodx.contact3d.CubeBody)->bool {
+    let .Some(b)=w.baffle else {return false}
+    vloodx.cuboid.static_box_cube_depth(b,c)>0.00000001
+}
+priv fn project_baffle_solids(mut w:World) {
+    let .Some(b)=w.baffle else {return}
+    for i in 0..w.solids.len() {
+        let .Some(next)=vloodx.cuboid.static_box_cube_contact(b,w.solids[i]) else {continue}
+        w.solids[i]=move next
+        constrain(mut w.solids[i],w.bounds)
+        w.baffle_contacts+=std.num.min(std.u64.MAX-w.baffle_contacts,1)
+        w.solid_contacts+=std.num.min(std.u64.MAX-w.solid_contacts,1)
+    }
+}
+// Capture only existing centers when a boundary is installed. Both the
+// pressure/gravity tick and every subsequent real cube-water projection
+// test the resulting net sphere segment against the rotated geometry.
+priv fn step_boundary_water(mut w:World,mut index:vloodx.cube_broadphase.Index)->Option<u64> {
+    let previous=if w.baffle.is_some() {vloodx.particle_fluid.boundary_centers(w.water)} else {[]}
+    let .Some(contacts)=vloodx.particle_fluid.step_with_cubes_deferred_cached(mut w.water,mut w.solids,mut index) else {return .None}
+    if w.baffle is .Some(b) {
+        let hits=vloodx.particle_fluid.project_static_box(mut w.water,previous,b)
+        w.baffle_contacts+=std.num.min(std.u64.MAX-w.baffle_contacts,hits)
+        return .Some(contacts+hits)
+    }
+    .Some(contacts)
+}
+priv fn couple_boundary_water(mut w:World)->Option<u64> {
+    let index=vloodx.cube_broadphase.empty_index()
+    couple_boundary_water_cached(mut w,mut index)
+}
+priv fn couple_boundary_water_cached(mut w:World,mut index:vloodx.cube_broadphase.Index)->Option<u64> {
+    let previous=if w.baffle.is_some() {vloodx.particle_fluid.boundary_centers(w.water)} else {[]}
+    let .Some(contacts)=vloodx.particle_fluid.couple_cubes_deferred_cached(mut w.water,mut w.solids,mut index) else {return .None}
+    if w.baffle is .Some(b) {
+        let hits=vloodx.particle_fluid.project_static_box(mut w.water,previous,b)
+        w.baffle_contacts+=std.num.min(std.u64.MAX-w.baffle_contacts,hits)
+        return .Some(contacts+hits)
+    }
+    .Some(contacts)
+}
+
+test "native mixed rotated baffle redirects ordinary water and solid on actual geometry and persists" {
+    let bounds=vloodx.contact3d.v(3.0,3.0,3.0)
+    let .Some(w)=new(bounds,0.1) else {assert false;return}
+    let .Some(control)=new(bounds,0.1) else {assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let q=vloodx.cuboid.axis_angle(vloodx.contact3d.v(0.0,1.0,0.0),0.6) ?? vloodx.cuboid.identity()
+    let .Some(b)=vloodx.cuboid.static_box(99,vloodx.contact3d.v(1.5,1.5,1.4),vloodx.contact3d.v(0.5,0.4,0.08),q) else {assert false;return}
+    assert set_baffle(mut w,b)
+    assert !add_water(mut w,21,vloodx.contact3d.v(1.5,1.5,1.4),zero)
+    assert !add_solid(mut w,22,4,vloodx.contact3d.v(1.5,1.5,1.4),zero,0.1,1900.0)
+    let pw=vloodx.contact3d.v(1.5,1.27,2.15)
+    let ps=vloodx.contact3d.v(1.5,1.74,2.15)
+    assert add_water(mut w,11,pw,zero) && add_water(mut control,11,pw,zero)
+    assert add_solid(mut w,12,4,ps,zero,0.1,1900.0) && add_solid(mut control,12,4,ps,zero,0.1,1900.0)
+    for _ in 0..100 {assert step(mut w,1) && step(mut control,1)}
+    let s=snapshot(w)
+    let plain=snapshot(control)
+    assert w.baffle_contacts>0 && w.ticks==100 && s.water.len()==1 && s.solids.len()==1
+    assert s.water[0].id==11 && s.solids[0].id==12
+    assert std.f64.abs(s.water[0].position.x-plain.water[0].position.x)>0.05
+    assert std.f64.abs(s.solids[0].position.x-plain.solids[0].position.x)>0.05
+    assert std.f64.abs(s.mass_residual_kg)<0.000000001 && std.f64.abs(s.energy_residual_j)<0.000001
+    assert vloodx.cuboid.static_box_sphere_depth(b,cv(s.water[0].position),0.035)<0.000001
+    assert vloodx.cuboid.static_box_cube_depth(b,w.solids[0])<0.000001
+    let .Some(saved)=save_checkpoint(w) else {assert false;return}
+    let .Some(restored)=load_checkpoint(saved) else {assert false;return}
+    assert save_checkpoint(restored)==.Some(saved.clone())
+    assert !set_baffle(mut restored,b) && !clear_baffle(mut restored,100)
+    assert prepare_region(restored,vloodx.contact3d.v(1.8,3.0,3.0)).is_none()
+    assert save_checkpoint(restored)==.Some(saved)
+    for _ in 0..60 {assert step(mut w,1) && step(mut restored,1);assert save_checkpoint(w)==save_checkpoint(restored)}
+    assert clear_baffle(mut w,99)
+    assert baffle_snapshot(w).boundary.is_none()
+}
+
+test "native mixed rotated baffle preserves water phase identity and thermal ledger" {
+    let .Some(w)=new(vloodx.contact3d.v(3.0,3.0,3.0),0.1) else {assert false;return}
+    let q=vloodx.cuboid.axis_angle(vloodx.contact3d.v(0.0,1.0,0.0),0.6) ?? vloodx.cuboid.identity()
+    let .Some(b)=vloodx.cuboid.static_box(5,vloodx.contact3d.v(1.5,1.5,1.5),vloodx.contact3d.v(0.4,0.4,0.08),q) else {assert false;return}
+    assert set_baffle(mut w,b)
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    assert add_water(mut w,31,vloodx.contact3d.v(0.7,0.7,1.8),zero)
+    let s=snapshot(w)
+    let mass=s.water[0].mass_kg
+    assert apply_heat(mut w,31,-s.water[0].enthalpy_j)
+    assert step(mut w,2)
+    assert snapshot(w).solids[0].id==31
+    assert apply_heat(mut w,31,mass*400000.0)
+    assert step(mut w,2)
+    let liquid=snapshot(w)
+    assert liquid.water[0].id==31
+    assert apply_heat(mut w,31,mass*3050000.0-liquid.water[0].enthalpy_j)
+    assert step(mut w,2)
+    assert vapor_snapshot(w).parcels[0].id==31
+    let .Some(saved)=save_checkpoint(w) else {assert false;return}
+    let .Some(restored)=load_checkpoint(saved) else {assert false;return}
+    let p=vapor_snapshot(w).parcels[0]
+    assert apply_heat(mut w,31,mass*752400.0-p.enthalpy_j)
+    assert apply_heat(mut restored,31,mass*752400.0-p.enthalpy_j)
+    assert step(mut w,4) && step(mut restored,4)
+    assert save_checkpoint(w)==save_checkpoint(restored)
+    let end=snapshot(w)
+    assert end.water.len()==1 && end.water[0].id==31
+    assert std.f64.abs(end.total_water_mass_kg-mass)<0.000000001
+    assert std.f64.abs(end.mass_residual_kg)<0.000000001 && std.f64.abs(end.energy_residual_j)<0.000001
+}
+
+test "native mixed rotated baffle obstructs actual vapor point transport and rejects corrupt geometry" {
+    let bounds=vloodx.contact3d.v(3.0,3.0,3.0)
+    let .Some(w)=new(bounds,0.1) else {assert false;return}
+    let .Some(control)=new(bounds,0.1) else {assert false;return}
+    let q=vloodx.cuboid.axis_angle(vloodx.contact3d.v(0.0,1.0,0.0),0.6) ?? vloodx.cuboid.identity()
+    let .Some(b)=vloodx.cuboid.static_box(91,vloodx.contact3d.v(1.5,1.5,1.5),vloodx.contact3d.v(0.5,0.4,0.08),q) else {assert false;return}
+    assert set_baffle(mut w,b)
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let p=vloodx.contact3d.v(1.5,1.5,1.25)
+    assert add_water(mut w,41,p,zero) && add_water(mut control,41,p,zero)
+    let sample=snapshot(w).water[0]
+    let heat=sample.mass_kg*3050000.0-sample.enthalpy_j
+    assert apply_heat(mut w,41,heat) && apply_heat(mut control,41,heat)
+    assert step(mut w,120) && step(mut control,120)
+    let s=vapor_snapshot(w)
+    let plain=vapor_snapshot(control)
+    assert s.parcels.len()==1 && plain.parcels.len()==1 && s.parcels[0].id==41
+    assert s.parcels[0].position.z<1.45 && plain.parcels[0].position.z>s.parcels[0].position.z+0.1
+    let .Some(saved)=save_checkpoint(w) else {assert false;return}
+    let env=try {std.json.decode<MixedEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let state=try {std.json.decode<MixedBaffleSave>(env.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    state.baffle.half.x=5.0
+    let payload=std.json.encode(state)
+    let bad=std.json.encode(MixedEnvelope{sha256:digest(payload),payload:move payload})
+    assert load_checkpoint(bad).is_none()
+}
