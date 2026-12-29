@@ -4,7 +4,7 @@
 
 It treats pixels and voxels as physical matter: independently addressable elements that can move, collide, deform, connect, fracture, flow, burn, melt and interact with fields and forces. Vloodx is infrastructure for developers building games, interactive worlds and physical simulations—not a game template or a falling-sand toy.
 
-> **Current status:** experimental native Blood 0.0.26 scalar CPU engine. The repository contains discrete 2D and 3D world cores, a continuous-motion SoA prototype, separate fluid/thermal/atmospheric experiments, a 24-material catalogue, native CLI/MCP integration and a browser Matter Lab using native snapshots. General sparse chunk streaming, a complete coupled physics solver, production renderer, full game runtime, multiplayer replication, stable C ABI and production SIMD/GPU backends are not implemented. See the [complete engine plan](docs/ENGINE-PLATFORM-PLAN.md).
+> **Current status:** experimental native Blood 0.0.26 scalar CPU engine. The repository contains discrete 2D and 3D world cores, a continuous-motion SoA prototype, separate fluid/thermal/atmospheric experiments, a 24-material catalogue, native CLI/MCP integration and a browser Matter Lab using native snapshots. A standalone sparse chunk-storage prototype now exists, but it is not yet integrated into the authoritative voxel world. General chunk streaming, a complete coupled physics solver, production renderer, full game runtime, multiplayer replication, stable C ABI and production SIMD/GPU backends are not implemented. See the [complete engine plan](docs/ENGINE-PLATFORM-PLAN.md).
 
 ## Principles
 
@@ -21,7 +21,7 @@ It treats pixels and voxels as physical matter: independently addressable elemen
 - Native Blood 0.0.26 toolchain, CI, tests and validation scripts.
 - Bounded 2D world with stable pixel identity and deterministic cellular motion.
 - Bounded 3D voxel world with individually editable cells, authored bonds, support connectivity and limited loose-cell motion.
-- Sparse fine-microcell prototype and local Matter Lab.
+- Sparse fine-microcell prototype and local Matter Lab.\n- Standalone 16³ sparse chunk store with quotas, stable cell IDs, dirty versions and sleep/wake state; integration into the current voxel world remains in progress.\n- Matched Blood/Rust storage benchmark with deterministic parity assertions.
 - Separate continuous free-pixel SoA/collision prototype.
 - Typed 24-material catalogue; not yet wired into every solver.
 - Independent hydrodynamics, particle-fluid, incompressible CFD, atmosphere and thermal experiments; not yet one coupled multiphase solver.
@@ -53,7 +53,7 @@ blood build vloodx.benchmark.main --release -o build/vloodx-bench
 ./build/vloodx-bench
 ```
 
-## Interactive Matter Lab
+## Cross-language storage benchmark\n\nRun the native Blood and Rust reference workloads and verify identical final state with:\n\n```sh\nblood build vloodx.chunks_benchmark.main --release -o build/vloodx-chunks-bench\n./build/vloodx-chunks-bench > build/blood-sparse.json\nrustc --edition=2021 -C opt-level=3 benchmarks/reference/rust_sparse_voxels.rs -o build/rust-sparse-voxels\n./build/rust-sparse-voxels > build/rust-sparse.json\npython3 scripts/compare_sparse_benchmarks.py build/blood-sparse.json build/rust-sparse.json\n```\n\nSee [benchmark methodology and limitations](benchmarks/README.md).\n\n## Interactive Matter Lab
 
 Run `./scripts/validate.sh`, then `python3 studio/serve.py --port 4193` and open http://127.0.0.1:4193/. The lab supports native scenarios, pixel/voxel edits, support collapse, effects, fine microcells, surface extraction, camera controls and native snapshot inspection. It is a local development lab, not a production editor or multiplayer runtime.
 
@@ -70,7 +70,7 @@ See [Matter Lab contract](docs/VOXEL-LAB.md), [benchmarks](benchmarks/README.md)
 ## Repository map
 
 - `physics.blood` — continuous free-pixel integration kernel and SoA prototype.
-- `src/` — native world, voxel, material, fluid, thermal, environment, CLI, MCP, tests and benchmarks.
+- `src/` — native world, voxel, sparse chunk storage, material, fluid, thermal, environment, CLI, MCP, tests and benchmarks.\n- `benchmarks/reference/` — matched non-Blood reference kernels for cross-language comparison.
 - `studio/` — local Matter Lab presentation and interaction host.
 - `scripts/` — reproducible validation and integration tests.
 - `agent/` — MCP documentation, skills and workflows.
