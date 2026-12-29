@@ -6,12 +6,13 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 
 **Goal:** establish a trustworthy development baseline.
 
-- [ ] Verify current Blood compiler/toolchain installation and supported version.
+- [x] Verify current Blood compiler/toolchain release and supported version from upstream documentation.
+- [x] Pin the initial Blood compiler version in the root package manifest.
+- [x] Add CI for type-checking, tests, and linting using the pinned compiler.
+- [ ] Confirm the initial CI run passes on a clean checkout.
 - [ ] Record minimal compile, test, format, and package workflows using verified commands.
 - [ ] Decide license with repository owner.
-- [ ] Establish CI only after toolchain installation is reproducible.
 - [ ] Define coordinate units, timestep vocabulary, error conventions, and test organization.
-- [ ] Create a minimal executable program and prove it builds in CI.
 
 **Exit criteria:** a clean checkout can run documented validation commands; toolchain version is pinned or constrained with evidence.
 
@@ -32,7 +33,8 @@ This roadmap is staged around verifiable deliverables. It is not a promise that 
 
 **Goal:** make free physical elements behave as matter.
 
-- [ ] Gravity and force integration.
+- [x] Minimal free-pixel semi-implicit Euler integration kernel.
+- [ ] Gravity and force integration in a world-step pipeline.
 - [ ] Collision and boundary handling.
 - [ ] Movement, sliding, resting, and wake/sleep behavior.
 - [ ] Material-dependent physical parameters.
