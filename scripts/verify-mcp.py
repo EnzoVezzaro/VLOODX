@@ -22,6 +22,12 @@ def rigid(i,op,**arguments):
     return message(i,"tools/call",{"name":"vloodx_rigid","arguments":{"op":op,**arguments}})
 def mixed(i,op,**arguments):
     return message(i,"tools/call",{"name":"vloodx_mixed","arguments":{"op":op,**arguments}})
+def hydro(i,op,**arguments):
+    return message(i,"tools/call",{"name":"vloodx_hydro","arguments":{"op":op,**arguments}})
+def thermal(i,op,**arguments):
+    return message(i,"tools/call",{"name":"vloodx_thermal","arguments":{"op":op,**arguments}})
+def mats(i,op,**arguments):
+    return message(i,"tools/call",{"name":"vloodx_materials","arguments":{"op":op,**arguments}})
 
 args = {"width": 48, "height": 32, "steps": 120}
 requests = [
@@ -139,6 +145,23 @@ requests = [
     world(143,"step",steps=5),
     world(144,"checkpoint"),
     world(145,"frame",fw=320,fh=240),
+    hydro(300,"create",width=4,height=4),
+    hydro(301,"set_column",x=1,y=1,depth_m=0.4),
+    hydro(302,"set_column",x=2,y=1,depth_m=0.2),
+    hydro(303,"step",steps=5,dt_s=0.01),
+    hydro(304,"snapshot"),
+    hydro(305,"set_column",x=2,y=2,depth_m=3.0),
+    thermal(310,"create",width=4,height=4),
+    thermal(311,"put_water",x=1,y=1,mass_g=100,energy_mj=33400000),
+    thermal(312,"put_dirt",x=2,y=1,mass_g=100,energy_mj=0),
+    thermal(313,"heat",x=1,y=1,delta_mj=1000000),
+    thermal(314,"step",steps=10),
+    thermal(315,"inspect",x=1,y=1),
+    mats(320,"list"),
+    mats(321,"get",id=3),
+    mats(322,"get",id=25),
+    message(323,"tools/call",{"name":"vloodx_capabilities","arguments":{}}),
+
 
 
 
@@ -150,7 +173,7 @@ result = subprocess.run([server], input="\n".join(map(json.dumps,requests))+"\n"
 replies = {r["id"]:r for r in map(json.loads,result.stdout.splitlines()) if "id" in r}
 assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {"tools","resources","prompts"} <= replies[1]["result"]["capabilities"].keys()
-assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed"}
+assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities"}
 a,b,c = [replies[i]["result"]["structuredContent"] for i in (3,4,5)]
 assert a == b
 assert a["pixels"] != c["pixels"]
@@ -234,6 +257,15 @@ ret={r["id"]:r["result"]["structuredContent"] for r in map(json.loads,p.stdout.s
 assert ret[152]==result(137) and ret[154]==result(144)
 assert ret[155]["pixels"]==result(145)["pixels"]
 print("PASS: direct authoritative checkpoint restores exact continuing native state and framebuffer across processes; resolution changes do not change physics or checkpoint.")
+assert result(303)["time_s"]>0 and abs(result(303)["volume_m3"]-result(302)["volume_m3"])<1e-10
+assert result(303)["depth_m"]!=result(302)["depth_m"] and result(304)==result(303) and replies[305]["result"]["isError"]
+assert result(314)["summary"]["energy_residual_mj"]==0
+assert result(314)["summary"]["total_water_mg"]==100000 and result(314)["summary"]["total_mass_mg"]==200000
+assert result(315)["kind"]==1 and result(315)["mass_g"]==100
+assert len(result(320)["materials"])==24 and result(321)["name"]=="water" and replies[322]["result"]["isError"]
+assert {c["tool"] for c in result(323)["tools"]}=={t["name"] for t in replies[2]["result"]["tools"]}
+assert result(323)["source_only"] and result(323)["not_implemented"]
+print("PASS: native bounded shallow-water flow conserves volume, thermal sample mass/energy ledger, read-only material catalogue, actual MCP capability discovery.")
 bad = subprocess.run([cli,"simulate","1024","1024","600"],capture_output=True, text=True, timeout=10)
 assert bad.returncode == 2
 print("PASS: MCP handshake, tool discovery, deterministic native CLI parity, conservation, invalid inputs, resources, prompts, denied unknown resource/prompt, CLI limits.")

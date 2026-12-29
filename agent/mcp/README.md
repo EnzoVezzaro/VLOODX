@@ -216,3 +216,13 @@ Packaged installation: `vloodx-agent config` emits a client-ready configuration;
 ### Direct authoritative grid checkpoint
 
 `vloodx_world checkpoint_supported` reports the native scope hint. `checkpoint` returns actual tick and caller-owned SHA-protected text, `restore_checkpoint` accepts text and replaces the active world only after native validation. Supported ordinary dense grid only, ≤65,536 cells and ≤16 MiB envelope, no arbitrary continuous/linked fine/assembly checkpoint. No filesystem or screen-state dependency. Rendering at any supported dimension is read-only with respect to physical checkpoint state; actual fixed-step continuation parity is verified across two independent MCP processes.
+
+### Additional native scratch models and discovery
+
+`vloodx_hydro`: create up to 32² shallow-water columns (dx_m, dy_m 0.05..10; gravity 1..25); set_column depth 0..2m, velocities ±2m/s and bed ±2m; inspect; step 1..5 requested dt_s 0.0001..0.1 (native CFL chooses actual increment); snapshot depth/bed/flow/time/volume. Separate reference model.
+
+`vloodx_thermal`: create 2..32 × 2..32 ordinary thermal cells; put_water/put_dirt (1..1000 g, native enthalpy in mJ); heat adds/removes bounded ±5,000,000 mJ; inspect; step 1..30; snapshot phase fractions/mass/energy ledger. Separate reference model, no reactive pressure or combustion.
+
+`vloodx_materials`: list or get built-in IDs 1..24, read native name/family/phase, density, specific heat, conductivity and viscosity. Parameters are game reference values, not certified material database.
+
+`vloodx_capabilities` returns currently registered product tool scopes, physical authority, source-only modules and incomplete functions. Physical simulation does not depend on rendering resolution. No arbitrary native symbol execution and no claims of complete cross-module coupling.
