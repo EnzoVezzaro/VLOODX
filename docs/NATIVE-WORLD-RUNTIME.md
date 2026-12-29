@@ -15,6 +15,22 @@ Vloodx is a reusable physical-pixel and voxel engine written in Blood 0.0.26. Th
 | 7. SDK, runtime, multiplayer and agents | Versioned C ABI and external SDK, scene/entity lifecycle, input, bounded server-authoritative replication, CLI and MCP capabilities. | Build non-Blood example, ABI tests, invalid handles and malformed packets rejected, deterministic save/replay, bounded bandwidth and reconnect recovery, authenticated mutation and resource limits. |
 | 8. Comparative benchmarks | Matched native Blood and Rust benchmarks for benign granular, fluid, thermal, contact and rendering workloads; then equivalent end-to-end Godot + Voxel Tools + Jolt and Luanti fixtures. | Named source commits/licenses, identical inputs and invariants, exact deterministic parity where appropriate, declared numerical tolerances otherwise, multiple runs, RSS, throughput, p50/p95/p99, renderer/CPU/GPU evidence. Never extrapolate microbenchmarks into a blanket engine ranking. |
 
+## One physical world, not independent demos
+
+The ten capability areas are physical storage, structural mechanics, granular and solid matter, liquids, thermal/material chemistry, general contact and forces, atmosphere, terrain and environmental interaction, rendering/spatial systems, and developer infrastructure. They map to the eight gates above, but must be exercised together. Establish the **unified physical world** first. The implementation order is storage/scheduling, solid and structural contracts, fluids/granular transport, thermal and atmospheric state, environmental coupling, production rendering, and developer platform.
+
+### Shared state and cross-solver interface
+
+- One authoritative cell/assembly identity and material-state record; solvers may hold bounded working sets or immutable snapshots, but may not maintain competing authoritative copies.
+- Named, versioned state channels and consistent units. Specify solver ownership, read/write inputs, fixed-step ordering and explicit staged exchange at chunk seams. Preserve deterministic ordering when replay is enabled.
+- Mass ledger: initial matter + declared inflow − declared outflow = represented matter, including phase/species changes. Momentum ledger: account for external forces and contact transfer. Energy ledger: track declared heat/work sources, sinks, and numerical dissipation. Record residuals and per-model tolerances rather than claiming perfect conservation.
+- Validate both isolated kernels and coupled scenes. A small laboratory basin feeding a granular tray and buoyant toy assembly must use the **same** physical state, not three independent demos; flow and moisture change cells, mechanical contact changes positions, and the renderer observes every update. A separate thermal lab checks ice melting, liquid flow, and evaporation with declared energy and mass accounting.
+- Environmental gates include buoyancy, transport, sediment/moisture, terrain stability, thermal phase change, natural atmospheric transport and visual feedback. Treat fictional game effects as game abstractions, not predictive real-world weapon or attack-damage models.
+
+### End-to-end definition of done
+
+A headless example creates a sparse world, assigns materials, adds benign objects and structures, applies supported generic controls, advances the fixed-step runtime, observes coupled physical state, saves/restores it, and integrates with a non-Blood host through a versioned public SDK. The same world is inspectable in Matter Lab and reproducible by deterministic replay. Independent benchmarking measures active-region scaling, memory, latency, residuals and throughput. No isolated solver, visual effect or screenshot alone satisfies this definition.
+
 ## Initial implementation in this PR
 
 - `src/chunk_halo.blood` is a native read-only 18³ sample view of a logical 16³ chunk and its one-cell border, including diagonals. It returns the sampled world version, stable sparse cell IDs and an explicit in-world flag.
