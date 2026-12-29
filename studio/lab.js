@@ -26,6 +26,7 @@ const scenarios=[
  ["17","Rolling & impacts","16 × 8 m","Planar disks · 240 Hz. A heavy wheel rolls down the incline into three lighter bodies. Step or play to see momentum transfer."],
  ["18","Lake spillway","72 × 32 × 22","A raised lake drains through a notch into a stepped waterfall. Watch the dry plain flood, adjust resistance or release bank soil."],
  ["19","Dry Highlands · cube physics","144 × 96 × 72","Large solid-only native terrain from the Highlands generator. Edit every physical cube edge and settle vertically at 60 Hz; liquid coupling uses separate wet landscapes."],
+ ["20","Mixed water & solids","2 × 2 × 2 m","A bounded native tank with sixteen wooden cubes and 200 water parcels. Inspect actual positions, resize, apply measured heat and step the 120 Hz model."],
 ];
 const names=["Empty","Stone","Sand","Water","Brick","Stucco","Glass","Asphalt","Grass","Roof","Trim","Leaves","Wood"];
 let frameSerial=0,materialSerial=0,frameTask=null,nativeImage=null,cameraMoving=false,cameraTimer=null;
@@ -66,11 +67,11 @@ function requestFrame(advanceSteps=0){
    const {rgba,owners}=unpackFrame(f,nativeImage);
    if(canvas.width!==f.width||canvas.height!==f.height){canvas.width=f.width;canvas.height=f.height}
    ctx.putImageData(new ImageData(rgba,f.width,f.height),0,0);
-   nativeImage={width:f.width,height:f.height,owners,rgba,key,turn:f.turn,serial:f.serial};
+   nativeImage={width:f.width,height:f.height,owners,rgba,key,turn:f.turn,serial:f.serial,mixedOwnerIds:f.mixed_owner_ids||[]};
    transform={flat:state.depth===1,scale:f.scale*width/f.width,ox:f.ox*width/f.width,oy:f.oy*height/f.height};
    // Retain a visible top-face selection for existing center-target controls.
    faces=[];
-   for(let r=0;!state.bodies?.length&&!state.cube_mode&&r<Math.max(f.width,f.height)&&faces.length===0;r+=2){
+   for(let r=0;!state.bodies?.length&&!state.cube_mode&&!state.mixed_mode&&r<Math.max(f.width,f.height)&&faces.length===0;r+=2){
     for(const sign of [-1,1]){
      const row=Math.floor(f.height/2)+r*sign;if(row<0||row>=f.height)continue;
      for(let col=0;col<f.width;col++){
@@ -85,9 +86,9 @@ function requestFrame(advanceSteps=0){
    $("viewBadge").textContent="BLOOD CPU · "+f.width+" × "+f.height;
    $("gpuMs").textContent="—";$("drawMs").textContent=(f.raster_ns/1e6).toFixed(2)+" ms";
    $("pixelScale").textContent=(f.scale*(transform.flat?1:2)).toFixed(1)+" buffer px / cell · "+renderMs.toFixed(1)+" ms frame";
-   const pitch=state.cube_mode?metric(state.cube_size_mm)+" mm physical edge":state.cell_mm?metric(state.cell_mm/f.detail)+" mm surface pitch · "+metric(state.width*state.cell_mm/1000)+" m wide":"";
-   $("frameReport").textContent=["Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px",state.cube_mode?"Independent native body faces":f.detail+"× surface LOD · "+fmt(f.fine_faces)+" detail faces",pitch,(f.reused?"Solid layer reused":"Fresh raster")+" · "+(f.delta?"Δ ":"")+fmt(f.pixels.length)+" B",
-    state.cube_mode?"Axis-aligned contacts · 120 Hz substeps":f.fine_axis?metric((state.cell_mm||250)/f.fine_axis)+" mm fine · "+fmt(f.edited_blocks)+"/"+fmt(f.fine_chunks)+" edited blocks drawn · "+fmt(f.fine_grains)+" active grains":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
+   const pitch=state.cube_mode||state.mixed_mode?metric(state.cube_size_mm)+" mm physical edge":state.cell_mm?metric(state.cell_mm/f.detail)+" mm surface pitch · "+metric(state.width*state.cell_mm/1000)+" m wide":"";
+   $("frameReport").textContent=["Tick "+f.tick+" · "+fmt(f.visible_pixels)+" visible px",state.mixed_mode?"Native mixed material bodies":state.cube_mode?"Independent native body faces":f.detail+"× surface LOD · "+fmt(f.fine_faces)+" detail faces",pitch,(f.reused?"Solid layer reused":"Fresh raster")+" · "+(f.delta?"Δ ":"")+fmt(f.pixels.length)+" B",
+    state.mixed_mode?"120 Hz native mixed authority · nominal liquid parcels":state.cube_mode?"Axis-aligned contacts · 120 Hz substeps":f.fine_axis?metric((state.cell_mm||250)/f.fine_axis)+" mm fine · "+fmt(f.edited_blocks)+"/"+fmt(f.fine_chunks)+" edited blocks drawn · "+fmt(f.fine_grains)+" active grains":"Coarse physics · separate microscope"].filter(Boolean).join("\n");
    canvas.dataset.lod=f.detail;canvas.dataset.tick=f.tick;canvas.dataset.renderer="native";
    canvas.dataset.cameraPreview=String(cameraMoving);canvas.dataset.livePreview=String(playing);
 
@@ -101,12 +102,13 @@ function requestFrame(advanceSteps=0){
 }
 
 let state=null,grid=null,nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,panX=0,panY=0;
+let mixedSelection=null;
 let playing=false,mode="hand",width=0,height=0,transform=null,drag=null,renderMs=0;
 let requestCount=0,showGrid=false,loopToken=0,clockLast=0,clockDebt=0,autoSettling=false,quietTicks=0;
 const fmt=n=>typeof n==="string"&&/^\d{16,}$/.test(n)?BigInt(n).toLocaleString("en-US"):Number(n).toLocaleString("en-US");
 const metric=n=>Number(n.toPrecision(9));
 const worlds=new Set([8,12,13,15,17,18]);
-const sceneKinds=["Granular · 2D","Fluid · 2D","Structures","Structures","City","Stress test","Sandbox","Atmosphere","Water","Micro · 2D","Micro · 3D","Contacts","Coast","Highlands","Contacts","Islands","Planar · Blood raster","Lake","Large solid physics"];
+const sceneKinds=["Granular · 2D","Fluid · 2D","Structures","Structures","City","Stress test","Sandbox","Atmosphere","Water","Micro · 2D","Micro · 3D","Contacts","Coast","Highlands","Contacts","Islands","Planar · Blood raster","Lake","Large solid physics","Mixed materials · 120 Hz"];
 scenarios.forEach((s,i)=>{
  const b=document.createElement("button");b.className="scene";b.dataset.scenario=i;
  b.setAttribute("aria-label",s[1]+" · "+s[2]+" · "+sceneKinds[i]);
@@ -171,14 +173,18 @@ function updateStats(result){
  $("physicalCubeSize").textContent=s.bodies?.length?"Rigid workshop":"Cube "+metric(s.cube_size_mm||s.cell_mm||250)+" mm";
  $("physicalCubeSize").disabled=!!s.bodies?.length;
  $("physicalCubeSize").title=s.cube_resize_supported?"Edit physical cube edge (mm); center stays fixed":"Physical resizing is available in solid-only scenes; large worlds support aligned shrinking.";
- if(s.cube_mode){
+ if(s.cube_mode||s.mixed_mode){
   $("environment").hidden=true;document.querySelector(".powers").hidden=true;
   for(const id of ["solver","grid","radius","material","viscosity","microDemoOpen","settings","detail"])$(id).disabled=true;
-  for(const el of document.querySelectorAll("[data-mode]"))el.disabled=!["pan","hand","inspect"].includes(el.dataset.mode);
+  for(const el of document.querySelectorAll("[data-mode]"))el.disabled=!(s.mixed_mode?["pan","inspect"]:["pan","hand","inspect"]).includes(el.dataset.mode);
   $("effectState").textContent="INDEPENDENT NATIVE CUBES";$("effectMoves").textContent=fmt(s.cube_count)+" bodies · "+metric(s.cube_size_mm)+" mm edge";
  }
  const env=s.environment;
- $("environment").hidden=s.cube_mode||s.depth===1||!env;
+ $("environment").hidden=s.cube_mode||s.mixed_mode||s.depth===1||!env;
+ $("mixedHeatPanel").hidden=!s.mixed_mode;
+ if(s.mixed_mode){$("mixedHeatApply").disabled=!mixedSelection;
+  if(mixedSelection){const c=[...s.mixed.solids,...s.mixed.water].find(c=>c.id===mixedSelection.id);if(c)showMixedInspection(c);}
+ }
  if(env){
   const flow=env.projected?"CFD · 8 × 8":env.detailed?"CFD waiting for open water":env.flow?"Shallow water · 8 × 8":"";
   const lines=[];
@@ -190,7 +196,7 @@ function updateStats(result){
   $("climateReport").textContent=lines.join("\n");
  }
  $("viscosity").value=String(s.water_resistance||0);
- $("viscosity").disabled=s.cube_mode||!!s.bodies?.length;
+ $("viscosity").disabled=s.cube_mode||s.mixed_mode||!!s.bodies?.length;
  $("tiles").textContent=fmt(s.mesh_tiles||0);
  $("occupied").textContent=fmt(s.occupied);$("capacity").textContent=fmt(s.width*s.depth*s.height);
 
@@ -203,6 +209,7 @@ function updateStats(result){
  const active=s.effect_running??(s.effect_kind&&s.effect_age<s.effect_duration);
  if(env?.weather_ticks>0){$("effectState").textContent=["","RAIN","WIND","RAINSTORM","LONG WAVE","EMBER SHOWER"][env.weather_mode]+" · NATIVE";$("effectMoves").textContent=(env.weather_ticks/env.weather_hz).toFixed(1)+" s remaining";return}
  $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.orb_state===3?"NO CONTACT / MISSED":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
+ if(s.mixed_mode){const m=s.mixed;$("effectState").textContent="NATIVE MIXED MATERIALS";$("effectMoves").textContent=fmt(m.solids.length)+" solids · "+fmt(m.water.length)+" water parcels · "+m.ice_mass_kg.toFixed(3)+" kg ice";return}
  if(s.cube_mode){$("effectState").textContent="INDEPENDENT NATIVE CUBES";$("effectMoves").textContent=fmt(s.cube_count)+" bodies · "+metric(s.cube_size_mm)+" mm edge";return}
  if(s.bodies?.length){
   $("effectState").textContent=s.bodies.length+" RIGID DISKS";
@@ -215,7 +222,7 @@ function updateStats(result){
 function applyPlayback(result){
  const packet=result.state,s=packet.snapshot;
  if(packet.material_delta){
-  if(!state||state.cube_mode||s.cube_mode||packet.material_base!==materialSerial||grid.length!==s.width*s.depth*s.height)throw Error("Missing native material baseline");
+  if(!state||state.cube_mode||s.cube_mode||state.mixed_mode||s.mixed_mode||packet.material_base!==materialSerial||grid.length!==s.width*s.depth*s.height)throw Error("Missing native material baseline");
   const patch=packet.material_patch;
   if(!Array.isArray(patch)||patch.length%2)throw Error("Invalid native material patch");
   let last=-1;
@@ -234,7 +241,7 @@ function apply(result,force=false,draw=true){
  const s=result.state;
  const changed=force||!state||state.width!==s.width||state.depth!==s.depth||state.height!==s.height||!lastRuns||lastRuns.length!==s.runs.length||s.runs.some((v,i)=>v!==lastRuns[i]);
  state=s;
- if(s.cube_mode){grid=new Uint8Array(1);lastRuns=[];updateStats(result);if(draw)render();return}
+ if(s.cube_mode||s.mixed_mode){grid=new Uint8Array(1);lastRuns=[];updateStats(result);if(draw)render();return}
  if(changed){grid=decode(s);lastRuns=s.runs}
  updateStats(result);if(draw)render();
 }
@@ -258,7 +265,7 @@ function resume(auto=true){
 // Explicit Play remains continuous, and Pause sends no further step requests.
 function settled(s,steps){
  if(!autoSettling||!s)return false;
- const active=s.cube_mode?s.moves>0:s.effect_running||s.scanned>0||s.moves>0||s.airborne_loose>0||s.assembly_state===1||s.drops?.length>0||s.environment?.rain_ticks>0||s.environment?.weather_ticks>0;
+ const active=s.cube_mode||s.mixed_mode?s.moves>0:s.effect_running||s.scanned>0||s.moves>0||s.airborne_loose>0||s.assembly_state===1||s.drops?.length>0||s.environment?.rain_ticks>0||s.environment?.weather_ticks>0;
  quietTicks=active?0:quietTicks+steps;
  return quietTicks>=12;
 }
@@ -300,11 +307,11 @@ function previewScene(i){
 function load(i){if(hosted&&!hostedConnected){previewScene(i);return Promise.resolve()}return action(()=>resetScene(i))}
 async function resetScene(i){
  status("Building scene in Blood…");
- const profile=i!==16&&prefs.edge?{edge_dmm:Math.round(prefs.edge*10),gravity_mm:prefs.gravity}:{};
+ const profile=i!==16&&i!==19&&prefs.edge?{edge_dmm:Math.round(prefs.edge*10),gravity_mm:prefs.gravity}:{};
  const result=await call({op:"reset",scenario:i,divisions:prefs.divisions,...profile});
  const s=result.state,flat=s.depth===1,rigid=!!s.bodies?.length;
   document.querySelector('[data-mode="micro_open"]').textContent="Microscope "+prefs.divisions+"×";
- clearTimeout(cameraTimer);cameraMoving=false;nativeImage=null;scene=i;rotation=0;panX=panY=0;tool(rigid?"pan":"hand");
+ clearTimeout(cameraTimer);cameraMoving=false;nativeImage=null;scene=i;rotation=0;panX=panY=0;mixedSelection=null;tool(s.mixed_mode?"inspect":rigid?"pan":"hand");
  for(const b of document.querySelectorAll(".scene")){
   const selected=Number(b.dataset.scenario)===i;
   b.classList.toggle("active",selected);b.setAttribute("aria-current",String(selected));
@@ -321,7 +328,7 @@ async function resetScene(i){
  $("weather").value="1";
  $("tickRate").value="1";
  $("inspector").textContent="No selection";apply(result,true);
- status(rigid?"Rigid workshop · Play, step or reset":"Native engine ready · click a voxel to edit");
+ status(s.mixed_mode?"Native mixed tank · select a body to inspect or apply heat":rigid?"Rigid workshop · Play, step or reset":"Native engine ready · click a voxel to edit");
 }
 async function advance(steps=Number($("batch").value)){
  // Wait for any camera-only native response so the advance owns a single
@@ -338,7 +345,15 @@ async function advance(steps=Number($("batch").value)){
 async function loop(generation=loopToken){
  if(!playing||generation!==loopToken)return;
  const quantum=playbackQuantum(),now=performance.now();
- clockDebt=Math.min(quantum*5,clockDebt+Math.max(0,now-clockLast));clockLast=now;
+ clockDebt+=Math.max(0,now-clockLast);clockLast=now;
+ // Keep elapsed time while ordinary frames are pending. Explicitly pause
+ // instead of silently clamping wall-clock backlog on sustained overload.
+ if(clockDebt>1000){
+  const pendingMs=clockDebt, pendingTicks=Math.floor(pendingMs/quantum);
+  setPlaying(false);
+  status("Playback paused · native backlog "+pendingMs.toFixed(1)+" ms wall / "+pendingTicks+" ticks not simulated; press Play to start a new interval");
+  return;
+ }
  const steps=Math.min(nativeView()?Math.max(2,Number($("batch").value)):Number($("batch").value),Math.floor(clockDebt/quantum));
  if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps));if(playing&&settled(state,steps)){setPlaying(false);status("World settled · paused automatically")}}
  if(playing&&generation===loopToken)setTimeout(()=>loop(generation),Math.max(0,quantum-clockDebt-(performance.now()-clockLast)))
@@ -364,7 +379,7 @@ $("throw").onclick=()=>{
 document.addEventListener("keydown",e=>{
  if(document.querySelector("dialog[open]")||e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||e.target.closest("input,select,textarea,[contenteditable]"))return;
  if(e.key==="Escape"){
-  cancelDrag();tool(state?.bodies?.length?"pan":"hand");return;
+  cancelDrag();tool(state?.mixed_mode?"inspect":state?.bodies?.length?"pan":"hand");return;
  }
  if(!state||drag||e.repeat)return;
  if(e.code==="Space"&&e.target.closest("button,summary,a"))return;
@@ -481,13 +496,17 @@ function resize(){
 new ResizeObserver(resize).observe(canvas);
 function render(){
  if(!state||!grid||width<1||height<1)return;
- $("detail").disabled=state.depth===1||state.cube_mode;
+ $("detail").disabled=state.depth===1||state.cube_mode||state.mixed_mode;
  requestFrame();
 }
 function pick(px,py){
  if(state?.bodies?.length)return null;
  const f=nativeImage;if(!f||px<0||py<0||px>=width||py>=height)return null;
  const owner=f.owners[Math.floor(py*f.height/height)*f.width+Math.floor(px*f.width/width)];
+ if(state.mixed_mode){
+  const index=(owner>>>2)-1,id=f.mixedOwnerIds[index];
+  return owner&&typeof id==="string"&&/^\d+$/.test(id)?{mixedId:id}:null;
+ }
  if(state.cube_mode){const index=(owner>>>2)-1;return owner&&index>=0&&index<state.cube_count?{bodyIndex:index}:null;}
  const hit=faceAt(owner,state,f.turn);
  if(hit)hit.material=cell(hit.x,hit.y,hit.z);
@@ -497,6 +516,14 @@ function edit(px,py,openAir=false){
  if(!state||state.bodies?.length)return;
  const hit=pick(px,py);
  if(!hit){status("Click a visible voxel");return}
+ if(state.mixed_mode){
+  if(mode!=="inspect")return;
+  const id=Number(hit.mixedId);
+  if(!Number.isSafeInteger(id)||id<1){status("Exact owner #"+hit.mixedId+" exceeds bounded Lab command range");return}
+  action(async()=>{const c=(await call({op:"mixed_inspect",id})).state;
+   mixedSelection={id,scene};showMixedInspection(c);$("mixedHeatApply").disabled=false;status("Native mixed body inspected");});
+  return;
+ }
  if(state.cube_mode){
   if(mode==="inspect")action(async()=>{const c=(await call({op:"cube_inspect",body_index:hit.bodyIndex})).state;
    $("inspector").textContent=names[c.material]+" #"+c.id+" · "+c.edge_mm+" mm · ("+[c.x_mm,c.y_mm,c.z_mm].map(v=>v.toFixed(1)).join(", ")+") mm";status("Native body inspected");});
@@ -504,6 +531,20 @@ function edit(px,py,openAir=false){
  }
  editHit(hit,mode,openAir);
 }
+function showMixedInspection(c){
+ const edge=c.edge_m??c.nominal_edge_m;
+ $("inspector").textContent="Body #"+c.id+" · "+c.phase+" · "+c.temperature_c.toFixed(2)+" °C · "+c.enthalpy_j.toFixed(3)+" J · "+(edge*1000).toFixed(1)+" mm";
+}
+$("mixedHeatApply").onclick=()=>{
+ if(!state?.mixed_mode||!mixedSelection||mixedSelection.scene!==scene)return;
+ const id=mixedSelection.id,delta_j=Number($("mixedHeatJ").value);
+ if(!Number.isFinite(delta_j)||Math.abs(delta_j)>100000000){status("Enter a valid signed heat energy in joules");return}
+ action(async()=>{
+  apply(await call({op:"mixed_heat",id,delta_j}),true);
+  showMixedInspection((await call({op:"mixed_inspect",id})).state);
+  status("Native heat applied · Step or Play for phase changes");
+ });
+};
 function editHit(hit,op,openAir=false){
  const args={op,x:hit.x,y:hit.y,z:hit.z};
  const m=cell(hit.x,hit.y,hit.z);
@@ -635,17 +676,19 @@ function closeCubeEditor(){
 }
 $("physicalCubeSize").onclick=()=>{
  if(!state)return;
+ $("physicalSizeInput").min=state.mixed_mode?20:1;$("physicalSizeInput").max=state.mixed_mode?400:1000;
  $("physicalSizeInput").value=String(state.cube_size_mm||state.cell_mm||250);
  $("physicalCubeSize").hidden=true;$("cubeSizeEditor").hidden=false;
  $("physicalSizeInput").focus();$("physicalSizeInput").select();
 };
 function applyCubeSize(){
  const mm=Number($("physicalSizeInput").value);
- if(!Number.isFinite(mm)||mm<1||mm>1000){status("Physical cube edge must be between 1 and 1000 mm.");return}
+ const min=state?.mixed_mode?20:1,max=state?.mixed_mode?400:1000;
+ if(!Number.isFinite(mm)||mm<min||mm>max){status("Physical cube edge must be between "+min+" and "+max+" mm.");return}
  closeCubeEditor();
  action(async()=>{
   const result=await call({op:"resize_blocks",edge_dmm:Math.round(mm*10)});
-  apply(result,true);$("tickRate").value="1";tool("hand");status("Centers preserved · native cube contact and gravity");resume();
+  apply(result,true);$("tickRate").value="1";tool(state.mixed_mode?"inspect":"hand");status("Centers preserved · native contact and gravity");if(!state.mixed_mode)resume();
  });
 }
 $("applyCubeSize").onclick=applyCubeSize;

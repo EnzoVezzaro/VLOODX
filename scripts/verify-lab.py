@@ -87,7 +87,7 @@ try:
         return result["bodies"]
     assert roll()==roll()
     print("PASS: repeatable rolling impact and stack displacement")
-    for invalid in ({"op":"step","steps":6},{"op":"erase","radius":4},{"op":"reset","scenario":19},{"op":"paint","material":255},{"op":"shell"}):
+    for invalid in ({"op":"step","steps":6},{"op":"erase","radius":4},{"op":"reset","scenario":20},{"op":"paint","material":255},{"op":"shell"}):
         try: lab.command(invalid)
         except ValueError: pass
         else: raise AssertionError(f"accepted invalid request {invalid}")

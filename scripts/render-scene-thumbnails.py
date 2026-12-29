@@ -8,8 +8,8 @@ from serve import NativeLab
 dest=ROOT/"studio"/"thumbnails"
 dest.mkdir(exist_ok=True)
 lab=NativeLab()
-indices=[int(i) for i in sys.argv[1:]] or list(range(19))
-assert all(0<=i<19 for i in indices)
+indices=[int(i) for i in sys.argv[1:]] or list(range(20))
+assert all(0<=i<20 for i in indices)
 manifest=dest/"manifest.json"
 records=[r for r in json.loads(manifest.read_text()) if r["scene"] not in indices] if manifest.exists() else []
 try:
