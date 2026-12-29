@@ -9,6 +9,7 @@ import pathlib
 import secrets
 import select
 import subprocess
+import sys
 import threading
 import time
 
@@ -106,6 +107,10 @@ class BoundedHTTPServer(http.server.ThreadingHTTPServer):
         except BaseException:
             self.slots.release()
             raise
+    def handle_error(self,request,client_address):
+        if isinstance(sys.exc_info()[1],(BrokenPipeError,ConnectionResetError,TimeoutError)):
+            return
+        super().handle_error(request,client_address)
     def process_request_thread(self,request,client_address):
         try:
             super().process_request_thread(request,client_address)
@@ -152,7 +157,7 @@ def main():
                 "/icon.svg": (ROOT / "docs/brand/favicon.svg", "image/svg+xml"),
                 "/brand-motion.mp4": (ROOT / "docs/brand/crimson-native.mp4", "video/mp4"),
             })
-            for index in range(19):
+            for index in range(20):
                 files[f"/thumbnails/{index:02}.webp"] = (f"thumbnails/{index:02}.webp", "image/webp")
             if self.path in files:
                 f,typ=files[self.path]
