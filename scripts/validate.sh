@@ -26,6 +26,7 @@ python3 scripts/verify-pages-bridge.py
 python3 scripts/verify-sdk-runtime.py
 python3 scripts/verify-sdk-parallel.py
 python3 scripts/verify-render-physics-isolation.py
+python3 scripts/verify-world-contract.py
 python3 scripts/verify-region-runtime.py
 python3 scripts/verify-region-durability.py
 python3 scripts/verify-world-constraints.py
