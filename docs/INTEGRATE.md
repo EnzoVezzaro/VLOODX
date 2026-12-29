@@ -228,3 +228,7 @@ The native external integration gate checks weighted and handle-count quota
 rejection, invalid creation rollback, actual simultaneous wrong-thread operations,
 wrong-type and retired handles, independent contexts, checkpoint restoration,
 close-all cleanup and repeated allocation lifecycle. No Matter Lab dependency.
+
+### Native dry cube checkpoints (schema 2)
+
+The existing `vloodx_world_save_checkpoint` / `load_checkpoint` and MCP `checkpoint` / `restore_checkpoint` support ordinary dry independent cubes as well as schema-1 grid worlds. The SHA-256 envelope stores the authoritative SI pose, velocity, stable identity and material; restored geometry is not reconstructed from the original voxel map. Aligned large bodies use exact column indices and vertical states; arbitrary dry poses are limited to 65,536 bodies, aligned dry worlds to 262,144 and all packets to 16 MiB. Reject invalid identity, shape or schema without mutation; callers store bytes durably. Constrained, mixed and other unsupported active authorities still reject. Run `python3 scripts/verify-cube-checkpoint.py` (add `--large` for the 215,448-body terrain).
