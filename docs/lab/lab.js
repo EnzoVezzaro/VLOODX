@@ -60,7 +60,7 @@ function requestFrame(advanceSteps=0){
    const steps=advanceSteps;advanceSteps=0;
    let f;
    if(steps){
-    const result=await call({...request,op:"step_frame",steps,compact:true,material_base:materialSerial,cached:$("solver").value==="cached"});
+    const result=await call({...request,op:steps>5?"step_live_frame":"step_frame",steps,compact:true,material_base:materialSerial,cached:$("solver").value==="cached"});
     f=result.state.frame;
     applyPlayback(result);
    }else{({state:f}=await call(request))}
@@ -107,7 +107,7 @@ function requestFrame(advanceSteps=0){
 let state=null,grid=null,nativeFaceCells=0,faces=[],lastRuns=null,scene=12,rotation=0,panX=0,panY=0,cameraZoom=1000;
 let mixedSelection=null;
 let playing=false,mode="hand",width=0,height=0,transform=null,drag=null,renderMs=0;
-let requestCount=0,showGrid=false,loopToken=0,clockLast=0,clockDebt=0,autoSettling=false,quietTicks=0;
+let requestCount=0,showGrid=false,loopToken=0,clockLast=0,clockDebt=0;
 const fmt=n=>typeof n==="string"&&/^\d{16,}$/.test(n)?BigInt(n).toLocaleString("en-US"):Number(n).toLocaleString("en-US");
 const metric=n=>Number(n.toPrecision(9));
 const edgeUnits={mm:1,cm:10,m:1000,um:0.001,in:25.4};
@@ -161,9 +161,11 @@ function nativePlaybackHz(s=state){
  return Number(s?.physics_hz)||60;
 }
 function playbackQuantum(s=state){return 1000/(nativePlaybackHz(s)*Number($("tickRate").value))}
-function setPlaying(value){if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?playbackQuantum():0}playing=value;canvas.dataset.livePreview=String(value);$("play").querySelector("span").textContent=value?"Pause":"Play";
- $("play").title=value?"Pause simulation":"Play simulation";
- $("play").classList.toggle("playing",value);}
+function setPlaying(value){
+ if(playing!==value){loopToken++;clockLast=performance.now();clockDebt=value?playbackQuantum():0}
+ playing=value;canvas.dataset.livePreview=String(value);
+ $("liveState").dataset.running=String(value);$("liveState").textContent=value?"LIVE WORLD":"SYNCING WORLD";
+}
 async function call(args){
  if(hosted&&!hostedConnected&&!pairing)throw Error("Connect the native engine to run simulations.");
  const response=await fetch(labEndpoint,{method:"POST",headers:{"Content-Type":"application/json","X-Vloodx-Token":token},body:JSON.stringify(args)});
@@ -222,7 +224,8 @@ function updateStats(result){
  $("airborneCells").textContent=fmt(s.airborne_loose||0);$("contactVoxel").textContent=(s.orb_hit_id||s.contact_id)?fmt(s.orb_hit_id||s.contact_id):"—";
  $("contactAttempts").textContent=fmt(s.contacts||0);$("nativeSurfaceCells").textContent=fmt(nativeFaceCells);$("nativeMeshMs").textContent=(Number(s.surface_ns||0)/1e6).toFixed(2)+" ms";$("removed").textContent=fmt(s.removed)+" erased · "+fmt(s.moves)+" moves / tick"+(s.cube_mode?" · "+metric(s.cube_size_mm)+" mm bodies / 60 Hz":s.bodies?.length?" · 240 Hz":s.physical?" · "+(s.cell_mm>=10?metric(s.cell_mm/10)+" cm":s.cell_mm+" mm")+" cells / "+s.physics_hz+" Hz":"");
  const active=s.effect_running??(s.effect_kind&&s.effect_age<s.effect_duration);
- if(env?.weather_ticks>0){$("effectState").textContent=["","RAIN","WIND","RAINSTORM","LONG WAVE","EMBER SHOWER"][env.weather_mode]+" · NATIVE";$("effectMoves").textContent=(env.weather_ticks/env.weather_hz).toFixed(1)+" s remaining";return}
+ for(const b of document.querySelectorAll("[data-weather]"))b.setAttribute("aria-pressed",String(!!env?.weather_ticks&&Number(b.dataset.weather)===env.weather_mode));
+ if(env?.weather_ticks>0){$("effectState").textContent=(["","RAIN","WIND","RAINSTORM","LONG WAVE","EMBER SHOWER","FROST","SNOWFALL","FOG / DEW","DROUGHT","STRONG WIND","HEATWAVE","ZERO GRAVITY","WARM MINERAL SHOWER"][env.weather_mode]||"WEATHER")+" · NATIVE";$("effectMoves").textContent=(env.weather_ticks/env.weather_hz).toFixed(1)+" s remaining";return}
  $("effectState").textContent=s.orb_state===1?"ORB / IN FLIGHT":s.orb_state===3?"NO CONTACT / MISSED":s.assembly_state===1?"INTACT / TRANSLATING":s.assembly_state===2?"FRACTURED / INDEPENDENT":active?"NATIVE EFFECT / ACTIVE":s.effect_kind?"EFFECT COMPLETE":"PHYSICAL WORLD";
  if(s.mixed_mode){const m=s.mixed;$("effectState").textContent="NATIVE MIXED MATERIALS";$("effectMoves").textContent=fmt(m.solids.length)+" solids · "+fmt(m.water.length)+" water parcels · "+m.ice_mass_kg.toFixed(3)+" kg ice";return}
  if(s.cube_mode){$("effectState").textContent="INDEPENDENT NATIVE CUBES";$("effectMoves").textContent=fmt(s.cube_count)+" bodies · "+metric(s.cube_size_mm)+" mm edge";return}
@@ -271,18 +274,10 @@ function enqueue(fn){
 }
 function action(fn){
  setPlaying(false);
- return enqueue(fn);
+ return enqueue(fn).then(()=>{if(state&&(!hosted||hostedConnected)&&!pending&&!document.querySelector("dialog[open]"))resume();});
 }
-function resume(auto=true){
- if(!playing&&pending<=1){autoSettling=auto;quietTicks=0;setPlaying(true);loop()}
-}
-// Automatic settling is bounded by native activity, not by a browser animation.
-// Explicit Play remains continuous, and Pause sends no further step requests.
-function settled(s,steps){
- if(!autoSettling||!s)return false;
- const active=s.cube_mode||s.mixed_mode?s.moves>0:s.effect_running||s.scanned>0||s.moves>0||s.airborne_loose>0||s.assembly_state===1||s.drops?.length>0||s.environment?.rain_ticks>0||s.environment?.weather_ticks>0;
- quietTicks=active?0:quietTicks+steps;
- return quietTicks>=12;
+function resume(){
+ if(!playing&&pending<=1){setPlaying(true);loop()}
 }
 const climateTips={
  hydro:"Click water to center the flow solver.",
@@ -338,12 +333,11 @@ async function resetScene(i){
  for(const button of document.querySelectorAll("[data-mode]")){
   button.disabled=(rigid&&button.id!=="pan")||(flat&&(button.dataset.mode==="ripple"||Object.hasOwn(climateTips,button.dataset.mode)));
  }
- for(const id of ["effect","weather","stopFx","throw","bomb"])$(id).hidden=flat||s.assembly_state!==0;
+ for(const id of ["weatherButtons","weatherCooldown","stopFx","throw","bomb"])$(id).hidden=flat||s.assembly_state!==0;
  document.querySelector(".powers").hidden=flat||s.assembly_state!==0;
- $("weather").value="1";
  $("tickRate").value="1";
  $("inspector").textContent="No selection";apply(result,true);
- status(s.mixed_mode?"Native mixed tank · select a body to inspect or apply heat":rigid?"Rigid workshop · Play, step or reset":"Native engine ready · click a voxel to edit");
+ status(s.mixed_mode?"Native mixed tank · select a body to inspect or apply heat":rigid?"Rigid workshop · live simulation":"Native engine live · click a voxel to edit");
 }
 async function advance(steps=Number($("batch").value)){
  // Wait for any camera-only native response so the advance owns a single
@@ -361,58 +355,54 @@ async function loop(generation=loopToken){
  if(!playing||generation!==loopToken)return;
  const quantum=playbackQuantum(),now=performance.now();
  clockDebt+=Math.max(0,now-clockLast);clockLast=now;
- // Keep elapsed time while ordinary frames are pending. Explicitly pause
- // instead of silently clamping wall-clock backlog on sustained overload.
+ // Retain elapsed time while native frames are pending; report backlog and
+ // catch up with bounded native batches, without dropping physical ticks.
  if(clockDebt>1000){
-  const pendingMs=clockDebt, pendingTicks=Math.floor(pendingMs/quantum);
-  setPlaying(false);
-  status("Playback paused · native backlog "+pendingMs.toFixed(1)+" ms wall / "+pendingTicks+" ticks not simulated; press Play to start a new interval");
-  return;
- }
- const steps=Math.min(nativeView()?Math.max(2,Number($("batch").value)):Number($("batch").value),Math.floor(clockDebt/quantum));
- if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps));if(playing&&settled(state,steps)){setPlaying(false);status("World settled · paused automatically")}}
+  $("liveState").textContent="LIVE · CATCHING UP";
+  $("liveState").title="Native simulation is catching up; no steps are fabricated.";
+ }else {$("liveState").textContent="LIVE WORLD";$("liveState").title="Native physics advances continuously";}
+
+ const due=Math.floor(clockDebt/quantum);
+ const ordinary=Math.max(2,Number($("batch").value));
+ const catchup=clockDebt>250?Math.max(ordinary,Math.min(30,Math.floor(10000000/Math.max(1,state?.step_ns||10000000)))):ordinary;
+ const steps=Math.min(catchup,due);
+ if(steps>0&&!pending){clockDebt-=steps*quantum;await enqueue(()=>advance(steps))}
  if(playing&&generation===loopToken)setTimeout(()=>loop(generation),Math.max(0,quantum-clockDebt-(performance.now()-clockLast)))
 }
 $("tickRate").onchange=()=>{clockLast=performance.now();clockDebt=0;};
 for(const id of ["radius","material"])$(id).addEventListener("change",()=>{
  if(mode==="paint"||mode==="erase")tool(mode);
 });
-$("play").onclick=()=>{if(playing)setPlaying(false);else enqueue(()=>resume(false))};
-$("step").onclick=()=>action(()=>advance());
 $("reset").onclick=()=>load(scene);
 let weatherBusy=false,weatherReadyAt=0,weatherCooldownTimer=null;
 function updateWeatherCooldown(){
  const remaining=Math.max(0,weatherReadyAt-performance.now());
  const disabled=weatherBusy||remaining>0;
- for(const id of ["effect","breeze","rainAll"])$(id).disabled=disabled;
- $("effect").querySelector("span").textContent=weatherBusy?"Launching…":remaining>0?"Run FX · "+Math.ceil(remaining/1000)+"s":"Run FX";
+ for(const b of document.querySelectorAll("[data-weather]"))b.disabled=disabled;
+ $("weatherCooldown").textContent=weatherBusy?"Launching…":remaining>0?Math.ceil(remaining/1000)+"s":"Ready";
  clearTimeout(weatherCooldownTimer);
  if(remaining>0)weatherCooldownTimer=setTimeout(updateWeatherCooldown,Math.min(remaining,120));
 }
 function startWeather(kind){
  if(weatherBusy||performance.now()<weatherReadyAt)return;
- const previousPlaying=playing,previousAuto=autoSettling;
  weatherBusy=true;updateWeatherCooldown();
  return action(async()=>{
   let success=false;
   try{
    apply(await call({op:"weather_start",kind}),true);
    success=true;weatherReadyAt=performance.now()+3000;
-   status("Atmospheric simulation · 10 native seconds");
+   status("Atmospheric simulation · 10 native seconds; new launch replaces the active condition");
   }catch(error){status(error.message)}
   finally{
    weatherBusy=false;updateWeatherCooldown();
-   if(previousPlaying)resume(previousAuto);
-   else if(success)resume(true);
+   if(success)resume();
   }
  });
 }
-$("breeze").onclick=()=>startWeather(2);
-$("rainAll").onclick=()=>startWeather(1);
-$("effect").onclick=()=>startWeather(Number($("weather").value));
-$("stopFx").onclick=()=>action(async()=>{tool("hand");apply(await call({op:"weather_stop"}));status("Weather stopped · world paused")});
+$("weatherButtons").onclick=e=>{const b=e.target.closest("[data-weather]");if(b&&!b.disabled)startWeather(Number(b.dataset.weather));};
+$("stopFx").onclick=()=>action(async()=>{apply(await call({op:"weather_stop"}));status("Weather stopped · world remains live")});
 $("throw").onclick=()=>{
- setPlaying(false);tool(mode==="drop"?"hand":"drop");
+ tool(mode==="drop"?"hand":"drop");
  status(mode==="drop"?"Choose a voxel for the arcade prism":"Aim cancelled");
 };
 document.addEventListener("keydown",e=>{
@@ -422,7 +412,7 @@ document.addEventListener("keydown",e=>{
  }
  if(!state||drag||e.repeat)return;
  if(e.code==="Space"&&e.target.closest("button,summary,a"))return;
- const button=e.code==="Space"?$("play"):e.key==="."?$("step"):/^[1-6]$/.test(e.key)?$("belt").children[Number(e.key)-1]:null;
+ const button=/^[1-6]$/.test(e.key)?$("belt").children[Number(e.key)-1]:null;
  if(button&&!button.disabled){
   e.preventDefault();button.click();canvas.focus({preventScroll:true});
  }
@@ -457,7 +447,7 @@ function readPrefs(){
  try{
   const p=JSON.parse(localStorage.getItem(prefKey));
   if(p&&Number.isInteger(p.divisions??100)&&(p.divisions??100)>=1&&(p.divisions??100)<=10000&&Number.isInteger(p.edge*10)&&p.edge>=0&&p.edge<=1000&&[1620,3710,9810,19620].includes(p.gravity)&&
-   typeof p.shadows==="boolean"&&typeof p.auto==="boolean")return {...p,divisions:p.divisions??100};
+   typeof p.shadows==="boolean"&&typeof p.auto==="boolean")return {...p,auto:true,divisions:p.divisions??100};
  }catch{}
  return {...defaults};
 }
@@ -465,7 +455,7 @@ let prefs=readPrefs();
 function draft(){
  const divisions=Number($("divisions").value==="custom"?$("customDivisions").value:$("divisions").value);
  const edge=$("cubeSize").value==="custom"?Math.round(Number($("customEdge").value)*10000)/10:Number($("cubeSize").value);
- return {divisions,edge,gravity:Number($("gravity").value),shadows:$("shadows").checked,auto:$("autoPlay").checked};
+ return {divisions,edge,gravity:Number($("gravity").value),shadows:$("shadows").checked,auto:true};
 }
 function needsReset(p){
  return scene!==16&&(prefs.edge!==p.edge||p.edge&&p.gravity!==prefs.gravity);
@@ -491,7 +481,7 @@ function fillPrefs(p){
  $("cubeSize").value=[0,.1,10,50,100,125,250,500,1000].includes(p.edge)?String(p.edge):"custom";
  $("customEdge").value=metric((p.edge||10)/1000);
  $("gravity").value=String(p.gravity);
- $("shadows").checked=p.shadows;$("autoPlay").checked=p.auto;describeSettings();
+ $("shadows").checked=p.shadows;describeSettings();
 }
 let resumeSettings=false;
 $("settings").onclick=()=>{
@@ -499,7 +489,7 @@ $("settings").onclick=()=>{
  action(()=>{fillPrefs(prefs);$("settingsDialog").showModal()});
 };
 $("settingsDialog").onclose=()=>{
- if(resumeSettings)resume();
+ if(resumeSettings||state)resume();
  resumeSettings=false;
 };
 $("settingsForm").onchange=describeSettings;
@@ -522,7 +512,6 @@ $("settingsForm").onsubmit=e=>{
     render();
    }
   }catch(error){prefs=previous;$("settingsNotice").textContent=error.message;return}
-  if(!prefs.auto&&previous.auto)resumeSettings=false;
   $("settingsDialog").close();
   try{localStorage.setItem(prefKey,JSON.stringify(prefs));status("Settings saved")}
   catch{status("Settings applied for this tab only")}
@@ -583,7 +572,7 @@ $("mixedHeatApply").onclick=()=>{
  action(async()=>{
   apply(await call({op:"mixed_heat",id,delta_j}),true);
   showMixedInspection((await call({op:"mixed_inspect",id})).state);
-  status("Native heat applied · Step or Play for phase changes");
+  status("Native heat applied · phase changes advance with the live world");
  });
 };
 function editHit(hit,op,openAir=false){
@@ -623,7 +612,7 @@ function editHit(hit,op,openAir=false){
   if(op==="drop"){status("Arcade prism descending");resume();return}
   if(op==="ripple"){status("Water disturbed");resume();return}
   if(before===s.occupied){status("No editable matter selected");return}
-  status(prefs.auto?"Material changed · settling":"Material changed · press Step or Play");
+  status("Material changed · native world live");
   if(prefs.auto)resume();
  });
 }
@@ -695,7 +684,7 @@ canvas.addEventListener("pointerup",e=>{
    const pos=(await call({op:"release",x,y,z,dx,dy,reach:d.reach,turn:d.turn,id:d.id})).state;
    apply(await call({op:"snapshot"}),true);
    $("inspector").textContent="Released #"+pos.id+" · ("+[pos.x,pos.y,pos.z].join(", ")+") · initial v = 0";
-   status(prefs.auto||d.playing?"Released under gravity":"Released · press Step or Play");
+   status("Released under native gravity");
    if(d.playing||prefs.auto)resume();
    return;
   }
@@ -737,7 +726,6 @@ function applyCubeSize(){
  if(!Number.isFinite(mm)||mm<min-1e-9||mm>max+1e-9||Math.abs(mm*10-dmm)>1e-6){
   status("Enter a physical edge between "+edgeText(min,unit)+" and "+edgeText(max,unit)+" (0.1 mm increments).");return;
  }
- const previousPlaying=playing,previousAuto=autoSettling;
  edgeApplying=true;
  $("cubeSizeEditor").setAttribute("aria-busy","true");
  for(const id of ["physicalSizeInput","physicalSizeUnit","applyCubeSize"])$(id).disabled=true;
@@ -760,8 +748,7 @@ function applyCubeSize(){
    else {$("physicalSizeInput").focus();$("physicalSizeInput").select()}
    // Resume the existing playback mode, or settle the resized bodies through
    // the same native gravity/contact solver. Never change camera or speed.
-   if(previousPlaying)resume(previousAuto);
-   else if(success)resume(true);
+   if(success)resume();
   }
  });
 }
@@ -787,11 +774,9 @@ function setMicroMode(){
  $("microPages").hidden=microIsDemo||n<=100;
  $("microTitle").textContent=microIsDemo?"Grain test":prefs.divisions+"× material microscope";
  $("microDemo").textContent=microIsDemo?"Restart grain test":"Open grain test";
- $("microDemoStep").hidden=!microIsDemo;
- $("microPlay").hidden=!microIsDemo;
- $("microLayer").disabled=microIsDemo;
+  $("microLayer").disabled=microIsDemo;
  $("microMaterial").disabled=microIsDemo;
- $("microDescription").textContent=microIsDemo?"Independent 2.5 mm grains · real native gravity stepping at 240 Hz. This is a local vertical solver, not a full rotating body engine.":"Live world · Shift-click a face to open adjacent air. Paint a cell, then Alt-click it to release. Close and step to advance.";
+ $("microDescription").textContent=microIsDemo?"Independent 2.5 mm grains · real native gravity stepping at 240 Hz. This is a local vertical solver, not a full rotating body engine.":"Live world · Shift-click a face to open adjacent air. Paint a cell, then Alt-click it to release. Close to resume the live world.";
 }
 function drawMicro(s){
  const view=$("microView");
@@ -821,7 +806,7 @@ function microCommand(args){
  try{const s=(await call(args)).state;drawMicro(s);return s}catch(e){$("microStatus").textContent=e.message;return null}
  });return microTail;
 }
-function stopMicro(){microPlaying=false;microRun++;$("microPlay").textContent="Play micro"}
+function stopMicro(){microPlaying=false;microRun++;}
 async function runMicro(run){
  if(!microPlaying||run!==microRun||!$("microDialog").open)return;
  const s=await microCommand({op:"micro_demo_step",steps:12});
@@ -831,16 +816,15 @@ async function runMicro(run){
 }
 async function openMicroDemo(){
  setPlaying(false);stopMicro();microIsDemo=true;setMicroMode();if(!$("microDialog").open)$("microDialog").showModal();
- await microCommand({op:"micro_demo"})
+ const s=await microCommand({op:"micro_demo"});
+ if(s){microPlaying=true;microRun++;runMicro(microRun)}
 }
 $("microClose").onclick=()=>{stopMicro();$("microDialog").close()};
 $("microDialog").addEventListener("close",()=>{
- stopMicro();if(!microIsDemo&&nativeView())microTail.then(()=>render());
+ stopMicro();microTail.then(()=>{if(nativeView())render();resume()});
 });
 $("microDemo").onclick=openMicroDemo;
 $("microDemoOpen").onclick=()=>action(openMicroDemo);
-$("microDemoStep").onclick=()=>{stopMicro();microCommand({op:"micro_demo_step",steps:12})};
-$("microPlay").onclick=()=>{if(microPlaying){stopMicro();return}microPlaying=true;microRun++;$("microPlay").textContent="Pause micro";runMicro(microRun)};
 function microPosition(){
  return {x:Number($("microX").value),y:Number($("microY").value),z:Number($("microLayer").value)};
 }
