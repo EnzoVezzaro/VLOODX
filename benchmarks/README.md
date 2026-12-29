@@ -211,3 +211,9 @@ differences. Chrome canvas bytes matched the unpacked native buffer in
 each rotation. Twelve consecutive wave updates matched an independent
 full frame in both owner and RGBA buffers. These checks do not imply
 pixel parity between different shading models, detail levels or scenes.
+
+For the fractional fountain, the same native fixture at 2× zoom and 4×
+detail with the pump active measured 0.019 ms median step, 3.05 ms
+median raster, 0.55 ms median packing and 2,954 mean incremental run
+bytes on M2. The cold draw took 11.11 ms. The earlier plaza table
+predates the refracted water rays and explicit wet step faces.

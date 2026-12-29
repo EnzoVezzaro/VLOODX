@@ -198,8 +198,34 @@ priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
         return
     }
     if liquid_cell(c) && (mask&1)!=0 {
-        wave_top(w,mut f,x,y,z,u,v,owner,light)
-        if mask>1 { cube(mut f,u,v,top,1.0,1.0,mask-1,owner,color,light) }
+        let shade:u64=if light<240 { 168 } else { 256 }
+        let col=y*w.width+x
+        let h=head_at(w,col,z)
+        let water=water_light(w,x,y,z,h,t,shade,0.5,0.5)
+        // Supersample optical paths when the projected cell spans many
+        // pixels. All rays originate on the same conserved column top.
+        if f.scale>=6.0 && f.view.detail>1 && !f.view.grid {
+            let size=1.0/f.view.detail.to_f64()
+            for b in 0..f.view.detail {
+                for a in 0..f.view.detail {
+                    let du=a.to_f64()*size
+                    let dv=b.to_f64()*size
+                    let sample=water_light(w,x,y,z,h,t,shade,du+size*0.5,dv+size*0.5)
+                    cube(mut f,u+du,v+dv,h,size,0.0,1,owner,sample,256)
+                }
+            }
+        } else { cube(mut f,u,v,h,1.0,0.0,1,owner,water,256) }
+        // Face heights close exactly against lower wet neighbors and dry banks.
+        for side in 0..2 {
+            let dir=(t+side)%4
+            let bit=if side==0 { 2u64 } else { 4u64 }
+            let j=adjacent(w,col,dir)
+            let floor=z.to_f64()
+            if j!=col && w.water.surface[j]>0 && w.water.surface[col]==z+1 && wave_connected(w.water,col,j) {
+                floor=elevation_q(w.water,j).to_f64()/256.0
+            } else if (mask&bit)==0 { continue }
+            if h>floor { cube(mut f,u,v,h,1.0,h-floor,bit,owner,water,256) }
+        }
         return
     }
     if f.view.detail>1 && !liquid_cell(c) {
@@ -297,6 +323,7 @@ pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<
         v.zoom<1 || v.zoom>16000 || v.pan_x< -100000 || v.pan_x>100000 || v.pan_y< -100000 || v.pan_y>100000 || rigid_scene(w) { return .None }
     let start=std.perf.now_ns()
     let _=rebuild(mut w)
+    let _=water_refresh(mut w)
     let f=base_layer(mut w,v)
     for k in 0..f.water.len() {
         let tag=f.water[k]
@@ -311,55 +338,6 @@ pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<
     history.previous=move f.pixels
     result.tick=w.tick
     .Some(move result)
-}
-
-// Corner samples are shared by four neighbors. Clamp the shoreline to
-// the common solid boundary instead of tearing apart adjacent diamonds.
-priv fn ocean_corner(w:World,x:u64,y:u64,z:u64)->f64 {
-    if x==0 || x>=w.width || y==0 || y>=w.depth { return 0.0 }
-    let k=y*w.width+x
-    let total:i64=0
-    for j in [k,k-1,k-w.width,k-w.width-1] {
-        if w.water.surface[j]!=z+1 { return 0.0 }
-        total+=w.water.height_q[j]
-    }
-    wave_clamp(total,-448,448).to_f64()/1024.0
-}
-
-priv fn wave_top(w:World,mut f:Film,x:u64,y:u64,z:u64,u:f64,v:f64,owner:u64,light:u64) {
-    let s=f.scale
-    let cx=f.ox+(u-v)*s
-    let cy=f.oy+((u+v)*0.49-(z+1).to_f64()*0.94)*s
-    if cx+s<0.0 || cx-s>=f.view.width.to_f64() || cy-s>=f.view.height.to_f64() || cy+2.0*s<0.0 { return }
-    let h=[ocean_corner(w,x,y,z),ocean_corner(w,x+1,y,z),ocean_corner(w,x+1,y+1,z),ocean_corner(w,x,y+1,z)]
-    let t=f.view.turn
-    let a=h[t]
-    let c=h[(t+2)%4]
-    let level=(z+1).to_f64()
-    let slope=((h[1]+h[2]-h[0]-h[3])*195.0+(h[0]+h[1]-h[2]-h[3])*84.0).to_i64()
-    let lit=wave_clamp(light.to_i64()+slope-32,132,382).to_u64()
-    let base=if z<2 { 0x32bbb3u64 } else { 0x188ca2u64 }
-    f.faces+=1
-    for px in std.num.max(0,(cx-s).to_i64()).to_u64()..std.num.min(f.view.width,(cx+s+1.0).to_u64()) {
-        let q=(px.to_f64()+0.5-cx)/s
-        let r=if q<0.0 { -q } else { q }
-        if r>=1.0 { continue }
-        let edge=h[(t+(if q>=0.0 { 1 } else { 3 }))%4]
-        let near=a*(1.0-r)+edge*r
-        let far=c*(1.0-r)+edge*r
-        let start=cy+(0.49*r-near*0.94)*s
-        let end=cy+(0.49*(2.0-r)-far*0.94)*s
-        if end<=0.0 || start>=f.view.height.to_f64() { continue }
-        for py in std.num.max(0,start.to_i64()).to_u64()..std.num.min(f.view.height,(end+1.0).to_u64()) {
-            let line=py.to_f64()+0.5
-            if line<start || line>=end { continue }
-            let ratio=(line-start)/(end-start)
-            let wave=near+(far-near)*ratio
-            let d=u+v+r+(2.0-2.0*r)*ratio+(level+wave)*0.98/0.94
-            let color=if wave>0.21 && slope>10 { 0xb3e9dfu64 } else if lit>317 { 0x74cdcfu64 } else { tint(base,lit) }
-            write_pixel(mut f,py*f.view.width+px,d,(owner<<24)+color)
-        }
-    }
 }
 
 test "native depth, clipping and camera turns retain closest owner" {

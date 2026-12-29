@@ -1,0 +1,102 @@
+namespace vloodx.voxel
+
+// Local finite-volume surface. Only the highest exposed layer carries
+// the signed volume correction. Buried and airborne layers keep their datum.
+priv fn head_at(w:World,i:u64,z:u64)->f64 {
+    if w.water.surface[i]==z+1 { return elevation_q(w.water,i).to_f64()/256.0 }
+    (z+1).to_f64()
+}
+
+priv fn head_delta(w:World,i:u64,z:u64,dir:u64)->f64 {
+    let j=adjacent(w,i,dir)
+    if j==i || w.water.surface[i]!=z+1 || !wave_connected(w.water,i,j) { return 0.0 }
+    (elevation_q(w.water,j)-elevation_q(w.water,i)).to_f64()/256.0
+}
+
+priv fn blend_rgb(a:u64,b:u64,q:u64)->u64 {
+    let rb=((a&0xff00ff)*(256-q)+(b&0xff00ff)*q)>>8
+    let g=((a&0xff00)*(256-q)+(b&0xff00)*q)>>8
+    (rb&0xff00ff)+(g&0xff00)
+}
+
+// Half-cell ray sampling, one reflected and one transmitted direction per
+// face. Finite range, flat pigment hits and a static analytic sky substitute
+// for full radiance integration. No tick, position hash or noise phase.
+priv fn water_ray(w:World,x:f64,y:f64,h:f64,dx:f64,dy:f64,dz:f64,reflection:bool)->u64 {
+    for k in 1..25 {
+        let t=k.to_f64()*0.5
+        let a=x+dx*t
+        let b=y+dy*t
+        let c=h+dz*t
+        if a<0.0 || b<0.0 || c<0.0 || a>=w.width.to_f64() || b>=w.depth.to_f64() || c>=w.height.to_f64() { break }
+        let cell=w.cells[(c.to_u64()*w.depth+b.to_u64())*w.width+a.to_u64()]
+        if cell.material==0 || liquid_cell(cell) { continue }
+        if reflection { return pigment(cell) }
+        // Bounded approximation to depth-dependent absorption and in-scatter.
+        let weight=256*40/(40+k*k)
+        return blend_rgb(0x124557,blend_rgb(0x178f97,pigment(cell),140),weight)
+    }
+    if !reflection { return 0x124557 }
+    blend_rgb(0xd3e1e4,0x6496bc,(std.num.max(0.0,std.num.min(1.0,dz))*256.0).to_u64())
+}
+
+priv fn water_light(w:World,x:u64,y:u64,z:u64,h:f64,turn:u64,shade:u64,du:f64,dv:f64)->u64 {
+    let i=y*w.width+x
+    let gx=(head_delta(w,i,z,0)-head_delta(w,i,z,2))*0.5
+    let gy=(head_delta(w,i,z,1)-head_delta(w,i,z,3))*0.5
+    let nz=1.0/(1.0+gx*gx+gy*gy).sqrt()
+    let nx= -gx*nz
+    let ny= -gy*nz
+    let vz=0.98/0.94
+    let norm=1.0/(2.0+vz*vz).sqrt()
+    let vx=if turn==1 || turn==2 { -norm } else { norm }
+    let vy=if turn>=2 { -norm } else { norm }
+    let view_z=vz*norm
+    let mu=std.num.max(0.0,std.num.min(1.0,vx*nx+vy*ny+view_z*nz))
+    let rx=x.to_f64()+(if turn==0 { du } else if turn==1 { 1.0-dv } else if turn==2 { 1.0-du } else { dv })
+    let ry=y.to_f64()+(if turn==0 { dv } else if turn==1 { du } else if turn==2 { 1.0-dv } else { 1.0-du })
+    let reflected=water_ray(w,rx,ry,h,2.0*mu*nx-vx,2.0*mu*ny-vy,2.0*mu*nz-view_z,true)
+    let eta=1.0/1.333
+    let k=eta*mu-(1.0-eta*eta*(1.0-mu*mu)).sqrt()
+    let transmitted=water_ray(w,rx,ry,h,k*nx-eta*vx,k*ny-eta*vy,k*nz-eta*view_z,false)
+    let grazing=1.0-mu
+    let fresnel=(5.2+250.8*grazing*grazing*grazing*grazing*grazing).to_u64()
+    let diffuse=std.num.max(0.0,(nz-nx)*0.707107)
+    let light=(shade.to_f64()*(0.72+0.39*diffuse)).to_u64()
+    blend_rgb(tint(transmitted,light),reflected,fresnel)
+}
+
+test "basin geometry uses total head and static pixels survive clock advances" {
+    let .Some(w)=scenario(8) else { assert false }
+    let v=View {width:640,height:480,turn:0,zoom:1750,pan_x:0,pan_y:0,grid:false,shadows:true,detail:4}
+    let i=28*w.width+28
+    assert w.water.surface[i]==3 && w.water.surface[i+13]==2
+    let h=head_at(w,i,2)
+    assert h>2.64 && h<2.65
+    let edge=head_at(w,i+13,1)
+    assert std.num.max(h-edge,edge-h)<=1.0/256.0
+    let .Some(a)=raster(mut w,v) else { assert false }
+    for _ in 0..32 { step(mut w,true) }
+    let .Some(b)=raster(mut w,v) else { assert false }
+    assert a.pixels==b.pixels
+    assert water_ripple(mut w,28,28)
+    let .Some(c)=raster(mut w,v) else { assert false }
+    assert c.pixels!=a.pixels && water_balance(w)==0
+    for _ in 0..256 { step(mut w,true) }
+    let .Some(d)=raster(mut w,v) else { assert false }
+    assert d.pixels==a.pixels
+}
+
+test "basin optics sample reflected scene and refracted bed independently" {
+    let .Some(w)=new(12,12,10) else { assert false }
+    floor(mut w,1)
+    box_fill(mut w,0,0,1,12,12,2,3)
+    let _=water_refresh(mut w)
+    let clear=water_light(w,6,6,2,3.0,0,256,0.5,0.5)
+    box_fill(mut w,3,3,3,2,2,6,9)
+    let wall=water_light(w,6,6,2,3.0,0,256,0.5,0.5)
+    assert wall!=clear
+    for y in 4..7 { for x in 4..7 { assert erase(mut w,x.to_i64(),y.to_i64(),0) } }
+    box_fill(mut w,4,4,0,3,3,1,10)
+    assert water_light(w,6,6,2,3.0,0,256,0.5,0.5)!=wall
+}

@@ -185,10 +185,8 @@ quarter-meter scale is separate from the projected screen-pixel size.
   its original scale.
 - Native water stores signed surface displacement and edge momentum.
   Conservative pairwise flux, damping, reflecting dry/solid boundaries and
-  same-level basin connectivity produce evolving waves. They are seeded in
-  broad water and can be disturbed using **Ripple water**. Subcell rendering
-  interpolates native surface heights at shared corners. The solver remains
-  a shallow-surface approximation, not a complete 3D fluid simulation.
+  gravity-driven flow produce evolving waves. Only the connected seaward
+  boundary receives initial swell. Use **Ripple water** to disturb still water.
 - Coastal architecture has varied roofs, balconies, masonry, wooden
   waterfront structures, paving, planted areas and market details. River
   highlands has more varied terrain strata, forest, field walls and a
@@ -339,7 +337,7 @@ surface tiles along each parent edge. A 25 cm parent has 62.5 mm surface
 pitch while the coastal scene stays 48 × 32 × 10 m. Auto selects 1×, 2×
 or 4× by projected width. Material relief on roof tiles and vegetation is
 derived geometry. The coarse collision envelopes remain unchanged. Water
-uses its own shared-corner height field. The 2D view uses a flat raster.
+uses native column elevations. The 2D view uses a flat raster.
 
 For an exact editable exception, choose **Settings → Subdivisions per
 edge → 4×**, use Fine, open the microscope on an exposed occupied block,
@@ -372,3 +370,26 @@ Use an unused port and verify the server started successfully.
 node scripts/browser-quality.cjs PORT
 node scripts/browser-stream.cjs PORT
 ```
+
+### Living fountain
+
+Scene 09 starts with 1,147 parcel volumes over 697 wet columns. The
+native closed-basin model keeps integer parcel identities plus signed
+volume corrections in 1/256 cell units. Neighboring supported columns
+with overlapping wet intervals exchange equal and opposite flux driven
+by total head. Pressure uses gravity, step duration, pitch and depth with
+a bounded coefficient and damped momentum. A central pump redistributes
+volume from neighboring intakes. After motion decays, a connected-component
+hydrostatic solve distributes residual integer units at rest, preserving
+the component sum. Dry faces reflect. Whole parcels handle falls and
+entry into dry cells. Fractional exchange is bounded by the top parcel
+and one cell of headroom. This is a shallow approximation for the
+fountain, with separate parcel transport in the spillway and boundary
+waves at sea. It does not model arbitrary 3D liquid breakup.
+
+Native tops lie at the total column elevation. Vertical faces close wet
+steps and exposed shores. Gradient normals drive Fresnel blending and
+Snell refraction. Rays sample solid pigment at half-cell intervals for
+up to 12 cells. Sky radiance and attenuation are approximations. The
+floor inlay is editable material. No clock enters the optics. See
+[rest](evidence/native/pool-still.png) and [pump disturbance](evidence/native/pool-flow.png).

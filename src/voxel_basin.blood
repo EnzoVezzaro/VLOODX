@@ -1,0 +1,106 @@
+namespace vloodx.voxel
+
+priv fn elevation_q(f:WaterField,i:u64)->i64 {
+    f.surface[i].to_i64()*256+f.height_q[i]
+}
+
+// Initialize a closed pool, or resolve the last quantized pressure residual
+// after damping. Distribute all remaining units within the same wet component.
+priv fn basin_rest(mut f:WaterField,width:u64,depth:u64,initial:bool) {
+    let visited:Vec<u8>=Vec.filled(width*depth,0)
+    let queue:Vec<u64>=[]
+    for start in f.wet_ix {
+        if visited[start]!=0 || f.surface[start]<=f.bed[start] { continue }
+        let first=queue.len()
+        let head=first
+        visited[start]=1
+        queue.push(start)
+        let sum:i64=0
+        let low=elevation_q(f,start)
+        let high=low
+        let speed:i64=0
+        while head<queue.len() {
+            let i=queue[head]
+            head+=1
+            let h=elevation_q(f,i)
+            low=std.num.min(low,h)
+            high=std.num.max(high,h)
+            speed=std.num.max(speed,magnitude(f.east_q[i])+magnitude(f.north_q[i]))
+            sum+=h
+            if i%width>0 { wave_enqueue(f,mut visited,mut queue,i,i-1) }
+            if i%width+1<width { wave_enqueue(f,mut visited,mut queue,i,i+1) }
+            if i>=width { wave_enqueue(f,mut visited,mut queue,i,i-width) }
+            if i+width<width*depth { wave_enqueue(f,mut visited,mut queue,i,i+width) }
+        }
+        if !initial && (high-low>16 || speed>1) { continue }
+        let n=(queue.len()-first).to_i64()
+        let target=sum/n
+        let valid=for k in first..queue.len() {
+            let i=queue[k]
+            if target<=(f.surface[i].to_i64()-1)*256 || target+1>f.surface[i].to_i64()*256+255 { break false }
+        } else { true }
+        if !valid { continue }
+        for k in first..queue.len() {
+            let i=queue[k]
+            f.height_q[i]=target+(if (k-first).to_i64()<sum%n { 1 } else { 0 })-f.surface[i].to_i64()*256
+            f.east_q[i]=0
+            f.north_q[i]=0
+        }
+    }
+}
+
+priv fn spread_q(f:WaterField)->i64 {
+    let low:i64=1000000
+    let high:i64=0
+    for i in f.wet_ix {
+        low=std.num.min(low,elevation_q(f,i))
+        high=std.num.max(high,elevation_q(f,i))
+    }
+    high-low
+}
+
+test "basin fountain pump and ripple conserve fractional depth and return to rest" {
+    let .Some(w)=scenario(8) else { assert false }
+    let live=w.live
+    let volume:i64=0
+    for i in w.water.wet_ix {
+        assert w.water.bed[i]==1
+        volume+=elevation_q(w.water,i)-256
+    }
+    assert volume==1147*256 && spread_q(w.water)<=1
+    for _ in 0..48 { step(mut w,true) }
+    assert spread_q(w.water)<=1
+    assert water_ripple(mut w,28,28)
+    assert spread_q(w.water)>1
+    assert trigger(mut w,3)
+    for _ in 0..60 { step(mut w,true); assert water_balance(w)==0 }
+    assert spread_q(w.water)>1
+    stop_effect(mut w)
+    for _ in 0..480 { step(mut w,true); assert water_balance(w)==0 }
+    assert w.live==live && spread_q(w.water)<=1
+}
+
+test "basin pouring falls onto support and equalizes across unequal parcel counts" {
+    let .Some(w)=new(5,3,10) else { assert false }
+    w.water.basin=true
+    floor(mut w,1)
+    box_fill(mut w,0,0,1,5,3,1,3)
+    assert put(mut w,2,1,8,3)
+    let count=w.live
+    let id=w.cells[ix(w,2,1,8)].id
+    for _ in 0..6 { step(mut w,true) }
+    assert w.cells[ix(w,2,1,2)].id==id
+    for _ in 0..256 {
+        step(mut w,true)
+        assert w.live==count && water_balance(w)==0
+    }
+    assert spread_q(w.water)<=1 && elevation_q(w.water,0)>512
+}
+
+priv fn adjacent(w:World,i:u64,dir:u64)->u64 {
+    if dir==0 && i%w.width+1<w.width { return i+1 }
+    if dir==1 && i+w.width<w.width*w.depth { return i+w.width }
+    if dir==2 && i%w.width>0 { return i-1 }
+    if dir==3 && i>=w.width { return i-w.width }
+    i
+}

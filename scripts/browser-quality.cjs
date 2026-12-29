@@ -57,6 +57,34 @@ fs.mkdirSync("build/quality",{recursive:true});
  assert.equal(rest.moves,0);assert(rest.contacts>0);assert.equal(rest.occupied,work.occupied);
  await shot("rest");console.log("PASS hand cancellation, zero velocity, fall, rest",src,pos,landed.id);
  await p.selectOption("#batch","1");
+ const pool=await scene(8);await ready();await click("fit");await ready();
+ for(let k=0;k<3;k++){await click("zoomIn");await ready()}
+ const buffer=()=>p.locator("#view").evaluate(c=>c.toDataURL());
+ const still=await buffer();
+ await shot("pool-still");
+ for(let k=0;k<3;k++){await run("step",()=>click("step"));await ready()}
+ assert.equal((await buffer())===still,true,"static water changed across ticks");
+ await p.selectOption("#weather","3");
+ const flowing=reply("step");
+ await run("effect",()=>click("effect"));
+ const active=(await(await flowing).json()).state;
+ assert.equal(active.water_balance_q,0);
+ assert.equal(active.occupied,pool.occupied);
+ assert(active.effect_total>0);
+ await run("stop_effect",()=>click("stopFx"));await ready();
+ assert.equal((await buffer())===still,false,"pump did not affect the displayed surface");
+ await shot("pool-flow");
+ await p.selectOption("#batch","5");
+ let settled;
+ for(let k=0;k<52;k++){
+  settled=await run("step",()=>click("step"));
+  assert.equal(settled.water_balance_q,0);
+  assert.equal(settled.occupied,pool.occupied);
+ }
+ await ready();
+ assert.equal((await buffer())===still,true,"water failed to settle to the original framebuffer");
+ await p.selectOption("#batch","1");
+ console.log("PASS fountain pixels static, pump response, exact volume and recovered framebuffer",settled.tick);
  const before=await scene(12);
  const quadrants=(s,a,stride)=>{
   const q=new Set();

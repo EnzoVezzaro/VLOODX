@@ -14,7 +14,7 @@ const scenarios=[
  ["06","City stress test","96 × 96 × 40","The larger district increases world volume, occupancy and rendering work."],
  ["07","Prism burst","64 × 64 × 36","A luminous crystal sculpture disperses into its individual native material voxels."],
  ["08","Storm vortex","72 × 72 × 40","A stylized rotating funnel carries loose matter and decorative voxels through a town."],
- ["09","Living fountain","56 × 56 × 32","A continuous native water-cell pump with a deeper, physically authored basin."],
+ ["09","Living fountain","56 × 56 × 32","Conservative basin pump · fractional depth · approximate sky, scene reflections and refraction in Blood CPU."],
  ["10","Micro glass workshop","192 × 1 × 96","A kinematic glass object made from small pixels translates intact and releases each pixel on contact."],
  ["11","Micro ceramic vase","144 × 56 × 56","A detailed hollow ceramic assembly moves as a unit until blocked, then its original voxels settle independently."],
  ["12","Gravity & contacts","48 × 40 × 32","Three loose voxels touch an intact column but must fall; authored beam constraints remain independent of contact."],
