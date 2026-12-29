@@ -49,7 +49,7 @@ Agents can call the bundled native MCP tools `vloodx_simulate` and `vloodx_world
 
 ### Embed Vloodx in your application
 
-Link the experimental native ABI 1 via the generated `include/vloodx-sdk.h` and `lib/libvloodx` shared library. The [actual C consumer](examples/sdk/native_consumer.c) proves create, put/erase, fixed-step, stable identity, material-buffer transfer and handle teardown. Other languages can wrap this ABI; stable bindings and package registries are future work. Your application owns rendering and game logic.
+Link the experimental native ABI 1 via the generated `include/vloodx-sdk.h` and `lib/libvloodx` shared library. The [actual C consumer](examples/sdk/native_consumer.c) proves create, put/erase, fixed-step, stable identity, material-buffer transfer and handle teardown. Other languages can wrap this ABI; stable bindings and package registries are future work. Vloodx can supply the native RGB and owner framebuffer; your application owns presentation, game logic and input. The SDK and local MCP use the same core, not the developer showcase.
 
 [Read the integration and build guide →](docs/INTEGRATE.md)
 
