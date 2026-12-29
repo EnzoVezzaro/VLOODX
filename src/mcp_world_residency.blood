@@ -1,0 +1,66 @@
+namespace vloodx.mcp_server
+
+@derive(std.Json)
+priv struct ResidencyManifest {
+    transfer_id:u64
+    bytes:u64
+    sha256:str
+    chunk_bytes:u64
+    token:str
+    receipt:str
+    info:vloodx.voxel.MixedSuspensionInfo
+}
+@derive(std.Json)
+priv struct ResidencyStatus {suspended:bool,info:Option<vloodx.voxel.MixedSuspensionInfo>}
+priv fn residency_status(state:AgentWorld)->mcp.Tool.Result {
+    let info:Option<vloodx.voxel.MixedSuspensionInfo>=if state.suspended is .Some(s) {.Some(vloodx.voxel.mixed_suspension_info(s))} else {.None}
+    mcp.Tool.Result.structured(ResidencyStatus{suspended:info.is_some(),info}) ?? mcp.Tool.Result.error("residency_status_encoding_failed")
+}
+pub fn execute_residency(mut state:AgentWorld,a:WorldArgs)->mcp.Tool.Result {
+    if a.op=="suspension_status" {return residency_status(state)}
+    if a.op=="suspend_prepare" {
+        if state.suspended.is_some() || state.transfer.mode!=0 || state.transfer.serial>=9007199254740990 {return mcp.Tool.Result.error("active world and empty transfer required")}
+        let .Some(p)=vloodx.voxel.prepare_mixed_suspend(state.world,.Some(state.world_clock)) else {return mcp.Tool.Result.error("native mixed suspension unavailable")}
+        state.transfer.size=std.bytes.of_str(p.checkpoint).len()
+        state.transfer.sha256=transfer_digest(p.checkpoint)
+        state.transfer.text=move p.checkpoint
+        state.transfer.mode=1;state.transfer.serial+=1;state.transfer.offset=0
+        return mcp.Tool.Result.structured(ResidencyManifest{transfer_id:state.transfer.serial,bytes:state.transfer.size,sha256:state.transfer.sha256.clone(),chunk_bytes:TRANSFER_CHUNK_BYTES,token:move p.token,receipt:move p.receipt,info:move p.info}) ?? mcp.Tool.Result.error("residency_manifest_encoding_failed")
+    }
+    if a.op=="suspension_load" {
+        let w=vloodx.voxel.host_world_contract(state.world)
+        if state.suspended.is_some() || state.transfer.mode!=0 || w.kind!=1 || w.matter_count!=0 || w.tick!=0 || vloodx.scheduler.exact_pending(state.world_clock) {return mcp.Tool.Result.error("empty unstepped destination required for dormant receipt recovery")}
+        let .Some(s)=vloodx.voxel.load_mixed_suspension(a.text) else {return mcp.Tool.Result.error("invalid dormant receipt")}
+        state.suspended=.Some(move s)
+        return residency_status(state)
+    }
+    if state.transfer.mode!=2 || a.transfer_id!=state.transfer.serial || state.transfer.offset!=state.transfer.size {return mcp.Tool.Result.error("complete caller readback import required")}
+    let packet=std.bytes.Bytes.into_str(move state.transfer.buffer) ?? ""
+    state.transfer.buffer=std.bytes.Bytes.with_capacity(0)
+    let expected=state.transfer.sha256.clone()
+    clear_transfer(mut state.transfer)
+    if transfer_digest(packet)!=expected {return mcp.Tool.Result.error("readback checksum mismatch; residency unchanged")}
+    if a.op=="suspend_commit" {
+        if state.suspended.is_some() {return mcp.Tool.Result.error("world already suspended")}
+        let .Some(empty)=vloodx.voxel.new(1,1,1) else {return mcp.Tool.Result.error("empty placeholder unavailable")}
+        let original=move state.world
+        state.world=move empty
+        match vloodx.voxel.consume_mixed_suspend(move original,.Some(state.world_clock),a.token,packet,a.text) {
+            .Err(w)=>{state.world=move w;return mcp.Tool.Result.error("stale plan or wrong readback; live world retained")},
+            .Ok(s)=>{state.suspended=.Some(move s);return residency_status(state)},
+        }
+    }
+    if a.op=="resume_commit" {
+        let .Some(s)=move state.suspended else {state.suspended=.None;return mcp.Tool.Result.error("no dormant receipt")}
+        state.suspended=.None
+        match vloodx.voxel.resume_mixed_suspend(move s,packet) {
+            .Err(d)=>{state.suspended=.Some(move d);return mcp.Tool.Result.error("invalid checkpoint; dormant receipt retained")},
+            .Ok(out)=>{
+                state.world=move out.world
+                state.world_clock=out.clock ?? (vloodx.scheduler.exact_clock(vloodx.voxel.model_hz(state.world),8) ?? state.world_clock)
+                return residency_status(state)
+            },
+        }
+    }
+    mcp.Tool.Result.error("unknown residency operation")
+}

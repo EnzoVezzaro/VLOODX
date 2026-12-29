@@ -79,7 +79,7 @@ corruption and stale mismatches, not signatures, authorization or global
 lease uniqueness. The host must prevent duplicate active owners by a
 single-owner durable lease and not load the same committed suspension twice.
 
-The source-level API does not yet expose a new public ABI/MCP operation.
+The public managed C and local MCP adapters now expose the consuming residency protocol; see [host adapters](NATIVE-MIXED-RESIDENCY-HOST.md).
 It preserves the existing native checkpoint schema; the receipt is a
 separate optional metadata envelope, not a stable external wire guarantee.
 

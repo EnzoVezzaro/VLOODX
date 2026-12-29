@@ -200,9 +200,11 @@ pub struct NeighborGraph {
 pub fn neighbor_start(g:NeighborGraph,i:u64)->u64 {g.offsets[i]}
 pub fn neighbor_end(g:NeighborGraph,i:u64)->u64 {g.offsets[i+1]}
 pub fn neighbor_index(g:NeighborGraph,k:u64)->u64 {g.indices[k].to_u64()}
+priv fn empty_graph(count:u64)->NeighborGraph {
+    NeighborGraph{offsets:Vec.with_capacity(count+1),indices:Vec.with_capacity(count*16)}
+}
 priv fn neighbors(f:Fluid)->NeighborGraph {
-    let count=f.positions.len()
-    let g=NeighborGraph{offsets:Vec.with_capacity(count+1),indices:Vec.with_capacity(count*16)}
+    let g=empty_graph(f.positions.len())
     rebuild_neighbors(f,mut g)
     move g
 }
@@ -210,13 +212,16 @@ priv fn neighbors(f:Fluid)->NeighborGraph {
 // Compact direct index only for locally occupied dense geometry. Distant
 // sparse domains fall back to the original exact map path.
 priv fn dense_neighbors(f:Fluid,mut g:NeighborGraph,h2:f64)->bool {
+    dense_neighbors_at(f,mut g,f.h,h2)
+}
+priv fn dense_neighbors_at(f:Fluid,mut g:NeighborGraph,pitch:f64,h2:f64)->bool {
     let count=f.positions.len()
     let xyz:Vec<(i64,i64,i64)>=Vec.with_capacity(count)
-    let (x0,y0,z0)=bucket_at(f.positions[0],f.h)
+    let (x0,y0,z0)=bucket_at(f.positions[0],pitch)
     let lx=x0;let ly=y0;let lz=z0
     let hx=x0;let hy=y0;let hz=z0
     for p in f.positions {
-        let (x,y,z)=bucket_at(p,f.h)
+        let (x,y,z)=bucket_at(p,pitch)
         xyz.push((x,y,z))
         lx=std.num.min(lx,x);ly=std.num.min(ly,y);lz=std.num.min(lz,z)
         hx=std.num.max(hx,x);hy=std.num.max(hy,y);hz=std.num.max(hz,z)
@@ -279,11 +284,14 @@ priv fn dense_neighbors(f:Fluid,mut g:NeighborGraph,h2:f64)->bool {
 }
 
 priv fn rebuild_neighbors(f:Fluid,mut g:NeighborGraph) {
+    rebuild_neighbors_radius(f,mut g,f.h)
+}
+priv fn rebuild_neighbors_radius(f:Fluid,mut g:NeighborGraph,pitch:f64) {
     g.offsets.clear()
     g.indices.clear()
     g.offsets.push(0)
     let count=f.positions.len()
-    let h2=f.h*f.h
+    let h2=pitch*pitch
     if count<64 {
         for i in 0..count {
             for j in 0..count {
@@ -293,10 +301,10 @@ priv fn rebuild_neighbors(f:Fluid,mut g:NeighborGraph) {
         }
         return
     }
-    if dense_neighbors(f,mut g,h2) {return}
+    if dense_neighbors_at(f,mut g,pitch,h2) {return}
     let buckets:Map<u64,Vec<u64>>=Map.new()
     for i in 0..count {
-        let (x,y,z)=bucket_at(f.positions[i],f.h)
+        let (x,y,z)=bucket_at(f.positions[i],pitch)
         let key=bucket_key(x,y,z)
         let ids=buckets.remove(key) ?? []
         ids.push(i)
@@ -305,7 +313,7 @@ priv fn rebuild_neighbors(f:Fluid,mut g:NeighborGraph) {
     let cached:Map<u64,Vec<u64>>=Map.new()
     for i in 0..count {
         let p=f.positions[i]
-        let (x,y,z)=bucket_at(p,f.h)
+        let (x,y,z)=bucket_at(p,pitch)
         let key0=bucket_key(x,y,z)
         if !cached.contains(key0) {
             let candidates:Vec<u64>=[]
@@ -330,6 +338,45 @@ priv fn rebuild_neighbors(f:Fluid,mut g:NeighborGraph) {
     }
 }
 
+// Reference-position superset used only inside a pressure tick. Every
+// projection re-filters the same exact original support radius. The buffer
+// is rebuilt before filtering whenever any parcel displacement exceeds
+// a conservative half-skin radius (margin for floating point boundaries).
+priv struct PressureNeighbors {
+    priv reference:Vec<Vec3>
+    priv expanded:NeighborGraph
+    priv pitch:f64
+    priv limit2:f64
+}
+priv fn pressure_neighbors(f:Fluid)->PressureNeighbors {
+    let skin=f.h*0.25
+    let margin=skin*0.499
+    PressureNeighbors{reference:[],expanded:empty_graph(if f.positions.len()>=512 {f.positions.len()} else {0}),pitch:f.h+skin,limit2:margin*margin}
+}
+priv fn pressure_reuse(f:Fluid,n:PressureNeighbors)->bool {
+    if n.reference.len()!=f.positions.len() {return false}
+    for i in 0..f.positions.len() {
+        if length2(minus(f.positions[i],n.reference[i]))>n.limit2 {return false}
+    }
+    true
+}
+priv fn pressure_rebuild(f:Fluid,mut n:PressureNeighbors,mut g:NeighborGraph) {
+    if !pressure_reuse(f,n) {
+        n.reference.clear()
+        for p in f.positions {n.reference.push(p)}
+        rebuild_neighbors_radius(f,mut n.expanded,n.pitch)
+    }
+    g.offsets.clear();g.indices.clear();g.offsets.push(0)
+    let h2=f.h*f.h
+    for i in 0..f.positions.len() {
+        let p=f.positions[i]
+        for k in n.expanded.offsets[i]..n.expanded.offsets[i+1] {
+            let j=n.expanded.indices[k].to_u64()
+            if length2(minus(p,f.positions[j]))<h2 {g.indices.push(j.to_u16())}
+        }
+        g.offsets.push(g.indices.len())
+    }
+}
 priv fn density(f:Fluid)->Density { density_from(f,neighbors(f)) }
 
 priv fn density_from(f:Fluid,near:NeighborGraph)->Density {
@@ -447,13 +494,16 @@ priv fn tick(mut f:Fluid) {
         let predicted=plus(p,scaled(limit(velocity,speed_cap),dt))
         f.positions[i]=bounded(mut f,predicted)
     }
-    let near=neighbors(f)
+    let near=empty_graph(n)
+    let buffered=pressure_neighbors(f)
+    let use_buffer=n>=512
+    if use_buffer {pressure_rebuild(f,mut buffered,mut near)} else {rebuild_neighbors(f,mut near)}
     f.pressure_before=project_from(mut f,near)
     for _ in 0..3 {
-        rebuild_neighbors(f,mut near)
+        if use_buffer {pressure_rebuild(f,mut buffered,mut near)} else {rebuild_neighbors(f,mut near)}
         let _=project_from(mut f,near)
     }
-    rebuild_neighbors(f,mut near)
+    if use_buffer {pressure_rebuild(f,mut buffered,mut near)} else {rebuild_neighbors(f,mut near)}
     f.pressure_after=density_from(f,near).mean_compression
     for i in 0..n {
         let v=scaled(minus(f.positions[i],previous[i]),1.0/dt)
@@ -962,5 +1012,45 @@ test "compact bitset fluid candidate rows stay canonical across 64 bit words and
             assert graph_row(direct,i)==expected
         }
         assert step(mut f,7)
+    }
+}
+
+test "native pressure neighbor buffer refilters new exact neighbors and rebuilds before skin crossing" {
+    let .Some(f)=new(vec(2.0,2.0,2.0),0.1) else {assert false;return}
+    let zero=vec(0.0,0.0,0.0)
+    assert add(mut f,vec(0.4,0.4,0.4),zero)
+    assert add(mut f,vec(0.61,0.4,0.4),zero)
+    assert add(mut f,vec(0.67,0.4,0.4),zero)
+    let buffered=pressure_neighbors(f)
+    let g=empty_graph(f.positions.len())
+    pressure_rebuild(f,mut buffered,mut g)
+    assert graph_row(g,0).len()==0
+    let reference=buffered.reference.clone()
+    f.positions[1].x-=0.02
+    assert pressure_reuse(f,buffered)
+    pressure_rebuild(f,mut buffered,mut g)
+    assert graph_row(g,0)==[1u64]
+    for i in 0..reference.len() {assert length2(minus(buffered.reference[i],reference[i]))==0.0}
+    let actual=neighbors(f)
+    assert actual.offsets==g.offsets && actual.indices==g.indices
+    // Third parcel was outside the expanded list; enough movement can
+    // introduce a new real neighbor and must invalidate the reference.
+    f.positions[2].x-=0.09
+    assert !pressure_reuse(f,buffered)
+    pressure_rebuild(f,mut buffered,mut g)
+    assert graph_row(g,0)==[1u64,2u64]
+    actual=neighbors(f)
+    assert actual.offsets==g.offsets && actual.indices==g.indices
+}
+
+test "native pressure buffer preserves exact dense ordered support rows through consecutive projections" {
+    let .Some(f)=tank(8,8,8) else {assert false;return}
+    let buffered=pressure_neighbors(f)
+    let g=empty_graph(f.positions.len())
+    for i in 0..5 {
+        pressure_rebuild(f,mut buffered,mut g)
+        let fresh=neighbors(f)
+        assert fresh.offsets==g.offsets && fresh.indices==g.indices
+        if i<4 {let _=project_from(mut f,g)}
     }
 }

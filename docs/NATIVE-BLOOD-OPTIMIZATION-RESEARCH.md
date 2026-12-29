@@ -1,0 +1,25 @@
+# Native Blood optimization research: pinned 0.0.26
+
+Source: official [Blood performance guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/perf.md), [ownership guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/ownership.md), [native concurrency guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/concurrency.md). The exact 0.0.26 compiler shipped `blood guide perf` and supports the build flags used here. Upstream dev features are not assumed to exist in this pinned version.
+
+## Compiler experiments on actual M2
+
+All variants ran the same 5,120-element ordinary mixed 60-tick scenario, with all exact snapshot/checkpoint SHA and contact/conservation ledgers unchanged. Median of three interleaved runs per variant:
+
+| Blood compiler settings | p50 physics | p95 physics |
+|---|---:|---:|
+| Portable default `--release` | 10.260 ms | 14.662 ms |
+| `BLOOD_CPU=apple-m2 --opt 3` | 10.185 ms | 14.649 ms |
+| Plus `--lto thin` | 10.346 ms | 14.258 ms |
+| Matched LTO repeat | 10.478 ms | 14.299 ms |
+| PGO trained only on same scenario | 9.338 ms | 13.470 ms |
+
+The native PGO compiler warned of 248 live unprofiled functions across 25 of 94 units. This is directional evidence for a separate representative, multi-scenario PGO qualification, not a justification to ship machine-specific single-scenario code or change the portable package baseline. The 120 Hz physical budget remains 8.333 ms. Reproduce the controlled build with `blood build vloodx.mixed_dense_benchmark.main --release`, then Apple-M2 specific `--opt 3 --lto thin`, PGO generation in a temporary directory and the matching `xcrun llvm-profdata merge`, then `--pgo use=...`. Compare exact state and checkpoints before accepting any speedup. [Raw measurements](../benchmarks/results/m2-blood-native-compiler-flags-2026-12-29.json).
+
+## Next evidence-driven Blood techniques
+
+- Native sampling, line/assembly, allocation and hidden-copy checks with `blood profile`; use exact workload and compare release builds. Track per-worker allocations, bytes and buffer copies.
+- Reuse hot capacity with `Vec.clear`/truncate; prefer borrowed candidate spans and ownership move over hidden Vec.get cloning. Preserve all current physical iterations and floating-point accumulation order.
+- Native structure-of-arrays and SIMD are candidates where actual measured memory layout benefits. Do not trade IEEE behavior for speed or claim vectorization before checking emitted code and native parity.
+- Existing native scoped tasks already write disjoint final frame slices. Compare work distribution, cache traffic and independent shape/geometry descriptors, never lower quality invisibly.
+- Official first-party GPU/shader/material packages require separate pinned API and hardware verification. Any future GPU backend must consume the actual native authoritative geometry/state, keep CPU reference and depth/owner parity, and never add a separate simulation. No external renderer or desktop application is required for the core product. The current product renderer remains native Blood CPU raster; no GPU backend claimed.
