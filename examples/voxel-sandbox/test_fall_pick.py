@@ -23,3 +23,42 @@ class AirPick(unittest.TestCase):
             self.assertTrue(view.edit(target))
             self.assertEqual(world.inspect(owner), (0, 0))
             self.assertFalse(view.edit(target))
+
+    @unittest.skipUnless(LOCAL, "requires local SDK with metric grain integration")
+    def test_metric_drop_across_scales_and_midair_restore(self):
+        for edge in (2500, 5000, 10000):
+            for gravity in (1620, 9810, 16000):
+                with self.subTest(edge=edge, gravity=gravity):
+                    self.check_drop(edge, gravity)
+
+    def check_drop(self, edge, gravity):
+        height = 50000 // edge
+        with World((10, 6, height + 4)) as w:
+            w.call(w.configure, edge, gravity)
+            hz = w.hz(w.handle)
+            for x in range(10):
+                for y in range(6):
+                    w.put((x, y, 0), 1)
+            for _ in range(7):
+                w.tick()
+            columns = (2, 5, 8)
+            for x, material in zip(columns, (1, 2, 4)):
+                w.put((x, 3, height + 1), material)
+            owners = [w.inspect((x, 3, height + 1)) for x in columns]
+            for _ in range(6):
+                w.tick()
+            snapshot = w.checkpoint()
+            w.staging = w.load(snapshot, len(snapshot))
+            self.assertTrue(w.staging)
+            for tick in range(7, 4*hz):
+                w.tick()
+                self.assertEqual(w.advance(w.staging, 1), 1)
+                floor = [w.inspect((x, 3, 1)) for x in columns]
+                if any(material for material, _ in floor):
+                    self.assertEqual(floor, owners)
+                    self.assertLess(abs(tick / hz - (10000 / gravity)**.5), 1 / hz)
+                    expected = w.checkpoint()
+                    w.handle, w.staging = w.staging, w.handle
+                    self.assertEqual(w.checkpoint(), expected)
+                    return
+            self.fail("No ground contact within four model seconds")
