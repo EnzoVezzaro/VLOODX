@@ -31,10 +31,10 @@ Discover `vloodx_regionized` in tools/list or `vloodx_capabilities`.
    swept interaction halo stays clear of every internal face. Merging
    legacy v1/v2 regions with nonzero diagnostics remains unavailable.
    Legacy v1 additionally excludes potentially interacting neighbors;
-   v2 has rank for zero-compression union. New v3 owners carry actual
+   v2 has rank for union only when both historical and current geometric compression are zero. New v3 owners carry actual
    per-row before/after compression histories and can merge positive
    local compression only before cross-region support could occur.
-   Malformed rank/history rejects; unsafe frontier retains exact credit.
+   Malformed rank/history and geometrically impossible same-mean history assignments reject, including isolated positive terms; final-history geometric bounds preserve legitimate coordinate translation. A dense initialized current-compressed genesis cannot merge. Unsafe frontier retains exact credit.
 5. `checkpoint_prepare`, `checkpoint_export_chunk` (transfer_id and offset)
    export a bounded native document. Caller verifies SHA-256, durably stores
    it and aborts the completed export transfer. Payload cap 32 MiB.

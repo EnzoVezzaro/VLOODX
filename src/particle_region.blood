@@ -28,6 +28,50 @@ pub fn change_region(mut f:Fluid,bounds:Vec3)->bool {
 // clone or neighbor rebuild, and never a new force/solver state.
 pub fn region_pressure_diagnostics(f:Fluid)->(f64,f64) {(f.pressure_before,f.pressure_after)}
 
+// Regional owners originate as newly seeded cold native Fluids, preserve
+// count/tick through merges, and admit no solid/liquid contact impulses.
+// The ordinary tick performs at most five wall projections and two speed
+// clamp increments per row. This is a physical provenance bound, not a
+// restriction on generic editable or thermally active Fluid checkpoints.
+pub fn region_cold_counters_valid(f:Fluid)->bool {
+    let n=f.positions.len()
+    if n>512||f.tick>1000000000 {return false}
+    f.contacts<=5*n*f.tick&&f.velocity_clamps<=2*n*f.tick
+}
+
+// Bound actual native Poly6 compression without an approximate real-number
+// coefficient or an assumed f64 multiplication order. Each finite support
+// term lies in [0,self]; repeated ordered f64 addition is monotone, so this
+// uses the same worst-case row and mean reduction as the actual solver.
+pub fn region_pressure_range_valid(f:Fluid)->bool {
+    let n=f.positions.len()
+    if n>512||!std.f64.is_finite(f.pressure_before)||!std.f64.is_finite(f.pressure_after)||f.pressure_before<0.0||f.pressure_after<0.0 {return false}
+    if n==0||f.tick==0 {return f.pressure_before==0.0&&f.pressure_after==0.0}
+    let self_weight=kernel(f,0.0);let rho=0.0
+    for _ in 0..n {rho+=self_weight}
+    let max_row=std.num.max(0.0,rho-1.0);let sum=0.0
+    for _ in 0..n {sum+=max_row}
+    let max_mean=sum/n.to_f64()
+    f.pressure_before<=max_mean&&f.pressure_after<=max_mean
+}
+
+// A regional genesis is the actual native constructor's admitted seed
+// geometry, not a generic live checkpoint. Later PBF iterations may leave
+// arbitrarily close centers; never reapply seed-clear to evolved states.
+pub fn region_genesis_seeds_valid(f:Fluid)->bool {
+    if f.tick!=0 {return true}
+    let min2=f.spacing*f.spacing*0.0256
+    for i in 0..f.positions.len() {
+        if length2(f.velocities[i])>2304.0*f.spacing*f.spacing {return false}
+        for j in 0..i {if length2(minus(f.positions[j],f.positions[i]))<min2 {return false}}
+    }
+    true
+}
+
+// Exact current geometric reduction, read-only, with the same ordered
+// Poly6 operations as the ordinary native final velocity/pressure pass.
+pub fn region_current_compression(f:Fluid)->f64 {density(f).mean_compression}
+
 // Historical dimensionless density-compression terms, exactly those summed
 // by the actual native FIRST projection and final XSPH rows. Not pressure
 // in pascals, a force, or additional physical authority.
@@ -88,4 +132,110 @@ test "region pressure row history preserves exact ordinary native direct and exp
         cases+=1
     }
     assert cases==2
+}
+
+// History is not an authenticated replay. These independent physical
+// admission bounds nevertheless rule out impossible row assignments even
+// when an attacker recomputes every checksum and preserves the scalar mean.
+// Each first-pass center can move at most 4*0.2 spacing before the final
+// pose. A pair within first-support h can therefore have final separation
+// at most 3.6 spacing. Real wall projection is nonexpansive. The 1µm
+// per-coordinate guard conservatively exceeds f64 translation/rounding
+// across <=64 regional ownership changes in a <=80m domain. Use 4µm extra
+// Euclidean radius to cover that guard on all three axes.
+pub fn region_pressure_history_attainable(f:Fluid,h:RegionPressureHistory)->bool {
+    if !region_pressure_range_valid(f)||!region_pressure_history_valid(f,h) {return false}
+    let n=f.positions.len()
+    if n==0||f.tick==0 {return true}
+    let eps=0.000001
+    let near=empty_graph(n)
+    rebuild_neighbors_radius(f,mut near,f.spacing*3.6+4.0*eps)
+    let upper:Vec<f64>=Vec.with_capacity(n+1);upper.push(0.0)
+    let rho_max=0.0;let self_weight=kernel(f,0.0)
+    for _ in 0..n {rho_max+=self_weight;upper.push(std.num.max(0.0,rho_max-1.0))}
+    for i in 0..n {
+        let count=near.offsets[i+1]-near.offsets[i]+1
+        if h.before[i]>upper[count] {return false}
+        // Final history uses actual final geometry before any subsequent
+        // exact global-pose-preserving change of local coordinate origin.
+        // Bound each axis separation by the coordinate guard and apply the
+        // same monotone native Poly6 kernel. Accumulate in original sorted
+        // row order, with zeros for impossible support. This is a derived
+        // geometry interval, not an arbitrary tolerance on pressure means.
+        let lo=self_weight;let hi=self_weight
+        for k in near.offsets[i]..near.offsets[i+1] {
+            let j=near.indices[k].to_u64();let d=minus(f.positions[i],f.positions[j])
+            let dx=std.f64.abs(d.x);let dy=std.f64.abs(d.y);let dz=std.f64.abs(d.z)
+            let rx=std.num.max(0.0,dx-eps);let ry=std.num.max(0.0,dy-eps);let rz=std.num.max(0.0,dz-eps)
+            let sx=dx+eps;let sy=dy+eps;let sz=dz+eps
+            lo+=kernel(f,sx*sx+sy*sy+sz*sz);hi+=kernel(f,rx*rx+ry*ry+rz*rz)
+        }
+        if h.after[i]<std.num.max(0.0,lo-1.0)||h.after[i]>std.num.max(0.0,hi-1.0) {return false}
+    }
+    true
+}
+
+test "region pressure row history rejects same-mean impossible redistribution and isolated swaps" {
+    let .Some(a)=new(vec(4.0,4.0,4.0),0.125) else {assert false;return}
+    for z in 0..3 {for y in 0..3 {for x in 0..3 {
+        assert add(mut a,vec(1.0+x.to_f64()*0.125*0.65,1.0+y.to_f64()*0.125*0.65,1.0+z.to_f64()*0.125*0.65),vec(0.0,0.0,0.0))
+    }}}
+    assert region_pressure_begin(mut a)&&step(mut a,1)
+    let .Some(h)=region_pressure_take(mut a) else {assert false;return}
+    assert region_pressure_history_attainable(a,h)
+    let sum=0.0;for c in h.before {sum+=c}
+    assert sum>5.0&&sum<=27.0
+    let impossible=h.clone();impossible.before=Vec.filled(27,0.0);impossible.before[0]=sum
+    assert region_pressure_history_valid(a,impossible)&&!region_pressure_history_attainable(a,impossible)
+    let .Some(b)=new(vec(4.0,4.0,4.0),0.125) else {assert false;return}
+    assert add(mut b,vec(0.5,0.5,0.5),vec(0.0,0.0,0.0))
+    for z in 0..5 {for y in 0..5 {for x in 0..5 {
+        assert add(mut b,vec(2.0+x.to_f64()*0.0625,2.0+y.to_f64()*0.0625,2.0+z.to_f64()*0.0625),vec(0.0,0.0,0.0))
+    }}}
+    assert region_pressure_begin(mut b)&&step(mut b,1)
+    let .Some(h)=region_pressure_take(mut b) else {assert false;return}
+    assert region_pressure_history_attainable(b,h)&&h.before[0]==0.0&&h.after[0]==0.0
+    let checked=0u64
+    for kind in 0..2 {
+        let old=if kind==0 {h.before}else{h.after};let found=false
+        for j in 1..old.len() {if old[j]<=0.0 {continue};let vals=old.clone();vals[0]=old[j];vals[j]=0.0
+            if region_pressure_mean(vals)!=region_pressure_mean(old) {continue}
+            let bad=h.clone();if kind==0 {bad.before=move vals}else{bad.after=move vals}
+            assert region_pressure_history_valid(b,bad)&&!region_pressure_history_attainable(b,bad)
+            found=true;break
+        }
+        if found {checked+=1}
+    }
+    assert checked==2
+}
+
+test "region pressure row history preserves genuine translated final geometry last-bit variation" {
+    let .Some(f)=new(vec(4.0,4.0,4.0),0.125) else {assert false;return}
+    for z in 0..5 {for y in 0..5 {for x in 0..5 {
+        assert add(mut f,vec(1.0+x.to_f64()*0.0625,1.0+y.to_f64()*0.0625,1.0+z.to_f64()*0.0625),vec(0.0,0.0,0.0))
+    }}}
+    assert region_pressure_begin(mut f)&&step(mut f,1)
+    let .Some(h)=region_pressure_take(mut f) else {assert false;return}
+    assert region_pressure_history_attainable(f,h)&&f.pressure_after>0.0
+    let cp=checkpoint(f);cp.bounds=vec(8.0,4.0,4.0)
+    for i in 0..cp.positions.len() {cp.positions[i].x+=4.0}
+    let .Some(translated)=restore_checkpoint(cp) else {assert false;return}
+    // Actual coordinate arithmetic differs, not the recorded history.
+    assert region_current_compression(translated)!=f.pressure_after
+    assert region_pressure_history_attainable(translated,h)&&region_pressure_history_valid(translated,h)
+}
+
+// A v3 owner with no ownership changes has the original capture frame.
+// Its final per-row terms can be checked exactly in current native geometry
+// without attempting to reconstruct the earlier first-projection positions.
+pub fn region_pressure_history_current_valid(f:Fluid,h:RegionPressureHistory)->bool {
+    if !region_pressure_history_valid(f,h) {return false}
+    if f.tick==0 {return true}
+    let near=neighbors(f);let self_weight=kernel(f,0.0)
+    for i in 0..f.positions.len() {
+        let rho=self_weight
+        for k in near.offsets[i]..near.offsets[i+1] {let j=near.indices[k].to_u64();rho+=kernel(f,length2(minus(f.positions[i],f.positions[j])))}
+        if h.after[i]!=std.num.max(0.0,rho-1.0) {return false}
+    }
+    true
 }

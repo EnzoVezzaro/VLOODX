@@ -18,6 +18,21 @@ pub fn region_partition_initial_history(w:World)->Option<vloodx.particle_fluid.R
 pub fn region_partition_history_valid(w:World,h:vloodx.particle_fluid.RegionPressureHistory)->bool {
     region_partition_committed(w)&&vloodx.particle_fluid.region_pressure_history_valid(w.water,h)
 }
+// Admit untrusted historical rows only with the actual native geometric
+// bounds. Capture itself is trusted, uses the unchanged native kernel, and
+// does not run this additional neighbor query during ordinary simulation.
+pub fn region_partition_history_attainable(w:World,h:vloodx.particle_fluid.RegionPressureHistory)->bool {
+    region_partition_checkpoint_valid(w)&&vloodx.particle_fluid.region_pressure_history_attainable(w.water,h)
+}
+pub fn region_partition_history_current_valid(w:World,h:vloodx.particle_fluid.RegionPressureHistory)->bool {
+    vloodx.particle_fluid.region_pressure_history_current_valid(w.water,h)
+}
+pub fn region_partition_history_merge_ready(w:World,h:vloodx.particle_fluid.RegionPressureHistory)->bool {
+    if !region_partition_history_attainable(w,h) {return false}
+    // Genesis history is initialized zero, not evidence of actual current
+    // zero density. Keep the inherited conservative genesis merge gate.
+    w.ticks!=0||vloodx.particle_fluid.region_current_compression(w.water)==0.0
+}
 // Caller stages this actual World before publication. Capture one ordinary
 // native tick only; any contact refresh or phase/identity change invalidates
 // the history instead of fabricating a diagnostic at a different geometry.
@@ -50,9 +65,12 @@ priv fn ordered_subsequence(ids:Vec<u64>,rank:Map<u64,u64>)->bool {
     true
 }
 pub fn region_partition_ordered_merge_ready(w:World)->bool {
-    if !region_partition_committed(w) {return false}
+    if !region_partition_restore_valid(w) {return false}
     let (before,after)=region_partition_pressure(w)
-    before==0.0&&after==0.0
+    // Initialized or historical zero is not proof of current geometric
+    // zero. This native zero-history union explicitly requires both.
+    // A dense genesis can be perfectly valid to step/restore, not merge.
+    before==0.0&&after==0.0&&vloodx.particle_fluid.region_current_compression(w.water)==0.0
 }
 
 priv fn region_shift(p:vloodx.particle_fluid.Vec3,ox:f64,oy:f64,nx:f64,ny:f64)->Option<vloodx.particle_fluid.Vec3> {
@@ -127,21 +145,70 @@ priv fn build_merge_region_partition(a:World,b:World,bounds:vloodx.contact3d.Vec
         p.fluid.pressure_before=before;p.fluid.pressure_after=after
     }
     let .Some(out)=restore(p) else {return .None}
-    if history is .Some(h) {if !region_partition_history_valid(out,h) {return .None}}
+    if history is .Some(h) {if !region_partition_history_merge_ready(out,h) {return .None}}
+    else if ranked {if !region_partition_ordered_merge_ready(out) {return .None}}
+    else if !region_partition_restore_valid(out) {return .None}
     .Some(move out)
 }
 
 pub fn region_partition_committed(w:World)->bool {
     if !sleeping_scope(w) {return false}
-    let (before,after)=region_partition_pressure(w)
-    std.f64.is_finite(before)&&std.f64.is_finite(after)&&before>=0.0&&after>=0.0
+    if !vloodx.particle_fluid.region_pressure_range_valid(w.water) {return false}
+    // No regional tick permits a solid/solid or solid/liquid impulse;
+    // merges add actual counters and preserve local tick and parcel count.
+    w.solid_contacts==0&&w.fluid_contacts==0&&w.thermal_contacts==0&&
+    w.external_heat_j==0.0&&w.resize_energy_j==0.0&&w.edit_mass_kg==0.0&&w.ambient_heat_j==0.0&&w.moisture_transfers==0&&w.drain_credits.len()==0&&
+    vloodx.particle_fluid.region_cold_counters_valid(w.water)
+}
+
+// Validate regional-only source invariants without modifying generic mixed
+// checkpoint restore or inventing earlier history from current geometry.
+// Source grid seeds all matter at the defined cold enthalpy, and admitted
+// steps never perform thermal/phase/soil exchange. Do not accept a forged
+// redistribution of fixed matter energy even if the aggregate ledger agrees.
+pub fn region_partition_checkpoint_valid(w:World)->bool {
+    if !region_partition_committed(w) {return false}
+    let energy=vloodx.particle_fluid.parcel_mass(w.water)*417680.0
+    for e in w.water_energy {if e!=energy {return false}}
+    for i in 0..w.solids.len() {
+        let c=w.solids[i];let mass=dry_solid_mass(w,i);let cp=solid_cp(w,c.material)
+        if c.material==3||!vloodx.materials.grid_supported(c.material.to_u32())||c.density!=vloodx.materials.admitted_bulk_density(c.material)||vloodx.contact3d.cube_edge(c)!=nominal_edge(w) {return false}
+        if w.ticks==0&&(vloodx.contact3d.norm(c.body.velocity)>nominal_edge(w)*48.0||c.body.omega.x!=0.0||c.body.omega.y!=0.0||c.body.omega.z!=0.0) {return false}
+        let seeded=(cp*20.0)*mass;let added=mass*cp*20.0
+        if w.solid_energy[i]!=seeded&&w.solid_energy[i]!=added {return false}
+    }
+    if w.ticks==0 {return vloodx.particle_fluid.region_genesis_seeds_valid(w.water)&&stream_swept_boxes(w).is_some()}
+    true
+}
+
+// At a cold native checkpoint boundary AFTER an actual tick the final
+// compression is exactly derivable from committed geometry. PR43 merges
+// only strictly independent, zero-compression regions, so the translated
+// candidate remains zero. Genesis is different: initialized history is
+// zero even when its true geometric density is positive. Never overwrite
+// either diagnostic, and never infer the earlier `before` from final poses.
+pub fn region_partition_restore_valid(w:World)->bool {
+    if !region_partition_checkpoint_valid(w) {return false}
+    if w.ticks==0 {return true}
+    let (_,after)=region_partition_pressure(w)
+    vloodx.particle_fluid.region_current_compression(w.water)==after
+}
+
+// Every candidate must remain fully natively serializable before publish.
+// This reuses the actual generic capture/restore validation plus the exact
+// regional encoded-size cap; no shadow physics, no weaker hand validator.
+pub fn region_partition_stage_checkpoint(w:World)->Option<str> {
+    if !region_partition_checkpoint_valid(w) {return .None}
+    let .Some(cp)=save_checkpoint(w) else {return .None}
+    if cp.len()>524288 {return .None}
+    .Some(move cp)
 }
 // Retain the original exact diagnostic merge contract. Nonzero per-tile
 // pressure means are native diagnostics, not authority, but cannot yet be
 // combined by the existing exact zero-pressure merge format. Reject a
 // merge (including automatic frontier merge) rather than reset them.
 pub fn region_partition_merge_ready(w:World)->bool {
-    if !region_partition_committed(w) {return false}
+    if !region_partition_restore_valid(w) {return false}
     let (before,after)=region_partition_pressure(w)
     if before!=0.0 || after!=0.0 {return false}
     // Zero mean compression is not proof that particles have no shared
@@ -170,10 +237,85 @@ pub fn consume_merge_region_partition_ordered(move a:World,move b:World,bounds:v
     .Ok(move out)
 }
 
+test "native regional cold checkpoint rejects impossible pressure and per-row enthalpy without tightening generic mixed restore" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    assert add_water(mut w,1,vloodx.contact3d.v(1.0,1.0,1.0),vloodx.contact3d.v(0.0,0.0,0.0))
+    let p=capture(w)
+    p.fluid.pressure_before=1.0
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_checkpoint_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
+    assert add_water(mut w,2,vloodx.contact3d.v(2.0,2.0,2.0),vloodx.contact3d.v(0.0,0.0,0.0))
+    let p=capture(w)
+    assert p.water_energy[0]==815781.25&&p.water_energy[1]==815781.25
+    p.water_energy[0]=0.0;p.water_energy[1]=1631562.5
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_checkpoint_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
+    let .Some(cp)=region_partition_stage_checkpoint(w) else {assert false;return}
+    let .Some(valid)=load_checkpoint(cp) else {assert false;return}
+    assert region_partition_checkpoint_valid(valid)&&region_partition_stage_checkpoint(valid)==.Some(cp)
+}
+
+test "native regional staged checkpoint rejects a nonserializable increment even if generic prestate admitted" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    assert add_water(mut w,1,vloodx.contact3d.v(1.0,1.0,1.5),vloodx.contact3d.v(0.0,0.0,0.0))&&step(mut w,1)
+    let p=capture(w)
+    p.fluid.velocity_clamps=1000000000000000000;p.fluid.velocities[0]=vloodx.particle_fluid.Vec3{x:0.0,y:0.0,z:-6.0}
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert save_checkpoint(bad).is_some()&&!region_partition_checkpoint_valid(bad)
+    // Whitebox exercise native generic overflow if a corrupt candidate
+    // ever reached the post-step stage despite the public admission gate.
+    assert step(mut bad,1)&&save_checkpoint(bad).is_none()&&region_partition_stage_checkpoint(bad).is_none()
+}
+
+test "native regional pressure bound rejects every sparse posttick compression and permits evolved close centers" {
+    let cases=0u64
+    for n in 2..6 {
+        let .Some(w)=new(vloodx.contact3d.v(6.0,4.0,4.0),0.125) else {assert false;return}
+        for i in 0..n {assert add_water(mut w,i+1,vloodx.contact3d.v(0.5+i.to_f64()*0.25,1.0,2.0),vloodx.contact3d.v(0.0,0.0,0.0))}
+        let p=capture(w);p.fluid.positions[1]=p.fluid.positions[0]
+        let .Some(bad)=restore(p) else {assert false;return}
+        assert !region_partition_restore_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
+        assert step(mut w,1)&&region_partition_restore_valid(w)
+        let p=capture(w);p.fluid.pressure_before=0.000001
+        let .Some(bad)=restore(p) else {assert false;return}
+        assert !region_partition_restore_valid(bad)
+        p.fluid.pressure_before=0.0;p.fluid.pressure_after=0.000001
+        let .Some(bad)=restore(p) else {assert false;return}
+        assert !region_partition_restore_valid(bad)
+        // Generic native evolved state may contain close centers. With
+        // <=5 particles even full coincident support has density below one.
+        p.fluid.pressure_after=0.0;p.fluid.positions[1]=p.fluid.positions[0]
+        let .Some(evolved)=restore(p) else {assert false;return}
+        assert region_partition_restore_valid(evolved)
+        cases+=1
+    }
+    assert cases==4
+}
+
+test "native regional dense pressure range and exact final geometry preserve genuine initialized and evolved diagnostics" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    for z in 0..5 {for y in 0..5 {for x in 0..5 {
+        assert add_water(mut w,1+x+5*y+25*z,vloodx.contact3d.v(1.0+x.to_f64()*0.125,1.0+y.to_f64()*0.125,1.0+z.to_f64()*0.125),vloodx.contact3d.v(0.0,0.0,0.0))
+    }}}
+    assert region_partition_restore_valid(w)&&vloodx.particle_fluid.region_current_compression(w.water)>0.0&&!region_partition_ordered_merge_ready(w)
+    assert step(mut w,1)&&region_partition_restore_valid(w)
+    let (before,after)=region_partition_pressure(w);assert before>0.0
+    let p=capture(w);p.fluid.pressure_before=1000.0
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_restore_valid(bad)
+    p.fluid.pressure_before=before;p.fluid.pressure_after=after+0.001
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_restore_valid(bad)
+    p.fluid.pressure_after=0.0;let origin=p.fluid.positions[0]
+    for i in 1..p.fluid.positions.len() {let q=p.fluid.positions[i];p.fluid.positions[i]=vloodx.particle_fluid.Vec3{x:origin.x+(q.x-origin.x)*0.5,y:origin.y+(q.y-origin.y)*0.5,z:origin.z+(q.z-origin.z)*0.5}}
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert vloodx.particle_fluid.region_current_compression(bad.water)>0.0&&!region_partition_restore_valid(bad)
+}
+
 // Historical terms are interleaved by the same original water row order,
 // not averaged from scalar means. Keep exact accumulation semantics.
 priv fn merged_region_history(a:World,b:World,ah:vloodx.particle_fluid.RegionPressureHistory,bh:vloodx.particle_fluid.RegionPressureHistory,order:Vec<u64>)->Option<vloodx.particle_fluid.RegionPressureHistory> {
-    if !region_partition_history_valid(a,ah)||!region_partition_history_valid(b,bh)||ah.tick!=bh.tick||a.water_ids.len()+b.water_ids.len()>512 {return .None}
+    if !region_partition_history_merge_ready(a,ah)||!region_partition_history_merge_ready(b,bh)||ah.tick!=bh.tick||a.water_ids.len()+b.water_ids.len()>512 {return .None}
     let terms:Map<u64,(f64,f64)>=Map.new()
     for i in 0..a.water_ids.len() {let id=a.water_ids[i];if terms.contains(id) {return .None};terms.insert(id,(ah.before[i],ah.after[i]))}
     for i in 0..b.water_ids.len() {let id=b.water_ids[i];if terms.contains(id) {return .None};terms.insert(id,(bh.before[i],bh.after[i]))}
