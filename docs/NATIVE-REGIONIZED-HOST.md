@@ -29,14 +29,12 @@ Discover `vloodx_regionized` in tools/list or `vloodx_capabilities`.
    Automatic merge is opt-in and conservatively guarded. Dense liquid
    interactions within one tile use the native solver, provided the full
    swept interaction halo stays clear of every internal face. Merging
-   regions with nonzero native pressure diagnostics remains unavailable.
-   Legacy v1 additionally excludes potentially interacting neighbors.
-   Newly originated ranked v2 worlds can merge cohorts only when historical
-   diagnostics and actual current geometric compression are all exactly zero,
-   while preserving actual native source ordinal; malformed rank rejects.
-   A dense initialized zero-history checkpoint may load and advance but not
-   use this zero-compression merge.
-   An unsafe frontier retains exact pending clock credit.
+   legacy v1/v2 regions with nonzero diagnostics remains unavailable.
+   Legacy v1 additionally excludes potentially interacting neighbors;
+   v2 has rank for union only when both historical and current geometric compression are zero. New v3 owners carry actual
+   per-row before/after compression histories and can merge positive
+   local compression only before cross-region support could occur and only if every final native row remains exactly equal after translation. An unequal translated row rejects atomically, even for a legitimate source history.
+   Malformed rank/history and geometrically impossible same-mean assignments reject, including nonrepresentable terms, distance bounds and zero-before components. A dense initialized current-compressed genesis cannot merge. Unsafe frontier retains exact credit.
 5. `checkpoint_prepare`, `checkpoint_export_chunk` (transfer_id and offset)
    export a bounded native document. Caller verifies SHA-256, durably stores
    it and aborts the completed export transfer. Payload cap 32 MiB.

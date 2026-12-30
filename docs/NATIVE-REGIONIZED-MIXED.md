@@ -123,9 +123,41 @@ staged native tick; current boxes and support must still satisfy the
 no-cross-face proof before removing the former seam. The exact rank is
 bound to the merge token and checkpoint, with membership/subsequence
 validation. A legacy document cannot regenerate the original ordinal.
-Both historical means **and actual current geometric compression** must be exactly zero in each ranked source and the translated merge result. Initialized zero history does not establish zero current density: a genuinely dense genesis can restore and advance but cannot use this zero-compression merge. The inherited checkpoint contract rejects post-tick forged zero history when actual final geometry remains compressed. Nonzero pressure diagnostic merge is still unavailable, because a last mean is not enough to reconstruct the original per-particle summation.
-No diagnostics reset, fake weighted averaging, ghost solver, or hidden
-continuation past a blocked seam.
+Legacy v1/v2 still reject nonzero pressure diagnostic merges (v2 also requires exactly zero current geometric compression): a last
+mean is not enough to reconstruct the exact native per-row summation.
+Newly authored v3 owners instead capture the actual per-particle terms
+`max(0,rho/rho0-1)` already produced by the native first Jacobi pass and
+final XSPH row. These are dimensionless historical compression diagnostics,
+not pressure in pascals or additional physical forces. The existing
+ordinary solver passes literal non-recording paths, retains no history
+arrays, and keeps the generic Fluid/Mixed checkpoint format unchanged.
+V3 stores two f64 terms per liquid parcel (64 × 512 × 2 × 8 = 524,288 bytes
+maximum persistent raw terms, plus durable IDs/metadata; isolated staging
+may transiently hold another candidate). No duplicate physical poses,
+velocities, mass or solver exist. Ordinary capture-disabled short Cloud
+allocation/latency evidence is reported below; sustained regional and M2
+performance remain unqualified.
+
+Each historical row is bound to exact tile native checkpoint SHA, native
+tick and actual ordered water IDs. Admission checks bounded finite
+nonnegative terms, exact count/order, and native left-to-right sum/N
+exactly equal to existing scalar diagnostics. A matching scalar mean is not enough: physical per-row support bounds and final geometry are independently checked on external restore and source/result merge admission. The history capture must
+come from one real native tick; a contact-density refresh, phase or owner
+identity change rejects instead of producing a stale after-term vector.
+The v3 union interleaves those actual terms in preserved original water
+ordinal and reduces them with the same native addition order; no reduction
+of scalar means, no diagnostic reset. This enables positive local
+compression before a pre-contact union under the same independent
+swept-support proof. A genuine dense initialized zero-history region still cannot merge at genesis when its current geometric compression is positive. Prior separate coordinate origins can introduce
+floating roundoff versus uninterrupted global coordinates. The supported subset requires every final native row to agree exactly in the translated union geometry. A legitimate unequal translated history rejects atomically; no tolerance, reset or invented global history.
+Historical before terms cannot be rederived from final geometry, and no
+cryptographic proof of provenance is claimed. Exact post-union state
+continuation and canonical diagnostic sum are the admission target.
+No ghost solver or hidden continuation past a blocked seam. See the
+original [PBF paper](https://matthias-research.github.io/pages/publications/pbf_sig_preprint.pdf)
+and [ReproBLAS](https://bebop.cs.berkeley.edu/reproblas/) for why local
+constraint terms and floating summation order must remain explicit; no
+external solver or alternative summation algorithm is imported.
 Internal former face ceases to exist. That allows actual
 previously-blocked ordinary motion to cross it under native physics without
 an invented boundary effect. Other regions remain actual disjoint owners.
@@ -193,7 +225,27 @@ SI centers and explicit mass/energy edit.
    restart was byte-exact after every tick. Malformed rank membership and
    local-order swaps reject. Managed C/MCP actual 16 source-ordered ID merge,
    strict legacy v1 fallback, malformed restore and exact restart passed.
-   No arbitrary active halo, nonzero initial pressure merge or timing claim.
+   No arbitrary active halo or timing claim; this prior v2 qualification
+   admitted only zero compression at union.
+6. Earlier V3 native research captured actual local first-pass terms in
+   two compressed 27-parcel interiors, exact source-order aggregate and
+   binary-coordinate first-pass terms against unwrapped native reference.
+   The reconciled narrower contract does not claim that translated
+   positive-final histories always merge. The native fixtures retain
+   local exact restart, and explicitly reject a genuine translated
+   last-bit mismatch without changing either source owner.
+   Earlier actual managed C/MCP stepped and merged 250 particles whose two measured local
+   first-pass means were 0.0021114360492520187; canonical merged mean was
+   exactly that value, with actual stored terms, invalid restore rejection
+   and exact cross-adapter continuation. Optional native recording also
+   preserved every generic checkpoint byte at 125 direct and 512 expanded
+   particles. In a short same-Cloud Release ABBA of the unchanged ordinary
+   1024-solid/4096-liquid 60-tick workload (capture disabled), all four
+   hashes, ledgers, 1732 allocations / 100944244 allocated bytes and zero
+   buffer copies matched exactly. Baseline p50 11.327/11.972 ms, candidate
+   11.556/10.567 ms; p95 baseline 16.244/23.574, candidate 15.962/13.447 ms.
+   No observed regression in this short sample, not a sustained/M2 speedup
+   qualification. No arbitrary coupled halos or pressure-in-pascals claim.
 
 The qualification fixtures are deliberately independent ordinary matter,
 not the authored coastal/river/sea scenes. Their success establishes a real
@@ -209,12 +261,16 @@ and counters, total mass/energy, revision, and exact 120 Hz rational clock
 validates every local checkpoint, the complete nonoverlapping tile cover,
 global unique matter IDs, source allocator ≤1 trillion, source counters ≤10¹⁸, matching local ticks/extent/pitch and conservation
 before constructing the new owner. Source dimensions/rate and committed clock accounting must match the admitted lattice. Exact pending credit remains u64 and is never silently dropped. Limit 32 MiB encoded envelope and 512 KiB
-per local checkpoint. New source owners use schema2 with the exact legacy
+per local checkpoint. Schema2 contains the exact legacy
 base and `source_order` (unique live IDs in original grid order). Admission
 checks complete set equality, bounds and actual per-tile solid/water
 subsequences; unknown, absent, duplicate and reordered local ranks reject.
 A genuinely restored v1 remains v1 byte-exact and strict old merge-only.
-Hash detects corruption, not malicious authorship: reconstructing an
+A restored v2 likewise retains exact v2 bytes and zero-compression ranked
+merge only; no history is inferred or auto-upgraded. Newly authored v3
+also includes the actual per-tile before/after vectors, checkpoint digest,
+ordered water IDs and exact native tick; invalid/missing/reordered/stale
+history or inconsistent scalar mean rejects at load. All final per-row terms must match native current geometry exactly, including after any union. Hash detects corruption, not malicious authorship: reconstructing an
 entire world or cross-region relative rank is not authenticated provenance.
 Caller owns durable storage, readback and the exclusive world lease; it must
 retire its prior live world before publishing the restored owner. No implied
@@ -241,7 +297,7 @@ The admitted ordinary regional native Fluid has fixed parcel count and no solid/
 
 A cold regional genesis is an actual freshly seeded native Fluid and ordinary solid state. It must respect the same native initial minimum pair distance (squared threshold `spacing² × 0.0256`, strict inequality) and speed bounds, zero initial solid angular velocity and the original conservative swept contact gate. This check is genesis-only: PBF evolution can leave close centers and generic live checkpoint restoration is not reinterpreted as insertion. Canonical admitted material density and edge, cold enthalpy, zero cold editing/thermal ledger and zero forbidden pair contact histories remain invariant in this no-edit, no-thermal regional scope.
 
-For an actual committed post-tick cold region, the current geometric compression reduction uses exactly the same ordered native Poly6 calculation as its final velocity/pressure pass. External restore checks the exact current mean against `pressure_after`; it does not rewrite that diagnostic or attempt to infer `pressure_before` from later coordinates. The original legacy merge only permits strictly separated zero-compression parcels, so its translated result remains zero. At genesis, initialized historical zero remains valid even when current geometry is compressed. Future positive-history coordinate translation needs an explicitly qualified representation of historical provenance; this legacy checkpoint contract does not claim authentication. Current-density recomputation is restricted to external restore/merge admission, not the ordinary stage's native step.
+For an actual committed post-tick cold region, the current geometric compression reduction uses exactly the same ordered native Poly6 calculation as its final velocity/pressure pass. Legacy v1/v2 external restore checks the exact current mean against `pressure_after`; it does not rewrite that diagnostic or attempt to infer `pressure_before` from later coordinates. V2 zero-compression union additionally checks current geometry. At genesis, initialized historical zero remains valid even when current geometry is compressed, but not for zero-compression union. The v3 historical coordinate-translation rule is documented below; none of these checkpoint contracts claim authentication. Current-density recomputation is restricted to external restore/merge admission, not the ordinary stage's native step.
 
 Second exact correction: native region and regionized focused tests (5 + 7), type-check/lint and actual external native C/MCP passed. On the prior exact source, C/MCP admitted post-tick two-parcel positive before/after, coincident genesis, dense impossible pressure upper bound, compressed final geometry with forged zero and incompatible positive final diagnostic. Corrected C/MCP rejected all six plus the original three before native ownership. Genuine dense genesis exact SHA-256 `97b0f9962cf6f53dd55d98b0cb952b3366d24509aab2675d91a32b4bbd24ac62`; dense post-tick actual pressure-before 0.0021114360492520187 in each region and final checkpoint SHA-256 `d2367e0dc1b2e247fd7d92d0377191dff0469f570b5797c94de150f94112ca79` unchanged. Existing 2352 IDs/48 owners and 250 liquid IDs retained. No generic mixed checkpoint changes.
 
@@ -286,3 +342,11 @@ Consequently two actual face-adjacent floor parcels with both normal intervals e
 The exact original ranked native C/MCP implementation erroneously admitted and merged both a genuinely dense initialized 250-parcel zero-history state and a post-tick checkpoint with both histories rehashed to zero despite deliberately compressed final geometry. The corrected ranked gate rejects the genuine dense genesis merge without changing the live native checkpoint; valid genesis load and actual positive-pressure stepping remain supported. The inherited exact external checkpoint density gate rejects the forged post-tick compressed state before native ownership. The original ranked correction qualified against its then-current parent (nine earlier malformed variants, native focused 5 + 8 and actual C/MCP release hosts); the corrected base now adds the full regional admission suite above and all inherited tests remain required on the reconciled head. Previously qualified native evidence: genuine 250-liquid historical pressure-before 0.0021114360492520187 per region, exact checkpoint/restart, and 2352 IDs across 48 owners retained. The corrected v2 dense final checkpoint SHA-256 is `a789b7bb690e8289a1757eab56ebd509bb6e8ab7952404d3dafdeed70ffe7067`.
 
 The existing native tests author source grid Q8 motion directly, then compare both 16/36-particle cases to one actual monolithic control for 30 ticks, including true former-frontier crossing and opposite-cohort response. The public C/MCP grid constructor does not expose Q8 velocity authoring. The host regression authors the equivalent legitimate initial velocity in a genuine native genesis checkpoint, with recomputed nested digests; thereafter all motion and pressure come exclusively from actual native C/MCP physics. Both cases prove a blocked pre-merge tick retained exact pending credit, actual native automatic ownership union, 30 native ticks with former-frontier crossing and opposite-cohort velocity, and exact checkpoint/restart. The 36-particle case also shows actual positive compression. Final C/MCP checkpoint SHA-256: 16 IDs `1663a167cc0489793d3abdb80a3b122ad74f363ffbc173705d46a7ba67d35f8e`; 36 IDs `19e64f08d5426fb32498204fc108563df6e671a3fafdb642a8e5e6d096b15d79`. This is not a new public velocity-edit API or a generalized halo solver.
+
+### V3 exact-current historical admissibility (narrowed)
+
+Each native row's positive compression must be representable as the actual binary64 `rho−1` operation, verified by `(1+c)−1==c`. The first-pass positions are followed by four capped corrections, so relative first-to-final motion is at most 1.6 nominal spacings with the existing conservative 4 µm coordinate guard. One expanded ordered native CSR covers every possible past support pair. For each row, evaluate the actual monotone Poly6 at the squared bounds of `[max(0,d−1.6s−4µm),d+1.6s+4µm]`, then reduce lower/upper contributions in canonical order. The historical before term must lie within that interval, not merely below a candidate count bound. The conservative potential-contact components contain all actual pressure neighbors during the tick; a component with all first-pass terms zero cannot move under pressure and must have all final terms zero.
+
+Final native terms are recomputed exactly from current ordered geometry at external restore and both source/result merge gates. A global revision does not relax the equality. This intentionally narrows the supported positive-history union: a genuine history whose final terms change even by the last bit under a coordinate translation is refused transactionally, rather than accepted from unverifiable historical-frame uncertainty. An unchanged-origin positive-final owner and a positive-before/zero-final history can still merge when all resulting actual native rows are identical. No extra historical pose or frame witness is stored, and no historical authentication is claimed. All earlier regional geometry, kinematic and conservation gates apply to v3, and ordinary capture-disabled/native stepping retains the previous kernel and no new geometry query.
+
+Prior actual evidence includes dense250 positive-before/zero-final native union, same-mean isolated and impossible row attacks, and actual capture-enabled/direct and expanded parity. The reconciled narrower candidate adds regressions for distance-aware first terms, exact final terms after revision, component-local zero, nonrepresentable tiny terms, and transactional rejection of legitimate translated unequal history. The new exact source must pass native and actual C/MCP CI before claiming qualification; no generalized translated-history support, coupled halo or speedup claim.
