@@ -1,0 +1,108 @@
+# Tidefall · Coral Reach
+
+An original first-person benchmark game for Vloodx ABI 1.
+Linux x64 uses v0.8.1. Apple Silicon uses v0.8.0 while Mac packages are
+paused. That SDK lacks the audit, reported as null and a skipped test.
+Explore a coastal town, cut a passage through its hills and build across the
+water. The native SDK owns the blocks, gravity, IDs, projection, picking,
+lighting and raster. A small Blood client controls the player. Python authors
+districts and dispatches input. pygame-ce presents the native pixels and HUD.
+
+## Play
+
+Use Apple Silicon macOS or x86-64 Linux, Blood 0.0.26 on PATH, Python 3.11+,
+pip, authenticated GitHub CLI, tar and shasum. From this directory run
+
+```sh
+./build-controller.sh
+./sdk.sh python3 -m unittest -v
+./Tidefall.command
+```
+
+The launcher builds the local Blood controller if missing, checks the SDK
+release hashes and installs pygame-ce 2.5.9 (LGPL) under your cache if pygame
+is absent. For offline use set TIDE_SDK to the trusted extracted package and
+install pygame-ce beforehand. The source archive includes no third-party
+binaries, assets or game maps.
+
+Click to look around. WASD walks, Space jumps. Left click digs and right
+click places the selected block against the targeted face. Select 1–6 or
+scroll. Reach is six metres. P pauses the world and player. Tab releases the
+mouse. Esc exits. Supplies are unlimited. Edits last until you quit.
+
+Follow the cross streets at local y = 13.75 m or x = 15.75 m to change
+district. The HUD shows the current district and the session tick count.
+Each district has its own native tick and IDs. Travel uses signed grid keys
+with no fixed map edge. Each 24 × 18 × 9 m district contains 48 × 36 × 18
+cells. The next district appears on crossing. This is paged travel, with
+no sight, contact or fluid transport across districts. Walking into a blocked
+entrance fails. The player box fits fully inside each district at transfer.
+The border interrupts normal velocity. A cold crossing can stall.
+
+One district advances, one can sleep in memory and one can be under
+construction. Approach within 3 m to stage up to 512 placements per call
+on the owning thread. On eviction a compressed native checkpoint is written
+to a private session directory before releasing the handle. Storage grows
+with exploration. A write needs 128 MiB of free space beyond its payload.
+Checkpoint or allocation failure raises an error. There is no durable save.
+
+Player contact uses an upright 0.56 × 0.56 × 1.8 m box, axis order XYZ,
+4 m/s walking, 24 m/s² acceleration, 4.8 m/s initial jump, 9.81 m/s²
+gravity and 20 m/s terminal speed. Four 120 Hz substeps per 30 Hz SDK tick
+use the latest material plane. The loop keeps elapsed-time debt and limits
+catch-up to 32 substeps per display iteration. Contact is one-way. Water
+is passable. There is no swimming, player displacement of matter or body
+reaction. A falling block can immobilize the player until cleared. The small
+inventory and MCP fixtures are separate tests.
+
+## Benchmark
+
+```sh
+./Tidefall.command --trace edits.json --frames 60
+./sdk.sh python3 traverse.py travel.json
+./Tidefall.command --pacing window.json --frames 240
+```
+
+Use a fresh output path. Default 480 × 270 native pixels scale to a
+1152 × 648 window. Set --width and --height up to 1920 × 1080 to change
+actual samples. Shadows and surface materials stay on. Compare identical
+sizes and frame counts. Record OS, CPU, power and display conditions.
+
+* The edit trace replays excavation, sand placement and a camera route twice.
+  It checks the center ID, RGB conversion, five-word frame hashes and final
+  native checkpoint. Pick, raster, pack and step are separate. Edits and
+  verification are outside timers.
+* Travel repeats 64 model ticks, a jump, an east crossing and a return. Each
+  sample includes a world tick, material copy, four player steps, staging,
+  selection, raster and RGB pack. Nearest-rank p50/p95/p99 include staging
+  time. There are only two first crossings and two returns. This short
+  route does not time disk eviction. It compares player states, frame hashes
+  and the active checkpoint and on Linux runs the full native audit on each final
+  view outside timing. Both traces exclude initial authoring and display.
+* Pacing times a live camera sweep in a real window. It uses the 32-bit
+  presentation pack, HUD, scale, flip and normal 120 cap. Rate and p95 use
+  intervals between flip returns, including pacing waits. The first frame
+  has no preceding interval. Keep the window visible and untouched.
+  Software returns cannot certify monitor scanout or input latency.
+
+The 120 Hz controller rate is independent of achieved presentation cadence.
+These workloads measure Tidefall alone.
+
+### Local metric fall and Metal checks
+
+A source build with `TIDE_LOCAL_BUILD=1` uses the trusted ABI 1 SDK in
+`$TIDE_SDK/lib` and labels reports `local-abi1`. The default still checks the
+pinned distribution. See the [M2 test and benchmark](../../addons/blood-gpu/README.md)
+for build paths and optional strict Metal output packing.
+
+In ordinary metric grids loose solids and unsupported sand share the same
+vertical fixed-point integrator in air. A clear 5 m drop at 0.5 m per cell,
+30 Hz and 9.81 m/s² takes 30 steps, compared with 1.010 s analytically.
+Perspective samples, shadows and picks use the signed 1/256-cell vertical
+remainder and the original owner ID. Step positions come from Blood.
+A pair of rendered frames between physics steps can still be identical.
+
+Occupancy, player collision and edits still operate on grid cells. The
+fractional ray path excludes linked microgrids. Horizontal motion, diagonal
+grain relaxation on slopes, liquids and non-metric fixtures retain their
+existing rules. This is not a continuous general rigid-body solver.

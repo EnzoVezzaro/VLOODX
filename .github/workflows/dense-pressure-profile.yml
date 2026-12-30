@@ -1,0 +1,130 @@
+name: Dense mixed pressure profile
+
+on:
+  pull_request:
+    paths:
+      - "src/particle_fluid.blood"
+      - "src/mixed_world.blood"
+      - "src/mixed_dense_trace.blood"
+      - "src/mixed_dense_profile.blood"
+      - ".github/workflows/dense-pressure-profile.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    name: 600-tick dense mixed phase profile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out exact candidate
+        uses: actions/checkout@v4
+
+      - name: Install pinned Blood toolchain
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
+
+      - name: Show compiler version
+        run: blood --version
+
+      - name: Build instrumented native workload
+        run: |
+          mkdir -p build
+          blood build vloodx.mixed_dense_profile.main --release -o build/vloodx-dense-pressure-profile
+
+      - name: Run 600-tick exact-state profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./build/vloodx-dense-pressure-profile | tee build/dense-pressure-profile.json
+
+      - name: Validate and summarize phase profile
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          path = Path("build/dense-pressure-profile.json")
+          data = json.loads(path.read_text())
+          trace = data["trace"]
+          phases = data["phases"]
+          remainder = data["outer_remainder_ns"]
+
+          expected_state = "9555a382748bdc733ec321d6f264c92d360e038eebc2e213f59a1daad1882e06"
+          expected_checkpoint = "a88e57d7107b4f02b75c5d491d4c8e0949a4de26e2cbb5e138c4dbb1ad3a4a0c"
+          assert trace["physical_ticks"] == 600, trace["physical_ticks"]
+          assert len(trace["samples_ns"]) == len(phases) == len(remainder) == 600
+          assert trace["final_state_sha256"] == expected_state
+          assert trace["final_checkpoint_sha256"] == expected_checkpoint
+          assert trace["water_contacts"] == 10726705
+          assert trace["thermal_contacts"] == 6177421
+          assert trace["mass_residual_kg"] == 0.0
+          assert abs(trace["energy_residual_j"] - 0.00007331371307373047) < 1e-15
+
+          # Subphases are nested in the liquid step, never added to outer time.
+          parts = ("liquid_neighbor_prepare_ns", "liquid_constraint_ns",
+                   "liquid_correction_ns", "liquid_finalize_ns")
+          for name in parts:
+              assert all(row[name] >= 0 for row in phases)
+              assert any(row[name] > 0 for row in phases), name
+          for row in phases:
+              assert sum(row[name] for name in parts) <= row["liquid_step_ns"], row
+
+          def percentile(values, p):
+              values = sorted(values)
+              return values[(len(values) * p + 99) // 100 - 1] / 1_000_000
+
+          stages = [
+              ("gravity_support_ns", "Gravity + solid support"),
+              ("liquid_step_ns", "Liquid pressure step"),
+              ("liquid_neighbor_prepare_ns", "Liquid neighbor preparation"),
+              ("liquid_constraint_ns", "Liquid constraint accumulation"),
+              ("liquid_correction_ns", "Liquid pressure corrections"),
+              ("liquid_finalize_ns", "Liquid velocity/finalization"),
+              ("coupling_ns", "Mixed coupling"),
+              ("vapor_moisture_ns", "Vapor + moisture"),
+              ("conduction_phase_ns", "Thermal + phase"),
+              ("diagnostics_ns", "Diagnostics"),
+          ]
+          lines = [
+              "## Dense mixed pressure profile",
+              "",
+              f"- Candidate: `{os.environ.get('GITHUB_SHA', 'unknown')}`",
+              "- Host: GitHub Actions Ubuntu 24.04 x86_64 (not target-M2 qualification)",
+              f"- Workload: {trace['physical_ticks']} ticks, {trace['solids']} solids, {trace['liquid']} liquid parcels",
+              f"- Total tick p50/p95/p99: {trace['p50_ns']/1e6:.3f} / {trace['p95_ns']/1e6:.3f} / {trace['p99_ns']/1e6:.3f} ms",
+              f"- Under 60/120 Hz budgets: {trace['under_60']}/600 / {trace['under_120']}/600",
+              f"- Exact state/checkpoint: PASS (`{trace['final_state_sha256'][:12]}` / `{trace['final_checkpoint_sha256'][:12]}`)",
+              f"- Conservation: mass {trace['mass_residual_kg']} kg; energy {trace['energy_residual_j']:.12g} J",
+              "",
+              "| Phase | p50 per tick | p95 per tick |",
+              "|---|---:|---:|",
+          ]
+          for key, label in stages:
+              values = [row[key] for row in phases]
+              lines.append(f"| {label} | {percentile(values, 50):.3f} ms | {percentile(values, 95):.3f} ms |")
+          lines.append(f"| Unattributed outer remainder | {percentile(remainder, 50):.3f} ms | {percentile(remainder, 95):.3f} ms |")
+          lines.extend([
+              "",
+              f"- Measured heap allocations: {trace['total_thread_allocs']}",
+              f"- Allocated bytes: {trace['total_thread_bytes']}",
+              f"- Buffer copies: {trace['total_thread_copies']}",
+              "",
+              "The instrumented profile is for stage attribution. Compare candidates only with this same profile mode and workload; use matched M2 runs for target-device performance claims."
+          ])
+          summary = "\n".join(lines) + "\n"
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(summary)
+          PY
+
+      - name: Upload raw phase profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dense-mixed-pressure-profile
+          path: build/dense-pressure-profile.json
+          if-no-files-found: ignore
+          retention-days: 30

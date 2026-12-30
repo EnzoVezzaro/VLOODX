@@ -272,6 +272,10 @@ one exact clock, guarded adjacent merges and caller-owned checkpoint restart.
 It is not arbitrary active coupled-fluid streaming. See the [regional host
 contract](../../docs/NATIVE-REGIONIZED-HOST.md).
 
+## Native isolated hydrostatic fixture diagnostics
+
+The existing `vloodx_world` tool supports `shallow_create_hydrostatic_pool` with explicit `hydrostatic_case_id` 0–3 and `shallow_hydrostatic_body` for the actual native vertical prism view. This is four isolated authored cases only, not general connected-water buoyancy or writable body state. Existing native step, shallow frame/pick and validated checkpoint operate on the same World. Discover capabilities and kind7, bit24. Irrelevant or null hydrostatic, shallow-create, batch and camera/pixel keys reject before stateful dispatch. The complete native server roster remains 16 tools; `vloodx_world` declares 93 possible operations, guarded by the active world contract. See [bounded host contract](../../docs/NATIVE-SHALLOW-HYDROSTATIC-HOST.md).
+
 ## Native ordinary 3D perspective diagnostics
 
 Discover global ABI bit39 and the actual owning World operation bit25 before invoking `vloodx_world perspective_frame` or `perspective_pick`. Supply the nested metric `perspective` camera object (origin/forward/up, resolution, vertical FOV, near/far, optional shadows/material sampling), with `pixel:{x,y}` for picking. Tool discovery describes possible operations, not the current authority or authorization of fields on other operations. Runtime rejects camera/pixel keys on non-perspective operations (even explicit JSON null) before transfer/residency; frame forbids pixel, and pick requires it. Native diagnostic frames are bounded to 128×96; depth bits and full stable IDs are decimal strings. No model tick or geometry edits occur; supported ordinary grid only, not mixed/shallow/rigid/oriented bodies. Use the native C ABI for larger caller-owned frame buffers, not repeated diagnostic JSON transport. See [exact native camera contract](../../docs/INTEGRATE.md#native-perspective-view-ordinary-3d-grid).

@@ -1,0 +1,118 @@
+namespace vloodx.checkpoint_codec
+
+// Optional lossless transport of existing canonical native checkpoint bytes.
+// No world ownership, schema, physical-state or native load rules change.
+// The pinned pure-Blood LZ4 frame implementation provides content/header checks.
+pub const RAW_LIMIT:u64=16777216
+pub const BLOCK_BYTES:u64=4194304
+
+pub fn bound(n:u64)->u64 {
+    if n==0 || n>RAW_LIMIT {return 0}
+    // Pinned default LZ4 frame: 15-byte header, 4-byte EndMark, 4-byte
+    // content checksum; each independent block <= input bytes + 4-byte size.
+    23+n+4*((n+BLOCK_BYTES-1)/BLOCK_BYTES)
+}
+
+// Strict single default frame layout, no concatenation, skippable or legacy
+// frames, dictionary, alternate flags, hidden trailing data or declared bomb.
+// The size is an admission hint only; complete content verification is decode.
+pub fn declared_size(frame:[u8])->u64 {
+    if frame.len()<28 || frame.len()>bound(RAW_LIMIT) {return 0}
+    if std.bytes.load_u32_le(frame,0)!=0x184d2204u32 || frame[4]!=0x6cu8 || frame[5]!=0x70u8 {return 0}
+    let n=std.bytes.load_u64_le(frame,6)
+    if bound(n)==0 || frame.len()>bound(n) {return 0}
+    if frame[14]!=((lz4.xxh32(frame[4..14],0u32)>>8u32)&0xffu32).to_u8() {return 0}
+    let at=15u64
+    let remaining=n
+    while remaining>0 {
+        if frame.len()-at<4 {return 0}
+        let tag=std.bytes.load_u32_le(frame,at)
+        at+=4
+        let len=(tag&0x7fffffffu32).to_u64()
+        let take=std.num.min<u64>(remaining,BLOCK_BYTES)
+        let raw=(tag&0x80000000u32)!=0
+        if len==0 || len>frame.len()-at || len>take {return 0}
+        if (raw && len!=take) || (!raw && len>=take) {return 0}
+        at+=len
+        remaining-=take
+    }
+    if frame.len()-at!=8 || std.bytes.load_u32_le(frame,at)!=0u32 {return 0}
+    n
+}
+
+pub fn encode(input:[u8])->Option<Vec<u8>> {
+    if bound(input.len())==0 {return .None}
+    let packed=lz4.compress_frame(input)
+    if declared_size(packed.view_of())!=input.len() {return .None}
+    .Some(move packed)
+}
+
+pub fn decode(frame:[u8])->Option<Vec<u8>> {
+    let n=declared_size(frame)
+    if n==0 {return .None}
+    // Decode into private scratch first: malformed input cannot modify a
+    // caller-owned output, even if the native decoder wrote partial scratch.
+    let raw=lz4.decompress_frame(frame,n) ?? []
+    if raw.len()!=n {return .None}
+    .Some(move raw)
+}
+
+priv fn same(a:[u8],b:[u8])->bool {
+    if a.len()!=b.len() {return false}
+    for i in 0..a.len() {if a[i]!=b[i] {return false}}
+    true
+}
+
+priv fn assert_roundtrip(raw:str) {
+    let source=std.bytes.of_str(raw)
+    let .Some(packet)=encode(source) else {assert false;return}
+    assert declared_size(packet.view_of())==source.len()
+    let .Some(decoded)=decode(packet.view_of()) else {assert false;return}
+    assert same(decoded.view_of(),source)
+    let broken=packet.clone()
+    broken[broken.len()-1]=broken[broken.len()-1]^1u8
+    assert decode(broken.view_of()).is_none()
+    assert decode(packet.view_of()[0..packet.len()-1]).is_none()
+    broken.push(0u8)
+    assert declared_size(broken.view_of())==0
+}
+
+test "checkpoint codec native strict LZ4 frame and ordinary lattice continuation" {
+    assert bound(0)==0 && bound(RAW_LIMIT+1)==0 && bound(RAW_LIMIT)==RAW_LIMIT+39
+    assert_roundtrip("a repetitive checkpoint transport a repetitive checkpoint transport")
+    let .Some(w)=vloodx.voxel.new(12,12,12) else {assert false;return}
+    assert vloodx.voxel.configure(mut w,250,9810)
+    assert vloodx.voxel.put(mut w,3,3,0,1)
+    assert vloodx.voxel.put(mut w,3,3,6,2)
+    for _ in 0..4 {vloodx.voxel.step(mut w,true)}
+    let .Some(raw)=vloodx.voxel.save_world(w) else {assert false;return}
+    assert_roundtrip(raw)
+    let .Some(packet)=encode(std.bytes.of_str(raw)) else {assert false;return}
+    let .Some(decoded)=decode(packet.view_of()) else {assert false;return}
+    let bytes=std.bytes.Bytes.with_capacity(decoded.len())
+    for b in decoded.view_of() {bytes.push_byte(b)}
+    let text=try {std.bytes.Bytes.into_str(move bytes)?} catch {_=>{assert false;return}}
+    assert text==raw
+    let .Some(restored)=vloodx.voxel.load_host_world(text) else {assert false;return}
+    for _ in 0..6 {vloodx.voxel.step(mut w,true);vloodx.voxel.step(mut restored,true)}
+    assert vloodx.voxel.save_world(w)==vloodx.voxel.save_world(restored)
+}
+
+test "checkpoint codec native sparse checkpoint exact seam continuation" {
+    let .Some(w)=vloodx.chunks.new(1000000,16,32,16) else {assert false;return}
+    assert vloodx.chunks.put(mut w,15,1,15,2)
+    assert vloodx.chunks.put(mut w,16,1,16,2)
+    assert vloodx.chunks.put(mut w,1000,4,2,4)
+    assert vloodx.chunks.step_granular(mut w)
+    let .Some(raw)=vloodx.chunks.save_checkpoint(w) else {assert false;return}
+    assert_roundtrip(raw)
+    let .Some(packet)=encode(std.bytes.of_str(raw)) else {assert false;return}
+    let .Some(decoded)=decode(packet.view_of()) else {assert false;return}
+    let bytes=std.bytes.Bytes.with_capacity(decoded.len())
+    for b in decoded.view_of() {bytes.push_byte(b)}
+    let text=try {std.bytes.Bytes.into_str(move bytes)?} catch {_=>{assert false;return}}
+    assert text==raw
+    let .Some(restored)=vloodx.chunks.load_checkpoint(text) else {assert false;return}
+    for _ in 0..6 {assert vloodx.chunks.step_granular(mut w) && vloodx.chunks.step_granular(mut restored)}
+    assert vloodx.chunks.save_checkpoint(w)==vloodx.chunks.save_checkpoint(restored)
+}
