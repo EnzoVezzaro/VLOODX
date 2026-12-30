@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 root=Path(__file__).resolve().parents[1]
 studio=root/"studio"; dest=root/"docs"/"lab";dest.mkdir(parents=True,exist_ok=True)
-for name in ("lab.js","engine-worker.mjs","style.css","brand.css","depth.mjs","native-frame.mjs"):
+for name in ("lab.js","lab-labels.mjs","engine-worker.mjs","style.css","brand.css","depth.mjs","native-frame.mjs"):
     shutil.copyfile(studio/name,dest/name)
 for folder in ("thumbnails","previews"):
     shutil.copytree(studio/folder,dest/folder,dirs_exist_ok=True)

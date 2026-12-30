@@ -1,4 +1,5 @@
 import {unpackFrame,faceAt} from "./native-frame.mjs";
+import {sceneMatches,updateSceneCounts,gridCellModeLabel} from "./lab-labels.mjs";
 "use strict";
 const $=id=>document.getElementById(id);
 const canvas=$("view"), ctx=canvas.getContext("2d",{alpha:true});
@@ -147,12 +148,12 @@ scenarios.forEach((s,i)=>{
  const dimensions=document.createElement("small");dimensions.textContent=s[2];
  body.append(kind,label,dimensions);b.append(preview,body);b.onclick=()=>load(i);$("scenes").append(b);
 });
+updateSceneCounts($("sceneTotal"),$("sceneFilter").children,$("scenes").children,worlds);
 function filterScenes(filter){
  let count=0;
  for(const b of $("sceneFilter").children)b.setAttribute("aria-pressed",String(b.dataset.filter===filter));
  for(const button of $("scenes").children){
-  const nature=worlds.has(Number(button.dataset.scenario));
-  button.hidden=filter!=="all"&&nature!==(filter==="nature");
+  button.hidden=!sceneMatches(button.dataset.scenario,filter,worlds);
   if(!button.hidden)count++;
  }
  $("sceneCount").textContent=count+" "+(filter==="nature"?"worlds":filter==="labs"?"physics labs":"scenes")+" · native frame previews";
@@ -616,7 +617,7 @@ function editHit(hit,op,openAir=false){
    status("Native microscope opened");return;
   }
   if(op==="inspect"){
-   $("inspector").textContent=`(${args.x},${args.y},${args.z}) · ${names[s.material]} #${s.id} · ${["bonded","assembly","loose","ice","vapor"][s.mode]||"normal"} · moisture ${s.moisture||0} nL · bonds ${s.bonds||0} · v(${s.vx||0},${s.vy||0},${s.vz||0})`;
+   $("inspector").textContent=`(${args.x},${args.y},${args.z}) · ${names[s.material]} #${s.id} · ${gridCellModeLabel(s)} · moisture ${s.moisture||0} nL · bonds ${s.bonds||0} · v(${s.vx||0},${s.vy||0},${s.vz||0})`;
    status("Native cell inspected");return;
   }
   const before=state.occupied;
