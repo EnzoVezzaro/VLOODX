@@ -15,6 +15,7 @@ python3 scripts/verify-mcp.py
 python3 scripts/verify-regionized-world.py
 python3 scripts/verify-shallow-host.py
 python3 scripts/verify-perspective-host.py
+python3 scripts/verify-shallow-hydrostatic-host.py
 python3 scripts/verify-sdk-runtime.py
 python3 scripts/verify-cli-world.py
 python3 scripts/verify-sdk-parallel.py

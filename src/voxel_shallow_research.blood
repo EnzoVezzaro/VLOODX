@@ -10,6 +10,9 @@ priv struct ShallowOwnedPacket {version:u64,grid:str,water:str,z:u64,origin_tick
 priv struct ShallowOwnedTransientPacket {version:u64,grid:str,water:str,dynamics:str,z:u64,origin_tick:u64}
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct ShallowOwnedHydroPacket {version:u64,grid:str,water:str,dynamics:str,z:u64,origin_tick:u64,body_id:u64,body_cell:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct ShallowOwnedEditedPacket {version:u64,grid:str,water:str,dynamics:str,z:u64,origin_tick:u64,initial_q:u64,edit_count:u64}
 @derive(std.Json)
 pub struct ShallowOwnedCell {
@@ -84,7 +87,7 @@ priv fn shallow_validate_owned(w:World)->bool {
     for s in w.water.surface {if s!=0 {return false}}
     for s in w.water.next_surface {if s!=0 {return false}}
     for s in w.water.bed {if s!=0 {return false}}
-    vloodx.shallow_fractional.validate_world(w.shallow)
+    vloodx.shallow_fractional.validate_world(w.shallow) && shallow_hydro_valid(w)
 }
 
 priv fn shallow_load_grid_packet(text:str)->Option<World> {
@@ -103,7 +106,10 @@ priv fn shallow_save_owned(w:World)->Option<str> {
     let packet=if w.shallow_dynamics is .Some(d) {
         let .Some(dynamics)=vloodx.shallow_fractional.dynamics_checkpoint(w.shallow,d) else {return .None}
         let count=vloodx.shallow_fractional.dynamics_edit_count(d)
-        if count>0 {
+        if w.shallow_hydro is .Some(b) {
+            if count!=0 {return .None}
+            std.json.encode(ShallowOwnedHydroPacket{version:4,grid:move grid,water:move water,dynamics:move dynamics,z:w.shallow_z,origin_tick:w.shallow_origin_tick,body_id:b.id,body_cell:b.cell})
+        } else if count>0 {
             std.json.encode(ShallowOwnedEditedPacket{version:3,grid:move grid,water:move water,dynamics:move dynamics,z:w.shallow_z,origin_tick:w.shallow_origin_tick,initial_q:vloodx.shallow_fractional.dynamics_initial_q(d),edit_count:count})
         } else {std.json.encode(ShallowOwnedTransientPacket{version:2,grid:move grid,water:move water,dynamics:move dynamics,z:w.shallow_z,origin_tick:w.shallow_origin_tick})}
     } else {std.json.encode(ShallowOwnedPacket{version:1,grid:move grid,water:move water,z:w.shallow_z,origin_tick:w.shallow_origin_tick})}
@@ -211,13 +217,14 @@ priv fn shallow_inspect(w:World,x:u64,y:u64,z:u64)->Option<ShallowOwnedCell> {
     if z==w.shallow_z {
         let .Some(view)=vloodx.shallow_fractional.inspect(w.shallow,y*w.width+x) else {return .None}
         let material:u8=if c.material!=0 {c.material}else if view.volume_q>0 {3}else{0}
-        return .Some(ShallowOwnedCell{index:i,material,solid_id:c.id,volume_q:view.volume_q,bottom_m:bottom,top_m:bottom+view.top_m,fragments:move view.fragments})
+        let top=if shallow_native_body_view(w) is .Some(b) {if b.physics.cell==y*w.width+x {b.surface_m}else{bottom+view.top_m}}else{bottom+view.top_m}
+        return .Some(ShallowOwnedCell{index:i,material,solid_id:c.id,volume_q:view.volume_q,bottom_m:bottom,top_m:top,fragments:move view.fragments})
     }
     .Some(ShallowOwnedCell{index:i,material:c.material,solid_id:c.id,volume_q:0,bottom_m:bottom,top_m:if c.material==0 {bottom}else{bottom+pitch},fragments:[]})
 }
 
 priv fn shallow_erase_owned(mut w:World,x:u64,y:u64,z:u64)->bool {
-    if !w.shallow_mode || z!=w.shallow_z || x>=w.width || y>=w.depth {return false}
+    if !w.shallow_mode || w.shallow_hydro.is_some() || z!=w.shallow_z || x>=w.width || y>=w.depth {return false}
     let .Some(saved)=shallow_save_owned(w) else {return false}
     let .Some(next)=shallow_load_owned(saved) else {return false}
     next.shallow_public=w.shallow_public
@@ -232,7 +239,7 @@ priv fn shallow_erase_owned(mut w:World,x:u64,y:u64,z:u64)->bool {
 }
 
 priv fn shallow_lift_owned(mut w:World,x:u64,y:u64,tx:u64,ty:u64,id:u64)->bool {
-    if !w.shallow_mode || x>=w.width || y>=w.depth || tx>=w.width || ty>=w.depth || id==0 {return false}
+    if !w.shallow_mode || w.shallow_hydro.is_some() || x>=w.width || y>=w.depth || tx>=w.width || ty>=w.depth || id==0 {return false}
     let from=y*w.width+x
     let to=ty*w.width+tx
     let src=w.shallow_z*w.width*w.depth+from
@@ -287,7 +294,7 @@ priv fn shallow_enable_transient(mut w:World)->bool {
     true
 }
 priv fn shallow_tick_owned(mut w:World)->bool {
-    if !w.shallow_mode || w.shallow_dynamics.is_none() {return false}
+    if !w.shallow_mode || w.shallow_hydro.is_some() || w.shallow_dynamics.is_none() {return false}
     let .Some(saved)=shallow_save_owned(w) else {return false}
     let .Some(next)=shallow_load_owned(saved) else {return false}
     next.shallow_public=w.shallow_public
@@ -321,9 +328,11 @@ priv fn shallow_ray(w:World,origin:vloodx.contact3d.Vec3,direction:vloodx.contac
     let pitch=w.edge_dmm.to_f64()/10000.0
     let best:Option<ShallowOwnedHit>=.None
     let nearest=limit
+    let hydro=shallow_native_body_view(w)
     for z in 0..w.height {for y in 0..w.depth {for x in 0..w.width {
         let .Some(c)=shallow_inspect(w,x,y,z) else {return .None}
         if c.material==0 {continue}
+        if hydro is .Some(b) {if z==w.shallow_z && y*w.width+x==b.physics.cell {continue}}
         let lo=vloodx.contact3d.v(x.to_f64()*pitch,y.to_f64()*pitch,c.bottom_m)
         let hi=vloodx.contact3d.v((x+1).to_f64()*pitch,(y+1).to_f64()*pitch,c.top_m)
         if ray_box(origin,unit,lo,hi,nearest) is .Some(hit) {
@@ -333,6 +342,22 @@ priv fn shallow_ray(w:World,origin:vloodx.contact3d.Vec3,direction:vloodx.contac
             }
         }
     }}}
+    if hydro is .Some(b) {
+        let .Some(boxes)=shallow_hydro_boxes(w) else {return .None}
+        for box in boxes {
+            if ray_box(origin,unit,box.lo,box.hi,nearest) is .Some(hit) {
+                if best.is_none() || hit.enter<nearest {
+                    nearest=hit.enter
+                    if box.body {
+                        best=.Some(ShallowOwnedHit{cell:ShallowOwnedCell{index:b.frame_owner_index-1,material:4,solid_id:b.physics.id,volume_q:0,bottom_m:b.bottom_m,top_m:b.top_m,fragments:[]},distance_m:nearest})
+                    } else {
+                        let .Some(cell)=shallow_inspect(w,b.physics.cell%w.width,b.physics.cell/w.width,w.shallow_z) else {return .None}
+                        best=.Some(ShallowOwnedHit{cell:move cell,distance_m:nearest})
+                    }
+                }
+            }
+        }
+    }
     move best
 }
 
@@ -379,6 +404,9 @@ pub struct ShallowSnapshot {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ShallowPublicPacket {version:u64,authority:str,state:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ShallowHydroPublicPacket {version:u64,authority:str,state:str,body:str}
 
 pub fn shallow_authority(w:World)->bool {w.shallow_public}
 pub fn shallow_migration_eligible(w:World)->bool {
@@ -463,7 +491,11 @@ priv fn shallow_step_public(mut w:World)->bool {
     // advance_transient stages and validates both actual water and momentum
     // before mutation. Static capacity never changes during this step; the
     // only new IDs come from its globally reserved monotonic allocator.
-    if !vloodx.shallow_fractional.advance_transient(mut w.shallow,mut d) {return false}
+    if w.shallow_hydro is .Some(body) {
+        let b=body
+        if vloodx.shallow_fractional.hydrostatic_advance(mut w.shallow,mut d,mut b).is_none() {return false}
+        w.shallow_hydro=.Some(b)
+    } else if !vloodx.shallow_fractional.advance_transient(mut w.shallow,mut d) {return false}
     w.shallow_dynamics=.Some(move d)
     w.next_id=vloodx.shallow_fractional.next_id(w.shallow)
     w.tick+=1
@@ -474,16 +506,24 @@ priv fn shallow_step_public(mut w:World)->bool {
 priv fn shallow_save_public(w:World)->Option<str> {
     if !w.shallow_public {return .None}
     let .Some(state)=shallow_save_owned(w) else {return .None}
-    let payload=std.json.encode(ShallowPublicPacket{version:1,authority:"supported_shallow_v1",state:move state})
+    let payload=if w.shallow_hydro is .Some(body) {
+        let .Some(d)=w.shallow_dynamics else {return .None}
+        let .Some(cp)=vloodx.shallow_fractional.hydrostatic_checkpoint(w.shallow,d,body) else {return .None}
+        std.json.encode(ShallowHydroPublicPacket{version:2,authority:"supported_shallow_hydrostatic_v1",state:move state,body:move cp})
+    } else {std.json.encode(ShallowPublicPacket{version:1,authority:"supported_shallow_v1",state:move state})}
     let text=std.json.encode(GridEnvelope{sha256:grid_digest(payload),payload:move payload})
     if std.bytes.of_str(text).len()>WORLD_CHECKPOINT_BYTES {return .None}
     .Some(move text)
 }
 priv fn shallow_load_public(payload:str)->Option<World> {
-    let p=try {std.json.decode<ShallowPublicPacket>(payload)?} catch {std.json.Bad{..}=>return .None}
+    let p=try {std.json.decode<ShallowPublicPacket>(payload)?} catch {std.json.Bad{..}=>return shallow_load_hydro_public(payload)}
     if p.version!=1 || p.authority!="supported_shallow_v1" {return .None}
     let .Some(w)=shallow_load_owned(p.state) else {return .None}
-    if w.shallow_dynamics.is_none() {return .None}
+    let .Some(d)=w.shallow_dynamics else {return .None}
+    // The synthetic initial isolated split exists only for the explicit
+    // prism. Never reopen it as editable kind6, even if an untrusted caller
+    // reconstructs the old inner transient schema and both checksums.
+    if !vloodx.shallow_fractional.ordinary_unsplit_origin(w.shallow,d) {return .None}
     w.shallow_public=true
     if !shallow_validate_owned(w) {return .None}
     .Some(move w)
@@ -499,10 +539,12 @@ priv fn shallow_public_film(mut w:World,v:View)->Option<Film> {
     let f=base_layer(mut w,v)
     let plane=w.width*w.depth
     let z=w.shallow_z
+    let hydro=shallow_native_body_view(w)
     for y in 0..w.depth {for x in 0..w.width {
         let col=y*w.width+x
         let q=vloodx.shallow_fractional.volume_q(w.shallow,col)
         if q==0 {continue}
+        if hydro is .Some(b) {if b.physics.cell==col {continue}}
         let h=head_at(w,col,z)
         let high=q.to_f64()/256.0
         let u=screen_u(w,x,y,v.turn)
@@ -524,5 +566,6 @@ priv fn shallow_public_film(mut w:World,v:View)->Option<Film> {
         } else {cube(mut f,u,vv,h,1.0,high,7,owner,color,256)}
         f.cells+=1
     }}
+    if hydro.is_some() {if !shallow_hydro_render(w,mut f,v) {return .None}}
     .Some(move f)
 }
