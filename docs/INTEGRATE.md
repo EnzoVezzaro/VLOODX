@@ -15,11 +15,11 @@ Download the matching **versioned** archive and SHA-256 checksums from [Releases
 - `agent/skills/`: agent workflows and executable example; `examples/sdk/native_consumer.c`.
 - Optional test tools: `build/vloodx-lab`, `studio/`. No need to run these to consume the SDK.
 
-For a user-local install, inspect the versioned v0.8.0 installer first, then run it when released. The installer selects the newest published release by default; set `VLOODX_VERSION=vX.Y.Z` to pin one. Discover the actual installed binary:
+v0.8.1 ships Linux x64 binaries only. For Apple Silicon use v0.8.0 (without perspective audit) or build from source. For a user-local install, inspect the versioned v0.8.1 installer first, then run it when released. The installer selects the newest published release by default; set `VLOODX_VERSION=vX.Y.Z` to pin one. Discover the actual installed binary:
 
 ```sh
-curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.0/install.sh
-VLOODX_VERSION=v0.8.0 bash install.sh
+curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.1/install.sh
+VLOODX_VERSION=v0.8.1 bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 vloodx doctor
 ```
