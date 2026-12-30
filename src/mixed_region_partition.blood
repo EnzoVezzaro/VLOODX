@@ -22,7 +22,7 @@ pub fn region_partition_history_valid(w:World,h:vloodx.particle_fluid.RegionPres
 // bounds. Capture itself is trusted, uses the unchanged native kernel, and
 // does not run this additional neighbor query during ordinary simulation.
 pub fn region_partition_history_attainable(w:World,h:vloodx.particle_fluid.RegionPressureHistory)->bool {
-    region_partition_checkpoint_valid(w)&&vloodx.particle_fluid.region_pressure_history_attainable(w.water,h)
+    region_partition_restore_valid(w)&&vloodx.particle_fluid.region_pressure_history_attainable(w.water,h)
 }
 pub fn region_partition_history_current_valid(w:World,h:vloodx.particle_fluid.RegionPressureHistory)->bool {
     vloodx.particle_fluid.region_pressure_history_current_valid(w.water,h)
@@ -167,15 +167,59 @@ pub fn region_partition_committed(w:World)->bool {
 // steps never perform thermal/phase/soil exchange. Do not accept a forged
 // redistribution of fixed matter energy even if the aggregate ledger agrees.
 pub fn region_partition_checkpoint_valid(w:World)->bool {
-    if !region_partition_committed(w) {return false}
+    if !region_partition_committed(w)||!vloodx.particle_fluid.region_evolved_motion_valid(w.water) {return false}
     let energy=vloodx.particle_fluid.parcel_mass(w.water)*417680.0
     for e in w.water_energy {if e!=energy {return false}}
     for i in 0..w.solids.len() {
         let c=w.solids[i];let mass=dry_solid_mass(w,i);let cp=solid_cp(w,c.material)
         if c.material==3||!vloodx.materials.grid_supported(c.material.to_u32())||c.density!=vloodx.materials.admitted_bulk_density(c.material)||vloodx.contact3d.cube_edge(c)!=nominal_edge(w) {return false}
-        if w.ticks==0&&(vloodx.contact3d.norm(c.body.velocity)>nominal_edge(w)*48.0||c.body.omega.x!=0.0||c.body.omega.y!=0.0||c.body.omega.z!=0.0) {return false}
+        // Cold regional solids have no pair impulse, no initial spin, and
+        // the existing ground impulse is centered vertical with friction0.
+        // Hence omega remains exactly zero and horizontal components cannot
+        // increase; x/y walls may zero a component. Do not cap free-fall z
+        // as if it were the separate liquid solver's velocity.
+        if c.body.omega.x!=0.0||c.body.omega.y!=0.0||c.body.omega.z!=0.0 {return false}
+        let v=c.body.velocity
+        if w.ticks==0 {if vloodx.contact3d.norm(v)>nominal_edge(w)*48.0 {return false}}
+        else {
+            if v.x*v.x+v.y*v.y>vloodx.particle_fluid.region_speed_limit2(nominal_edge(w)) {return false}
+            // Only the positive vertical component is bounded by its
+            // genesis speed budget and elapsed gravity. Neither ceiling
+            // nor floor can launch a body: a centered, spin-free,
+            // restitution-zero normal cancels starting downward velocity.
+            // Quotient/product rounding can leave at most a tiny residual:
+            // 16 epsilon * (generic maximum speed 1e6 + one gravity step)
+            // safely covers their relative rounding and cancellation.
+            // At max admitted edge .4, 256 gravity steps exceed any
+            // positive genesis speed. For the <=256 free-flight additions
+            // and final budget arithmetic allow 32 epsilon per step/cap.
+            // Do NOT cap downward free fall as if it were liquid velocity.
+            let cap=vloodx.particle_fluid.region_speed_limit2(nominal_edge(w)).sqrt()
+            let count=std.num.min(w.ticks,256).to_f64()
+            let gravity=9.81*(1.0/120.0)
+            let budget=cap-count*gravity+32.0*2.220446049250313e-16*cap*(count+1.0)
+            let residual=16.0*2.220446049250313e-16*1000001.0
+            if v.z>std.num.max(budget,residual) {return false}
+        }
         let seeded=(cp*20.0)*mass;let added=mass*cp*20.0
         if w.solid_energy[i]!=seeded&&w.solid_energy[i]!=added {return false}
+    }
+    // Every cold row has positive mass and fixed energy; actual source
+    // construction and consuming merge only add positive values. Both
+    // orders of summing n rows incur <=(n-1) binary64 relative rounds;
+    // 4*n epsilon bounds their difference for n<=576, including the
+    // comparison subtraction. One row and empty owners are exact.
+    let n=w.solids.len()+w.water_ids.len()
+    let mass=0.0;let total=0.0
+    for c in w.solids {mass+=1.0/c.body.inv_mass}
+    for _ in w.water_ids {mass+=vloodx.particle_fluid.parcel_mass(w.water)}
+    for e in w.solid_energy {total+=e}
+    for e in w.water_energy {total+=e}
+    if n<=1 {
+        if w.initial_mass_kg!=mass||w.placed_energy_j!=total {return false}
+    } else {
+        let guard=4.0*n.to_f64()*2.220446049250313e-16
+        if std.f64.abs(w.initial_mass_kg-mass)>guard*mass||std.f64.abs(w.placed_energy_j-total)>guard*total {return false}
     }
     if w.ticks==0 {return vloodx.particle_fluid.region_genesis_seeds_valid(w.water)&&stream_swept_boxes(w).is_some()}
     true
@@ -187,11 +231,45 @@ pub fn region_partition_checkpoint_valid(w:World)->bool {
 // candidate remains zero. Genesis is different: initialized history is
 // zero even when its true geometric density is positive. Never overwrite
 // either diagnostic, and never infer the earlier `before` from final poses.
-pub fn region_partition_restore_valid(w:World)->bool {
+// For an isolated ordinary cube, the final uncorrected center is
+// fl(previous + fl(v * dt)). Bound its forward arithmetic using every
+// admissible prior center; horizontal coordinate union roundoff is covered
+// only for a translated frame. A real wall clamp can zero the component.
+priv fn region_solid_displacement(pos:f64,vel:f64,lo:f64,hi:f64,guard:f64)->bool {
+    let delta=vel*(1.0/120.0)
+    pos>=lo+delta-guard&&pos<=hi+delta+guard
+}
+pub fn region_partition_restore_valid(w:World)->bool {region_partition_restore_valid_in_frame(w,false)}
+pub fn region_partition_restore_valid_in_frame(w:World,unshifted:bool)->bool {
     if !region_partition_checkpoint_valid(w) {return false}
     if w.ticks==0 {return true}
-    let (_,after)=region_partition_pressure(w)
-    vloodx.particle_fluid.region_current_compression(w.water)==after
+    // Validate actual current excluded-contact geometry, not the NEXT
+    // prediction: legitimate approaching bodies may reach the frontier
+    // proof limit on their next tick, and must remain restartable. The
+    // prior admitted swept boxes enclosed all actual committed poses.
+    let boxes=stream_boxes(w)
+    for i in 0..w.solids.len() {
+        for j in i+1..boxes.len() {if stream_overlap(boxes[i],boxes[j]) {return false}}
+        let c=w.solids[i];let p=c.body.position;let v=c.body.velocity;let r=c.body.radius
+        let guard=if unshifted {0.0} else {0.000004}
+        if !region_solid_displacement(p.x,v.x,r,w.bounds.x-r,guard)||
+           !region_solid_displacement(p.y,v.y,r,w.bounds.y-r,guard) {return false}
+        // Ground projection can alter z and cancel velocity, but only
+        // within binary64 arithmetic error of its actual floor. Native
+        // accepted penetration <=100m and centered zero-restitution
+        // normal leave the proven tiny velocity cancellation residual;
+        // the metric guard comfortably encloses geometric roundoff.
+        let floor=std.f64.abs(p.z-r)<=0.000004&&std.f64.abs(v.z)<=16.0*2.220446049250313e-16*1000001.0
+        if !floor&&!region_solid_displacement(p.z,v.z,r,w.bounds.z-r,0.0) {return false}
+        // Ensure this isolated solid has a numerically admissible native
+        // ground step. A huge imported vertical speed may otherwise make
+        // the native contact solver permanently reject penetration. This
+        // is not a liquid speed cap or a predicted regional frontier test.
+        if vloodx.contact3d.cube_ground_step(w.solids[i],1.0/120.0,0.0,0.0).is_none() {return false}
+    }
+    let (before,after)=region_partition_pressure(w)
+    let (lo,hi,motion)=vloodx.particle_fluid.region_before_geometry_bounds_and_motion(w.water,unshifted)
+    motion&&before>=lo&&before<=hi&&vloodx.particle_fluid.region_current_compression(w.water)==after
 }
 
 // Every candidate must remain fully natively serializable before publish.
@@ -312,6 +390,183 @@ test "native regional dense pressure range and exact final geometry preserve gen
     assert vloodx.particle_fluid.region_current_compression(bad.water)>0.0&&!region_partition_restore_valid(bad)
 }
 
+test "native regional evolved liquid speed and wall sign preserve actual native clamped motion" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    assert add_water(mut w,1,vloodx.contact3d.v(1.0,1.0,1.5),vloodx.contact3d.v(6.0,0.0,0.0))
+    assert add_water(mut w,2,vloodx.contact3d.v(2.0,2.0,0.125*0.35),vloodx.contact3d.v(0.0,0.0,-0.5))
+    assert step(mut w,1)&&region_partition_restore_valid(w)&&region_partition_stage_checkpoint(w).is_some()
+    let p=capture(w);assert p.fluid.velocity_clamps>0&&p.fluid.velocities[1].z==0.0
+    let good=p.clone();p.fluid.velocities[0]=vloodx.particle_fluid.Vec3{x:12.0,y:0.0,z:0.0}
+    let .Some(bad)=restore(p) else {assert false;return};assert !region_partition_restore_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
+    good.fluid.velocities[1]=vloodx.particle_fluid.Vec3{x:0.0,y:0.0,z:-0.5}
+    let .Some(bad)=restore(good) else {assert false;return};assert !region_partition_restore_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
+}
+
+test "native regional six isolated final parcels bound historical first-projection mean to zero" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    for i in 0..6 {assert add_water(mut w,i+1,vloodx.contact3d.v(0.5+(i%3).to_f64()*0.75,0.5+(i/3).to_f64()*0.75,1.5),vloodx.contact3d.v(0.0,0.0,0.0))}
+    assert step(mut w,1)&&region_partition_restore_valid(w)
+    assert vloodx.particle_fluid.region_before_geometry_bound(w.water)==0.0
+    let p=capture(w);p.fluid.pressure_before=0.1
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert vloodx.particle_fluid.region_pressure_range_valid(bad.water)&&!region_partition_restore_valid(bad)
+}
+
+test "native regional actual isolated solid ground and wall motion preserve zero spin and bounded horizontal speed" {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,4.0),0.125) else {assert false;return}
+    assert add_solid(mut w,1,8,vloodx.contact3d.v(1.0,1.0,0.2),vloodx.contact3d.v(3.0,2.0,-1.0),0.125,vloodx.materials.admitted_bulk_density(8))
+    for _ in 0..60 {assert step(mut w,1)&&region_partition_restore_valid(w)}
+    assert w.solids[0].body.position.z==0.0625&&w.solids[0].body.velocity.x==0.0&&w.solids[0].body.omega.x==0.0&&w.solids[0].body.omega.y==0.0&&w.solids[0].body.omega.z==0.0
+    let p=capture(w);p.solids[0].omega=vloodx.particle_fluid.Vec3{x:1.0,y:0.0,z:0.0}
+    let .Some(bad)=restore(p) else {assert false;return};assert !region_partition_restore_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
+    p.solids[0].omega=vloodx.particle_fluid.Vec3{x:0.0,y:0.0,z:0.0};p.solids[0].velocity=vloodx.particle_fluid.Vec3{x:12.0,y:0.0,z:0.0}
+    let .Some(bad)=restore(p) else {assert false;return};assert !region_partition_restore_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
+}
+
+test "native regional committed geometry admits near approach and real wall contacts but rejects impossible history" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    assert add_solid(mut w,1,8,vloodx.contact3d.v(1.5,2.0,1.5),vloodx.contact3d.v(0.0,0.0,0.0),0.125,vloodx.materials.admitted_bulk_density(8))
+    assert add_water(mut w,2,vloodx.contact3d.v(2.0,2.0,1.5),vloodx.contact3d.v(-6.0,0.0,0.0))
+    let admitted=0u64
+    for _ in 0..20 {
+        if region_partition_swept(w).is_none() {break}
+        assert step(mut w,1)&&region_partition_restore_valid(w)
+        admitted+=1
+    }
+    assert admitted>0&&region_partition_swept(w).is_none()&&region_partition_restore_valid(w)
+    let .Some(cp)=region_partition_stage_checkpoint(w) else {assert false;return}
+    let .Some(valid)=load_checkpoint(cp) else {assert false;return}
+    assert region_partition_restore_valid(valid)&&region_partition_swept(valid).is_none()&&region_partition_stage_checkpoint(valid)==.Some(cp)
+    let p=capture(valid);p.fluid.positions[0]=p.solids[0].position
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_restore_valid(bad)
+    let p=capture(valid);p.solids[0].velocity.z=-100000.0
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_restore_valid(bad)
+    let .Some(floor)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    assert add_water(mut floor,1,vloodx.contact3d.v(2.0,2.0,0.125*0.35),vloodx.contact3d.v(0.0,0.0,-1.0))
+    assert step(mut floor,1)&&region_partition_restore_valid(floor)
+    let p=capture(floor)
+    assert p.fluid.contacts==1&&p.fluid.positions[0].z==0.125*0.35
+    p.fluid.positions[0].z=1.0
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_restore_valid(bad)
+}
+
+test "native regional historical distance interval and exact zero relation preserve genuine dense motion" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    let centers=[vloodx.contact3d.v(1.5,1.5,1.5),vloodx.contact3d.v(1.125,1.5,1.5),vloodx.contact3d.v(1.875,1.5,1.5),vloodx.contact3d.v(1.5,1.125,1.5),vloodx.contact3d.v(1.5,1.875,1.5),vloodx.contact3d.v(1.5,1.5,1.875)]
+    for i in 0..6 {assert add_water(mut w,i+1,centers[i],vloodx.contact3d.v(0.0,0.0,0.0))}
+    assert step(mut w,1)&&region_partition_restore_valid(w)
+    let (lo,hi)=vloodx.particle_fluid.region_before_geometry_bounds(w.water)
+    assert lo==0.0&&hi==0.0
+    let p=capture(w);p.fluid.pressure_before=0.01
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_restore_valid(bad)
+    let .Some(dense)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    for z in 0..5 {for y in 0..5 {for x in 0..5 {
+        assert add_water(mut dense,1+x+5*y+25*z,vloodx.contact3d.v(1.0+x.to_f64()*0.05,1.0+y.to_f64()*0.05,1.0+z.to_f64()*0.05),vloodx.contact3d.v(0.0,0.0,0.0))
+    }}}
+    assert step(mut dense,1)&&region_partition_restore_valid(dense)
+    let (a,b)=region_partition_pressure(dense);assert a>0.0&&b>0.0
+    let p=capture(dense);p.fluid.pressure_before=0.0
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_restore_valid(bad)
+    let p=capture(dense);p.initial_mass_kg+=p.initial_mass_kg*0.0000000001
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_restore_valid(bad)
+    let p=capture(dense);p.placed_energy_j+=p.placed_energy_j*0.0000000001
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_restore_valid(bad)
+}
+
+test "native regional isolated solid upward budget preserves fast downward free fall" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,12.0),0.125) else {assert false;return}
+    assert add_solid(mut w,1,8,vloodx.contact3d.v(2.0,2.0,8.0),vloodx.contact3d.v(0.0,0.0,6.0),0.125,vloodx.materials.admitted_bulk_density(8))
+    assert step(mut w,1)&&region_partition_restore_valid(w)
+    let first=capture(w);assert first.solids[0].velocity.z>5.9&&first.solids[0].velocity.z<6.0
+    first.solids[0].velocity.z=6.0
+    let .Some(bad)=restore(first) else {assert false;return}
+    assert !region_partition_restore_valid(bad)
+    first.solids[0].velocity.z=1000.0
+    let .Some(bad)=restore(first) else {assert false;return}
+    assert !region_partition_restore_valid(bad)
+    for _ in 0..160 {assert step(mut w,1)&&region_partition_restore_valid(w)}
+    let fall=capture(w)
+    assert fall.solids[0].velocity.z< -6.0&&fall.solids[0].position.z>0.125
+    for _ in 0..180 {assert step(mut w,1)&&region_partition_restore_valid(w)}
+    let floor=capture(w);assert floor.solids[0].position.z==0.0625
+}
+
+test "native regional wall kinematics distinguish isolated displacement and actual XSPH support" {
+    let r=0.125*0.35;let hi=4.0-r
+    let centers=[vloodx.contact3d.v(r,2.0,2.0),vloodx.contact3d.v(hi,2.0,2.0),vloodx.contact3d.v(2.0,r,2.0),vloodx.contact3d.v(2.0,hi,2.0),vloodx.contact3d.v(2.0,2.0,r),vloodx.contact3d.v(2.0,2.0,hi)]
+    let outward=[vloodx.contact3d.v(-1.0,0.0,0.0),vloodx.contact3d.v(1.0,0.0,0.0),vloodx.contact3d.v(0.0,-1.0,0.0),vloodx.contact3d.v(0.0,1.0,0.0),vloodx.contact3d.v(0.0,0.0,-1.0),vloodx.contact3d.v(0.0,0.0,1.0)]
+    let done=0u64
+    for i in 0..6 {
+        let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+        assert add_water(mut w,1,centers[i],outward[i])
+        assert step(mut w,1)&&region_partition_restore_valid_in_frame(w,true)
+        let p=capture(w);let inward=vloodx.contact3d.mul(outward[i],-6.0)
+        p.fluid.velocities[0]=pvec(inward)
+        let .Some(bad)=restore(p) else {assert false;return}
+        assert !region_partition_restore_valid_in_frame(bad,true)
+        done+=1
+    }
+    assert done==6
+    // Real XSPH transport can transfer inward velocity to a wall parcel
+    // despite its own zero displacement. Do not require zero with support.
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    assert add_water(mut w,1,vloodx.contact3d.v(2.0,2.0,r),vloodx.contact3d.v(0.0,0.0,-1.0))
+    assert add_water(mut w,2,vloodx.contact3d.v(2.0,2.0,r+0.125),vloodx.contact3d.v(0.0,0.0,1.0))
+    assert step(mut w,1)&&region_partition_restore_valid_in_frame(w,true)
+    let p=capture(w);assert p.fluid.positions[0].z==r&&p.fluid.velocities[0].z>0.0
+    let .Some(cp)=region_partition_stage_checkpoint(w) else {assert false;return}
+    let .Some(restored)=load_checkpoint(cp) else {assert false;return}
+    assert region_partition_restore_valid_in_frame(restored,true)&&region_partition_stage_checkpoint(restored)==.Some(cp)
+}
+
+test "native regional supported wall rows have exact zero attainable normal on all six faces" {
+    let r=0.125*0.35;let hi=4.0-r
+    let centers=[vloodx.contact3d.v(r,2.0,2.0),vloodx.contact3d.v(hi,2.0,2.0),vloodx.contact3d.v(2.0,r,2.0),vloodx.contact3d.v(2.0,hi,2.0),vloodx.contact3d.v(2.0,2.0,r),vloodx.contact3d.v(2.0,2.0,hi)]
+    let outward=[vloodx.contact3d.v(-1.0,0.0,0.0),vloodx.contact3d.v(1.0,0.0,0.0),vloodx.contact3d.v(0.0,-1.0,0.0),vloodx.contact3d.v(0.0,1.0,0.0),vloodx.contact3d.v(0.0,0.0,-1.0),vloodx.contact3d.v(0.0,0.0,1.0)]
+    let side=[vloodx.contact3d.v(0.0,0.125,0.0),vloodx.contact3d.v(0.0,0.125,0.0),vloodx.contact3d.v(0.125,0.0,0.0),vloodx.contact3d.v(0.125,0.0,0.0),vloodx.contact3d.v(0.125,0.0,0.0),vloodx.contact3d.v(0.125,0.0,0.0)]
+    let done=0u64
+    for i in 0..6 {
+        let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+        assert add_water(mut w,1,centers[i],outward[i])&&add_water(mut w,2,vloodx.contact3d.add(centers[i],side[i]),outward[i])
+        assert step(mut w,1)&&region_partition_restore_valid_in_frame(w,true)&&region_partition_restore_valid(w)
+        let p=capture(w);assert p.fluid.contacts==2
+        p.fluid.velocities[0]=pvec(vloodx.contact3d.mul(outward[i],-6.0))
+        let .Some(bad)=restore(p) else {assert false;return}
+        assert !region_partition_restore_valid_in_frame(bad,true)&&!region_partition_restore_valid(bad)
+        done+=1
+    }
+    assert done==6
+}
+
+test "native regional solid forward displacement rejects impossible interior and wall histories" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    assert add_solid(mut w,1,8,vloodx.contact3d.v(2.0,2.0,1.3125),vloodx.contact3d.v(0.0,0.0,0.0),0.125,vloodx.materials.admitted_bulk_density(8))
+    assert step(mut w,1)&&region_partition_restore_valid_in_frame(w,true)
+    let p=capture(w);p.solids[0].velocity.z=-400.0
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_restore_valid_in_frame(bad,true)
+    let centers=[vloodx.contact3d.v(0.0625,2.0,2.0),vloodx.contact3d.v(3.9375,2.0,2.0),vloodx.contact3d.v(2.0,0.0625,2.0),vloodx.contact3d.v(2.0,3.9375,2.0),vloodx.contact3d.v(2.0,2.0,0.0625),vloodx.contact3d.v(2.0,2.0,3.9375)]
+    let inward=[vloodx.contact3d.v(1.0,0.0,0.0),vloodx.contact3d.v(-1.0,0.0,0.0),vloodx.contact3d.v(0.0,1.0,0.0),vloodx.contact3d.v(0.0,-1.0,0.0),vloodx.contact3d.v(0.0,0.0,1.0),vloodx.contact3d.v(0.0,0.0,-1.0)]
+    let done=0u64
+    for i in 0..6 {
+        let p=capture(w);p.solids[0].position=pvec(centers[i]);p.solids[0].velocity=pvec(inward[i])
+        let .Some(bad)=restore(p) else {assert false;return}
+        assert !region_partition_restore_valid_in_frame(bad,true)&&!region_partition_restore_valid(bad)
+        let .Some(valid)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+        assert add_solid(mut valid,1,8,centers[i],vloodx.contact3d.mul(inward[i],-1.0),0.125,vloodx.materials.admitted_bulk_density(8))
+        assert step(mut valid,1)&&region_partition_restore_valid_in_frame(valid,true)
+        done+=1
+    }
+    assert done==6
+}
+
 // Historical terms are interleaved by the same original water row order,
 // not averaged from scalar means. Keep exact accumulation semantics.
 priv fn merged_region_history(a:World,b:World,ah:vloodx.particle_fluid.RegionPressureHistory,bh:vloodx.particle_fluid.RegionPressureHistory,order:Vec<u64>)->Option<vloodx.particle_fluid.RegionPressureHistory> {
@@ -336,4 +591,19 @@ pub fn consume_merge_region_partition_history(move a:World,move b:World,bounds:v
     let .Some(h)=merged_region_history(a,b,ah,bh,order) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
     let .Some(out)=build_merge_region_partition(a,b,bounds,ax,ay,bx,by,nx,ny,order,.Some(h.clone())) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
     .Ok(RegionHistoryUnion{world:move out,history:move h})
+}
+
+test "native regional history union rejects translated unequal final rows atomically" {
+    let .Some(a)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    let .Some(b)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    for z in 0..5 {for y in 0..5 {for x in 0..5 {
+        assert add_water(mut b,1+x+5*y+25*z,vloodx.contact3d.v(1.0+x.to_f64()*0.0625,1.0+y.to_f64()*0.0625,1.0+z.to_f64()*0.0625),vloodx.contact3d.v(0.0,0.0,0.0))
+    }}}
+    let .Some(ah)=region_partition_step_recorded(mut a) else {assert false;return}
+    let .Some(bh)=region_partition_step_recorded(mut b) else {assert false;return}
+    let (_,after)=region_partition_pressure(b);assert after>0.0
+    let ac=save_checkpoint(a);let bc=save_checkpoint(b)
+    let (_,order)=region_partition_ids(b)
+    let .Err(rejected)=consume_merge_region_partition_history(move a,move b,vloodx.contact3d.v(8.0,4.0,4.0),0.0,0.0,4.0,0.0,0.0,0.0,order,ah,bh) else {assert false;return}
+    assert save_checkpoint(rejected.first)==ac&&save_checkpoint(rejected.second)==bc
 }
