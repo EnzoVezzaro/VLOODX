@@ -35,3 +35,5 @@ python3 docs/distribution/packages/smoke-mcpb.py /tmp/mcpb/vloodx-v0.8.0-native.
 ## Registry publication
 
 The one-time manual workflow `.github/workflows/publish-mcp-v080.yml` posts only this exact already-published v0.8.0 package, from main, using narrowly scoped GitHub OIDC. It verifies the package SHA and the official publisher signature, checks for existing identical metadata, rejects a conflicting version, and verifies the public registry entry after publication. No repository token or registry secret is transferred. No automatic PR or tag publishing.
+
+Registry dispatch 52766492989 authenticated via GitHub OIDC and verified the published bundle, then returned a definite 403 because the submitted lower-case owner name did not match the case-sensitive authenticated namespace `io.github.EnzoVezzaro/*`. Correct only the namespace to its authoritative spelling; exact-version public lookup returned 404. No package change and no published listing claim until verified after the corrected dispatch.
