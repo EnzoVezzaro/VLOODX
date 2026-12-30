@@ -1,0 +1,118 @@
+namespace vloodx.voxel
+
+// Single validated host camera contract. JSON hosts use a smaller diagnostic
+// framebuffer cap; C callers receive exact words without a JSON expansion.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PerspectiveRequest {
+    pub width:u64
+    pub height:u64
+    pub origin_x_m:f64
+    pub origin_y_m:f64
+    pub origin_z_m:f64
+    pub forward_x:f64
+    pub forward_y:f64
+    pub forward_z:f64
+    pub up_x:f64
+    pub up_y:f64
+    pub up_z:f64
+    pub vertical_fov_deg:f64
+    pub near_m:f64
+    pub far_m:f64
+    pub shadows:bool=false
+    pub surface_materials:bool=false
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PerspectivePixelRequest {pub x:u64,pub y:u64}
+pub fn perspective_host_view(r:PerspectiveRequest)->PerspectiveView {
+    PerspectiveView{width:r.width,height:r.height,
+        origin_m:vloodx.contact3d.v(r.origin_x_m,r.origin_y_m,r.origin_z_m),
+        forward:vloodx.contact3d.v(r.forward_x,r.forward_y,r.forward_z),
+        up:vloodx.contact3d.v(r.up_x,r.up_y,r.up_z),
+        vertical_fov_deg:r.vertical_fov_deg,near_m:r.near_m,far_m:r.far_m,
+        surface_materials:r.surface_materials,shadows:r.shadows}
+}
+pub fn perspective_host_json_valid(v:PerspectiveView)->bool {
+    v.width<=128 && v.height<=96 && perspective_view_valid(v)
+}
+@derive(std.Json)
+pub struct PerspectivePixelPayload {
+    pub rgb:u64
+    pub owner_id:str
+    pub material:u8
+    pub depth_bits:str
+    pub distance_bits:str
+}
+@derive(std.Json)
+pub struct PerspectivePayload {
+    pub width:u64
+    pub height:u64
+    pub tick:u64
+    pub visible_pixels:u64
+    pub raster_workers:u64
+    pub samples:Vec<PerspectivePixelPayload>
+}
+pub fn perspective_payload(f:PerspectiveFrame)->PerspectivePayload {
+    let out:Vec<PerspectivePixelPayload>=[]
+    for p in f.samples {
+        out.push(PerspectivePixelPayload{rgb:p.rgb,owner_id:"${p.owner_id}",material:p.material,
+            depth_bits:"${std.f64.to_bits(p.depth_m)}",distance_bits:"${std.f64.to_bits(p.distance_m)}"})
+    }
+    PerspectivePayload{width:f.width,height:f.height,tick:f.tick,visible_pixels:f.visible_pixels,raster_workers:f.raster_workers,samples:move out}
+}
+@derive(std.Json)
+pub struct PerspectivePickHit {
+    pub owner_id:str
+    pub material:u8
+    pub distance_m:f64
+    pub depth_m:f64
+    pub x_m:f64
+    pub y_m:f64
+    pub z_m:f64
+    pub nx:f64
+    pub ny:f64
+    pub nz:f64
+}
+@derive(std.Json)
+pub struct PerspectivePickPayload {pub tick:u64,pub hit:Option<PerspectivePickHit>}
+pub fn perspective_axial_depth(v:PerspectiveView,h:GeometryHit)->f64 {
+    let forward=vloodx.contact3d.mul(v.forward,1.0/vloodx.contact3d.norm(v.forward))
+    vloodx.contact3d.dot(vloodx.contact3d.sub(vloodx.contact3d.v(h.x_m,h.y_m,h.z_m),v.origin_m),forward)
+}
+pub fn perspective_pick_payload(w:World,v:PerspectiveView,x:u64,y:u64)->Option<PerspectivePickPayload> {
+    if !perspective_supported(w) || !perspective_view_valid(v) || x>=v.width || y>=v.height {return .None}
+    let selected:Option<PerspectivePickHit>=.None
+    if perspective_pick(w,v,x,y) is .Some(h) {
+        selected=.Some(PerspectivePickHit{owner_id:"${h.id}",material:h.material,distance_m:h.distance_m,depth_m:perspective_axial_depth(v,h),
+            x_m:h.x_m,y_m:h.y_m,z_m:h.z_m,nx:h.nx,ny:h.ny,nz:h.nz})
+    }
+    .Some(PerspectivePickPayload{tick:w.tick,hit:move selected})
+}
+
+test "native perspective public diagnostic preserves full owner words and true miss" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    w.next_id=4294967312
+    assert put(mut w,2,3,3,4)
+    let id=w.cells[ix(w,2,3,3)].id
+    let r=PerspectiveRequest{width:3,height:3,origin_x_m:0.0,origin_y_m:0.875,origin_z_m:0.875,
+        forward_x:1.0,forward_y:0.0,forward_z:0.0,up_x:0.0,up_y:0.0,up_z:1.0,
+        vertical_fov_deg:60.0,near_m:0.0,far_m:4.0,shadows:false,surface_materials:false}
+    let v=perspective_host_view(r)
+    assert perspective_host_json_valid(v)
+    let .Some(f)=perspective_render(w,v) else {assert false;return}
+    let payload=perspective_payload(f)
+    assert payload.samples[4].owner_id=="$id" && payload.samples[4].material==4 &&
+        payload.samples[4].depth_bits=="${std.f64.to_bits(0.5)}" && payload.samples[4].distance_bits=="${std.f64.to_bits(0.5)}"
+    let .Some(p)=perspective_pick_payload(w,v,1,1) else {assert false;return}
+    let .Some(hit)=p.hit else {assert false;return}
+    assert hit.owner_id=="$id" && hit.depth_m==0.5 && hit.distance_m==0.5
+    assert perspective_pick_payload(w,v,3,1).is_none()
+    v.far_m=0.49
+    let .Some(miss)=perspective_pick_payload(w,v,1,1) else {assert false;return}
+    assert miss.hit.is_none()
+    v.width=129
+    assert !perspective_host_json_valid(v)
+    assert w.tick==0
+}

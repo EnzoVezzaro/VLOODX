@@ -1,0 +1,58 @@
+namespace vloodx.sdk
+
+// Optical camera only; camera is 12 f64 in documented SI order. Exact
+// caller-owned words (RGB24, ID64, material, axial f64 bits, radial f64 bits).
+// Width 1..1920, height 1..1080, N<=2,073,600; no borrowed engine pointers.
+priv fn camera_view(width:u32,height:u32,camera:[f64],flags:u32)->Option<vloodx.voxel.PerspectiveView> {
+    if camera.len()!=12 || flags>3 {return .None}
+    let v=vloodx.voxel.PerspectiveView{width:width.to_u64(),height:height.to_u64(),
+        origin_m:vloodx.contact3d.v(camera[0],camera[1],camera[2]),
+        forward:vloodx.contact3d.v(camera[3],camera[4],camera[5]),
+        up:vloodx.contact3d.v(camera[6],camera[7],camera[8]),vertical_fov_deg:camera[9],near_m:camera[10],far_m:camera[11],
+        shadows:(flags&1)!=0,surface_materials:(flags&2)!=0}
+    if !vloodx.voxel.perspective_view_valid(v) {return .None}
+    .Some(v)
+}
+@export("vloodx_world_perspective_supported")
+pub fn world_perspective_supported(handle:u64)->u32 {
+    std.hot.try_with_box<vloodx.voxel.World,u32>(handle,|w| {if vloodx.voxel.perspective_supported(w) {1u32}else{0u32}}) ?? 0
+}
+@export("vloodx_world_perspective_render")
+pub fn world_perspective_render(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,mut output:[u64],mut metadata:[u64])->u64 {
+    let .Some(v)=camera_view(width,height,camera,flags) else {return 0}
+    if world_perspective_supported(handle)!=1 {return 0}
+    let required=v.width*v.height*5
+    if output.len()<required {return required}
+    if metadata.len()<5 {return 0}
+    // Native parallel task provider consumes a lease from the registered
+    // host thread; all row jobs join before returning caller-owned outputs.
+    let .Some(w)=std.hot.try_box_take<vloodx.voxel.World>(handle) else {return 0}
+    let frame=provide {std.tasks.PoolTasks} {vloodx.voxel.perspective_render_parallel(w,v)}
+    if std.hot.try_box_put<vloodx.voxel.World>(handle,move w).is_some() {return 0}
+    let .Some(f)=frame else {return 0}
+    if f.samples.len()*5!=required {return 0}
+    for i in 0..f.samples.len() {
+        let p=f.samples[i]
+        output[i*5]=p.rgb;output[i*5+1]=p.owner_id;output[i*5+2]=p.material.to_u64()
+        output[i*5+3]=std.f64.to_bits(p.depth_m);output[i*5+4]=std.f64.to_bits(p.distance_m)
+    }
+    metadata[0]=f.width;metadata[1]=f.height;metadata[2]=f.tick;metadata[3]=f.visible_pixels;metadata[4]=f.raster_workers
+    required
+}
+// Return 0 rejected/unsupported; 1 valid miss (no writes); 2 true hit.
+// metadata=[ID64, material]; output=[axial, radial, xyz, normal xyz].
+@export("vloodx_world_perspective_pick")
+pub fn world_perspective_pick(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,x:u32,y:u32,
+    mut metadata:[u64],mut output:[f64])->u32 {
+    let .Some(v)=camera_view(width,height,camera,flags) else {return 0}
+    if x>=width || y>=height || metadata.len()<2 || output.len()<8 {return 0}
+    std.hot.try_with_box<vloodx.voxel.World,u32>(handle,|w| {
+        if !vloodx.voxel.perspective_supported(w) {return 0u32}
+        let .Some(h)=vloodx.voxel.perspective_pick(w,v,x.to_u64(),y.to_u64()) else {return 1u32}
+        metadata[0]=h.id;metadata[1]=h.material.to_u64()
+        output[0]=vloodx.voxel.perspective_axial_depth(v,h);output[1]=h.distance_m
+        output[2]=h.x_m;output[3]=h.y_m;output[4]=h.z_m
+        output[5]=h.nx;output[6]=h.ny;output[7]=h.nz
+        2u32
+    }) ?? 0
+}

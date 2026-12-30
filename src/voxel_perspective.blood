@@ -1,0 +1,522 @@
+namespace vloodx.voxel
+
+// Native pinhole camera over the existing ordinary grid geometry query.
+// A view contains only optical state; it never moves/resizes matter or
+// advances the fixed model clock. Coordinates, near/far and depths are SI.
+pub struct PerspectiveView {
+    pub width:u64
+    pub height:u64
+    pub origin_m:vloodx.contact3d.Vec3
+    pub forward:vloodx.contact3d.Vec3
+    pub up:vloodx.contact3d.Vec3
+    pub vertical_fov_deg:f64
+    pub near_m:f64
+    pub far_m:f64
+    pub surface_materials:bool
+    pub shadows:bool
+}
+
+// Stable IDs are full u64 values, not truncated screen indices. Material
+// zero and both depths=-1 distinguish a miss from an unowned linked
+// microcell (material nonzero, ID zero). RGB is packed 0xRRGGBB.
+@derive(Copy)
+pub struct PerspectiveSample {
+    pub rgb:u64
+    pub owner_id:u64
+    pub material:u8
+    pub depth_m:f64
+    pub distance_m:f64
+}
+pub struct PerspectiveFrame {
+    pub width:u64
+    pub height:u64
+    pub tick:u64
+    pub raster_workers:u64
+    pub visible_pixels:u64
+    pub samples:Vec<PerspectiveSample>
+}
+priv struct PerspectiveBasis {
+    forward:vloodx.contact3d.Vec3
+    right:vloodx.contact3d.Vec3
+    up:vloodx.contact3d.Vec3
+    half_x:f64
+    half_y:f64
+}
+
+// This initial perspective path uses the exact admitted ordinary grid
+// selection geometry, including linked visual fine occupancy. The grid
+// water parcel is its occupied lattice cube (no shallow fractional
+// surface/continuous-body optics claim). Other authorities fail closed.
+pub fn perspective_supported(w:World)->bool {
+    w.depth>1 && host_grid_active(w) && w.cells.len()==w.width*w.depth*w.height
+}
+priv fn perspective_vector_ok(v:vloodx.contact3d.Vec3)->bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+priv fn perspective_basis(v:PerspectiveView)->Option<PerspectiveBasis> {
+    if v.width<1 || v.height<1 || v.width>1920 || v.height>1080 || v.width*v.height>2073600 {return .None}
+    if !perspective_vector_ok(v.origin_m) || !perspective_vector_ok(v.forward) || !perspective_vector_ok(v.up) {return .None}
+    if !std.f64.is_finite(v.vertical_fov_deg) || v.vertical_fov_deg<10.0 || v.vertical_fov_deg>150.0 ||
+        !std.f64.is_finite(v.near_m) || !std.f64.is_finite(v.far_m) || v.near_m<0.0 || v.far_m<=v.near_m {return .None}
+    let len=vloodx.contact3d.norm(v.forward)
+    let up_len=vloodx.contact3d.norm(v.up)
+    if !std.f64.is_finite(len) || !std.f64.is_finite(up_len) || len<1e-12 || up_len<1e-12 {return .None}
+    let f=vloodx.contact3d.mul(v.forward,1.0/len)
+    let u=vloodx.contact3d.mul(v.up,1.0/up_len)
+    let side=vloodx.contact3d.cross(f,u)
+    let side_len=vloodx.contact3d.norm(side)
+    if !std.f64.is_finite(side_len) || side_len<1e-9 {return .None}
+    let right=vloodx.contact3d.mul(side,1.0/side_len)
+    let up=vloodx.contact3d.cross(right,f)
+    let half_angle=v.vertical_fov_deg*3.141592653589793/360.0
+    let half_y=std.f64.sin(half_angle)/std.f64.cos(half_angle)
+    let half_x=half_y*v.width.to_f64()/v.height.to_f64()
+    // Existing physical query accepts a radial limit of 1000 m. Axial
+    // planes must fit that exact radial contract even at the view corners.
+    let longest=v.far_m*(1.0+half_x*half_x+half_y*half_y).sqrt()
+    if !std.f64.is_finite(longest) || longest>1000.0 ||
+        std.f64.abs(v.origin_m.x)+longest>1000000.0 ||
+        std.f64.abs(v.origin_m.y)+longest>1000000.0 ||
+        std.f64.abs(v.origin_m.z)+longest>1000000.0 {return .None}
+    .Some(PerspectiveBasis{forward:f,right,up,half_x,half_y})
+}
+pub fn perspective_view_valid(v:PerspectiveView)->bool {perspective_basis(v).is_some()}
+
+priv fn perspective_ray(v:PerspectiveView,b:PerspectiveBasis,x:u64,y:u64)->vloodx.contact3d.Vec3 {
+    let u=(2.0*(x.to_f64()+0.5)/v.width.to_f64()-1.0)*b.half_x
+    let t=(1.0-2.0*(y.to_f64()+0.5)/v.height.to_f64())*b.half_y
+    let q=vloodx.contact3d.add(b.forward,vloodx.contact3d.add(vloodx.contact3d.mul(b.right,u),vloodx.contact3d.mul(b.up,t)))
+    vloodx.contact3d.mul(q,1.0/vloodx.contact3d.norm(q))
+}
+priv fn perspective_ray_hit(w:World,v:PerspectiveView,b:PerspectiveBasis,ray:vloodx.contact3d.Vec3)->Option<GeometryHit> {
+    let cosine=vloodx.contact3d.dot(ray,b.forward)
+    let near_distance=v.near_m/cosine
+    let distance_limit=(v.far_m-v.near_m)/cosine
+    let start=vloodx.contact3d.add(v.origin_m,vloodx.contact3d.mul(ray,near_distance))
+    let .Some(hit)=geometry_query(w,start,ray,distance_limit) else {return .None}
+    // Convert the existing query's distance from clipped ray origin
+    // to the original camera origin. The hit position/normal/ID are
+    // exactly the same authoritative selection geometry.
+    hit.distance_m+=near_distance
+    .Some(move hit)
+}
+
+// Frame-local compact occupancy is derived entirely from the live ordinary
+// lattice. Never retained across a model step, edit, scene, or restore.
+// Linked fine occupancy keeps the original exact query (including air paint).
+// Tiny views use the original path rather than building a whole index.
+priv fn perspective_occupancy(w:World,v:PerspectiveView)->Vec<u8> {
+    if w.linked || v.width*v.height<1024 {return []}
+    let mask:Vec<u8>=Vec.with_capacity(w.cells.len())
+    for i in 0..w.cells.len() {mask.push(w.cells[i].material)}
+    move mask
+}
+
+// Exact ordinary DDA: unchanged axes reuse their *identical* quotient.
+// Incremental t+=delta is deliberately NOT used, since reassociation
+// could otherwise change near-tie traversal or the selected owner.
+// Every hit still uses the original closed slab/normal calculations.
+priv fn perspective_indexed_query(w:World,mask:[u8],origin:vloodx.contact3d.Vec3,direction:vloodx.contact3d.Vec3,limit_m:f64)->Option<GeometryHit> {
+    if mask.len()==0 {return geometry_query(w,origin,direction,limit_m)}
+    if !std.f64.is_finite(limit_m) || limit_m<=0.0 || limit_m>1000.0 {return .None}
+    for axis in 0..3 {
+        if !std.f64.is_finite(component(origin,axis)) || !std.f64.is_finite(component(direction,axis)) || std.f64.abs(component(origin,axis))>1000000.0 {return .None}
+    }
+    let norm=vloodx.contact3d.norm(direction)
+    if !std.f64.is_finite(norm) || norm<0.000000000001 {return .None}
+    let unit=vloodx.contact3d.mul(direction,1.0/norm)
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let extent=vloodx.contact3d.v(w.width.to_f64()*pitch,w.depth.to_f64()*pitch,w.height.to_f64()*pitch)
+    let .Some(domain)=ray_box(origin,unit,zero,extent,limit_m) else {return .None}
+    let x=dda_entry_cell(origin.x,unit.x,domain.enter,pitch,0,w.width.to_i64()-1)
+    let y=dda_entry_cell(origin.y,unit.y,domain.enter,pitch,0,w.depth.to_i64()-1)
+    let z=dda_entry_cell(origin.z,unit.z,domain.enter,pitch,0,w.height.to_i64()-1)
+    let tx=boundary_time(origin.x,unit.x,x,pitch)
+    let ty=boundary_time(origin.y,unit.y,y,pitch)
+    let tz=boundary_time(origin.z,unit.z,z,pitch)
+    for _ in 0..w.width+w.depth+w.height+3 {
+        // Mode admission happened before the immutable mask was built.
+        if x<0 || y<0 || z<0 || x>=w.width.to_i64() || y>=w.depth.to_i64() || z>=w.height.to_i64() {return .None}
+        let key=ix(w,x,y,z)
+        let material=mask[key]
+        if material!=0 {
+            let lo=vloodx.contact3d.v(x.to_f64()*pitch,y.to_f64()*pitch,z.to_f64()*pitch)
+            let hi=vloodx.contact3d.add(lo,vloodx.contact3d.v(pitch,pitch,pitch))
+            if ray_box(origin,unit,lo,hi,limit_m) is .Some(hit) {return .Some(hit_at(w.cells[key].id,material,origin,unit,hit))}
+        }
+        let next=std.num.min(tx,std.num.min(ty,tz))
+        if next>domain.leave {return .None}
+        if tx==next {
+            x+=if unit.x>0.0 {1} else {-1}
+            tx=boundary_time(origin.x,unit.x,x,pitch)
+        }
+        if ty==next {
+            y+=if unit.y>0.0 {1} else {-1}
+            ty=boundary_time(origin.y,unit.y,y,pitch)
+        }
+        if tz==next {
+            z+=if unit.z>0.0 {1} else {-1}
+            tz=boundary_time(origin.z,unit.z,z,pitch)
+        }
+    }
+    .None
+}
+priv fn perspective_ray_hit_indexed(w:World,mask:[u8],v:PerspectiveView,b:PerspectiveBasis,ray:vloodx.contact3d.Vec3)->Option<GeometryHit> {
+    if mask.len()==0 {return perspective_ray_hit(w,v,b,ray)}
+    let cosine=vloodx.contact3d.dot(ray,b.forward)
+    let near_distance=v.near_m/cosine
+    let distance_limit=(v.far_m-v.near_m)/cosine
+    let start=vloodx.contact3d.add(v.origin_m,vloodx.contact3d.mul(ray,near_distance))
+    let .Some(hit)=perspective_indexed_query(w,mask,start,ray,distance_limit) else {return .None}
+    hit.distance_m+=near_distance
+    .Some(move hit)
+}
+
+// Pixel selection uses precisely the same camera, sample center, clipping
+// and native physical query as the framebuffer, with no cached screen IDs.
+pub fn perspective_pick(w:World,v:PerspectiveView,x:u64,y:u64)->Option<GeometryHit> {
+    if !perspective_supported(w) || x>=v.width || y>=v.height {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    perspective_ray_hit(w,v,b,perspective_ray(v,b,x,y))
+}
+
+priv fn perspective_sky(ray:vloodx.contact3d.Vec3)->u64 {
+    // Pure visual background, not a physical sky/atmosphere simulation.
+    let amount=(std.num.max(0.0,std.num.min(1.0,(ray.z+0.18)/1.18))*256.0).to_u64()
+    let r=(183*(256-amount)+65*amount)/256
+    let g=(211*(256-amount)+116*amount)/256
+    let b=(223*(256-amount)+172*amount)/256
+    (r<<16)+(g<<8)+b
+}
+priv fn perspective_miss()->PerspectiveSample {
+    PerspectiveSample{rgb:0,owner_id:0,material:0,depth_m:-1.0,distance_m:-1.0}
+}
+priv fn perspective_hit_color(w:World,mask:[u8],v:PerspectiveView,hit:GeometryHit,ray:vloodx.contact3d.Vec3)->u64 {
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let point=vloodx.contact3d.v(hit.x_m,hit.y_m,hit.z_m)
+    let interior=vloodx.contact3d.add(point,vloodx.contact3d.mul(ray,pitch*1e-7))
+    let x=(interior.x/pitch).floor().to_i64()
+    let y=(interior.y/pitch).floor().to_i64()
+    let z=(interior.z/pitch).floor().to_i64()
+    let c=empty()
+    c.material=hit.material
+    // Preserve actual phase and moisture appearance when the selected
+    // geometry is its ordinary coarse owner. Linked painted microcells
+    // resolve their own admitted material, not stale parent color.
+    if in_bounds(w,x,y,z) {
+        let native=w.cells[ix(w,x,y,z)]
+        if native.id==hit.id && native.material==hit.material {c=native}
+    }
+    let rgb=pigment(c)
+    let normal=vloodx.contact3d.v(hit.nx,hit.ny,hit.nz)
+    let face=if hit.nz!=0.0 {1u64} else if hit.nx!=0.0 {2u64} else {4u64}
+    if v.surface_materials && (hit.nx!=0.0 || hit.ny!=0.0 || hit.nz!=0.0) && c.mode!=3 && c.mode!=4 && c.moisture==0 {
+        // Sample the existing SI-anchored native material at the real
+        // hit point, never at screen coordinates or invented relief.
+        let n:u64=16
+        let p=pitch/n.to_f64()
+        let sx=std.num.max(0i64,std.num.min((w.width*n-1).to_i64(),(interior.x/p).floor().to_i64())).to_u64()
+        let sy=std.num.max(0i64,std.num.min((w.depth*n-1).to_i64(),(interior.y/p).floor().to_i64())).to_u64()
+        let sz=std.num.max(0i64,std.num.min((w.height*n-1).to_i64(),(interior.z/p).floor().to_i64())).to_u64()
+        rgb=tint(rgb,surface_factor(c.material,face,sx,sy,sz,n,w.edge_dmm))
+    }
+    let sunlight=vloodx.contact3d.v(-0.58,-0.36,0.730616178)
+    let diffuse=std.num.max(0.0,vloodx.contact3d.dot(normal,sunlight))
+    let light=164+(92.0*diffuse).to_u64()
+    if v.shadows && diffuse>0.0 {
+        // A shadow is a true ordinary geometry occluder along the
+        // fixed light ray. The tiny outward bias avoids the hit face
+        // itself; no additional world or shadow map is fabricated.
+        let eye=vloodx.contact3d.add(point,vloodx.contact3d.mul(normal,pitch*1e-6))
+        if perspective_indexed_query(w,mask,eye,sunlight,1000.0).is_some() {light=132}
+    }
+    tint(rgb,light)
+}
+priv fn perspective_sample(w:World,mask:[u8],v:PerspectiveView,b:PerspectiveBasis,x:u64,y:u64)->PerspectiveSample {
+    let ray=perspective_ray(v,b,x,y)
+    let sample=perspective_miss()
+    let .Some(hit)=perspective_ray_hit_indexed(w,mask,v,b,ray) else {
+        sample.rgb=perspective_sky(ray)
+        return sample
+    }
+    let point=vloodx.contact3d.v(hit.x_m,hit.y_m,hit.z_m)
+    sample.owner_id=hit.id
+    sample.material=hit.material
+    sample.distance_m=hit.distance_m
+    sample.depth_m=vloodx.contact3d.dot(vloodx.contact3d.sub(point,v.origin_m),b.forward)
+    sample.rgb=perspective_hit_color(w,mask,v,hit,ray)
+    sample
+}
+priv fn perspective_rows(w:World,mask:[u8],v:PerspectiveView,b:PerspectiveBasis,first:u64,mut rows:[PerspectiveSample]) {
+    for i in 0..rows.len() {
+        rows[i]=perspective_sample(w,mask,v,b,i%v.width,first+i/v.width)
+    }
+}
+priv fn perspective_frame(w:World,v:PerspectiveView,move samples:Vec<PerspectiveSample>,workers:u64)->PerspectiveFrame {
+    let visible:u64=0
+    for p in samples {if p.material!=0 {visible+=1}}
+    PerspectiveFrame{width:v.width,height:v.height,tick:w.tick,raster_workers:workers,visible_pixels:visible,samples:move samples}
+}
+
+// Pure native scalar oracle, also available to a foreign host that cannot
+// provide Blood's task scheduler. Uses the same authoritative camera ray.
+pub fn perspective_render(w:World,v:PerspectiveView)->Option<PerspectiveFrame> {
+    if !perspective_supported(w) {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    let samples=Vec.filled(v.width*v.height,perspective_miss())
+    let mask=perspective_occupancy(w,v)
+    perspective_rows(w,mask,v,b,0,mut samples)
+    .Some(perspective_frame(w,v,move samples,1))
+}
+
+// The optional native scheduler provides one disjoint mutable sample
+// slice per task. Depth, full owner ID and color share that slice and are
+// written directly; no shared mutable framebuffer, JS, or alternate world.
+pub fn perspective_render_parallel(w:World,v:PerspectiveView)->Option<PerspectiveFrame> needs {std.tasks.Tasks} {
+    if !perspective_supported(w) {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    let samples=Vec.filled(v.width*v.height,perspective_miss())
+    let mask=perspective_occupancy(w,v)
+    let workers=std.num.min(v.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(v.height,workers*4))
+    let rows=(v.height+target-1)/target
+    std.tasks.par_for_chunks_mut(mut samples,v.width*rows,|i,mut strip|{
+        perspective_rows(w,mask,v,b,i*rows,mut strip)
+    })
+    .Some(perspective_frame(w,v,move samples,std.num.min(workers,(v.height+rows-1)/rows)))
+}
+
+priv fn perspective_test_view(origin:vloodx.contact3d.Vec3,forward:vloodx.contact3d.Vec3)->PerspectiveView {
+    PerspectiveView{width:1,height:1,origin_m:origin,forward,up:vloodx.contact3d.v(0.0,0.0,1.0),
+        vertical_fov_deg:60.0,near_m:0.0,far_m:4.0,surface_materials:false,shadows:false}
+}
+priv fn sample_equal(a:PerspectiveSample,b:PerspectiveSample)->bool {
+    a.rgb==b.rgb && a.owner_id==b.owner_id && a.material==b.material &&
+        std.f64.to_bits(a.depth_m)==std.f64.to_bits(b.depth_m) &&
+        std.f64.to_bits(a.distance_m)==std.f64.to_bits(b.distance_m)
+}
+
+test "native perspective near far occlusion stable full owner and same pixel selection" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    w.next_id=4294967312
+    assert put(mut w,2,3,3,4) && put(mut w,4,3,3,1)
+    let near_id=w.cells[ix(w,2,3,3)].id
+    let far_id=w.cells[ix(w,4,3,3)].id
+    let v=perspective_test_view(vloodx.contact3d.v(0.0,0.875,0.875),vloodx.contact3d.v(1.0,0.0,0.0))
+    let .Some(first)=perspective_render(w,v) else {assert false;return}
+    let .Some(pick)=perspective_pick(w,v,0,0) else {assert false;return}
+    assert first.samples.len()==1 && first.visible_pixels==1 && first.tick==0
+    assert near_id>4294967295 && first.samples[0].owner_id==near_id && pick.id==near_id
+    assert pick.material==4 && pick.nx== -1.0 && first.samples[0].depth_m==0.5 && first.samples[0].distance_m==pick.distance_m
+    v.far_m=0.49
+    let .Some(miss)=perspective_render(w,v) else {assert false;return}
+    assert miss.visible_pixels==0 && miss.samples[0].material==0 && miss.samples[0].depth_m== -1.0 && miss.samples[0].distance_m== -1.0
+    assert perspective_pick(w,v,0,0).is_none()
+    v.far_m=4.0;v.near_m=0.76
+    let .Some(clipped)=perspective_render(w,v) else {assert false;return}
+    assert clipped.samples[0].owner_id==far_id && std.f64.abs(clipped.samples[0].depth_m-1.0)<1e-12
+    // A near plane through a solid is a clipped hit, not a false hole.
+    v.near_m=1.05
+    let .Some(inside)=perspective_pick(w,v,0,0) else {assert false;return}
+    assert inside.id==far_id && inside.nx==0.0 && std.f64.abs(inside.distance_m-1.05)<1e-12
+    v.origin_m=vloodx.contact3d.v(2.0,0.875,0.875);v.forward=vloodx.contact3d.v(-1.0,0.0,0.0);v.near_m=0.0
+    let .Some(back)=perspective_render(w,v) else {assert false;return}
+    assert back.samples[0].owner_id==far_id && std.f64.abs(back.samples[0].depth_m-0.75)<1e-12 && w.tick==0
+}
+
+test "native perspective disjoint pooled rows preserve scalar depth owners native material and orientation" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=new(12,12,10) else {assert false;return}
+        assert configure_edge(mut w,2500,9810)
+        floor(mut w,1)
+        box_fill(mut w,4,4,1,4,4,4,4)
+        box_fill(mut w,7,4,5,1,4,2,8)
+        let .Some(before)=save_world(w) else {assert false;return}
+        for turn in 0..5 {
+            let origin=if turn==0 {vloodx.contact3d.v(-1.0,1.5,0.7)}
+                else if turn==1 {vloodx.contact3d.v(4.0,1.5,0.7)}
+                else if turn==2 {vloodx.contact3d.v(1.5,-1.0,0.7)}
+                else if turn==3 {vloodx.contact3d.v(1.5,4.0,0.7)}
+                else {vloodx.contact3d.v(1.5,1.5,4.0)}
+            let direction=if turn==0 {vloodx.contact3d.v(1.0,0.0,0.0)}
+                else if turn==1 {vloodx.contact3d.v(-1.0,0.0,0.0)}
+                else if turn==2 {vloodx.contact3d.v(0.0,1.0,0.0)}
+                else if turn==3 {vloodx.contact3d.v(0.0,-1.0,0.0)}
+                else {vloodx.contact3d.v(0.0,0.0,-1.0)}
+            let v=perspective_test_view(origin,direction)
+            if turn==4 {v.up=vloodx.contact3d.v(0.0,1.0,0.0)}
+            v.width=97;v.height=65;v.far_m=6.0;v.surface_materials=true;v.shadows=true
+            let .Some(a)=perspective_render(w,v) else {assert false;return}
+            let .Some(b)=perspective_render_parallel(w,v) else {assert false;return}
+            assert a.samples.len()==97*65 && b.samples.len()==a.samples.len()
+            assert a.visible_pixels>0 && a.visible_pixels==b.visible_pixels && a.tick==b.tick
+            for i in 0..a.samples.len() {assert sample_equal(a.samples[i],b.samples[i])}
+            let v_center=PerspectiveView{width:1,height:1,origin_m:v.origin_m,forward:v.forward,up:v.up,
+                vertical_fov_deg:v.vertical_fov_deg,near_m:v.near_m,far_m:v.far_m,surface_materials:v.surface_materials,shadows:v.shadows}
+            let .Some(center)=perspective_render(w,v_center) else {assert false;return}
+            assert sample_equal(center.samples[0],a.samples[32*97+48])
+            for (x,y) in [(0u64,0u64),(48u64,32u64),(96u64,64u64)] {
+                let pixel=a.samples[y*97+x]
+                if perspective_pick(w,v,x,y) is .Some(h) {
+                    assert pixel.owner_id==h.id && pixel.material==h.material && pixel.distance_m==h.distance_m
+                } else {assert pixel.material==0 && pixel.owner_id==0 && pixel.depth_m== -1.0}
+            }
+            v.surface_materials=false
+            let .Some(flat)=perspective_render(w,v) else {assert false;return}
+            let color_change:bool=false
+            for i in 0..flat.samples.len() {
+                let p=flat.samples[i];let q=a.samples[i]
+                if p.rgb!=q.rgb {color_change=true}
+                assert p.owner_id==q.owner_id && p.material==q.material && p.depth_m==q.depth_m && p.distance_m==q.distance_m
+            }
+            assert color_change
+        }
+        assert save_world(w)==.Some(before) && w.tick==0
+    }
+}
+
+test "native perspective actual grid metric scale separate from camera and physical clock" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    assert put(mut w,2,0,0,4)
+    let id=w.cells[ix(w,2,0,0)].id
+    let v=perspective_test_view(vloodx.contact3d.v(0.0,0.0625,0.0625),vloodx.contact3d.v(1.0,0.0,0.0))
+    let .Some(a)=perspective_render(w,v) else {assert false;return}
+    let hz=model_hz(w)
+    assert a.samples[0].owner_id==id && a.samples[0].depth_m==0.5
+    v.vertical_fov_deg=110.0
+    let .Some(wide)=perspective_render(w,v) else {assert false;return}
+    assert sample_equal(a.samples[0],wide.samples[0]) && w.edge_dmm==2500 && model_hz(w)==hz && w.tick==0
+    // Actual metric configuration at tick zero changes world units, not
+    // the camera. Independent pose resizing is a different authority,
+    // explicitly rejected until its own perspective geometry is added.
+    assert configure_edge(mut w,1250,9810)
+    let .Some(smaller)=perspective_render(w,v) else {assert false;return}
+    assert smaller.samples[0].owner_id==id && smaller.samples[0].depth_m==0.25 && w.tick==0
+    step(mut w,true)
+    let .Some(advanced)=perspective_render(w,v) else {assert false;return}
+    assert advanced.tick==w.tick && w.tick==1
+    assert resize_blocks(mut w,625)
+    assert !perspective_supported(w) && perspective_render(w,v).is_none() && perspective_pick(w,v,0,0).is_none()
+}
+
+test "native perspective linked fine actual gap and unowned paint preserve visual selection" {
+    let .Some(w)=new(4,4,4) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    assert put(mut w,1,1,1,4)
+    let id=w.cells[ix(w,1,1,1)].id
+    assert refine_at(mut w,8)
+    let v=perspective_test_view(vloodx.contact3d.v(0.0,0.296875,0.296875),vloodx.contact3d.v(1.0,0.0,0.0))
+    for x in 8..16 {assert vloodx.microcells.set_cell(mut w.fine,x,9,9,0)}
+    let .Some(gap)=perspective_render(w,v) else {assert false;return}
+    assert gap.visible_pixels==0 && perspective_pick(w,v,0,0).is_none()
+    assert vloodx.microcells.set_cell(mut w.fine,13,9,9,4)
+    let .Some(repaint)=perspective_render(w,v) else {assert false;return}
+    assert repaint.samples[0].owner_id==id && std.f64.abs(repaint.samples[0].depth_m-0.40625)<1e-9
+    assert vloodx.microcells.set_cell(mut w.fine,13,9,9,0)
+    assert vloodx.microcells.set_cell(mut w.fine,18,9,9,6)
+    let .Some(painted)=perspective_render(w,v) else {assert false;return}
+    let .Some(actual)=perspective_pick(w,v,0,0) else {assert false;return}
+    assert painted.visible_pixels==1 && painted.samples[0].material==6 && painted.samples[0].owner_id==actual.id
+    assert std.f64.abs(painted.samples[0].depth_m-0.5625)<1e-9 && w.tick==0
+}
+
+test "native perspective invalid bounded view and unsupported shallow do not mutate world" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    floor(mut w,1)
+    let .Some(before)=save_world(w) else {assert false;return}
+    let v=perspective_test_view(vloodx.contact3d.v(0.0,0.5,0.5),vloodx.contact3d.v(0.0,0.0,0.0))
+    assert !perspective_view_valid(v) && perspective_render(w,v).is_none()
+    v.forward=vloodx.contact3d.v(0.0,0.0,1.0)
+    assert !perspective_view_valid(v)
+    v.forward=vloodx.contact3d.v(1.0,0.0,0.0);v.far_m=1001.0
+    assert !perspective_view_valid(v)
+    v.far_m=4.0;v.vertical_fov_deg=180.0
+    assert !perspective_view_valid(v)
+    v.vertical_fov_deg=60.0;v.width=1921
+    assert !perspective_view_valid(v)
+    v.width=1;v.near_m=4.0
+    assert !perspective_view_valid(v)
+    v.near_m=0.0
+    assert perspective_view_valid(v) && perspective_pick(w,v,1,0).is_none()
+    assert save_world(w)==.Some(before)
+    let .Some(pool)=shallow_supported_pool(false) else {assert false;return}
+    let .Some(saved)=save_world(pool) else {assert false;return}
+    assert !perspective_supported(pool) && perspective_render(pool,v).is_none() && perspective_pick(pool,v,0,0).is_none()
+    assert save_world(pool)==.Some(saved)
+}
+
+
+test "native perspective indexed ordinary and shadow rays match original exact sample oracle across edits" {
+    let .Some(w)=new(18,15,12) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    floor(mut w,1)
+    box_fill(mut w,4,3,1,3,5,5,4)
+    box_fill(mut w,10,10,1,3,2,4,8)
+    for _ in 0..3 {
+        for turn in 0..8 {
+            let origin=if turn==0 {vloodx.contact3d.v(-0.25,0.875,0.875)}
+                else if turn==1 {vloodx.contact3d.v(4.5,0.875,0.875)}
+                else if turn==2 {vloodx.contact3d.v(0.875,-0.25,0.875)}
+                else if turn==3 {vloodx.contact3d.v(0.875,4.0,0.875)}
+                else if turn==4 {vloodx.contact3d.v(2.125,1.875,3.25)}
+                else if turn==5 {vloodx.contact3d.v(1.0,0.75,0.25)}
+                else if turn==6 {vloodx.contact3d.v(0.0,0.0,0.25)}
+                else {vloodx.contact3d.v(4.75,4.0,3.25)}
+            let f=if turn==0 {vloodx.contact3d.v(1.0,0.0,0.0)}
+                else if turn==1 {vloodx.contact3d.v(-1.0,0.0,0.0)}
+                else if turn==2 {vloodx.contact3d.v(0.0,1.0,0.0)}
+                else if turn==3 {vloodx.contact3d.v(0.0,-1.0,0.0)}
+                else if turn==4 {vloodx.contact3d.v(0.0,0.0,-1.0)}
+                else if turn==5 {vloodx.contact3d.v(1.0,1.0,1.0)}
+                else if turn==6 {vloodx.contact3d.v(1.0,1.0,0.0)}
+                else {vloodx.contact3d.v(-1.0,-1.0,-1.0)}
+            let v=perspective_test_view(origin,f)
+            if turn==4 {v.up=vloodx.contact3d.v(0.0,1.0,0.0)}
+            v.width=49;v.height=33;v.far_m=8.0;v.surface_materials=true;v.shadows=true
+            let .Some(b)=perspective_basis(v) else {assert false;return}
+            let mask=perspective_occupancy(w,v)
+            assert mask.len()==w.cells.len()
+            let .Some(actual)=perspective_render(w,v) else {assert false;return}
+            for i in 0..actual.samples.len() {
+                let reference=perspective_sample(w,[],v,b,i%v.width,i/v.width)
+                assert sample_equal(actual.samples[i],reference)
+            }
+        }
+        let _=erase(mut w,4,3,1)
+        let _=put(mut w,8,7,2,3)
+        step(mut w,true)
+    }
+}
+
+test "native perspective clipped nanometre interior and directional boundary exact indexed owner" {
+    provide {std.tasks.PoolTasks} {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    w.next_id=4294967312
+    assert put(mut w,2,3,3,4) && put(mut w,4,3,3,1)
+    let id=w.cells[ix(w,2,3,3)].id
+    let right=vloodx.contact3d.v(1.0,0.0,0.0)
+    let v=perspective_test_view(vloodx.contact3d.v(0.0,0.875,0.875),right)
+    v.width=33;v.height=33;v.near_m=0.749999999
+    let .Some(hit)=perspective_pick(w,v,16,16) else {assert false;return}
+    let .Some(f)=perspective_render(w,v) else {assert false;return}
+    let .Some(g)=perspective_render_parallel(w,v) else {assert false;return}
+    let p=f.samples[16*33+16]
+    assert hit.id==id && hit.distance_m==v.near_m && hit.nx==0.0 && hit.x_m==v.near_m
+    assert p.owner_id==id && p.depth_m==v.near_m && p.distance_m==v.near_m
+    for i in 0..f.samples.len() {assert sample_equal(f.samples[i],g.samples[i])}
+    v.origin_m=vloodx.contact3d.v(1.5,0.875,0.875);v.forward=vloodx.contact3d.v(-1.0,0.0,0.0);v.near_m=0.999999999
+    let .Some(back)=perspective_pick(w,v,16,16) else {assert false;return}
+    let .Some(b)=perspective_render(w,v) else {assert false;return}
+    assert back.id==id && back.distance_m==v.near_m && back.nx==0.0 && b.samples[16*33+16].owner_id==id
+    v.origin_m=vloodx.contact3d.v(0.0,0.875,0.875);v.forward=right;v.near_m=0.49;v.far_m=0.5
+    let .Some(edge)=perspective_pick(w,v,16,16) else {assert false;return}
+    assert edge.id==id && edge.distance_m==0.5
+    v.far_m=0.499999999
+    assert perspective_pick(w,v,16,16).is_none()
+    assert w.tick==0
+}
+}
