@@ -286,3 +286,114 @@ the updated-head native validation and distribution/package workflows were
 still running; their earlier green runs were on the previous PR head
 `45c2edd219875fbc109a11107708f357a37bd7e0`. Do not treat the newer
 native/package workflows as passed until GitHub reports their final success.
+
+
+## Historical PR reconciliation and validated improvement backlog
+
+This section reconciles the performance and integration observations above against
+the subsequent merged pull requests reviewed on 2026-12-30. It supersedes any
+earlier wording that could imply these improvements had not yet been attempted.
+A merged PR is evidence that a change landed; the measurements below are the
+evidence for the specific workloads reported by that PR. Neither alone proves
+that every related workload is solved.
+
+### Already addressed or materially improved
+
+| Area | Historical PR evidence | Current assessment |
+|---|---|---|
+| Owning-world sparse halo reads | [#47](https://github.com/EnzoVezzaro/vloodx/pull/47): direct single-sample sparse halo reads; reported SDK median speedup 25.11× and MCP 2.67×. MCP p95 for the 64-repeat workload fell from 13.136 ms to 5.111 ms. | **Resolved for the measured SDK/MCP halo-query path.** Do not reopen this as a generic missing optimization. The independent raw chunk-store random-read benchmark below remains slower than Rust and is a different code path. |
+| Renderer intermediate buffers/copies | [#50](https://github.com/EnzoVezzaro/vloodx/pull/50): direct writes into caller-owned output buffers; reported FHD public C ABI median reductions of 22.4–30.2%, with p95/p99 improvements and exact RGB/depth/identity parity over 240 frames. | **Materially improved.** #50 is the merged integrated successor; [#46](https://github.com/EnzoVezzaro/vloodx/pull/46) did not merge independently. Large-scene and high-zoom tails still need their own workload gates. |
+| Perspective projection/raster path | [#49](https://github.com/EnzoVezzaro/vloodx/pull/49): indexed perspective projection and DDA; reported 10.7% coast median improvement in the 640×360 workload and about 2% in the active-water case. [#51](https://github.com/EnzoVezzaro/vloodx/pull/51) subsequently audited perspective correctness. | **Improved, with correctness work landed.** These results do not establish that all FHD/high-zoom scenes meet 60 or 120 FPS. |
+| Dense pressure/contact allocation churn | [#14](https://github.com/EnzoVezzaro/vloodx/pull/14) and [#15](https://github.com/EnzoVezzaro/vloodx/pull/15): reuse and solver-path improvements. #15 reduced aggregate allocations from 498,556 to 39,733 and allocated bytes from 5.614 GB to 1.527 GB over the recorded 600-step M2 trace. Its p95 changed only from 23.529 ms to 23.290 ms. | **Allocation pressure materially improved; latency bottleneck not solved.** The measured p95 remains above both the 16.67 ms 60 Hz and 8.33 ms 120 Hz budgets. Do not repeat allocation-reduction work without a new profile showing remaining churn. |
+| Checkpoint compression | [#57](https://github.com/EnzoVezzaro/vloodx/pull/57): optional lossless LZ4 checkpoint compression; reported encode around 30→10 ms and decode around 17→7 ms. | **Resolved for the measured checkpoint encode/decode workload.** This is persistence-path performance, not simulation throughput or proof of lower global process RSS. |
+
+### Partially addressed; retain as targeted follow-up work
+
+- **Large-scene raster performance:** the native FHD evidence records Dry Highlands
+  (215,448 bodies) improving from 37.22 ms combined p95 to 25.42 ms after exact
+  raster specialization. That is a substantial improvement, but it still misses
+  the 16.67 ms 60 FPS frame budget. Keep the large-scene render target open.
+- **Moving-camera high zoom:** the recorded M2 study still has all 240
+  moving-camera transactions above the 8.33 ms 120 Hz budget. A separate warm
+  fixed-camera trace passes. Treat these as distinct workloads; the fixed-camera
+  pass does not close the moving-camera issue.
+- **Dense pressure/contact latency:** solver reuse and allocation work landed,
+  but the recorded dense coupled workload remains above real-time budgets.
+  Further work must be driven by a fresh stage-level profile, not a re-run of
+  already merged allocation changes.
+- **Sparse storage performance and memory:** #47 addresses owning-world halo
+  reads, but the separate Blood/Rust microbenchmark still reports Blood random
+  reads at 4.512 ms vs Rust 1.863 ms, full scan/checksum at 9.300 ms vs
+  5.953 ms, edits at 8.404 ms vs 7.089 ms, and peak RSS 35,916 KiB vs
+  26,804 KiB. These are not contradictory: they measure different interfaces
+  and operations. Retain raw chunk-store lookup/scan/RSS as a distinct target.
+- **GPU acceleration:** [#52](https://github.com/EnzoVezzaro/vloodx/pull/52)
+  remains a draft/open WebGPU experiment in the reviewed snapshot. Software
+  renderer results are not hardware-GPU qualification. Do not claim GPU
+  acceleration until supported physical devices pass parity and performance tests.
+
+### Revised gap status
+
+| Previous observation | Reconciled status | Next action |
+|---|---|---|
+| Sparse SDK/MCP halo query latency | Resolved on the measured path by #47 | Regression guard only; do not duplicate optimization |
+| Renderer copies/intermediate output buffers | Materially improved by #50 | Preserve parity; target only remaining measured tails |
+| Perspective/DDA renderer work | Improved by #49; correctness audited by #51 | Keep scene-specific frame-budget tests |
+| Solver allocation churn | Materially improved by #15 | Profile latency separately |
+| Checkpoint encode/decode cost | Improved by #57 | Keep lossless round-trip and restart tests |
+| Large-scene rendering | Partially improved | Reduce 25.42 ms combined p95 below 16.67 ms on the same workload |
+| Moving-camera high-zoom 120 Hz | Open | Optimize camera transaction and cold/high-zoom path |
+| Dense pressure/contact throughput | Open | Fresh profile, then one bottleneck-specific change at a time |
+| Raw sparse random-read/scan/RSS | Open, separate from #47 | Improve locality/index/scan/memory only with matched parity benchmarks |
+| Physical GPU qualification | Open | Real hardware, parity, device-loss/fallback and frame-time evidence |
+
+### Improvement-series protocol
+
+Future performance work recorded in this PR must follow the same evidence contract:
+
+1. **Baseline first:** record exact base commit, toolchain, host/OS/CPU/GPU,
+   build flags, fixture dimensions, seed, warm-up, sample count, and raw output.
+2. **One hypothesis per change:** use a profile to identify the dominant stage;
+   avoid bundling unrelated optimizations that obscure causality.
+3. **Matched comparison:** run baseline and candidate with the same workload,
+   repeat count, machine, and measurement method. Report median, p95, p99,
+   throughput, and peak RSS where relevant—not only the best run.
+4. **Correctness gate:** require deterministic state/checksum parity where
+   applicable, plus the relevant physical invariants (mass, momentum, energy,
+   enthalpy, identity, contact/constraint state) and rendering RGB/depth/owner
+   parity where applicable.
+5. **Regression gate:** run the targeted tests and the repository validation
+   workflow. Record failures and skipped environments explicitly.
+6. **Accept only measured wins:** add a result to the validated-improvements
+   log only when the candidate beats the baseline beyond normal run noise and
+   all correctness gates pass. If it does not, record it as neutral/regressed
+   and do not present it as an improvement.
+7. **Land and re-measure:** merge only after review/CI; then rerun or verify the
+   merged commit and add the final commit SHA, workflow links, and artifact/raw
+   log location here.
+
+For each accepted item, append a dated entry with: problem, hypothesis, code
+paths changed, baseline/candidate commit, workload, environment, sample count,
+before/after metrics, correctness results, CI runs, and remaining limitations.
+Keep this PR as the audit/evidence index; implementation changes belong in
+focused code PRs linked from the log.
+
+### Initial validated-improvement series
+
+The already merged PRs above form the historical baseline. The next experiments
+should be new, narrowly scoped PRs in this order:
+
+1. **Dense pressure/contact:** profile the current main branch by solver stage
+   and allocation/neighbor-build cost; establish a fresh baseline before coding.
+2. **Large-scene raster:** profile the 215,448-body scene and moving-camera
+   high-zoom path separately; preserve the existing exact output parity gate.
+3. **Raw sparse storage:** isolate random lookup, edit, scan, and RSS costs from
+   owning-world halo APIs; compare candidate data structures with identical
+   checksums and occupancy.
+4. **GPU path:** only after a real supported GPU runner/device is available;
+   compare against CPU on identical state and output fixtures.
+
+No new performance claim is made by this backlog section. It records the
+historical PR reconciliation and defines the acceptance method for the next
+series; new improvements will be added only after measured candidate results
+and correctness/CI evidence exist.
