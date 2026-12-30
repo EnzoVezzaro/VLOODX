@@ -1,0 +1,89 @@
+namespace vloodx.voxel
+
+@overflow(wrap)
+priv fn perspective_bench_digest(f:PerspectiveFrame)->(u64,u64,u64,u64,u64,u64) {
+    let rgb:u64=14695981039346656037
+    let owner:u64=14695981039346656037
+    let axial:u64=14695981039346656037
+    let radial:u64=14695981039346656037
+    let material:u64=14695981039346656037
+    let water:u64=0
+    for p in f.samples {
+        rgb=(rgb^p.rgb)*1099511628211
+        owner=(owner^p.owner_id)*1099511628211
+        axial=(axial^std.f64.to_bits(p.depth_m))*1099511628211
+        radial=(radial^std.f64.to_bits(p.distance_m))*1099511628211
+        material=(material^p.material.to_u64())*1099511628211
+        if p.material==3 {water+=1}
+    }
+    (rgb,owner,axial,radial,material,water)
+}
+priv fn perspective_bench_view(scene_id:u64,width:u64,height:u64,ratio:f64)->PerspectiveView {
+    let origin=if scene_id==17 {vloodx.contact3d.v(8.5-0.7*ratio,3.0+1.8*ratio,3.4)}
+        else {vloodx.contact3d.v(16.625+1.1*ratio,14.875-0.7*ratio,2.6)}
+    let forward=if scene_id==17 {vloodx.contact3d.sub(vloodx.contact3d.v(6.05,4.0,2.5),origin)}
+        else {vloodx.contact3d.v(0.25+0.7*ratio,-1.0+1.15*ratio,-0.06)}
+    PerspectiveView{width,height,origin_m:origin,forward,up:vloodx.contact3d.v(0.0,0.0,1.0),
+        vertical_fov_deg:62.0,near_m:0.03,far_m:70.0,surface_materials:true,shadows:true}
+}
+// Same corrected native geometry query and native row workers, no index.
+priv fn paired_perspective_frame(w:World,v:PerspectiveView,indexed:bool)->Option<PerspectiveFrame> needs {std.tasks.Tasks} {
+    if indexed {return perspective_render_parallel(w,v)}
+    if !perspective_supported(w) {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    let samples=Vec.filled(v.width*v.height,perspective_miss())
+    let mask:Vec<u8>=[]
+    let workers=std.num.min(v.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(v.height,workers*4))
+    let rows=(v.height+target-1)/target
+    std.tasks.par_for_chunks_mut(mut samples,v.width*rows,|i,mut strip|{
+        perspective_rows(w,mask,v,b,i*rows,mut strip)
+    })
+    .Some(perspective_frame(w,v,move samples,std.num.min(workers,(v.height+rows-1)/rows)))
+}
+pub fn independent_perspective_bench(scene_id:u64,width:u64,height:u64,count:u64,indexed:bool)->u8 needs {std.sys.Stdio,std.tasks.Tasks} {
+    if (scene_id!=17 && scene_id!=12) || count<2 || count>120 {return 1}
+    let .Some(w)=scenario(scene_id) else {return 2}
+    if scene_id==17 {for _ in 0..30 {step(mut w,true)}}
+    let initial=w.tick
+    let original_transfers=w.water.transfers
+    let fixed=perspective_bench_view(scene_id,width,height,0.5)
+    let .Some(before)=paired_perspective_frame(w,fixed,indexed) else {return 3}
+    let distinct:Map<u64,bool>=Map.new()
+    let moves:u64=0
+    let wet_total:u64=0
+    for i in 0..count {
+        let tick=w.tick
+        let start=std.perf.now_ns()
+        let moved:u64=0
+        if scene_id==17 {
+            for _ in 0..2 {step(mut w,true);moved+=w.last_moves}
+            if w.tick!=tick+2 || water_balance(w)!=0 {return 4}
+        }
+        let physics_ns=std.perf.now_ns()-start
+        let v=perspective_bench_view(scene_id,width,height,i.to_f64()/(count-1).to_f64())
+        let begin=std.perf.now_ns()
+        let .Some(f)=paired_perspective_frame(w,v,indexed) else {return 5}
+        let render_ns=std.perf.now_ns()-begin
+        let (rgb,owner,axial,radial,material,wet)=perspective_bench_digest(f)
+        if f.samples.len()!=width*height || f.visible_pixels==0 || f.tick!=w.tick {return 6}
+        distinct.insert(rgb,true)
+        moves+=moved;wet_total+=wet
+        std.sys.Stdio.write_out("FRAME scene=$scene_id i=$i tick=${w.tick} workers=${f.raster_workers} visible=${f.visible_pixels} wet=$wet moves=$moved transfers=${w.water.transfers} ledger=${water_balance(w)} rgb=$rgb owner=$owner axial=$axial radial=$radial material=$material physics_ns=$physics_ns render_ns=$render_ns\n") ?? ()
+    }
+    let .Some(after)=paired_perspective_frame(w,fixed,indexed) else {return 7}
+    let changed:u64=0
+    for i in 0..before.samples.len() {
+        let a=before.samples[i];let b=after.samples[i]
+        if (a.material==3 || b.material==3) && (a.owner_id!=b.owner_id || a.material!=b.material || a.depth_m!=b.depth_m) {changed+=1}
+    }
+    if distinct.len()!=count {return 8}
+    if scene_id==17 {
+        if changed==0 || moves==0 || wet_total==0 || w.water.transfers<=original_transfers || w.tick!=initial+2*count {return 9}
+        let .Some(cp)=save_world(w) else {return 10}
+        let hash=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(cp)))
+        std.sys.Stdio.write_out("STATE checkpoint_sha256=$hash\n") ?? ()
+    } else {if w.tick!=initial || changed!=0 {return 11}}
+    std.sys.Stdio.write_out("AUDIT scene=$scene_id width=$width height=$height frames=$count distinct=${distinct.len()} start=$initial end=${w.tick} hz=${model_hz(w)} moves=$moves transfers=${w.water.transfers-original_transfers} ledger=${water_balance(w)} wet_total=$wet_total fixed_water_changed=$changed\n") ?? ()
+    0
+}
