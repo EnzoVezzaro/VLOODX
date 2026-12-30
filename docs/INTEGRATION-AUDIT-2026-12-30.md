@@ -190,3 +190,99 @@ The CI log also contains non-blocking cache-path warnings and Node.js action dep
 **The tested Linux-native integration paths are materially stronger than the initial source-only review could establish.** In particular, the native C SDK, MCP, CLI, mixed material/thermal fixtures, checkpoint/region flows, and rendering boundary have actual passing cross-interface evidence. The earlier broad statement that these authorities were not demonstrated to work together needs this qualification: several bounded cross-authority paths are demonstrated and tested. The remaining limitation is generality and coverage of all combinations, not an absence of integration.
 
 Keep the project experimental/pre-alpha, but base the next gap analysis on the explicit unsupported combinations and unqualified target environments above—not on an assumption that the existing native integration is merely disconnected.
+
+
+## Performance analysis — exact PR head benchmark
+
+A fresh benchmark workflow completed successfully on the updated PR head
+`7151998c6e3ba0637c10ca937ba67b288bab32c9` (Blood 0.0.26, Rust 1.101.0,
+Ubuntu 24.04 x86_64 Azure runner). Each implementation had five fresh-world
+samples. Both workloads passed deterministic final-state/checksum parity.
+Raw results are attached to [workflow run 52795456177](https://github.com/EnzoVezzaro/vloodx/actions/runs/52795456177),
+artifact `vloodx-blood-rust-sparse-benchmark` (artifact ID 18259346817).
+
+### Sparse storage, 128×128×64 logical world
+
+16³ chunks, 512-chunk cap, deterministic 18% fill, 500,000 random reads,
+50,000 edit attempts, full-volume checksum. Final state matched exactly:
+188,799 occupied cells, 256 active/allocated chunks, matching query and
+world checksums.
+
+| Phase | Blood median | Rust median | Interpretation |
+|---|---:|---:|---|
+| Build/fill | 13.294 ms | 27.783 ms | Blood 2.09× faster (52.1% less time) |
+| 50k edits | 8.404 ms | 7.089 ms | Rust 18.5% faster |
+| 500k random reads | 4.512 ms | 1.863 ms | Rust 2.42× faster |
+| Full-volume scan/checksum | 9.300 ms | 5.953 ms | Rust 56.2% faster |
+
+Peak process RSS: Blood 35,916 KiB; Rust 26,804 KiB. Blood used 34.0% more
+peak resident memory in this workload. This is process RSS, not per-cell
+payload or allocator-independent memory.
+
+### Sparse granular solver, 32×32×128 world
+
+Fixed floor and 16×16×8 sand pile; one warm-up tick and 100 measured ticks,
+five fresh worlds. Final occupied/active/move/scan counts and checksum matched.
+
+| Metric | Blood median | Rust median | Blood advantage |
+|---|---:|---:|---:|
+| Median step | 0.694 ms | 0.872 ms | 20.4% |
+| p95 step | 0.726 ms | 0.895 ms | 18.9% |
+| p99 step | 0.787 ms | 0.996 ms | 20.9% |
+| Total 100 steps | 70.173 ms | 87.622 ms | 19.9% |
+
+Peak RSS: Blood 3,608 KiB; Rust 3,712 KiB (about 2.8% lower for Blood).
+
+### Native engine performance limits already measured in the repository
+
+The above are microbenchmarks, not whole-engine performance. Existing
+same-hardware native FHD evidence in
+[`docs/NATIVE-RENDER-PERFORMANCE.md`](NATIVE-RENDER-PERFORMANCE.md)
+records this 60-tick, 1920×1080, LOD8 scene matrix:
+
+| Scene | Solver p95 | Raster p95 | Combined p95 | 60 FPS gate |
+|---|---:|---:|---:|---|
+| Fountain | 0.24 ms | 5.95 ms | 6.18 ms | Pass |
+| Coast | 5.50 ms | 8.54 ms | 13.70 ms | Pass |
+| Highlands | 7.34 ms | 7.79 ms | 14.62 ms | Pass |
+| Archipelago | 6.55 ms | 10.36 ms | 16.676 ms | Fail, narrowly |
+| Spillway | 0.79 ms | 7.97 ms | 8.64 ms | Pass |
+| Dry Highlands, 215,448 bodies | 5.35 ms | 32.04 ms | 37.22 ms | Fail |
+
+A subsequent exact raster specialization in that evidence reduced Dry Highlands
+median raster from 30.93 ms to 18.92 ms and combined p95 from 37.22 ms to
+25.42 ms, preserving physical state and visual detail; it still misses the
+16.67 ms 60 FPS combined budget. The fixed-camera high-zoom M2 study reports
+all 240 moving-camera transactions above the 8.33 ms 120 Hz budget, while a
+separate warm fixed-camera trace passes. These are different workloads and
+must not be conflated.
+
+The dense coupled pressure profile also measured about 1,013 ms in pressure
+plus first mixed-contact work over 60 ticks of a 5,120-element fixture;
+that stage is the largest scalar solver component. A fused/reuse optimization
+improved matched M2 median p50 by 9.3% and p95 by 6.2%, but the complete
+dense world remained below real-time physical throughput.
+
+### Performance verdict and next work
+
+1. **Keep the granular Blood path:** it is measurably faster than its matched
+   Rust reference in this bounded cellular solver and preserves exact parity.
+2. **Optimize sparse lookup/edit/scan and memory:** the current sparse storage
+   comparison shows Blood's main weakness in random reads, edits, full scans,
+   and peak RSS. Profile cache locality, chunk index lookup, allocator cost,
+   and scan strategy before changing representation.
+3. **Prioritize raster cost for large scenes:** the 215,448-body dry scene is
+   render-bound, not solver-bound. Profile cold/high-zoom body binning and
+   material/optics work; retain exact RGB/depth/owner parity.
+4. **Profile dense pressure/contact separately:** do not infer that the
+   granular result predicts pressure-fluid performance. Preserve all physical
+   iterations and conservation while reducing repeated neighbor construction.
+5. **Repeat on the target M2 and dedicated Linux hardware:** these new
+   cross-language results are one shared Azure runner, five samples, no
+   confidence intervals. Do not claim a universal Blood-versus-Rust ranking.
+
+The updated-head benchmark run is green. At the time this section was written,
+the updated-head native validation and distribution/package workflows were
+still running; their earlier green runs were on the previous PR head
+`45c2edd219875fbc109a11107708f357a37bd7e0`. Do not treat the newer
+native/package workflows as passed until GitHub reports their final success.
