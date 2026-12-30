@@ -1,0 +1,213 @@
+namespace vloodx.voxel
+
+// Explicit reusable caller-owned frame contract. Only the optical output
+// buffer is mutable. No world ownership, state clock or persistent cached
+// geometry is duplicated here. Shape and authority validation precede ALL
+// output writes. A successful render overwrites every actual sample.
+@derive(Copy)
+pub struct PerspectiveReceipt {
+    pub width:u64
+    pub height:u64
+    pub tick:u64
+    pub raster_workers:u64
+    pub visible_pixels:u64
+}
+priv fn perspective_reusable_receipt(w:World,v:PerspectiveView,workers:u64,visible:u64)->PerspectiveReceipt {
+    PerspectiveReceipt{width:v.width,height:v.height,tick:w.tick,raster_workers:workers,visible_pixels:visible}
+}
+priv fn perspective_reusable_rows(w:World,mask:[u8],v:PerspectiveView,b:PerspectiveBasis,first:u64,mut samples:[PerspectiveSample])->u64 {
+    let visible:u64=0
+    for i in 0..samples.len() {
+        let p=perspective_sample(w,mask,v,b,i%v.width,first+i/v.width)
+        if p.material!=0 {visible+=1}
+        samples[i]=p
+    }
+    visible
+}
+priv fn perspective_reusable_words(w:World,mask:[u8],v:PerspectiveView,b:PerspectiveBasis,first:u64,mut output:[u64])->u64 {
+    let visible:u64=0
+    for i in 0..output.len()/5 {
+        let p=perspective_sample(w,mask,v,b,i%v.width,first+i/v.width)
+        if p.material!=0 {visible+=1}
+        output[5*i]=p.rgb
+        output[5*i+1]=p.owner_id
+        output[5*i+2]=p.material.to_u64()
+        output[5*i+3]=std.f64.to_bits(p.depth_m)
+        output[5*i+4]=std.f64.to_bits(p.distance_m)
+    }
+    visible
+}
+
+// A caller allocates its workspace once (for example Vec.filled with
+// PerspectiveSample) and reuses it for every frame of the same dimensions.
+// Exact required length, not merely capacity, is validated. A mismatch,
+// unsupported authority or invalid camera returns None without any write.
+// Caller owns lifetime/thread confinement; no engine handle retains a
+// borrowed pointer. Legacy allocating PerspectiveFrame APIs remain intact.
+pub fn perspective_render_into(w:World,v:PerspectiveView,mut output:[PerspectiveSample])->Option<PerspectiveReceipt> {
+    if !perspective_supported(w) {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    if output.len()!=v.width*v.height {return .None}
+    let mask=perspective_occupancy(w,v)
+    let visible=perspective_reusable_rows(w,mask,v,b,0,mut output)
+    .Some(perspective_reusable_receipt(w,v,1,visible))
+}
+pub fn perspective_render_into_parallel(w:World,v:PerspectiveView,mut output:[PerspectiveSample])->Option<PerspectiveReceipt> needs {std.tasks.Tasks} {
+    if !perspective_supported(w) {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    if output.len()!=v.width*v.height {return .None}
+    let mask=perspective_occupancy(w,v)
+    let workers=std.num.min(v.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(v.height,workers*4))
+    let rows=(v.height+target-1)/target
+    let count=(v.height+rows-1)/rows
+    // One atomic count per disjoint strip, written once after full
+    // overwrite. No per-pixel atomics, no second full-frame scan, and
+    // all scoped tasks join before caller can observe the receipt.
+    let counts:Vec<std.sync.Atomic<u64>>=[]
+    for _ in 0..count {counts.push(std.sync.Atomic.new(0u64))}
+    std.tasks.par_for_chunks_mut(mut output,v.width*rows,|i,mut strip|{
+        let n=perspective_reusable_rows(w,mask,v,b,i*rows,mut strip)
+        counts[i].store(n,std.sync.Ordering.Relaxed)
+    })
+    let visible:u64=0
+    for i in 0..count {visible+=counts[i].load(std.sync.Ordering.Relaxed)}
+    .Some(perspective_reusable_receipt(w,v,std.num.min(workers,count),visible))
+}
+
+// Same caller-owned contract in the existing five-word native ABI layout:
+// RGB24, full owner ID64, material, axial f64 bits, radial f64 bits.
+// The exact-length C host route writes through this native helper,
+// without an intermediate PerspectiveFrame and copy. Existing handle
+// lifetime, oversized-frame oracle, MCP and CLI transport are unchanged.
+pub fn perspective_render_words_into(w:World,v:PerspectiveView,mut output:[u64])->Option<PerspectiveReceipt> {
+    if !perspective_supported(w) {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    if output.len()!=v.width*v.height*5 {return .None}
+    let mask=perspective_occupancy(w,v)
+    let visible=perspective_reusable_words(w,mask,v,b,0,mut output)
+    .Some(perspective_reusable_receipt(w,v,1,visible))
+}
+pub fn perspective_render_words_into_parallel(w:World,v:PerspectiveView,mut output:[u64])->Option<PerspectiveReceipt> needs {std.tasks.Tasks} {
+    if !perspective_supported(w) {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    if output.len()!=v.width*v.height*5 {return .None}
+    let mask=perspective_occupancy(w,v)
+    let workers=std.num.min(v.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(v.height,workers*4))
+    let rows=(v.height+target-1)/target
+    let count=(v.height+rows-1)/rows
+    let counts:Vec<std.sync.Atomic<u64>>=[]
+    for _ in 0..count {counts.push(std.sync.Atomic.new(0u64))}
+    std.tasks.par_for_chunks_mut(mut output,v.width*rows*5,|i,mut strip|{
+        let n=perspective_reusable_words(w,mask,v,b,i*rows,mut strip)
+        counts[i].store(n,std.sync.Ordering.Relaxed)
+    })
+    let visible:u64=0
+    for i in 0..count {visible+=counts[i].load(std.sync.Ordering.Relaxed)}
+    .Some(perspective_reusable_receipt(w,v,std.num.min(workers,count),visible))
+}
+
+test "native perspective caller-owned reusable samples and direct ABI words exact across moving camera edits and ticks" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=new(18,15,12) else {assert false;return}
+        assert configure_edge(mut w,2500,9810)
+        floor(mut w,1)
+        box_fill(mut w,4,3,1,3,5,5,4)
+        box_fill(mut w,6,8,2,3,3,2,3)
+        let v=perspective_test_view(vloodx.contact3d.v(-0.25,1.875,1.375),vloodx.contact3d.v(1.0,0.0,-0.07))
+        v.width=97;v.height=65;v.far_m=8.0;v.surface_materials=true;v.shadows=true
+        let n=v.width*v.height
+        let sentinel=PerspectiveSample{rgb:std.u64.MAX,owner_id:std.u64.MAX,material:255,depth_m:-777.0,distance_m:-888.0}
+        let samples=Vec.filled(n,sentinel)
+        let words=Vec.filled(n*5,std.u64.MAX)
+        for t in 0..4 {
+            v.origin_m.y+=0.1
+            let .Some(before)=save_world(w) else {assert false;return}
+            let .Some(expected)=perspective_render_parallel(w,v) else {assert false;return}
+            let .Some(s)=perspective_render_into_parallel(w,v,mut samples) else {assert false;return}
+            let .Some(p)=perspective_render_words_into_parallel(w,v,mut words) else {assert false;return}
+            assert s.width==v.width && s.height==v.height && p.tick==w.tick && s.tick==w.tick
+            assert s.visible_pixels==expected.visible_pixels && p.visible_pixels==expected.visible_pixels &&
+                s.raster_workers==expected.raster_workers && p.raster_workers==expected.raster_workers
+            for i in 0..n {
+                let a=expected.samples[i]
+                assert sample_equal(a,samples[i])
+                assert words[5*i]==a.rgb && words[5*i+1]==a.owner_id && words[5*i+2]==a.material.to_u64()
+                assert words[5*i+3]==std.f64.to_bits(a.depth_m) && words[5*i+4]==std.f64.to_bits(a.distance_m)
+            }
+            // Same workspace is filled again by scalar API; no resize,
+            // stale RGB or visible count from earlier camera or tick.
+            let .Some(scalar)=perspective_render_into(w,v,mut samples) else {assert false;return}
+            let .Some(sword)=perspective_render_words_into(w,v,mut words) else {assert false;return}
+            assert scalar.visible_pixels==expected.visible_pixels && sword.visible_pixels==expected.visible_pixels
+            for i in 0..n {
+                let a=expected.samples[i]
+                assert sample_equal(a,samples[i]) && words[5*i]==a.rgb && words[5*i+1]==a.owner_id &&
+                    words[5*i+2]==a.material.to_u64() && words[5*i+3]==std.f64.to_bits(a.depth_m) && words[5*i+4]==std.f64.to_bits(a.distance_m)
+            }
+            assert save_world(w)==.Some(before)
+            let _=erase(mut w,4+t.to_i64(),3,1)
+            step(mut w,true)
+        }
+    }
+}
+test "native perspective reusable invalid shape camera and unsupported authority preserve caller sentinels" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=new(8,8,8) else {assert false;return}
+        floor(mut w,1)
+        let v=perspective_test_view(vloodx.contact3d.v(0.1,0.1,0.5),vloodx.contact3d.v(1.0,0.0,0.0))
+        v.width=3;v.height=3
+        let sentinel=PerspectiveSample{rgb:std.u64.MAX,owner_id:std.u64.MAX,material:255,depth_m:-777.0,distance_m:-888.0}
+        let samples=Vec.filled(10,sentinel)
+        let words=Vec.filled(46,std.u64.MAX)
+        assert perspective_render_into_parallel(w,v,mut samples).is_none()
+        assert perspective_render_words_into_parallel(w,v,mut words).is_none()
+        assert perspective_render_into(w,v,mut samples).is_none()
+        assert perspective_render_words_into(w,v,mut words).is_none()
+        for p in samples {assert sample_equal(p,sentinel)}
+        for p in words {assert p==std.u64.MAX}
+        let correct=Vec.filled(9,sentinel)
+        let cw=Vec.filled(45,std.u64.MAX)
+        let old=v.forward
+        v.forward=vloodx.contact3d.v(0.0,0.0,0.0)
+        assert perspective_render_into_parallel(w,v,mut correct).is_none()
+        assert perspective_render_words_into_parallel(w,v,mut cw).is_none()
+        v.forward=old
+        let .Some(pool)=shallow_supported_pool(false) else {assert false;return}
+        assert perspective_render_into_parallel(pool,v,mut correct).is_none()
+        assert perspective_render_words_into_parallel(pool,v,mut cw).is_none()
+        for p in correct {assert sample_equal(p,sentinel)}
+        for p in cw {assert p==std.u64.MAX}
+    }
+}
+
+
+test "native perspective reusable linked fine fallback exact global interval material and five words" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=new(12,8,8) else {assert false;return}
+        assert configure_edge(mut w,1500,9810)
+        assert put(mut w,9,3,3,4)
+        let owner=w.cells[ix(w,9,3,3)].id
+        assert refine_at(mut w,8)
+        assert vloodx.microcells.set_cell(mut w.fine,72,24,24,0)
+        let v=perspective_test_view(vloodx.contact3d.v(2.0,0.525,0.525),vloodx.contact3d.v(-1.0,0.0,0.0))
+        v.width=33;v.height=33;v.near_m=0.1;v.far_m=0.5
+        assert perspective_occupancy(w,v).len()==0
+        let n=v.width*v.height
+        let words=Vec.filled(n*5,std.u64.MAX)
+        let .Some(a)=perspective_render_parallel(w,v) else {assert false;return}
+        let .Some(r)=perspective_render_words_into_parallel(w,v,mut words) else {assert false;return}
+        assert r.visible_pixels==a.visible_pixels && r.tick==w.tick
+        for i in 0..n {
+            let q=a.samples[i]
+            assert words[5*i]==q.rgb && words[5*i+1]==q.owner_id && words[5*i+2]==q.material.to_u64()
+            assert words[5*i+3]==std.f64.to_bits(q.depth_m) && words[5*i+4]==std.f64.to_bits(q.distance_m)
+        }
+        assert words[(16*33+16)*5+1]==owner && words[(16*33+16)*5+4]==std.f64.to_bits(0.5)
+        v.far_m=0.49999999999999994
+        let .Some(miss)=perspective_render_words_into_parallel(w,v,mut words) else {assert false;return}
+        assert words[(16*33+16)*5+1]==0 && words[(16*33+16)*5+4]==std.f64.to_bits(-1.0)
+        assert miss.tick==w.tick && w.tick==0
+    }
+}

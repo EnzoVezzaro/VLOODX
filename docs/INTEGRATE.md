@@ -404,6 +404,8 @@ hit xyz (m),normal xyz]`. All reads leave the existing world and clock intact.
 
 A perspective ray keeps its original camera origin and one normalized direction; near and far axial planes are converted separately to a closed global radial interval. An exact far-plane face is included, and a clipped ray beginning inside a voxel reports that owner at the requested near plane with zero entry normal. Adjacent ordinary and linked fine cells share canonical lattice-plane coordinates, only exactly zero direction is parallel, and distinct representable crossings are never collapsed by an epsilon. The renderer carries the selected cell identity into live phase/moisture and SI material sampling without a shifted hit-point lookup.
 
+The C render call fills an exact-length caller-owned five-word buffer directly in scoped native row jobs, with no temporary full-frame copy. Oversized buffers retain the existing allocation/copy path and leave their unused tail untouched. Both routes share the exact native selector, shape/lease checks and frame metadata. The [corrected public direct-output qualification](evidence/benchmarks/2026-12-29-native-perspective/reusable-output-qualification.md) reports matched native measurements, not a presentation FPS guarantee.
+
 MCP tool discovery is descriptive; current authority bit25 and exact request validation still apply. A camera or pixel key on any other operation, including a transfer or residency command, is rejected before stateful dispatch even when explicitly null. A frame rejects a pixel key; a pick requires it.
 
 MCP `perspective_frame` / `perspective_pick` use an explicit nested
