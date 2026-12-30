@@ -1,0 +1,51 @@
+namespace vloodx.native_shallow_hydro_owner_audit
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Request {case_id:u64,steps:u64,checkpoint:str}
+@derive(std.Json)
+priv struct TurnRecord {turn:u64,body_pixels:u64,water_pixels:u64,raster_sha256:str}
+@derive(std.Json)
+priv struct Record {
+    tick:u64,body:vloodx.voxel.ShallowNativeBodyView,water_q:u64,roots:u64,fragments:u64,
+    overhead_hit_id:u64,overhead_hit_index:u64,overhead_distance_m:f64,water_hit_id:u64,water_hit_q:u64,
+    turns:Vec<TurnRecord>,checkpoint:str,checkpoint_sha256:str
+}
+priv fn digest(s:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))}
+pub fn main()->u8 needs {std.sys.Stdio} {
+    let bytes=std.bytes.Bytes.with_capacity(65536)
+    loop {
+        let remaining=16777216-bytes.len()
+        if remaining==0 {return 1}
+        let count=try {std.sys.Stdio.read_in_max(mut bytes,std.num.min(65536,remaining))?} catch {std.sys.IoError{..}=>return 1}
+        if count==0 {break}
+    }
+    let text=try {std.bytes.Bytes.into_str(move bytes)?} catch {std.Malformed{..}=>return 1}
+    let r=try {std.json.decode<Request>(text)?} catch {std.json.Bad{..}=>return 1}
+    if r.steps>1000 || r.case_id>3 {return 1}
+    let world=if r.checkpoint=="" {vloodx.voxel.shallow_supported_hydrostatic_pool(r.case_id)}else{vloodx.voxel.load_world(r.checkpoint)}
+    let .Some(w)=move world else {return 1}
+    if !vloodx.voxel.shallow_hydrostatic_authority(w) {return 1}
+    let start=vloodx.voxel.world_tick(w)
+    for _ in 0..r.steps {vloodx.voxel.step(mut w,true)}
+    if vloodx.voxel.world_tick(w)!=start+r.steps {return 1}
+    let .Some(body)=vloodx.voxel.shallow_native_body_view(w) else {return 1}
+    let .Some(report)=vloodx.voxel.shallow_snapshot(w) else {return 1}
+    let .Some(water)=vloodx.voxel.shallow_cell(w,2,2,1) else {return 1}
+    let down=vloodx.contact3d.v(0.0,0.0,-1.0)
+    let .Some(hit)=vloodx.voxel.shallow_pick(w,vloodx.contact3d.v(body.center_x_m,body.center_y_m,0.45),down,1.0) else {return 1}
+    let .Some(wet)=vloodx.voxel.shallow_pick(w,vloodx.contact3d.v(0.205,0.205,0.45),down,1.0) else {return 1}
+    let turns:Vec<TurnRecord>=[]
+    for turn in 0..4 {
+        let v=vloodx.voxel.View{width:320,height:240,turn,zoom:1400,pan_x:0,pan_y:0,shadows:false,grid:false,detail:1}
+        let .Some(raw)=vloodx.voxel.raster_buffer(mut w,v) else {return 1}
+        let bp:u64=0;let wp:u64=0
+        for p in raw.pixels {if p>>26==body.frame_owner_index {bp+=1};if p>>26==water.index+1 {wp+=1}}
+        turns.push(.{turn,body_pixels:bp,water_pixels:wp,raster_sha256:digest(std.json.encode(raw.pixels))})
+    }
+    let .Some(cp)=vloodx.voxel.save_world(w) else {return 1}
+    let hash=digest(cp)
+    let json=std.json.encode(Record{tick:vloodx.voxel.world_tick(w),body:move body,water_q:report.dynamics.volume_q,roots:report.roots,fragments:report.fragments,overhead_hit_id:hit.cell.solid_id,overhead_hit_index:hit.cell.index,overhead_distance_m:hit.distance_m,water_hit_id:wet.cell.solid_id,water_hit_q:wet.cell.volume_q,turns:move turns,checkpoint:move cp,checkpoint_sha256:hash})
+    std.sys.Stdio.write_out("$json\n") ?? ()
+    0
+}

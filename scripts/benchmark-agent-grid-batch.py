@@ -120,6 +120,11 @@ def malformed(binary):
   # Valid batch arguments cannot carry any camera-only key, even null.
   for extra in (dict(perspective=perspective_camera()),dict(pixel=dict(x=1,y=1)),dict(perspective=None),dict(pixel=None)):
    batch(m,c,status=s,ok=False,**extra);assert m.checkpoint()==before
+  for wrong in (dict(hydrostatic_case_id=0),dict(hydrostatic_case_id=None),dict(obstacle=True),dict(obstacle=None)):
+   batch(m,c,status=s,ok=False,**wrong);assert m.checkpoint()==before
+  for val in (0,None):
+   m.world('put',ok=False,x=0,y=0,z=1,material=1,hydrostatic_case_id=val,compact=True)
+   assert m.checkpoint()==before
   r=batch(m,c,status=s);after=m.checkpoint()
   assert r['committed']==2 and r['next_id']=='3'
   batch(m,cells(3),status=s,ok=False);assert m.checkpoint()==after
@@ -150,7 +155,9 @@ def route_field_exclusivity(binary):
          dict(expected_grid_profile=dict(width=24,depth=24,height=4,edge_dmm=2500)),
          dict(grid_cells=None),dict(expected_grid_tick=None),
          dict(expected_grid_next_id=None),dict(expected_grid_profile=None),
-         dict(perspective=perspective_camera()),dict(pixel=dict(x=1,y=1)),dict(perspective=None),dict(pixel=None)]
+         dict(perspective=perspective_camera()),dict(pixel=dict(x=1,y=1)),dict(perspective=None),dict(pixel=None),
+         dict(hydrostatic_case_id=0),dict(hydrostatic_case_id=None),
+         dict(obstacle=True),dict(obstacle=None)]
  def same(a,b,op,**kw):
   for wrong in fields:b.world(op,ok=False,**kw,**wrong)
   x=a.world(op,**kw);y=b.world(op,**kw)

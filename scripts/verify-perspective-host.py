@@ -255,7 +255,7 @@ def numeric_matrix_host():
 assert enter()==0
 h=0;control=0
 try:
- assert cap()==(((1<<38)-1)|(1<<39)) and not cap()&(1<<38)
+ assert cap()==(1<<40)-1
  h=create(8,8,8);assert h and configure(h,2500,9810)==1
  # An ordinary native-validated grid checkpoint with a large legal next ID.
  # Actual put allocates the IDs, not the test's frame decoder.
@@ -333,7 +333,8 @@ try:
   clock=mcp.world('clock_inspect')
   wrong_batch=(dict(grid_cells=[dict(x=0,y=0,z=1,material=1)]),dict(expected_grid_tick='0'),
                dict(expected_grid_next_id='1'),dict(expected_grid_profile=dict(width=8,depth=8,height=8,edge_dmm=2500)),
-               dict(grid_cells=None),dict(expected_grid_tick=None),dict(expected_grid_next_id=None),dict(expected_grid_profile=None))
+               dict(grid_cells=None),dict(expected_grid_tick=None),dict(expected_grid_next_id=None),dict(expected_grid_profile=None),
+               dict(hydrostatic_case_id=0),dict(hydrostatic_case_id=None),dict(obstacle=False),dict(obstacle=None))
   for extra in wrong_batch:
    mcp.world('perspective_frame',ok=False,perspective=v,**extra)
    mcp.world('perspective_pick',ok=False,perspective=v,pixel={'x':1,'y':1},**extra)

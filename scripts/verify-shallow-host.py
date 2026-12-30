@@ -93,7 +93,7 @@ def grid_ops():
 assert enter()==0
 h=small=h2=0
 try:
-    assert cap()==((1<<38)-1)|(1<<39)
+    assert cap()==(1<<40)-1
     small=ctx(1,135999);assert small and pool(small,0)==0
     source=create(small,7,5,5);assert source and cfg(source,1000,9810)==1
     for x,y,z,m in grid_ops():assert put(source,x,y,z,m)==1
