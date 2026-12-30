@@ -1,6 +1,7 @@
 """Paired native traversal through two districts with jump and checkpoint return."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import array
 import json
 import platform
 import math
@@ -59,7 +60,13 @@ def traverse(width,height):
             end = ns()
             if pixels!=rgb(words) or words[5*((height//2)*width+width//2)+1]!=(hit[2] if hit else 0):
                 raise RuntimeError("Pixel or selection mismatch")
-            rows.append(dict(index=i,local_tick=view.info[2],key=player.key,
+            # Outside all timers. Localize differences between platforms without
+            # accepting approximate depths or replacing the full frame signature.
+            channels = {}
+            for j,name in enumerate(("rgb","id","material","depth","distance")):
+                channels[name] = digest(array.array("Q",words[j::5]))
+            rows.append(dict(camera=[x.hex() for x in view.camera()],rgb=digest(pixels),
+                channels=channels,index=i,local_tick=view.info[2],key=player.key,
                 transition=key!=player.key,cache_hit=key!=player.key and previous==1,body=list(player.body),workers=view.info[4],
                 step_copy_ns=stepped-begin,move_stream_ns=moved-stepped,
                 pick_raster_ns=rendered-moved,pack_ns=end-rendered,producer_ns=end-begin,
