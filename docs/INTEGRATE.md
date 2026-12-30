@@ -405,6 +405,10 @@ Returns 0 invalid/unavailable, 1 valid miss (no writes), 2 hit.
 Hit metadata `[owner ID64,material]`; output f64 `[axial depth,radial distance,
 hit xyz (m),normal xyz]`. All reads leave the existing world and clock intact.
 
+A clipped ray beginning inside a voxel reports that owner at the exact near plane with zero entry normal; it is never advanced by a traversal epsilon. Exact lattice-boundary direction determines the entered cell, while true near-but-distinct crossings retain thin intersected cells.
+
+MCP tool discovery is descriptive; current authority bit25 and exact request validation still apply. A camera or pixel key on any other operation, including a transfer or residency command, is rejected before stateful dispatch even when explicitly null. A frame rejects a pixel key; a pick requires it.
+
 MCP `perspective_frame` / `perspective_pick` use an explicit nested
 `perspective` object with `width,height,origin_x_m,origin_y_m,origin_z_m,
 forward_x,forward_y,forward_z,up_x,up_y,up_z,vertical_fov_deg,near_m,far_m`

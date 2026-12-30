@@ -351,10 +351,60 @@ test "owning fractional prismatic hydrostatic rejects moving overcapacity before
 // A normal public shallow world begins with full roots. Whole-cell
 // deletion can retire a whole root, but without recorded transport no
 // partial fragment (live or retired) can ever have existed.
-pub fn ordinary_unsplit_origin(w:World)->bool {
-    if w.flux_q!=0 {return true}
-    for f in w.fragments {if f.q!=Q || f.id!=f.root {return false}}
-    for f in w.retired {if f.q!=Q || f.id!=f.root || f.successor!=0 {return false}}
+// A checksum verifies bytes, not physical provenance. An ordinary root
+// starts in one cell; all its live or terminally removed fragments must
+// be reachable within the same historical face-connected open geometry.
+// A genuine static lift may disconnect previously open cells, so include
+// both endpoints of every validated lift in the historical-open union.
+// This is a necessary reachability invariant, not a replay or signature.
+pub fn ordinary_unsplit_origin(w:World,d:Dynamics)->bool {
+    if !valid_dynamics(w,d) || d.edits.initial_removed_q!=0 || w.flux_q>w.tick*d.edits.initial_q {return false}
+    if w.flux_q==0 {
+        for f in w.fragments {if f.q!=Q || f.id!=f.root {return false}}
+        for f in w.retired {if f.q!=Q || f.id!=f.root || f.successor!=0 {return false}}
+        return true
+    }
+    let n=w.solids.len()
+    let open=Vec.filled(n,false)
+    for i in 0..n {open[i]=w.solids[i]==0}
+    for e in d.edits.events {
+        if e.kind==2 {open[e.from]=true;open[e.to]=true}
+    }
+    let component=Vec.filled(n,0u64)
+    for start in 0..n {
+        if !open[start] || component[start]!=0 {continue}
+        let queue:Vec<u64>=[start]
+        component[start]=start+1
+        let cursor:u64=0
+        while cursor<queue.len() {
+            let i=queue[cursor];cursor+=1
+            for dir in 0..4 {
+                let next=if dir==0 {if i%w.width==0 {n}else{i-1}}
+                    else if dir==1 {if i%w.width+1==w.width {n}else{i+1}}
+                    else if dir==2 {if i<w.width {n}else{i-w.width}}
+                    else {if i+w.width>=n {n}else{i+w.width}}
+                if next<n && open[next] && component[next]==0 {
+                    component[next]=start+1
+                    queue.push(next)
+                }
+            }
+        }
+    }
+    let roots:Map<u64,u64>=Map.new()
+    for f in w.fragments {
+        let label=component[f.cell]
+        if label==0 || (roots.get(f.root) ?? label)!=label {return false}
+        roots.insert(f.root,label)
+    }
+    // Terminal removals carry their actual recorded source cell. A
+    // merged retired fragment follows a same-root successor and needs
+    // no independently invented location.
+    for f in d.edits.fragments {
+        let cell=d.edits.events[f.event].from
+        let label=component[cell]
+        if label==0 || (roots.get(f.root) ?? label)!=label {return false}
+        roots.insert(f.root,label)
+    }
     true
 }
 pub fn hydrostatic_authored_split(w:World)->bool {
@@ -366,8 +416,19 @@ pub fn hydrostatic_authored_split(w:World)->bool {
 }
 // Validate authored initial energy and momentum, not an arbitrary
 // otherwise-valid prism at a different location or starting state.
-pub fn hydrostatic_authored_body(w:World,b:HydroBody)->bool {
+pub fn hydrostatic_authored_body(w:World,d:Dynamics,b:HydroBody)->bool {
     if !hydrostatic_authored_split(w) || b.id!=34 || b.cell!=12 || b.start_tick!=0 || b.initial_q!=128 || b.footprint_m2!=0.0025 || b.length_m!=0.04 || b.initial_momentum_kg_ms!=0.0 {return false}
+    if w.tick==0 {
+        // Energy is degenerate for fully submerged neutral poses. At
+        // genesis require the actual admitted pose, not just its energy.
+        let admitted=(b.density_kg_m3==500.0 && (b.bottom_m==0.025 || b.bottom_m==0.035)) ||
+            (b.density_kg_m3==1000.0 && b.bottom_m==0.01) || (b.density_kg_m3==1500.0 && b.bottom_m==0.035)
+        if !admitted || b.tick!=0 || b.speed_ms!=0.0 || b.contact || b.impacts!=0 || b.impact_loss_j!=0.0 ||
+            b.pressure_impulse_kg_ms!=0.0 || b.body_gravity_impulse_kg_ms!=0.0 || b.support_impulse_kg_ms!=0.0 ||
+            b.fluid_pressure_impulse_kg_ms!=0.0 || b.fluid_gravity_impulse_kg_ms!=0.0 || b.fluid_bed_impulse_kg_ms!=0.0 {return false}
+        let .Some(initial)=dynamics_new(w) else {return false}
+        if std.json.encode(d)!=std.json.encode(initial) {return false}
+    }
     let g=hydro_geometry(w,b)
     if b.density_kg_m3==500.0 {return b.initial_energy_j==hydro_energy(g,0.025,0.0) || b.initial_energy_j==hydro_energy(g,0.035,0.0)}
     if b.density_kg_m3==1000.0 {return b.initial_energy_j==hydro_energy(g,0.01,0.0)}
@@ -386,4 +447,21 @@ pub fn hydrostatic_initial_split(mut w:World,from:u64,to:u64,amount:u64)->bool {
     if !valid(next) {return false}
     w=move next
     true
+}
+
+test "ordinary shallow origin rejects rehashed isolated split with a forged positive flux" {
+    let .Some(f)=hydro_fixture(1000.0,0.01,0.0) else {assert false;return}
+    for _ in 0..12 {assert hydrostatic_advance(mut f.water,mut f.dyn,mut f.body).is_some()}
+    assert f.water.tick==12 && f.water.flux_q==0
+    f.water.flux_q=1
+    assert valid_dynamics(f.water,f.dyn)
+    let .Some(cp)=checkpoint(f.water) else {assert false;return}
+    let .Some(restored)=restore(cp) else {assert false;return}
+    assert !ordinary_unsplit_origin(restored,f.dyn)
+    // A true ordinary wet/dry front has face-connected fragments.
+    let .Some(w)=new(3,3,1000) else {assert false;return}
+    assert put_water(mut w,4,1)
+    let .Some(d)=dynamics_new(w) else {assert false;return}
+    for _ in 0..12 {assert advance_transient(mut w,mut d)}
+    assert w.flux_q>0 && ordinary_unsplit_origin(w,d)
 }

@@ -54,6 +54,76 @@ class MCP:
   r=self.rpc('tools/call',dict(name='vloodx_world',arguments=dict(op=op,**args)))
   if ok:assert not r.get('error') and not r['result'].get('isError'),r;return r['result']['structuredContent']
   assert r.get('error') or r['result'].get('isError'),r
+def paired_perspective_guard(v):
+ """Real two-process controls: forbidden key presence cannot change transfer or residency."""
+ errors=0
+ fields=({'perspective':v},{'pixel':{'x':1,'y':1}},{'perspective':None},{'pixel':None})
+ def reject(m,op,args):
+  nonlocal errors
+  for extra in fields:
+   r=m.rpc('tools/call',dict(name='vloodx_world',arguments=dict(op=op,**args,**extra)))
+   assert r.get('error') or r['result'].get('isError'),(op,extra,r)
+   assert 'perspective options require a perspective operation' in json.dumps(r), (op,extra,r)
+   errors+=1
+ def pair(a,b,op,guard=False,**args):
+  if guard:reject(a,op,args)
+  x=a.world(op,**args);y=b.world(op,**args)
+  # Ordinary mutating replies contain host timing receipts only; exact
+  # checkpoint/transfer/clock/residency records are compared unmodified.
+  def stable(r):
+   return {k:v for k,v in r.items() if k not in ('surface_ns','step_ns')} if isinstance(r,dict) else r
+  assert stable(x)==stable(y),(op,stable(x),stable(y));return x
+ def download(a,b,m):
+  chunks=[]
+  for off in range(0,m['bytes'],m['chunk_bytes']):
+   c=pair(a,b,'checkpoint_export_chunk',True,transfer_id=m['transfer_id'],offset=off)
+   assert c['offset']==off;chunks.append(c['text'])
+  t=''.join(chunks);assert hashlib.sha256(t.encode()).hexdigest()==m['sha256']
+  pair(a,b,'checkpoint_transfer_abort',True,transfer_id=m['transfer_id']);return t
+ def upload(a,b,t):
+  m=pair(a,b,'checkpoint_import_begin',True,bytes=len(t.encode()),sha256=hashlib.sha256(t.encode()).hexdigest())
+  assert m['offset']==0
+  for off in range(0,len(t),m['chunk_bytes']):
+   chunk=t[off:off+m['chunk_bytes']]
+   p=pair(a,b,'checkpoint_import_append',True,transfer_id=m['transfer_id'],offset=off,text=chunk)
+   assert p['offset']==off+len(chunk)
+  return m['transfer_id']
+ with MCP() as a,MCP() as b:
+  pair(a,b,'create',width=8,depth=8,height=8)
+  pair(a,b,'configure_grid',edge_dmm=2000,gravity_mm=9810)
+  pair(a,b,'put',x=2,y=2,z=1,material=1);pair(a,b,'put',x=5,y=5,z=2,material=3)
+  before=pair(a,b,'checkpoint')['text'];clock=pair(a,b,'clock_inspect')
+  m=pair(a,b,'checkpoint_prepare',True)
+  assert m['transfer_id']==1 and download(a,b,m)==before
+  assert pair(a,b,'clock_inspect')==clock and pair(a,b,'checkpoint')['text']==before
+  tr=upload(a,b,before)
+  assert tr==2
+  pair(a,b,'checkpoint_import_commit',True,transfer_id=tr)
+  assert pair(a,b,'checkpoint')['text']==before
+  pair(a,b,'migrate_mixed',edge_dmm=1000)
+  pair(a,b,'clock_configure',max_steps=2);pair(a,b,'advance_time',elapsed_ns=50000001)
+  live=pair(a,b,'checkpoint')['text'];clock=pair(a,b,'clock_inspect')
+  p=pair(a,b,'suspend_prepare',True);assert p['transfer_id']==3
+  assert download(a,b,p)==live and pair(a,b,'checkpoint')['text']==live
+  tr=upload(a,b,live);assert tr==4
+  # These structurally invalid operations must not consume the complete readback.
+  reject(a,'suspend_commit',dict(transfer_id=tr,token=p['token'],text=p['receipt']))
+  assert pair(a,b,'clock_inspect')==clock and not pair(a,b,'suspension_status')['suspended']
+  assert pair(a,b,'suspend_commit',transfer_id=tr,token=p['token'],text=p['receipt'])['suspended']
+  assert pair(a,b,'suspension_status',True)['suspended']
+  tr=upload(a,b,live);assert tr==5
+  reject(a,'resume_commit',dict(transfer_id=tr))
+  assert pair(a,b,'suspension_status')['suspended']
+  assert not pair(a,b,'resume_commit',transfer_id=tr)['suspended']
+  assert pair(a,b,'checkpoint')['text']==live and pair(a,b,'clock_inspect')==clock
+ with MCP() as a,MCP() as b:
+  assert not pair(a,b,'suspension_status')['suspended']
+  assert pair(a,b,'suspension_load',True,text=p['receipt'])['suspended']
+  tr=upload(a,b,live);assert tr==1
+  assert not pair(a,b,'resume_commit',True,transfer_id=tr)['suspended']
+  assert pair(a,b,'checkpoint')['text']==live and pair(a,b,'clock_inspect')==clock
+ assert errors>=40
+ return errors
 def cli(req,ok=True):
  p=subprocess.run([root/'build/vloodx','world'],input=json.dumps(req),text=True,capture_output=True,timeout=60)
  if ok:assert p.returncode==0,p.stderr;return json.loads(p.stdout)
@@ -83,6 +153,17 @@ try:
  m=(u64*2)(91,92);out=(f64*8)(*[99.]*8);a=camera(v)
  assert pick(h,3,3,a,12,0,1,1,m,2,out,8)==2
  assert list(m)==[near,4] and list(out)==[.5,.5,.5,.875,.875,-1.,0.,0.]
+ # Odd 33x33 exercises indexed rendering (mask >=1024), exact center ray.
+ clipped=dict(view(33,33),near_m=.749999999)
+ clipped_words,clipped_meta=native_frame(h,clipped);j=(16*33+16)*5
+ assert clipped_words[j+1:j+5]==[near,4,bits(clipped['near_m']),bits(clipped['near_m'])]
+ assert pick(h,33,33,camera(clipped),12,0,16,16,m,2,out,8)==2
+ assert list(m)==[near,4] and list(out)==[clipped['near_m'],clipped['near_m'],clipped['near_m'],.875,.875,0.,0.,0.]
+ back=dict(view(33,33),origin_x_m=1.5,forward_x=-1.,near_m=.999999999)
+ backward,_=native_frame(h,back)
+ assert backward[j+1:j+3]==[near,4]
+ assert pick(h,33,33,camera(back),12,0,16,16,m,2,out,8)==2 and list(m)==[near,4]
+ assert save(h)==after_iso and tick(h)==0
  guard=(u64*2)(123,456);md=(u64*5)(*([987]*5))
  assert render(h,1920,1080,a,12,0,None,0,None,0)==1920*1080*5
  assert render(h,3,3,a,12,0,guard,2,md,5)==45 and list(guard)==[123,456] and list(md)==[987]*5
@@ -118,6 +199,13 @@ try:
   hit=mcp.world('perspective_pick',perspective=v,pixel={'x':1,'y':1})['hit']
   assert int(hit['owner_id'])==near and hit['material']==4 and hit['distance_m']==.5 and hit['depth_m']==.5
   assert mcp.world('perspective_pick',perspective=view(far=.49),pixel={'x':1,'y':1})['hit'] is None
+  fixed=mcp.world('perspective_frame',perspective=clipped)
+  assert frame_words(fixed)==clipped_words
+  fixed_hit=mcp.world('perspective_pick',perspective=clipped,pixel={'x':16,'y':16})['hit']
+  assert int(fixed_hit['owner_id'])==near and fixed_hit['distance_m']==clipped['near_m'] and fixed_hit['nx']==0.
+  mcp.world('perspective_frame',ok=False,perspective=v,pixel=None)
+  mcp.world('perspective_pick',ok=False,perspective=v,pixel=None)
+  mcp.world('perspective_frame',ok=False,perspective=None)
   mcp.world('perspective_frame',ok=False,perspective=dict(v,width=129));mcp.world('perspective_pick',ok=False,perspective=v,pixel={'x':3,'y':1})
   maximum=mcp.world('perspective_frame',perspective=view(128,96));assert len(maximum['samples'])==128*96
   assert mcp.max_packet<4*1024*1024
@@ -129,11 +217,14 @@ try:
  plain=cli(req);from_cli=cli(dict(req,perspective=v,perspective_pixel={'x':1,'y':1}))
  assert plain['checkpoint']==from_cli['checkpoint'] and from_cli['contract']['tick']==0
  assert frame_words(from_cli['perspective_frame'])==pixels and from_cli['perspective_pick']['hit']==hit
+ cut_cli=cli(dict(req,perspective=clipped,perspective_pixel={'x':16,'y':16}))
+ assert frame_words(cut_cli['perspective_frame'])==clipped_words and cut_cli['perspective_pick']['hit']==fixed_hit
+ guard_rejections=paired_perspective_guard(v)
  cli(dict(req,perspective=dict(v,width=129)),False)
  cli(dict(new_shallow_pool=False,perspective=v),False)
  assert resize(h,1250)==1 and support(h)==0 and render(h,3,3,a,12,0,None,0,None,0)==0
  assert destroy(h)==1;assert support(h)==0 and render(h,3,3,a,12,0,None,0,None,0)==0;h=0
- print(json.dumps(dict(status='PASS',native='C/MCP/CLI exact pixel words, stable ID, axial/radial depth, true pick, atomic rejects, registered thread ownership, unchanged tick/checkpoint/isometric output',width=3,height=3,owner=near,depth=.5,frame_sha256=hashlib.sha256(struct.pack('<'+'Q'*len(pixels),*pixels)).hexdigest(),max_json_packet_bytes=max_packet,workers=meta[4])))
+ print(json.dumps(dict(status='PASS',native='C/MCP/CLI exact pixel words, stable ID, axial/radial depth, true pick, atomic rejects, registered thread ownership, unchanged tick/checkpoint/isometric output',width=3,height=3,owner=near,depth=.5,frame_sha256=hashlib.sha256(struct.pack('<'+'Q'*len(pixels),*pixels)).hexdigest(),max_json_packet_bytes=max_packet,workers=meta[4],paired_structural_rejections=guard_rejections,clipped_owner=near,clipped_depth=clipped['near_m'])))
 finally:
  if h:destroy(h)
  leave()
