@@ -163,6 +163,8 @@ Alternatively open the [hosted Lab](https://enzovezzaro.github.io/vloodx/lab/). 
 
 Use product MCP `vloodx_world` operations `checkpoint_supported`, `checkpoint`, and `restore_checkpoint` (caller-supplied text). Supported native dense grid state is bounded to 65,536 cells and 16 MiB checkpoint envelope; unsupported continuous body, linked fine, assembly or local atmospheric state is rejected. The host owns storage and authentication; SHA-256 detects corruption. The active world is replaced only after successful native reconstruction. This is separate from the command journal. Actual product MCP validation restores a live ordinary wet world in another process, samples a different screen resolution without advancing physics, steps the same fixed ticks, and compares byte-exact continuing checkpoints and native RGB/owner frames. Screen dimensions never define physical state, cube edge or simulated time.
 
+[Optional native checkpoint codec](NATIVE-CHECKPOINT-CODEC.md) is an additive caller-owned lossless transport for canonical bytes. It is not a new world schema or a change to MCP/CLI defaults.
+
 ### Direct C host checkpoints and separate sparse authority
 
 `vloodx_world_move_cell` moves a grid cell by source/destination integer addresses and stable ID. `vloodx_world_save_checkpoint(handle,output,len)` returns byte count for a bounded direct native grid checkpoint (0 unavailable); call with NULL/0 for required byte count and retry with an owned buffer. The UTF-8 payload is exactly that many bytes, no NUL appended. `vloodx_world_load_checkpoint(input,len)` returns a new independently owned native grid handle or 0; it never overwrites the prior world. Deterministic continuation is tested by exact native checkpoint bytes in two external C handles.
