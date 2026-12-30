@@ -12,6 +12,10 @@ mkdir -p build dist
 BLOOD="$BLOOD" ./scripts/build-sdk.sh
 "$BLOOD" build vloodx.lab.main --release -o build/vloodx-lab
 python3 scripts/verify-mcp.py
+python3 scripts/verify-regionized-world.py
+python3 scripts/verify-shallow-host.py
+python3 scripts/verify-perspective-host.py
+python3 scripts/verify-shallow-hydrostatic-host.py
 python3 scripts/verify-sdk-runtime.py
 python3 scripts/verify-cli-world.py
 python3 scripts/verify-sdk-parallel.py

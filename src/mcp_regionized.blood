@@ -1,0 +1,137 @@
+namespace vloodx.mcp_server
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RegionalArgs {
+    op:str
+    span_cells:u64=16
+    width:u64=32
+    depth:u64=16
+    height:u64=20
+    first:u64=1
+    second:u64=2
+    id:u64=1
+    auto_merge:bool=false
+    elapsed_ns:u64=0
+    token:str=""
+    text:str=""
+    transfer_id:u64=0
+    offset:u64=0
+    bytes:u64=0
+    sha256:str=""
+}
+@derive(std.Json)
+priv struct RegionalStatus {active:bool}
+priv fn regional_status(state:AgentWorld)->mcp.Tool.Result {mcp.Tool.Result.structured(RegionalStatus{active:state.regional.is_some()}) ?? mcp.Tool.Result.error("regional status encoding failed")}
+priv fn regional_empty_destination(state:AgentWorld)->bool {
+    let d=vloodx.voxel.host_world_contract(state.world)
+    !state.suspended.is_some() && !state.stream.is_some() && state.stream_transfer.mode==0 && state.transfer.mode==0 && d.kind==1 && d.matter_count==0 && d.tick==0 && !vloodx.scheduler.exact_pending(state.world_clock)
+}
+priv fn execute_regional_transfer(mut state:AgentWorld,a:RegionalArgs)->mcp.Tool.Result {
+    if a.op=="checkpoint_prepare"||a.op=="checkpoint_import_begin" {
+        if state.regional_transfer.mode!=0||state.regional_transfer.serial>=9007199254740990 {return mcp.Tool.Result.error("regional transfer already active")}
+        if a.op=="checkpoint_prepare" {
+            let .Some(w)=state.regional else {return mcp.Tool.Result.error("owning regional not active")}
+            let .Some(text)=vloodx.voxel.save_regionized_mixed(w) else {return mcp.Tool.Result.error("native regional checkpoint unavailable")}
+            state.regional_transfer.size=std.bytes.of_str(text).len();state.regional_transfer.sha256=transfer_digest(text)
+            state.regional_transfer.text=move text;state.regional_transfer.mode=1
+        } else {
+            if !state.regional.is_some() && !regional_empty_destination(state) {return mcp.Tool.Result.error("empty destination required for regional recovery")}
+            if a.bytes<1||a.bytes>33554432||std.bytes.of_str(a.sha256).len()!=64||!std.enc.is_lower_hex(a.sha256) {return mcp.Tool.Result.error("invalid regional transfer manifest")}
+            state.regional_transfer.size=a.bytes;state.regional_transfer.sha256=a.sha256.clone()
+            state.regional_transfer.buffer=std.bytes.Bytes.with_capacity(a.bytes);state.regional_transfer.mode=2
+        }
+        state.regional_transfer.serial+=1;state.regional_transfer.offset=0
+        return transfer_manifest(state.regional_transfer)
+    }
+    if state.regional_transfer.mode==0 || a.transfer_id!=state.regional_transfer.serial {return mcp.Tool.Result.error("stale regional transfer")}
+    if a.op=="checkpoint_transfer_abort" {clear_transfer(mut state.regional_transfer);return transfer_manifest(state.regional_transfer)}
+    if a.op=="checkpoint_export_chunk" {
+        if state.regional_transfer.mode!=1||a.offset>=state.regional_transfer.size||a.offset%TRANSFER_CHUNK_BYTES!=0 {return mcp.Tool.Result.error("invalid regional export offset")}
+        let end=std.num.min(state.regional_transfer.size,a.offset+TRANSFER_CHUNK_BYTES)
+        let source=std.bytes.of_str(state.regional_transfer.text)
+        let raw=std.bytes.Bytes.with_capacity(end-a.offset)
+        for i in a.offset..end {raw.push_byte(source[i])}
+        let text=std.bytes.Bytes.into_str(move raw) ?? ""
+        return mcp.Tool.Result.structured(TransferChunk{transfer_id:state.regional_transfer.serial,offset:a.offset,next_offset:end,text:move text}) ?? mcp.Tool.Result.error("regional chunk encoding failed")
+    }
+    if state.regional_transfer.mode!=2 {return mcp.Tool.Result.error("regional import not active")}
+    if a.op=="checkpoint_import_append" {
+        let source=std.bytes.of_str(a.text)
+        let expected=std.num.min(TRANSFER_CHUNK_BYTES,state.regional_transfer.size-state.regional_transfer.offset)
+        if a.offset!=state.regional_transfer.offset||expected==0||source.len()!=expected {return mcp.Tool.Result.error("out of order regional import")}
+        for b in source {if b<32||b>126 {return mcp.Tool.Result.error("regional checkpoint ASCII JSON required")}}
+        for b in source {state.regional_transfer.buffer.push_byte(b)}
+        state.regional_transfer.offset+=source.len();return transfer_manifest(state.regional_transfer)
+    }
+    if a.op!="retire_commit"&&a.op!="load_commit" {return mcp.Tool.Result.error("unknown regional transfer operation")}
+    if state.regional_transfer.offset!=state.regional_transfer.size {return mcp.Tool.Result.error("incomplete regional readback")}
+    let packet=std.bytes.Bytes.into_str(move state.regional_transfer.buffer) ?? ""
+    state.regional_transfer.buffer=std.bytes.Bytes.with_capacity(0)
+    let expected=state.regional_transfer.sha256.clone();clear_transfer(mut state.regional_transfer)
+    if transfer_digest(packet)!=expected {return mcp.Tool.Result.error("regional readback checksum mismatch")}
+    if a.op=="retire_commit" {
+        let .Some(w)=state.regional else {return mcp.Tool.Result.error("owning regional not active")}
+        if vloodx.voxel.save_regionized_mixed(w)!=.Some(packet) {return mcp.Tool.Result.error("stale regional readback; live state retained")}
+        state.regional=.None;return regional_status(state)
+    }
+    if state.regional.is_some() || !regional_empty_destination(state) {return mcp.Tool.Result.error("empty destination required; active owning state unchanged")}
+    let .Some(w)=vloodx.voxel.load_regionized_mixed(packet) else {return mcp.Tool.Result.error("native regional checkpoint validation failed")}
+    state.regional=.Some(move w)
+    regional_status(state)
+}
+
+priv fn regional_active_op(mut w:vloodx.voxel.RegionizedMixedWorld,a:RegionalArgs)->mcp.Tool.Result {
+    match a.op {
+        "snapshot"=>{return mcp.Tool.Result.structured(vloodx.voxel.regionized_snapshot(w)) ?? mcp.Tool.Result.error("regional snapshot encoding failed")},
+        "pose"=>{
+            let .Some(p)=vloodx.voxel.regionized_pose(w,a.id) else {return mcp.Tool.Result.error("unknown regional stable ID")}
+            return mcp.Tool.Result.structured(p) ?? mcp.Tool.Result.error("regional pose encoding failed")
+        },
+        "advance"=>{
+            let plan=if a.auto_merge {vloodx.voxel.advance_regionized_auto_merge(mut w,a.elapsed_ns)}else{vloodx.voxel.advance_regionized_mixed(mut w,a.elapsed_ns)}
+            let .Some(p)=plan else {return mcp.Tool.Result.error("regional advance rejected")}
+            return mcp.Tool.Result.structured(p) ?? mcp.Tool.Result.error("regional advance encoding failed")
+        },
+        "merge_prepare"=>{
+            let .Some(p)=vloodx.voxel.prepare_regionized_merge(w,a.first,a.second) else {return mcp.Tool.Result.error("regional merge admission rejected")}
+            return mcp.Tool.Result.structured(p) ?? mcp.Tool.Result.error("regional merge encoding failed")
+        },
+        "merge_commit"=>{if !vloodx.voxel.commit_regionized_merge(mut w,a.first,a.second,a.token) {return mcp.Tool.Result.error("stale or ineligible regional merge")}},
+        _=>return mcp.Tool.Result.error("unknown regional operation"),
+    }
+    mcp.Tool.Result.structured(vloodx.voxel.regionized_snapshot(w)) ?? mcp.Tool.Result.error("regional snapshot encoding failed")
+}
+pub fn execute_regionized(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result {
+    let .Ok(a)=try call.decode<RegionalArgs>() else {return mcp.Tool.Result.error("invalid_regionized_arguments")}
+    if a.op=="status" {return regional_status(state)}
+    if a.op=="checkpoint_prepare"||a.op=="checkpoint_export_chunk"||a.op=="checkpoint_import_begin"||a.op=="checkpoint_import_append"||a.op=="checkpoint_transfer_abort"||a.op=="retire_commit"||a.op=="load_commit" {return execute_regional_transfer(mut state,a)}
+    if state.regional_transfer.mode==2 {return mcp.Tool.Result.error("regional import active; commit or abort first")}
+    if a.op=="source_create" {
+        if state.regional.is_some()||state.regional_transfer.mode!=0||!regional_empty_destination(state) {return mcp.Tool.Result.error("empty zero-tick source destination required")}
+        if a.width<1||a.width>192||a.depth<2||a.depth>128||a.height<1||a.height>96||a.width*a.depth*a.height>1048576 {return mcp.Tool.Result.error("regional source dimensions exceed bounded lattice quota")}
+        let .Some(w)=vloodx.voxel.new(a.width,a.depth,a.height) else {return mcp.Tool.Result.error("native source allocation rejected")}
+        let .Some(c)=vloodx.scheduler.exact_clock(vloodx.voxel.model_hz(w),8) else {return mcp.Tool.Result.error("native clock unavailable")}
+        state.world=move w;state.world_clock=c
+        return mcp.Tool.Result.structured(vloodx.voxel.host_world_contract(state.world)) ?? mcp.Tool.Result.error("source contract encoding failed")
+    }
+    if a.op=="prepare"||a.op=="open" {
+        if state.regional.is_some()||state.stream.is_some()||state.suspended.is_some()||state.transfer.mode!=0||state.stream_transfer.mode!=0||state.regional_transfer.mode!=0 {return mcp.Tool.Result.error("owning World with no pending transfer required")}
+        if a.op=="prepare" {
+            let .Some(p)=vloodx.voxel.prepare_regionized_mixed(state.world,a.span_cells,state.world_clock) else {return mcp.Tool.Result.error("native regional admission rejected")}
+            return mcp.Tool.Result.structured(p) ?? mcp.Tool.Result.error("regional plan encoding failed")
+        }
+        let .Some(empty)=vloodx.voxel.new(1,1,1) else {return mcp.Tool.Result.error("empty placeholder unavailable")}
+        let .Some(reset)=vloodx.scheduler.exact_clock(vloodx.voxel.model_hz(empty),8) else {return mcp.Tool.Result.error("clock unavailable")}
+        let source=move state.world;state.world=move empty
+        match vloodx.voxel.consume_regionized_mixed(move source,a.span_cells,state.world_clock,a.token) {
+            .Err(w)=>{state.world=move w;return mcp.Tool.Result.error("native regional admission/token rejected")},
+            .Ok(w)=>{state.world_clock=reset;state.regional=.Some(move w);return regional_status(state)},
+        }
+    }
+    let .Some(w)=move state.regional else {state.regional=.None;return mcp.Tool.Result.error("owning regional state not active")}
+    state.regional=.None
+    let result=regional_active_op(mut w,a)
+    state.regional=.Some(move w)
+    result
+}

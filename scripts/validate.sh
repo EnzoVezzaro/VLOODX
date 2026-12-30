@@ -13,6 +13,7 @@ mkdir -p build
 blood build vloodx.main -o build/vloodx
 blood build vloodx.mcp_server.main -o build/vloodx-mcp
 python3 scripts/verify-mcp.py
+python3 scripts/benchmark-agent-grid-batch.py --validate-only --sizes 1 64
 blood build vloodx.lab.main --release -o build/vloodx-lab
 python3 scripts/verify-lab.py
 python3 scripts/verify-engine-acceptance.py --binary build/vloodx-lab
@@ -30,6 +31,7 @@ python3 scripts/verify-render-physics-isolation.py
 python3 scripts/verify-world-contract.py
 python3 scripts/verify-medium-contact.py build/vloodx-mcp build/sdk-medium-contact-consumer
 python3 scripts/verify-material-world.py
+python3 scripts/verify-water-refill.py
 python3 scripts/verify-material-catalog.py
 python3 scripts/verify-material-restart.py
 python3 scripts/verify-mixed-wet-region.py
@@ -46,6 +48,10 @@ python3 scripts/verify-resource-lifecycle.py --cycles 12 --mcp-cycles 12
 python3 scripts/verify-sparse-mixed-bridge.py
 python3 scripts/verify-world-residency.py
 python3 scripts/verify-world-stream.py
+python3 scripts/verify-regionized-world.py
+python3 scripts/verify-shallow-host.py
+python3 scripts/verify-perspective-host.py
+python3 scripts/verify-shallow-hydrostatic-host.py
 python3 scripts/verify-world-cold-liquid-page.py
 python3 scripts/verify-mixed-baffle.py
 python3 scripts/verify-region-runtime.py
@@ -63,6 +69,7 @@ python3 scripts/verify-physics.py
 blood build vloodx.landscape_benchmark.main --release -o build/vloodx-landscapes
 ./build/vloodx-landscapes
 node scripts/verify-depth.mjs
+node scripts/verify-display-transport.mjs
 python3 scripts/verify-micro-wave.py
 blood build vloodx.microcells.main --release -o build/vloodx-microcells
 ./build/vloodx-microcells

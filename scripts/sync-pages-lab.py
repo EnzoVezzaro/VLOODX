@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 root=Path(__file__).resolve().parents[1]
 studio=root/"studio"; dest=root/"docs"/"lab";dest.mkdir(parents=True,exist_ok=True)
-for name in ("lab.js","engine-worker.mjs","style.css","brand.css","depth.mjs","native-frame.mjs","gpu.html","gpu-lab.mjs"):
+for name in ("lab.js","lab-labels.mjs","engine-worker.mjs","style.css","brand.css","depth.mjs","native-frame.mjs","gpu.html","gpu-lab.mjs"):
     shutil.copyfile(studio/name,dest/name)
 # GPU world: WGSL kernels and the WebGPU binding Blood drives.
 shutil.copytree(studio/"gpu",dest/"gpu",dirs_exist_ok=True)

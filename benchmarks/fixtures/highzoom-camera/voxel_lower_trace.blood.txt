@@ -1,0 +1,101 @@
+namespace vloodx.voxel
+
+// Standalone diagnostic; not part of production runtime. Same authored world,
+// exact UI camera work, actual native render with native scheduler if available.
+@derive(std.Json)
+priv struct HighzoomTraceRow {
+    tick:u64
+    solver_ns:u64
+    raster_ns:u64
+    total_ns:u64
+    workers:u64
+    cells:u64
+    faces:u64
+    fine_faces:u64
+    water_tags:u64
+    live:u64
+    moved:u64
+    water_ledger:i64
+    zoom:u64
+    pan_x:i64
+    pan_y:i64
+    packed_digest:u64
+    owner_digest:u64
+    depth_digest:u64
+}
+
+priv fn trace_state(w:World)->str {
+    let state=std.json.encode(w.cells)
+    let heights=std.json.encode(w.water.height_q)
+    let a=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(state)))
+    let b=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(heights)))
+    "$a $b"
+}
+
+@overflow(wrap)
+priv fn moving_frame_hash(f:Film)->(u64,u64,u64) {
+    let packed:u64=14695981039346656037
+    let owners:u64=14695981039346656037
+    let depth:u64=14695981039346656037
+    for i in 0..f.pixels.len() {
+        packed=(packed^f.pixels[i])*1099511628211
+        owners=(owners^(f.pixels[i]>>24))*1099511628211
+        depth=(depth^std.f64.to_bits(f.depth[i]))*1099511628211
+    }
+    (packed,owners,depth)
+}
+
+pub fn trace_archipelago_highzoom()->u8 needs {std.sys.Stdio,std.tasks.Tasks} {
+    for zoom in [6864u64] {
+        let .Some(w)=scenario(15) else {return 1}
+        for _ in 0..30 {step(mut w,true)}
+        let view=View{width:1920,height:793,fit_width:1920,fit_height:1080,turn:2,zoom,pan_x:0,pan_y:0,grid:false,shadows:true,surface_materials:true,detail:4}
+        let geom=camera_geometry(w,view)
+        let x:u64=91
+        let y:u64=40
+        let z=surface_top(w,y*w.width+x)
+        let u=screen_u(w,x,y,view.turn)
+        let v=screen_v(w,x,y,view.turn)
+        view.pan_x=(960.0-(geom.ox+(u-v)*geom.scale)).to_i64()
+        view.pan_y=(396.5-(geom.oy+((u+v)*0.49-z.to_f64()*0.94)*geom.scale)).to_i64()
+        let initial=trace_state(w)
+        let rows:Vec<HighzoomTraceRow>=[]
+        let rgb_owner:str=""
+        let depth:str=""
+        let visible:u64=0
+        for i in 0..13 {
+            // Same deterministic user-like zoom/pan in both builds. Every
+            // measured camera differs from the previous camera; zoom reaches
+            // the UI cap of 8000 and preserves actual detail16.
+            view.zoom=6864+i*1136/12
+            view.pan_x=0
+            view.pan_y=0
+            let camera=camera_geometry(w,view)
+            view.pan_x=(960.0-(camera.ox+(u-v)*camera.scale)).to_i64()+i.to_i64()*10
+            view.pan_y=(396.5-(camera.oy+((u+v)*0.49-z.to_f64()*0.94)*camera.scale)).to_i64()-i.to_i64()*5
+            let start=std.perf.now_ns()
+            step(mut w,true)
+            let middle=std.perf.now_ns()
+            let f=if grid_parallel_supported(w,view) {grid_parallel_film_mode(mut w,view,false)} else {
+                let .Some(a)=draw_native_film(mut w,view) else {return 2}
+                move a
+            }
+            let end=std.perf.now_ns()
+            if f.view.width!=1920 || f.view.height!=793 || f.view.detail!=4 || f.pixels.len()!=1522560 || f.depth.len()!=1522560 || w.tick!=31+i || water_balance(w)!=0 {return 3}
+            let (packed,owners,depth_bits)=moving_frame_hash(f)
+            if i>0 {rows.push(HighzoomTraceRow{tick:w.tick,solver_ns:middle-start,raster_ns:end-middle,total_ns:end-start,workers:f.raster_workers,cells:f.cells,faces:f.faces,fine_faces:f.fine_faces,water_tags:f.water.len(),live:w.live,moved:w.last_moves,water_ledger:water_balance(w),zoom:view.zoom,pan_x:view.pan_x,pan_y:view.pan_y,packed_digest:packed,owner_digest:owners,depth_digest:depth_bits})}
+            // Hash only final framebuffer, AFTER measurement, to avoid the
+            // memory/thermal load of JSON hashing every 1.5M-pixel frame.
+            if i==12 {
+                rgb_owner=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(f.pixels))))
+                depth=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(f.depth))))
+                for p in f.pixels {if p>>24!=0 {visible+=1}}
+            }
+        }
+        let final=trace_state(w)
+        std.sys.Stdio.write_out("FIXTURE zoom=6864_to_8000 start_scale=${geom.scale} turn=2 width=1920 height=793 fit=1920x1080 detail=4 surface_materials=true pan_x=${view.pan_x} pan_y=${view.pan_y} warmup_tick=31 frames=12 workers=${std.tasks.Tasks.width()}\n") ?? ()
+        std.sys.Stdio.write_out("STATE initial=$initial final=$final tick=${w.tick} water_ledger=${water_balance(w)} packed=$rgb_owner depth=$depth visible=$visible\n") ?? ()
+        std.sys.Stdio.write_out("TRACE $zoom ${std.json.encode(rows)}\n") ?? ()
+    }
+    0
+}

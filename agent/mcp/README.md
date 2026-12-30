@@ -265,3 +265,13 @@ Before choosing an operation, query `vloodx_world.world_contract`. The owning st
 
 ### Managed native spatial residency
 `vloodx_stream` is an actual bounded native tool, distinct from the existing sparse cellular `vloodx_chunks` authority. It consumes the current eligible owning mixed World into one typed native stream, exposes region and owner metadata, retains the exact native clock, and supports caller-owned page preparation/readback/retirement/restoration. Current occupied paging is restricted to one isolated resting stone page; unknown/unavailable frontier space is never silently treated as air. While the stream owns authority, direct owning-world edits, journal publish, linked micro edits and sparse consume reject. See [the C/MCP host contract](../../docs/NATIVE-MIXED-STREAM-HOST.md) for actual operation names and limits. This is experimental, not full active-fluid streaming or filesystem durability.
+
+The distinct `vloodx_regionized` tool consumes an eligible ordinary cold
+lattice into up to 64 actual native mixed tile owners with stable global IDs,
+one exact clock, guarded adjacent merges and caller-owned checkpoint restart.
+It is not arbitrary active coupled-fluid streaming. See the [regional host
+contract](../../docs/NATIVE-REGIONIZED-HOST.md).
+
+## Native ordinary 3D perspective diagnostics
+
+Discover global ABI bit39 and the actual owning World operation bit25 before invoking `vloodx_world perspective_frame` or `perspective_pick`. Supply the nested metric `perspective` camera object (origin/forward/up, resolution, vertical FOV, near/far, optional shadows/material sampling), with `pixel:{x,y}` for picking. Tool discovery describes possible operations, not the current authority or authorization of fields on other operations. Runtime rejects camera/pixel keys on non-perspective operations (even explicit JSON null) before transfer/residency; frame forbids pixel, and pick requires it. Native diagnostic frames are bounded to 128×96; depth bits and full stable IDs are decimal strings. No model tick or geometry edits occur; supported ordinary grid only, not mixed/shallow/rigid/oriented bodies. Use the native C ABI for larger caller-owned frame buffers, not repeated diagnostic JSON transport. See [exact native camera contract](../../docs/INTEGRATE.md#native-perspective-view-ordinary-3d-grid).

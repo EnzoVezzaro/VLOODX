@@ -175,15 +175,17 @@ def main():
             if self.path=="/":
                 content=(STUDIO/"index.html").read_text().replace("__SESSION_TOKEN__",token)
                 return self.reply(200,content.encode(),"text/html; charset=utf-8")
-            files={"/native-frame.mjs":("native-frame.mjs","text/javascript"),"/lab.js":("lab.js","text/javascript"),"/depth.mjs":("depth.mjs","text/javascript"),"/style.css":("style.css","text/css")}
+            files={"/lab-labels.mjs":("lab-labels.mjs","text/javascript"),"/native-frame.mjs":("native-frame.mjs","text/javascript"),"/lab.js":("lab.js","text/javascript"),"/depth.mjs":("depth.mjs","text/javascript"),"/style.css":("style.css","text/css")}
             files.update({
                 "/brand.css": ("brand.css", "text/css"),
                 "/brand.svg": (ROOT / "docs/brand/vloodx.svg", "image/svg+xml"),
                 "/icon.svg": (ROOT / "docs/brand/favicon.svg", "image/svg+xml"),
                 "/brand-motion.mp4": (ROOT / "docs/brand/crimson-native.mp4", "video/mp4"),
             })
-            for index in range(20):
-                files[f"/thumbnails/{index:02}.webp"] = (f"thumbnails/{index:02}.webp", "image/webp")
+            for thumbnail in (STUDIO / "thumbnails").glob("[0-9][0-9].webp"):
+                if thumbnail.is_file():
+                    name = f"thumbnails/{thumbnail.name}"
+                    files[f"/{name}"] = (name, "image/webp")
             if self.path in files:
                 f,typ=files[self.path]
                 return self.reply(200,(STUDIO/f).read_bytes(),typ)

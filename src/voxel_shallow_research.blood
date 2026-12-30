@@ -1,0 +1,571 @@
+namespace vloodx.voxel
+
+// Private owning research gate. Not registered with scenario, SDK, MCP,
+// public geometry, checkpoint, ordinary fixed stepping, or Matter Lab.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ShallowOwnedPacket {version:u64,grid:str,water:str,z:u64,origin_tick:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ShallowOwnedTransientPacket {version:u64,grid:str,water:str,dynamics:str,z:u64,origin_tick:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ShallowOwnedHydroPacket {version:u64,grid:str,water:str,dynamics:str,z:u64,origin_tick:u64,body_id:u64,body_cell:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ShallowOwnedEditedPacket {version:u64,grid:str,water:str,dynamics:str,z:u64,origin_tick:u64,initial_q:u64,edit_count:u64}
+@derive(std.Json)
+pub struct ShallowOwnedCell {
+    pub index:u64
+    pub material:u8
+    pub solid_id:u64
+    pub volume_q:u64
+    pub bottom_m:f64
+    pub top_m:f64
+    pub fragments:Vec<vloodx.shallow_fractional.Fragment>
+}
+priv fn shallow_admissible(w:World,z:u64)->bool {
+    if w.shallow_mode || !host_grid_active(w) || !can_checkpoint_world(w) || w.width<2 || w.width>16 || w.depth<2 || w.depth>16 ||
+        z!=1 || w.height<2 || w.height>16 || w.next_id>1000000000 || w.gravity_mm!=9810 || w.author!=0 ||
+        w.water.basin || w.water.open_sea || w.water.resistance!=0 || w.water.pressure_q!=0 || w.water.entries.len()!=0 ||
+        w.water.transfers!=0 || w.linked {return false}
+    if std.json.encode(checkpoint_environment(w.env))!=std.json.encode(checkpoint_environment(environment_new())) {return false}
+    for q in w.water.height_q {if q!=0 {return false}}
+    for q in w.water.east_q {if q!=0 {return false}}
+    for q in w.water.north_q {if q!=0 {return false}}
+    let plane=w.width*w.depth
+    let liquids:u64=0
+    for i in 0..w.cells.len() {
+        let c=w.cells[i]
+        if i<plane && (!structural(c) || c.mode!=0) {return false}
+        if c.material==0 {continue}
+        if c.owner!=0 || c.mode!=0 || c.moisture!=0 || c.vx!=0 || c.vy!=0 || c.vz!=0 || c.rx!=0 || c.ry!=0 || c.rz!=0 {return false}
+        if liquid_cell(c) {
+            if i/plane!=z || c.heat!=ambient_heat(3) || c.bonds!=0 {return false}
+            liquids+=1
+        } else if !structural(c) {return false}
+    }
+    if liquids==0 || liquids!=w.dynamic_ix.len() {return false}
+    for i in w.dynamic_ix {if !liquid_cell(w.cells[i]) {return false}}
+    true
+}
+
+priv fn shallow_validate_owned(w:World)->bool {
+    let expected=w.shallow_origin_tick
+    if w.shallow_dynamics is .Some(d) {
+        if !vloodx.shallow_fractional.validate_dynamics_state(w.shallow,d) {return false}
+        expected+=vloodx.shallow_fractional.dynamics_tick(d)
+    }
+    if !w.shallow_mode || (w.shallow_public && w.shallow_dynamics.is_none()) || w.shallow_z!=1 || expected!=w.tick || w.width!=vloodx.shallow_fractional.width(w.shallow) ||
+        w.depth!=vloodx.shallow_fractional.depth(w.shallow) || w.edge_dmm!=vloodx.shallow_fractional.pitch_dmm(w.shallow) ||
+        w.next_id!=vloodx.shallow_fractional.next_id(w.shallow) || w.dynamic!=0 || w.dynamic_ix.len()!=0 ||
+        w.linked || w.oriented_mode || w.cube_mode || w.mixed_mode || rigid_scene(w) ||
+        w.water.wet_count!=0 || w.water.wet_ix.len()!=0 || w.water.entries.len()!=0 ||
+        w.water.basin || w.water.open_sea || w.water.resistance!=0 || w.water.pressure_q!=0 || w.water.transfers!=0 {return false}
+    if w.cells.len()!=w.width*w.depth*w.height || w.dynamic_slots.len()!=w.cells.len() ||
+        std.json.encode(checkpoint_environment(w.env))!=std.json.encode(checkpoint_environment(environment_new())) {return false}
+    let plane=w.width*w.depth
+    let live:u64=0
+    for i in 0..w.cells.len() {
+        let c=w.cells[i]
+        if w.dynamic_slots[i]!=0 || liquid_cell(c) {return false}
+        if i<plane && (!structural(c)||c.mode!=0) {return false}
+        if c.material!=0 {
+            if c.owner!=0 || !structural(c) || c.mode!=0 || c.moisture!=0 || c.vx!=0 || c.vy!=0 || c.vz!=0 ||
+                c.rx!=0 || c.ry!=0 || c.rz!=0 || vloodx.shallow_fractional.water_identity_exists(w.shallow,c.id) {return false}
+            live+=1
+        }
+        if i/plane==w.shallow_z {
+            let .Some(view)=vloodx.shallow_fractional.inspect(w.shallow,i%plane) else {return false}
+            if view.solid_id!=c.id || (c.material!=0 && view.volume_q!=0) {return false}
+        }
+    }
+    if live!=w.live {return false}
+    for q in w.water.height_q {if q!=0 {return false}}
+    for q in w.water.east_q {if q!=0 {return false}}
+    for q in w.water.north_q {if q!=0 {return false}}
+    for s in w.water.surface {if s!=0 {return false}}
+    for s in w.water.next_surface {if s!=0 {return false}}
+    for s in w.water.bed {if s!=0 {return false}}
+    vloodx.shallow_fractional.validate_world(w.shallow) && shallow_hydro_valid(w)
+}
+
+priv fn shallow_load_grid_packet(text:str)->Option<World> {
+    if std.bytes.of_str(text).len()>WORLD_CHECKPOINT_BYTES {return .None}
+    let envelope=try {std.json.decode<GridEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if grid_digest(envelope.payload)!=envelope.sha256 {return .None}
+    let p=try {std.json.decode<GridCheckpoint>(envelope.payload)?} catch {std.json.Bad{..}=>return .None}
+    if !grid_validate(p) {return .None}
+    restore_validated_grid(move p)
+}
+
+priv fn shallow_save_owned(w:World)->Option<str> {
+    if !shallow_validate_owned(w) {return .None}
+    let .Some(grid)=save_grid_packet(w) else {return .None}
+    let .Some(water)=vloodx.shallow_fractional.checkpoint(w.shallow) else {return .None}
+    let packet=if w.shallow_dynamics is .Some(d) {
+        let .Some(dynamics)=vloodx.shallow_fractional.dynamics_checkpoint(w.shallow,d) else {return .None}
+        let count=vloodx.shallow_fractional.dynamics_edit_count(d)
+        if w.shallow_hydro is .Some(b) {
+            if count!=0 {return .None}
+            std.json.encode(ShallowOwnedHydroPacket{version:4,grid:move grid,water:move water,dynamics:move dynamics,z:w.shallow_z,origin_tick:w.shallow_origin_tick,body_id:b.id,body_cell:b.cell})
+        } else if count>0 {
+            std.json.encode(ShallowOwnedEditedPacket{version:3,grid:move grid,water:move water,dynamics:move dynamics,z:w.shallow_z,origin_tick:w.shallow_origin_tick,initial_q:vloodx.shallow_fractional.dynamics_initial_q(d),edit_count:count})
+        } else {std.json.encode(ShallowOwnedTransientPacket{version:2,grid:move grid,water:move water,dynamics:move dynamics,z:w.shallow_z,origin_tick:w.shallow_origin_tick})}
+    } else {std.json.encode(ShallowOwnedPacket{version:1,grid:move grid,water:move water,z:w.shallow_z,origin_tick:w.shallow_origin_tick})}
+    let text=std.json.encode(GridEnvelope{sha256:grid_digest(packet),payload:move packet})
+    if std.bytes.of_str(text).len()>WORLD_CHECKPOINT_BYTES {return .None}
+    .Some(move text)
+}
+
+priv fn shallow_load_owned(text:str)->Option<World> {
+    if std.bytes.of_str(text).len()>WORLD_CHECKPOINT_BYTES {return .None}
+    let envelope=try {std.json.decode<GridEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if grid_digest(envelope.payload)!=envelope.sha256 {return .None}
+    let p=try {std.json.decode<ShallowOwnedPacket>(envelope.payload)?} catch {std.json.Bad{..}=>return shallow_load_transient(envelope.payload)}
+    if p.version!=1 {return .None}
+    let .Some(w)=shallow_load_grid_packet(p.grid) else {return .None}
+    let .Some(m)=vloodx.shallow_fractional.restore(p.water) else {return .None}
+    w.shallow=move m
+    w.shallow_mode=true
+    w.shallow_z=p.z
+    w.shallow_origin_tick=p.origin_tick
+    if !shallow_validate_owned(w) {return .None}
+    .Some(move w)
+}
+
+priv fn shallow_load_transient(payload:str)->Option<World> {
+    let p=try {std.json.decode<ShallowOwnedTransientPacket>(payload)?} catch {std.json.Bad{..}=>return shallow_load_edited(payload)}
+    if p.version!=2 || p.origin_tick!=0 {return .None}
+    let .Some(w)=shallow_load_grid_packet(p.grid) else {return .None}
+    let .Some(m)=vloodx.shallow_fractional.restore(p.water) else {return .None}
+    let .Some(d)=vloodx.shallow_fractional.dynamics_restore(m,p.dynamics) else {return .None}
+    if vloodx.shallow_fractional.dynamics_edit_count(d)!=0 {return .None}
+    w.shallow=move m
+    w.shallow_dynamics=.Some(move d)
+    w.shallow_mode=true
+    w.shallow_z=p.z
+    w.shallow_origin_tick=p.origin_tick
+    if !shallow_validate_owned(w) {return .None}
+    .Some(move w)
+}
+
+priv fn shallow_load_edited(payload:str)->Option<World> {
+    let p=try {std.json.decode<ShallowOwnedEditedPacket>(payload)?} catch {std.json.Bad{..}=>return .None}
+    if p.version!=3 || p.origin_tick!=0 || p.edit_count==0 {return .None}
+    let .Some(w)=shallow_load_grid_packet(p.grid) else {return .None}
+    let .Some(m)=vloodx.shallow_fractional.restore(p.water) else {return .None}
+    let .Some(d)=vloodx.shallow_fractional.dynamics_restore(m,p.dynamics) else {return .None}
+    if vloodx.shallow_fractional.dynamics_edit_count(d)!=p.edit_count || vloodx.shallow_fractional.dynamics_initial_q(d)!=p.initial_q {return .None}
+    w.shallow=move m
+    w.shallow_dynamics=.Some(move d)
+    w.shallow_mode=true
+    w.shallow_z=p.z
+    w.shallow_origin_tick=p.origin_tick
+    if !shallow_validate_owned(w) {return .None}
+    .Some(move w)
+}
+
+priv fn shallow_migrate(mut w:World,z:u64)->bool {
+    if !shallow_admissible(w,z) {return false}
+    let .Some(original)=save_world(w) else {return false}
+    let .Some(next)=shallow_load_grid_packet(original) else {return false}
+    let .Some(m)=vloodx.shallow_fractional.new(w.width,w.depth,w.edge_dmm) else {return false}
+    let plane=w.width*w.depth
+    let ids:Vec<u64>=[]
+    for i in 0..plane {
+        let c=w.cells[z*plane+i]
+        if c.material!=0 {ids.push(c.id)}
+    }
+    ids.sort()
+    // Preserve globally sorted IDs rather than assign new roots.
+    for id in ids {
+        for i in 0..plane {
+            let c=w.cells[z*plane+i]
+            if c.id!=id {continue}
+            let ok=if liquid_cell(c) {vloodx.shallow_fractional.put_water(mut m,i,id)}else{vloodx.shallow_fractional.put_solid(mut m,i,id)}
+            if !ok {return false}
+            break
+        }
+    }
+    if !vloodx.shallow_fractional.reserve_ids(mut m,w.next_id) {return false}
+    for i in next.dynamic_ix {
+        next.cells[i]=empty()
+        next.supported[i]=0
+        next.live-=1
+    }
+    next.dynamic_ix=[]
+    next.dynamic_slots=Vec.filled(next.cells.len(),0)
+    next.dynamic=0
+    next.water=water_new(next.width,next.depth)
+    next.mesh=mesh_new(next.width,next.depth,next.height)
+    next.shallow=move m
+    next.shallow_mode=true
+    next.shallow_z=z
+    next.shallow_origin_tick=w.tick
+    if !shallow_validate_owned(next) || shallow_save_owned(next).is_none() {return false}
+    w=move next
+    true
+}
+
+priv fn shallow_inspect(w:World,x:u64,y:u64,z:u64)->Option<ShallowOwnedCell> {
+    if !w.shallow_mode || x>=w.width || y>=w.depth || z>=w.height {return .None}
+    let i=(z*w.depth+y)*w.width+x
+    let c=w.cells[i]
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let bottom=z.to_f64()*pitch
+    if z==w.shallow_z {
+        let .Some(view)=vloodx.shallow_fractional.inspect(w.shallow,y*w.width+x) else {return .None}
+        let material:u8=if c.material!=0 {c.material}else if view.volume_q>0 {3}else{0}
+        let top=if shallow_native_body_view(w) is .Some(b) {if b.physics.cell==y*w.width+x {b.surface_m}else{bottom+view.top_m}}else{bottom+view.top_m}
+        return .Some(ShallowOwnedCell{index:i,material,solid_id:c.id,volume_q:view.volume_q,bottom_m:bottom,top_m:top,fragments:move view.fragments})
+    }
+    .Some(ShallowOwnedCell{index:i,material:c.material,solid_id:c.id,volume_q:0,bottom_m:bottom,top_m:if c.material==0 {bottom}else{bottom+pitch},fragments:[]})
+}
+
+priv fn shallow_erase_owned(mut w:World,x:u64,y:u64,z:u64)->bool {
+    if !w.shallow_mode || w.shallow_hydro.is_some() || z!=w.shallow_z || x>=w.width || y>=w.depth {return false}
+    let .Some(saved)=shallow_save_owned(w) else {return false}
+    let .Some(next)=shallow_load_owned(saved) else {return false}
+    next.shallow_public=w.shallow_public
+    if next.shallow_dynamics.is_some() {
+        let .Some(d)=next.shallow_dynamics else {return false}
+        if !vloodx.shallow_fractional.transient_erase_water(mut next.shallow,mut d,y*w.width+x) {return false}
+        next.shallow_dynamics=.Some(move d)
+    } else if !vloodx.shallow_fractional.erase_water(mut next.shallow,y*w.width+x) {return false}
+    if !shallow_validate_owned(next) {return false}
+    w=move next
+    true
+}
+
+priv fn shallow_lift_owned(mut w:World,x:u64,y:u64,tx:u64,ty:u64,id:u64)->bool {
+    if !w.shallow_mode || w.shallow_hydro.is_some() || x>=w.width || y>=w.depth || tx>=w.width || ty>=w.depth || id==0 {return false}
+    let from=y*w.width+x
+    let to=ty*w.width+tx
+    let src=w.shallow_z*w.width*w.depth+from
+    let dst=w.shallow_z*w.width*w.depth+to
+    // This is an authored static lift to a supported dry cell, not dynamic
+    // rigid motion through water. No displacement into wet capacity yet.
+    if w.cells[src].id!=id || w.cells[dst].material!=0 {return false}
+    let .Some(saved)=shallow_save_owned(w) else {return false}
+    let .Some(next)=shallow_load_owned(saved) else {return false}
+    next.shallow_public=w.shallow_public
+    if next.shallow_dynamics.is_some() {
+        let .Some(d)=next.shallow_dynamics else {return false}
+        if !vloodx.shallow_fractional.transient_lift_solid(mut next.shallow,mut d,from,to,id) {return false}
+        next.shallow_dynamics=.Some(move d)
+    } else if !vloodx.shallow_fractional.lift_solid(mut next.shallow,from,to,id) {return false}
+    clear_bonds(mut next,src)
+    next.cells[dst]=next.cells[src]
+    next.cells[src]=empty()
+    next.supported[src]=0
+    next.supported[dst]=0
+    link_neighbors(mut next,dst)
+    next.dirty=true
+    next.mesh=mesh_new(next.width,next.depth,next.height)
+    if !shallow_validate_owned(next) || shallow_save_owned(next).is_none() {return false}
+    w=move next
+    true
+}
+priv fn shallow_relax_owned(mut w:World)->bool {
+    if !w.shallow_mode || w.shallow_dynamics.is_some() {return false}
+    let .Some(saved)=shallow_save_owned(w) else {return false}
+    let .Some(next)=shallow_load_owned(saved) else {return false}
+    if !vloodx.shallow_fractional.advance(mut next.shallow) {return false}
+    next.next_id=vloodx.shallow_fractional.next_id(next.shallow)
+    if !shallow_validate_owned(next) {return false}
+    // Deliberately no change to original physical World.tick.
+    w=move next
+    true
+}
+
+// Private exact 120 Hz transient research clock. A physical origin at tick0
+// avoids incorrectly combining a prior differently rated lattice clock.
+// Actual water removal and supported static dry-cell lift use explicit
+// conservative edit transactions; unsupported moving wet contact is refused.
+priv fn shallow_enable_transient(mut w:World)->bool {
+    if !w.shallow_mode || w.shallow_dynamics.is_some() || w.tick!=0 || w.shallow_origin_tick!=0 {return false}
+    let .Some(saved)=shallow_save_owned(w) else {return false}
+    let .Some(next)=shallow_load_owned(saved) else {return false}
+    let .Some(d)=vloodx.shallow_fractional.dynamics_new(next.shallow) else {return false}
+    next.shallow_dynamics=.Some(move d)
+    if !shallow_validate_owned(next) {return false}
+    w=move next
+    true
+}
+priv fn shallow_tick_owned(mut w:World)->bool {
+    if !w.shallow_mode || w.shallow_hydro.is_some() || w.shallow_dynamics.is_none() {return false}
+    let .Some(saved)=shallow_save_owned(w) else {return false}
+    let .Some(next)=shallow_load_owned(saved) else {return false}
+    next.shallow_public=w.shallow_public
+    let .Some(d)=next.shallow_dynamics else {return false}
+    if !vloodx.shallow_fractional.advance_transient(mut next.shallow,mut d) {return false}
+    next.shallow_dynamics=.Some(move d)
+    next.next_id=vloodx.shallow_fractional.next_id(next.shallow)
+    next.tick+=1
+    if !shallow_validate_owned(next) {return false}
+    w=move next
+    true
+}
+priv fn shallow_transient_report(w:World)->Option<vloodx.shallow_fractional.TransientReport> {
+    if w.shallow_mode && w.shallow_dynamics is .Some(d) {
+        return .Some(vloodx.shallow_fractional.transient_report(w.shallow,d))
+    }
+    .None
+}
+
+// Private native geometry probe. No inverse projection trick, no invented
+// material or whole water cell: every slab is from the actual occupied
+// interval reported by the owning fractional state.
+@derive(std.Json)
+pub struct ShallowOwnedHit {pub cell:ShallowOwnedCell,pub distance_m:f64}
+priv fn shallow_ray(w:World,origin:vloodx.contact3d.Vec3,direction:vloodx.contact3d.Vec3,limit:f64)->Option<ShallowOwnedHit> {
+    if !w.shallow_mode || !std.f64.is_finite(limit) || limit<=0.0 || limit>1000.0 {return .None}
+    for axis in 0..3 {if !std.f64.is_finite(component(origin,axis)) || !std.f64.is_finite(component(direction,axis)) {return .None}}
+    let norm=vloodx.contact3d.norm(direction)
+    if !std.f64.is_finite(norm) || norm<0.000000000001 {return .None}
+    let unit=vloodx.contact3d.mul(direction,1.0/norm)
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let best:Option<ShallowOwnedHit>=.None
+    let nearest=limit
+    let hydro=shallow_native_body_view(w)
+    for z in 0..w.height {for y in 0..w.depth {for x in 0..w.width {
+        let .Some(c)=shallow_inspect(w,x,y,z) else {return .None}
+        if c.material==0 {continue}
+        if hydro is .Some(b) {if z==w.shallow_z && y*w.width+x==b.physics.cell {continue}}
+        let lo=vloodx.contact3d.v(x.to_f64()*pitch,y.to_f64()*pitch,c.bottom_m)
+        let hi=vloodx.contact3d.v((x+1).to_f64()*pitch,(y+1).to_f64()*pitch,c.top_m)
+        if ray_box(origin,unit,lo,hi,nearest) is .Some(hit) {
+            if best.is_none() || hit.enter<nearest {
+                nearest=hit.enter
+                best=.Some(ShallowOwnedHit{cell:move c,distance_m:nearest})
+            }
+        }
+    }}}
+    if hydro is .Some(b) {
+        let .Some(boxes)=shallow_hydro_boxes(w) else {return .None}
+        for box in boxes {
+            if ray_box(origin,unit,box.lo,box.hi,nearest) is .Some(hit) {
+                if best.is_none() || hit.enter<nearest {
+                    nearest=hit.enter
+                    if box.body {
+                        best=.Some(ShallowOwnedHit{cell:ShallowOwnedCell{index:b.frame_owner_index-1,material:4,solid_id:b.physics.id,volume_q:0,bottom_m:b.bottom_m,top_m:b.top_m,fragments:[]},distance_m:nearest})
+                    } else {
+                        let .Some(cell)=shallow_inspect(w,b.physics.cell%w.width,b.physics.cell/w.width,w.shallow_z) else {return .None}
+                        best=.Some(ShallowOwnedHit{cell:move cell,distance_m:nearest})
+                    }
+                }
+            }
+        }
+    }
+    move best
+}
+
+// Private proof frame: ordinary native static-solid raster plus actual
+// supported occupied interval boxes, same depth and owner machinery. This
+// intentionally uses bounded flat water pigment; not production optics.
+priv fn shallow_proof_film(mut w:World,v:View)->Option<Film> {
+    if !w.shallow_mode || !view_valid(v) || v.surface_materials || v.detail!=1 || v.grid {return .None}
+    let _=rebuild(mut w)
+    let f=base_layer(mut w,v)
+    let plane=w.width*w.depth
+    for y in 0..w.depth {for x in 0..w.width {
+        let .Some(c)=shallow_inspect(w,x,y,w.shallow_z) else {return .None}
+        if c.volume_q==0 {continue}
+        let fraction=c.volume_q.to_f64()/256.0
+        let u=screen_u(w,x,y,v.turn)
+        let vv=screen_v(w,x,y,v.turn)
+        let owner=(w.shallow_z*plane+y*w.width+x+1)*4
+        cube(mut f,u,vv,w.shallow_z.to_f64()+fraction,1.0,fraction,7,owner,0x2679a2,256)
+        f.cells+=1
+    }}
+    .Some(move f)
+}
+
+// Explicit supported native public subset. No implicit scene migration, no
+// general fluid/solid authority, no C/MCP global capability bit until
+// those adapters are independently qualified.
+@derive(std.Json)
+pub struct ShallowSnapshot {
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+    pub layer:u64
+    pub cell_mm:f64
+    pub solids:u64
+    pub wet_cells:u64
+    pub roots:u64
+    pub active_roots:u64
+    pub fragments:u64
+    pub retired_fragments:u64
+    pub dynamics:vloodx.shallow_fractional.TransientReport
+    pub cells:Vec<ShallowOwnedCell>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ShallowPublicPacket {version:u64,authority:str,state:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ShallowHydroPublicPacket {version:u64,authority:str,state:str,body:str}
+
+pub fn shallow_authority(w:World)->bool {w.shallow_public}
+pub fn shallow_migration_eligible(w:World)->bool {
+    w.tick==0 && w.physical && w.edge_dmm>=200 && w.edge_dmm<=4000 && shallow_admissible(w,1)
+}
+pub fn migrate_shallow_supported(mut w:World)->bool {
+    if !shallow_migration_eligible(w) {return false}
+    let .Some(saved)=save_world(w) else {return false}
+    let .Some(next)=shallow_load_grid_packet(saved) else {return false}
+    if !shallow_migrate(mut next,1) || !shallow_enable_transient(mut next) {return false}
+    next.shallow_public=true
+    if !shallow_validate_owned(next) || shallow_save_public(next).is_none() {return false}
+    w=move next
+    true
+}
+pub fn shallow_supported_pool(obstacle:bool)->Option<World> {
+    let .Some(w)=new(7,5,5) else {return .None}
+    if !configure_edge(mut w,1000,9810) {return .None}
+    floor(mut w,1)
+    for y in 0..5 {for x in 0..5 {
+        if x==0 || x==4 || y==0 || y==4 {
+            if !put(mut w,x.to_i64(),y.to_i64(),1,4) {return .None}
+        }
+    }}
+    for y in 1..4 {for x in 1..4 {
+        let m:u8=if obstacle && x==2 && y==2 {4}else{3}
+        if !put(mut w,x.to_i64(),y.to_i64(),1,m) {return .None}
+    }}
+    if !migrate_shallow_supported(mut w) {return .None}
+    .Some(move w)
+}
+pub fn shallow_cell(w:World,x:u64,y:u64,z:u64)->Option<ShallowOwnedCell> {
+    if !w.shallow_public {return .None}
+    shallow_inspect(w,x,y,z)
+}
+pub fn shallow_pick(w:World,origin:vloodx.contact3d.Vec3,direction:vloodx.contact3d.Vec3,limit_m:f64)->Option<ShallowOwnedHit> {
+    if !w.shallow_public {return .None}
+    shallow_ray(w,origin,direction,limit_m)
+}
+pub fn shallow_report(w:World)->Option<vloodx.shallow_fractional.TransientReport> {
+    if !w.shallow_public {return .None}
+    shallow_transient_report(w)
+}
+pub fn shallow_remove_water(mut w:World,x:u64,y:u64,z:u64)->bool {
+    w.shallow_public && shallow_erase_owned(mut w,x,y,z)
+}
+pub fn shallow_lift_static(mut w:World,x:u64,y:u64,tx:u64,ty:u64,id:u64)->bool {
+    w.shallow_public && shallow_lift_owned(mut w,x,y,tx,ty,id)
+}
+pub fn shallow_wet_count(w:World)->u64 {
+    if !w.shallow_public {return 0}
+    let count:u64=0
+    for i in 0..w.width*w.depth {if vloodx.shallow_fractional.volume_q(w.shallow,i)>0 {count+=1}}
+    count
+}
+// Material occupancy summary only; the actual occupied interval and all
+// identities are returned by shallow_cell. No synthetic single voxel ID.
+pub fn shallow_material_index(w:World,i:u64)->u8 {
+    if !w.shallow_public || i>=w.cells.len() {return 0}
+    let m=w.cells[i].material
+    if m!=0 {return m}
+    let plane=w.width*w.depth
+    if i/plane==w.shallow_z && vloodx.shallow_fractional.volume_q(w.shallow,i%plane)>0 {3}else{0}
+}
+pub fn shallow_snapshot(w:World)->Option<ShallowSnapshot> {
+    if !w.shallow_public {return .None}
+    let .Some(dynamics)=shallow_report(w) else {return .None}
+    let cells:Vec<ShallowOwnedCell>=[]
+    for y in 0..w.depth {for x in 0..w.width {
+        let .Some(c)=shallow_inspect(w,x,y,w.shallow_z) else {return .None}
+        cells.push(move c)
+    }}
+    .Some(ShallowSnapshot{width:w.width,depth:w.depth,height:w.height,layer:w.shallow_z,cell_mm:w.edge_dmm.to_f64()/10.0,
+        solids:w.live,wet_cells:shallow_wet_count(w),roots:vloodx.shallow_fractional.root_count(w.shallow),
+        active_roots:vloodx.shallow_fractional.active_root_count(w.shallow),fragments:vloodx.shallow_fractional.fragment_count(w.shallow),
+        retired_fragments:vloodx.shallow_fractional.retired_count(w.shallow),dynamics,cells:move cells})
+}
+priv fn shallow_step_public(mut w:World)->bool {
+    if !w.shallow_public || !shallow_validate_owned(w) {return false}
+    let .Some(view)=w.shallow_dynamics else {return false}
+    let d=vloodx.shallow_fractional.copy_dynamics(view)
+    // advance_transient stages and validates both actual water and momentum
+    // before mutation. Static capacity never changes during this step; the
+    // only new IDs come from its globally reserved monotonic allocator.
+    if w.shallow_hydro is .Some(body) {
+        let b=body
+        if vloodx.shallow_fractional.hydrostatic_advance(mut w.shallow,mut d,mut b).is_none() {return false}
+        w.shallow_hydro=.Some(b)
+    } else if !vloodx.shallow_fractional.advance_transient(mut w.shallow,mut d) {return false}
+    w.shallow_dynamics=.Some(move d)
+    w.next_id=vloodx.shallow_fractional.next_id(w.shallow)
+    w.tick+=1
+    // Only static solid geometry is cached. Wet geometry is drawn from
+    // current volume every frame, never reused as a legacy water surface.
+    true
+}
+priv fn shallow_save_public(w:World)->Option<str> {
+    if !w.shallow_public {return .None}
+    let .Some(state)=shallow_save_owned(w) else {return .None}
+    let payload=if w.shallow_hydro is .Some(body) {
+        let .Some(d)=w.shallow_dynamics else {return .None}
+        let .Some(cp)=vloodx.shallow_fractional.hydrostatic_checkpoint(w.shallow,d,body) else {return .None}
+        std.json.encode(ShallowHydroPublicPacket{version:2,authority:"supported_shallow_hydrostatic_v1",state:move state,body:move cp})
+    } else {std.json.encode(ShallowPublicPacket{version:1,authority:"supported_shallow_v1",state:move state})}
+    let text=std.json.encode(GridEnvelope{sha256:grid_digest(payload),payload:move payload})
+    if std.bytes.of_str(text).len()>WORLD_CHECKPOINT_BYTES {return .None}
+    .Some(move text)
+}
+priv fn shallow_load_public(payload:str)->Option<World> {
+    let p=try {std.json.decode<ShallowPublicPacket>(payload)?} catch {std.json.Bad{..}=>return shallow_load_hydro_public(payload)}
+    if p.version!=1 || p.authority!="supported_shallow_v1" {return .None}
+    let .Some(w)=shallow_load_owned(p.state) else {return .None}
+    let .Some(d)=w.shallow_dynamics else {return .None}
+    // The synthetic initial isolated split exists only for the explicit
+    // prism. Never reopen it as editable kind6, even if an untrusted caller
+    // reconstructs the old inner transient schema and both checksums.
+    if !vloodx.shallow_fractional.ordinary_unsplit_origin(w.shallow,d) {return .None}
+    w.shallow_public=true
+    if !shallow_validate_owned(w) {return .None}
+    .Some(move w)
+}
+
+// Normal public native frame path for the admitted bounded shallow mode.
+// Static solids use the existing native mesh/depth; wet cells are always
+// drawn from actual current volume and native optical surface gradients.
+// No old whole-cell liquid or Q8 displacement representation participates.
+priv fn shallow_public_film(mut w:World,v:View)->Option<Film> {
+    if !w.shallow_public || !view_valid(v) || v.surface_materials {return .None}
+    let _=rebuild(mut w)
+    let f=base_layer(mut w,v)
+    let plane=w.width*w.depth
+    let z=w.shallow_z
+    let hydro=shallow_native_body_view(w)
+    for y in 0..w.depth {for x in 0..w.width {
+        let col=y*w.width+x
+        let q=vloodx.shallow_fractional.volume_q(w.shallow,col)
+        if q==0 {continue}
+        if hydro is .Some(b) {if b.physics.cell==col {continue}}
+        let h=head_at(w,col,z)
+        let high=q.to_f64()/256.0
+        let u=screen_u(w,x,y,v.turn)
+        let vv=screen_v(w,x,y,v.turn)
+        let owner=(z*plane+col+1)*4
+        let shade:u64=if v.shadows && occluded(w,x,y,z) {168}else{256}
+        let color=water_light(w,x,y,z,h,v.turn,shade,0.5,0.5)
+        if f.scale>=6.0 && f.view.detail>1 && !f.view.grid {
+            let samples=std.num.min(f.view.detail,4)
+            let size=1.0/samples.to_f64()
+            // Only actual submerged vertical extent, never an invented
+            // full voxel; top samples share the same physical plane.
+            cube(mut f,u,vv,h,1.0,high,6,owner,color,256)
+            for b in 0..samples {for a in 0..samples {
+                let du=a.to_f64()*size;let dv=b.to_f64()*size
+                let sample=water_light(w,x,y,z,h,v.turn,shade,du+size*0.5,dv+size*0.5)
+                cube(mut f,u+du,vv+dv,h,size,0.0,1,owner,sample,256)
+            }}
+        } else {cube(mut f,u,vv,h,1.0,high,7,owner,color,256)}
+        f.cells+=1
+    }}
+    if hydro.is_some() {if !shallow_hydro_render(w,mut f,v) {return .None}}
+    .Some(move f)
+}

@@ -1,0 +1,223 @@
+namespace vloodx.voxel
+
+priv fn shallow_owning_case(obstacle:bool)->bool {
+    let .Some(w)=shallow_grid_fixture(obstacle) else {return false}
+    let roots=liquid_ids(w)
+    let center=ix(w,2,2,1)
+    let original_id=w.cells[center].id
+    let original_next=w.next_id
+    let original_tick=w.tick
+    let original_live=w.live
+    let .Some(original)=save_world(w) else {return false}
+    if !shallow_migrate(mut w,1) || !shallow_validate_owned(w) {return false}
+    if !w.shallow_mode || w.dynamic_ix.len()!=0 || w.dynamic!=0 || w.water.wet_count!=0 || w.next_id!=original_next ||
+        w.live+roots.len()!=original_live || w.tick!=original_tick || model_hz(w)!=0 || host_grid_active(w) || host_world_contract(w).operations!=0 {return false}
+    for c in w.cells {if c.material==3 {return false}}
+    let .Some(saved)=shallow_save_owned(w) else {return false}
+    let .Some(copy)=shallow_load_owned(saved) else {return false}
+    if shallow_save_owned(copy)!=shallow_save_owned(w) || load_world(saved).is_some() || save_world(w).is_some() {return false}
+    let .Some(before)=shallow_inspect(w,2,2,1) else {return false}
+    if obstacle {
+        if before.material!=4 || before.solid_id!=original_id || !shallow_lift_owned(mut w,2,2,5,2,original_id) {return false}
+    } else if before.material!=3 || before.volume_q!=256 || before.fragments.len()!=1 || before.fragments[0].id!=original_id || !shallow_erase_owned(mut w,2,2,1) {return false}
+    let .Some(dry)=shallow_inspect(w,2,2,1) else {return false}
+    if dry.material!=0 || dry.volume_q!=0 || vloodx.shallow_fractional.total_q(w.shallow)!=2048 {return false}
+    for _ in 0..240 {
+        if !shallow_relax_owned(mut w) || vloodx.shallow_fractional.total_q(w.shallow)!=2048 || w.tick!=original_tick {return false}
+    }
+    for root in roots {
+        let expected:u64=if !obstacle && root==original_id {0}else{256}
+        if vloodx.shallow_fractional.root_mass_q(w.shallow,root)!=expected {return false}
+    }
+    if w.next_id<=original_next || w.next_id!=vloodx.shallow_fractional.next_id(w.shallow) {return false}
+    for y in 1..4 {for x in 1..4 {
+        let .Some(c)=shallow_inspect(w,x,y,1) else {return false}
+        if c.material!=3 || c.volume_q<227 || c.volume_q>228 {return false}
+    }}
+    for y in 0..5 {for x in 5..7 {
+        let .Some(c)=shallow_inspect(w,x,y,1) else {return false}
+        if c.volume_q!=0 {return false}
+    }}
+    let .Some(wet)=shallow_inspect(w,2,2,1) else {return false}
+    if wet.material!=3 || wet.volume_q!=228 || wet.fragments.len()<2 || wet.top_m<=wet.bottom_m || w.cells[center].material!=0 {return false}
+    let .Some(final)=shallow_save_owned(w) else {return false}
+    if obstacle {
+        let .Some(solid)=shallow_inspect(w,5,2,1) else {return false}
+        if solid.material!=4 || solid.solid_id!=original_id || w.cells[ix(w,5,2,1)].id!=original_id ||
+            shallow_lift_owned(mut w,5,2,2,2,original_id) || shallow_save_owned(w)!=.Some(final.clone()) {return false}
+    }
+    if put(mut w,2,2,1,4) || erase(mut w,2,2,1) || at(w,2,2,1).is_some() {return false}
+    step(mut w,true)
+    if shallow_save_owned(w)!=.Some(final.clone()) {return false}
+    let .Some(restored)=shallow_load_owned(final) else {return false}
+    for _ in 0..16 {if !shallow_relax_owned(mut restored) || !shallow_relax_owned(mut w) {return false}}
+    if shallow_save_owned(w)!=shallow_save_owned(restored) {return false}
+    // Original untouched checkpoint stays loadable as ordinary grid.
+    let .Some(legacy)=load_world(original) else {return false}
+    !legacy.shallow_mode && save_world(legacy)==.Some(original)
+}
+
+test "private owning shallow conversion retires lattice water and supports actual cell erase" {
+    assert shallow_owning_case(false)
+}
+test "private owning shallow conversion preserves actual stone identity through supported obstacle lift" {
+    assert shallow_owning_case(true)
+}
+test "private owning shallow conversion rejects unsupported legacy waves or absent floor atomically" {
+    let .Some(a)=shallow_grid_fixture(false) else {assert false;return}
+    a.water.height_q[8]=1
+    a.water.height_q[9]= -1
+    let .Some(before)=save_world(a) else {assert false;return}
+    assert !shallow_migrate(mut a,1) && save_world(a)==.Some(before)
+    let .Some(b)=shallow_grid_fixture(false) else {assert false;return}
+    assert erase(mut b,2,2,0)
+    let .Some(other)=save_world(b) else {assert false;return}
+    assert !shallow_migrate(mut b,1) && save_world(b)==.Some(other)
+}
+
+test "private owning shallow proof native ray and raster depth follow actual fractional volume" {
+    let .Some(w)=shallow_grid_fixture(false) else {assert false;return}
+    // Use a one-layer wall so the actual center top is visible in this
+    // orthographic proof camera. Tall walls otherwise occlude it correctly.
+    for z in 2..4 {for y in 0..5 {for x in 0..5 {if x==0 || x==4 || y==0 || y==4 {assert erase(mut w,x.to_i64(),y.to_i64(),z.to_i64())}}}}
+    assert shallow_migrate(mut w,1) && shallow_erase_owned(mut w,2,2,1)
+    let origin=vloodx.contact3d.v(0.25,0.25,0.45)
+    let down=vloodx.contact3d.v(0.0,0.0,-1.0)
+    let .Some(before)=shallow_ray(w,origin,down,1.0) else {assert false;return}
+    assert before.cell.material==1 && before.cell.volume_q==0
+    for _ in 0..240 {assert shallow_relax_owned(mut w)}
+    let .Some(after)=shallow_ray(w,origin,down,1.0) else {assert false;return}
+    let expected=0.1+0.1*228.0/256.0
+    assert after.cell.material==3 && after.cell.volume_q==228 && after.cell.fragments.len()==4
+    assert std.f64.abs(after.distance_m-(0.45-expected))<0.000000000001
+    let v=View{width:640,height:480,turn:0,zoom:1000,pan_x:0,pan_y:0,shadows:false,grid:false,detail:1}
+    let .Some(f)=shallow_proof_film(mut w,v) else {assert false;return}
+    let top=1.0+228.0/256.0
+    let x=f.ox.to_u64()
+    let y=(f.oy+(5.0*0.49-top*0.94)*f.scale).to_u64()
+    let owner=(ix(w,2,2,1)+1)*4
+    assert f.pixels[y*v.width+x]>>24==owner
+    let d=4.0+top*0.98/0.94+(y.to_f64()+0.5-(f.oy+(4.0*0.49-top*0.94)*f.scale))/(0.49*f.scale)
+    assert std.f64.abs(f.depth[y*v.width+x]-d)<0.000000001
+    // Production frame/query deliberately refuse the research authority.
+    assert raster_buffer(mut w,v).is_none() && geometry_query(w,origin,down,1.0).is_none()
+}
+
+test "private owning shallow checkpoint rejects forged duplicate liquid or allocator clock mismatch" {
+    let .Some(w)=shallow_grid_fixture(false) else {assert false;return}
+    let i=ix(w,2,2,1)
+    let old=w.cells[i]
+    assert shallow_migrate(mut w,1)
+    let .Some(saved)=shallow_save_owned(w) else {assert false;return}
+    let .Some(ghost)=shallow_load_owned(saved) else {assert false;return}
+    // A valid old-style grid packet could contain an old water cell. It
+    // must never be admitted alongside the authoritative fractional volume.
+    ghost.cells[i]=old
+    ghost.dynamic_ix.push(i)
+    ghost.dynamic_slots[i]=1
+    ghost.dynamic=1
+    ghost.live+=1
+    let .Some(grid)=save_grid_packet(ghost) else {assert false;return}
+    let .Some(water)=vloodx.shallow_fractional.checkpoint(w.shallow) else {assert false;return}
+    let payload=std.json.encode(ShallowOwnedPacket{version:1,grid:move grid,water:water.clone(),z:w.shallow_z,origin_tick:w.shallow_origin_tick})
+    assert shallow_load_owned(std.json.encode(GridEnvelope{sha256:grid_digest(payload),payload:move payload})).is_none()
+    let .Some(grid2)=save_grid_packet(w) else {assert false;return}
+    let clock=std.json.encode(ShallowOwnedPacket{version:1,grid:move grid2,water:move water,z:w.shallow_z,origin_tick:w.shallow_origin_tick+1})
+    assert shallow_load_owned(std.json.encode(GridEnvelope{sha256:grid_digest(clock),payload:move clock})).is_none()
+    assert shallow_save_owned(w)==.Some(saved)
+}
+
+
+test "private owning dimensioned shallow transient starts at exact physical clock and conserves water in erase and lift" {
+    for obstacle in [false,true] {
+        let .Some(w)=shallow_grid_fixture(obstacle) else {assert false;return}
+        let roots=liquid_ids(w)
+        let original=w.cells[ix(w,2,2,1)].id
+        assert shallow_migrate(mut w,1)
+        if obstacle {assert shallow_lift_owned(mut w,2,2,5,2,original)}else{assert shallow_erase_owned(mut w,2,2,1)}
+        assert shallow_enable_transient(mut w)
+        let .Some(zero)=shallow_transient_report(w) else {assert false;return}
+        assert zero.tick==0 && zero.hz==120 && w.tick==0 && zero.volume_q==2048
+        for _ in 0..120 {
+            assert shallow_tick_owned(mut w)
+            let .Some(r)=shallow_transient_report(w) else {assert false;return}
+            assert r.tick==w.tick && r.volume_q==2048 && std.f64.abs(r.residual_x)<0.00000001 && std.f64.abs(r.residual_y)<0.00000001
+        }
+        let .Some(wet)=shallow_inspect(w,2,2,1) else {assert false;return}
+        let .Some(end)=shallow_transient_report(w) else {assert false;return}
+        assert w.tick==120 && end.tick==120 && end.hz==120 && end.kinetic_j>0.0 && wet.material==3 && wet.volume_q>0
+        assert w.water.wet_count==0 && w.dynamic_ix.len()==0 && w.cells[ix(w,2,2,1)].material==0
+        for root in roots {assert vloodx.shallow_fractional.root_mass_q(w.shallow,root)==(if !obstacle && root==original {0}else{256})}
+        for y in 0..5 {for x in 5..7 {let .Some(c)=shallow_inspect(w,x,y,1) else {assert false;return};assert c.volume_q==0}}
+        if obstacle {assert w.cells[ix(w,5,2,1)].id==original && w.cells[ix(w,5,2,1)].material==4}
+        let .Some(hit)=shallow_ray(w,vloodx.contact3d.v(0.25,0.25,0.45),vloodx.contact3d.v(0.0,0.0,-1.0),1.0) else {assert false;return}
+        assert hit.cell.material==3 && hit.cell.volume_q==wet.volume_q && std.f64.abs(hit.distance_m-(0.45-wet.top_m))<0.000000000001
+        let .Some(saved)=shallow_save_owned(w) else {assert false;return}
+        assert !shallow_relax_owned(mut w) && !shallow_erase_owned(mut w,0,0,1) && !shallow_enable_transient(mut w)
+        step(mut w,true)
+        assert shallow_save_owned(w)==.Some(saved.clone()) && host_world_contract(w).operations==0 && model_hz(w)==0
+        let .Some(restored)=shallow_load_owned(saved) else {assert false;return}
+        for _ in 0..16 {assert shallow_tick_owned(mut w) && shallow_tick_owned(mut restored)}
+        assert shallow_save_owned(w)==shallow_save_owned(restored) && w.tick==136
+    }
+}
+
+priv fn running_shallow_case(obstacle:bool,moving:bool)->bool {
+    let .Some(w)=running_shallow_fixture(obstacle,moving) else {return false}
+    let .Some(before)=shallow_transient_report(w) else {return false}
+    let .Some(source)=shallow_inspect(w,2,2,1) else {return false}
+    let tick=w.tick
+    let alloc=w.next_id
+    if tick==0 || before.tick!=tick || before.edit_count!=0 {return false}
+    if obstacle {
+        if !shallow_lift_owned(mut w,2,2,5,2,source.solid_id) {return false}
+    } else if !shallow_erase_owned(mut w,2,2,1) {return false}
+    let .Some(edited)=shallow_transient_report(w) else {return false}
+    let .Some(dry)=shallow_inspect(w,2,2,1) else {return false}
+    let removed:u64=if obstacle {0}else{source.volume_q}
+    if w.tick!=tick || edited.tick!=tick || edited.edit_count!=1 || w.next_id!=alloc || dry.volume_q!=0 || dry.material!=0 ||
+        edited.volume_q+removed!=before.volume_q || edited.removed_volume_q!=removed || !shallow_validate_owned(w) {return false}
+    if obstacle {
+        let .Some(s)=shallow_inspect(w,5,2,1) else {return false}
+        if s.material!=4 || s.solid_id!=source.solid_id || edited.removed_kinetic_j!=0.0 || edited.removed_potential_j!=0.0 ||
+            edited.momentum_x!=before.momentum_x || edited.momentum_y!=before.momentum_y {return false}
+    } else {
+        if std.f64.abs(before.kinetic_j-edited.kinetic_j-edited.removed_kinetic_j)>0.000000001 ||
+            std.f64.abs(before.potential_j-edited.potential_j-edited.removed_potential_j)>0.000000001 ||
+            edited.removed_potential_j<=0.0 {return false}
+        if moving && edited.removed_kinetic_j<=0.0 {return false}
+    }
+    let .Some(cp)=shallow_save_owned(w) else {return false}
+    if shallow_erase_owned(mut w,2,2,1) || shallow_save_owned(w)!=.Some(cp.clone()) {return false}
+    let .Some(restored)=shallow_load_owned(cp) else {return false}
+    for _ in 0..120 {
+        if !shallow_tick_owned(mut w) || !shallow_tick_owned(mut restored) {return false}
+        let .Some(r)=shallow_transient_report(w) else {return false}
+        if r.volume_q+removed!=before.volume_q || std.f64.abs(r.residual_x)>0.00000001 || std.f64.abs(r.residual_y)>0.00000001 {return false}
+    }
+    let .Some(wet)=shallow_inspect(w,2,2,1) else {return false}
+    if wet.volume_q==0 || wet.material!=3 || w.cells[ix(w,2,2,1)].material!=0 || w.dynamic_ix.len()!=0 ||
+        w.tick!=tick+120 || shallow_save_owned(w)!=shallow_save_owned(restored) {return false}
+    let .Some(hit)=shallow_ray(w,vloodx.contact3d.v(0.25,0.25,0.45),vloodx.contact3d.v(0.0,0.0,-1.0),1.0) else {return false}
+    if hit.cell.material!=3 || hit.cell.volume_q!=wet.volume_q || std.f64.abs(hit.distance_m-(0.45-wet.top_m))>0.000000000001 {return false}
+    let v=View{width:640,height:480,turn:0,zoom:1000,pan_x:0,pan_y:0,shadows:false,grid:false,detail:1}
+    let .Some(f)=shallow_proof_film(mut w,v) else {return false}
+    let top=1.0+wet.volume_q.to_f64()/256.0
+    let x=f.ox.to_u64()
+    let y=(f.oy+(5.0*0.49-top*0.94)*f.scale).to_u64()
+    let owner=(ix(w,2,2,1)+1)*4
+    if f.pixels[y*v.width+x]>>24!=owner {return false}
+    let d=4.0+top*0.98/0.94+(y.to_f64()+0.5-(f.oy+(4.0*0.49-top*0.94)*f.scale))/(0.49*f.scale)
+    if std.f64.abs(f.depth[y*v.width+x]-d)>0.000000001 {return false}
+    for y in 0..5 {for x in 5..7 {let .Some(c)=shallow_inspect(w,x,y,1) else {return false};if c.volume_q!=0 {return false}}}
+    if obstacle && shallow_lift_owned(mut w,5,2,2,2,source.solid_id) {return false}
+    shallow_validate_owned(w)
+}
+test "private owning running shallow actual water removal refills on unchanged physical clock from rest and moving flow" {
+    assert running_shallow_case(false,false)
+    assert running_shallow_case(false,true)
+}
+test "private owning running shallow static obstacle lift opens actual dry capacity from rest and moving flow" {
+    assert running_shallow_case(true,false)
+    assert running_shallow_case(true,true)
+}

@@ -21,7 +21,13 @@ Vloodx is a reusable physical-pixel engine written in [Blood](https://github.com
 - **Native worlds.** Bounded 2D cellular and 3D voxel models, independent physical cubes, native sparse regions and separate oriented/continuous authorities. Sparse microcells and active scheduling keep local detail tractable.
 - **Natural phenomena.** Native surface waves, granular materials, atmospheric water transport, [bounded mixed soil/steel/quartz and water phases](docs/NATIVE-MIXED-MATERIALS.md), with explicit numerical contracts.
 - **Interactive editing.** Matter Lab exposes native state, diagnostics, topology and scene controls. Only supported native operations mutate the world.
-- **Agent-ready.** CLI, local stdio MCP, native C ABI, documented capability discovery and reproducible scenarios.
+- **Agent-ready.** CLI, local stdio MCP, native C ABI, documented capability discovery and reproducible scenarios. Development source adds [ordinary-grid native perspective frame and pick](docs/INTEGRATE.md#native-perspective-view-ordinary-3d-grid), an optical camera over the same physical world, with [bounded measured native render evidence](docs/evidence/benchmarks/2026-12-29-native-perspective/indexed-dda-qualification.md).
+
+## Vloodx: Faultline — presentation film
+
+[![Vloodx Faultline — watch the 22-second Bloodshot presentation](docs/media/vloodx-faultline-poster.png)](https://enzovezzaro.github.io/vloodx/media/vloodx-presentation.mp4)
+
+Original 22-second presentation rendered in Bloodshot (1080p60). Real native engine captures from earlier source and labeled conceptual sequences illustrate the project direction; not a benchmark or a gameplay claim. [Film verification](docs/evidence/VLOODX-FAULTLINE-VERIFICATION.json).
 
 ## Install Vloodx
 
@@ -47,7 +53,7 @@ vloodx-agent setup codex # opt-in: register MCP + integration skill
 
 For headless native 3D automation, pipe a bounded JSON world batch into `vloodx world`; see [CLI world workflow](docs/HEADLESS-WORLD-CLI.md).
 
-Agents can call the bundled native MCP tools `vloodx_simulate` and `vloodx_world` to create, edit, step and inspect isolated state. Development source at PR21 (`693ce28`) declares 15 native tools, including `vloodx_stream` for bounded empty regions, isolated sleeping-stone pages and strictly inactive cold-liquid paging. Consult capability discovery rather than assuming the published pre-alpha package has these additions. Always query `vloodx_capabilities` for the actual version and supported world operations. See the [agent-first integration guide](docs/INTEGRATE.md) and [MCP contract](agent/mcp/README.md). Registration is explicit; the installer does not change your agent settings. Use `vloodx-agent teardown codex|claude` to remove only a registration created by the helper and left unchanged.
+Agents can call the bundled native MCP tools `vloodx_simulate` and `vloodx_world` to create, edit, step and inspect isolated state. Development source declares 16 native tools, including `vloodx_stream` for bounded empty regions, isolated sleeping-stone pages and strictly inactive cold-liquid paging, and `vloodx_regionized` for bounded native cold regional ownership, actual intra-tile fluid support, guarded ranked pre-contact union with actual v3 compression histories only when final native rows remain exact, and checkpoint restart (not arbitrary coupled halos). Consult capability discovery rather than assuming the published pre-alpha package has these additions. Always query `vloodx_capabilities` for the actual version and supported world operations. See the [agent-first integration guide](docs/INTEGRATE.md) and [MCP contract](agent/mcp/README.md). Registration is explicit; the installer does not change your agent settings. Use `vloodx-agent teardown codex|claude` to remove only a registration created by the helper and left unchanged.
 
 ### Embed Vloodx in your application
 
@@ -86,6 +92,8 @@ Source audit: PR21 [`693ce28`](https://github.com/EnzoVezzaro/vloodx/commit/693c
 - **Measured native performance:** two target-M2 runs of six actual fixed-HD native landscape fixtures pass combined p95 ≤16.667 ms (max 14.115 ms, 720 measured transactions). Latest exact 5,120-element sustained mixed 600-tick Jacobi comparison has median p95 18.511 ms, above 8.333 ms. These are specific native measurements, not delivered game FPS.
 
 See [production readiness](docs/PRODUCTION-READINESS.md), [scientific conformance](docs/SEEDED-SCIENTIFIC-CONFORMANCE.md), [stream contract](docs/NATIVE-MIXED-STREAM-HOST.md), [axial elasticity](docs/NATIVE-AXIAL-MATERIAL-ELASTICITY.md), and [measured performance](docs/PERFORMANCE-120-PLAN.md).
+
+Ordinary lattice water supports conservative [connected surface refill](docs/NATIVE-WATER-REFILL.md) and bounded [finite gravity-driven spillway flow](docs/NATIVE-SPILLWAY-HYDRAULICS.md). General dry fractional wetting and free-body flotation remain open [material qualification gates](docs/MATERIAL-WORLD-GATE.md). The [native high-zoom coverage contract](docs/NATIVE-HIGH-ZOOM-COVERAGE.md) documents physical geometry, exact ownership and optional SI material shading; no sustained 120 FPS claim is made. See the [measured M2 camera-motion benchmark](docs/M2-HIGH-ZOOM-CAMERA-BENCHMARK.md) for current native latency and exact fixture. The [exact demand-filled material sampling](docs/NATIVE-DEMAND-MATERIAL-SAMPLING.md) follow-up includes full-detail and lower-detail native comparisons.
 
 ## Physics
 

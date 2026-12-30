@@ -42,6 +42,14 @@ pub struct Args {
     pub viscosity:u64 = 128
     pub radius: u64 = 0
     pub kind: u64 = 1
+    pub origin_x:f64 = 0.0
+    pub origin_y:f64 = 0.0
+    pub origin_z:f64 = 0.0
+    pub dir_x:f64 = 0.0
+    pub dir_y:f64 = 0.0
+    pub dir_z:f64 = -1.0
+    pub limit_m:f64 = 1.0
+    pub checkpoint:str = ""
 }
 
 @derive(std.Json)
@@ -55,7 +63,6 @@ pub struct StepFrame {
 }
 pub struct State {
     pub history:vloodx.voxel.FrameHistory
-    pub material_prior:Vec<u8>
     pub material_serial:u64
     pub world: vloodx.voxel.World
     pub micro_demo:vloodx.microcells.MicroWorld
@@ -83,7 +90,38 @@ priv fn demo_slice(state:State)->mcp.Tool.Result {
     mcp.Tool.Result.structured(slice) ?? mcp.Tool.Result.error("microgravity encoding failed")
 }
 
+@derive(std.Json)
+priv struct LabShallowCheckpoint { checkpoint:str }
+@derive(std.Json)
+priv struct LabShallowQuery { hit:Option<vloodx.voxel.ShallowOwnedHit> }
+
+priv fn reset_lab_history(mut state:State) {
+    state.history=vloodx.voxel.empty_history()
+    state.micro_opened=false
+    state.material_serial=state.material_serial%2147483647+1
+}
+
+// A malformed physical ray is distinguishable from a valid miss.
+priv fn shallow_ray_valid(a:Args)->bool {
+    let n=a.dir_x*a.dir_x+a.dir_y*a.dir_y+a.dir_z*a.dir_z
+    std.f64.is_finite(a.origin_x) && std.f64.is_finite(a.origin_y) && std.f64.is_finite(a.origin_z) &&
+    std.f64.is_finite(n) && n>0.0 && std.f64.is_finite(a.limit_m) && a.limit_m>0.0 && a.limit_m<=1000.0
+}
+
 priv fn run(mut state: State, args: Args) -> mcp.Tool.Result needs {std.tasks.Tasks} {
+    let shallow=vloodx.voxel.shallow_authority(state.world)
+    if shallow && args.op!="reset" && args.op!="frame" && args.op!="step" && args.op!="step_frame" && args.op!="step_live_frame" && args.op!="snapshot" && args.op!="world_contract" && args.op!="shallow_snapshot" && args.op!="shallow_inspect" && args.op!="shallow_pick" && args.op!="shallow_remove" && args.op!="shallow_lift" && args.op!="shallow_checkpoint" && args.op!="shallow_restore" {
+        return mcp.Tool.Result.error("Supported shallow pool: fractional inspect, ray, water removal, static dry lift, frame, step, checkpoint and reset only")
+    }
+    if args.op=="world_contract" {return mcp.Tool.Result.structured(vloodx.voxel.host_world_contract(state.world)) ?? mcp.Tool.Result.error("contract encoding failed")}
+    if args.op=="shallow_restore" {
+        if std.bytes.of_str(args.checkpoint).len()>16777216 {return mcp.Tool.Result.error("shallow checkpoint exceeds quota")}
+        let .Some(world)=vloodx.voxel.load_world(args.checkpoint) else {return mcp.Tool.Result.error("invalid shallow checkpoint")}
+        if !vloodx.voxel.shallow_authority(world) {return mcp.Tool.Result.error("supported shallow checkpoint required")}
+        state.world=move world
+        reset_lab_history(mut state)
+        return mcp.Tool.Result.structured(vloodx.voxel.raster_snapshot(state.world)) ?? mcp.Tool.Result.error("snapshot_encoding_failed")
+    }
     if vloodx.voxel.mixed_authority(state.world) && args.op!="frame" && args.op!="step" && args.op!="step_frame" && args.op!="step_live_frame" && args.op!="reset" && args.op!="snapshot" && args.op!="resize_blocks" && args.op!="mixed_inspect" && args.op!="mixed_heat" {return mcp.Tool.Result.error("Mixed authority supports inspect, heat, resize, step, frame and reset only")}
     if vloodx.voxel.independent_cubes(state.world) && args.op!="frame" && args.op!="step" && args.op!="step_frame" && args.op!="step_live_frame" && args.op!="reset" && args.op!="snapshot" && args.op!="resize_blocks" && args.op!="cube_inspect" && args.op!="cube_release" {return mcp.Tool.Result.error("independent body mode supports physical resize, hand, step, frame and reset; full environment coupling pending")}
     if vloodx.voxel.rigid_scene(state.world) && args.op!="frame" && args.op!="step" && args.op!="step_frame" && args.op!="step_live_frame" && args.op!="reset" && args.op!="snapshot" && args.op!="micro_demo" && args.op!="micro_demo_step" {
@@ -91,13 +129,14 @@ priv fn run(mut state: State, args: Args) -> mcp.Tool.Result needs {std.tasks.Ta
     }
     match args.op {
         "reset" => {
-            let .Some(w)=vloodx.voxel.scenario(args.scenario) else { return mcp.Tool.Result.error("scenario must be 0..19") }
+            let .Some(w)=if args.scenario==20 || args.scenario==21 {vloodx.voxel.shallow_supported_pool(args.scenario==21)} else {vloodx.voxel.scenario(args.scenario)} else { return mcp.Tool.Result.error("scenario must be 0..21") }
+            if vloodx.voxel.shallow_authority(w) && (args.edge_dmm!=0 && args.edge_dmm!=1000 || args.cell_mm!=0 && args.cell_mm!=100 || args.edge_dmm!=0 && args.cell_mm!=0 || args.gravity_mm!=9810) {return mcp.Tool.Result.error("Supported shallow pool requires fixed 100 mm cell and 9810 mm/s² gravity")}
             if vloodx.voxel.mixed_authority(w) && (args.edge_dmm!=0 || args.cell_mm!=0 || args.gravity_mm!=9810) {return mcp.Tool.Result.error("Mixed tank has a fixed domain and gravity; resize bodies after reset")}
-            if args.edge_dmm!=0 {
+            if args.edge_dmm!=0 && !vloodx.voxel.shallow_authority(w) {
                 if args.cell_mm!=0 || !vloodx.voxel.configure_edge(mut w,args.edge_dmm,args.gravity_mm) {
                     return mcp.Tool.Result.error("choose only one base edge between 0.0001 and 1 metre")
                 }
-            } else if args.cell_mm!=0 || args.gravity_mm!=9810 {
+            } else if !vloodx.voxel.shallow_authority(w) && (args.cell_mm!=0 || args.gravity_mm!=9810) {
                 if !vloodx.voxel.configure(mut w,args.cell_mm,args.gravity_mm) {
                     return mcp.Tool.Result.error("voxel profile requires 50..1000 mm and gravity 1000..25000 mm/s²")
                 }
@@ -105,9 +144,33 @@ priv fn run(mut state: State, args: Args) -> mcp.Tool.Result needs {std.tasks.Ta
             if args.divisions<1 || args.divisions>10000 { return mcp.Tool.Result.error("divisions must be 1..10000") }
             state.divisions=args.divisions
             state.world = move w
-            state.micro_opened=false
-            state.material_prior=[]
-            state.material_serial=state.material_serial%2147483647+1
+            reset_lab_history(mut state)
+        },
+        "shallow_snapshot" => {
+            let .Some(snapshot)=vloodx.voxel.shallow_snapshot(state.world) else {return mcp.Tool.Result.error("supported shallow authority required")}
+            return mcp.Tool.Result.structured(snapshot) ?? mcp.Tool.Result.error("snapshot encoding failed")
+        },
+        "shallow_inspect" => {
+            if args.x<0 || args.y<0 || args.z<0 {return mcp.Tool.Result.error("invalid shallow coordinate")}
+            let .Some(cell)=vloodx.voxel.shallow_cell(state.world,args.x.to_u64(),args.y.to_u64(),args.z.to_u64()) else {return mcp.Tool.Result.error("unsupported shallow coordinate")}
+            return mcp.Tool.Result.structured(cell) ?? mcp.Tool.Result.error("cell encoding failed")
+        },
+        "shallow_pick" => {
+            if !shallow || !shallow_ray_valid(args) {return mcp.Tool.Result.error("invalid shallow ray")}
+            let origin=vloodx.contact3d.Vec3{x:args.origin_x,y:args.origin_y,z:args.origin_z}
+            let direction=vloodx.contact3d.Vec3{x:args.dir_x,y:args.dir_y,z:args.dir_z}
+            return mcp.Tool.Result.structured(LabShallowQuery{hit:vloodx.voxel.shallow_pick(state.world,origin,direction,args.limit_m)}) ?? mcp.Tool.Result.error("ray encoding failed")
+        },
+        "shallow_remove" => {
+            if args.x<0 || args.y<0 || args.z<0 || !vloodx.voxel.shallow_remove_water(mut state.world,args.x.to_u64(),args.y.to_u64(),args.z.to_u64()) {return mcp.Tool.Result.error("unsupported shallow water removal; world unchanged")}
+        },
+        "shallow_lift" => {
+            if args.x<0 || args.y<0 || args.tx<0 || args.ty<0 || !vloodx.voxel.shallow_lift_static(mut state.world,args.x.to_u64(),args.y.to_u64(),args.tx.to_u64(),args.ty.to_u64(),args.id) {return mcp.Tool.Result.error("unsupported or stale shallow static lift; world unchanged")}
+        },
+        "shallow_checkpoint" => {
+            if !shallow {return mcp.Tool.Result.error("supported shallow authority required")}
+            let .Some(checkpoint)=vloodx.voxel.save_world(state.world) else {return mcp.Tool.Result.error("shallow checkpoint unavailable")}
+            return mcp.Tool.Result.structured(LabShallowCheckpoint{checkpoint:move checkpoint}) ?? mcp.Tool.Result.error("checkpoint encoding failed")
         },
         "resize_blocks" => {
             if vloodx.voxel.resize_target_hz(state.world)==120 && (args.edge_dmm<200 || args.edge_dmm>4000) {return mcp.Tool.Result.error("Mixed physical edge must be 20..400 mm")}
@@ -200,7 +263,11 @@ priv fn run(mut state: State, args: Args) -> mcp.Tool.Result needs {std.tasks.Ta
         },
         "step" => {
             if args.steps < 1 || args.steps > 5 { return mcp.Tool.Result.error("steps must be 1..5") }
-            for _ in 0..args.steps { vloodx.voxel.step(mut state.world,args.cached) }
+            for _ in 0..args.steps {
+                let before=vloodx.voxel.world_tick(state.world)
+                vloodx.voxel.step(mut state.world,args.cached)
+                if shallow && vloodx.voxel.world_tick(state.world)!=before+1 {return mcp.Tool.Result.error("native shallow step rejected; prior successful ticks retained")}
+            }
         },
         "erase" => {
             if args.radius>3 || args.x<0 || args.y<0 || args.z<0 || args.x>191 || args.y>127 || args.z>95 {
@@ -227,10 +294,14 @@ priv fn run(mut state: State, args: Args) -> mcp.Tool.Result needs {std.tasks.Ta
                 let max_steps=if args.op=="step_live_frame" {30}else{5}
                 if args.steps<1 || args.steps>max_steps {return mcp.Tool.Result.error("invalid bounded native step batch")}
                 if !vloodx.voxel.view_valid(v) {return mcp.Tool.Result.error("unsupported native view")}
-                for _ in 0..args.steps {vloodx.voxel.step(mut state.world,args.cached)}
-                if args.compact {
+                for _ in 0..args.steps {
+                    let before=vloodx.voxel.world_tick(state.world)
+                    vloodx.voxel.step(mut state.world,args.cached)
+                    if shallow && vloodx.voxel.world_tick(state.world)!=before+1 {return mcp.Tool.Result.error("native shallow step rejected; prior successful ticks retained")}
+                }
+                if args.compact && !shallow {
                     let d=args.material_base>0 && args.material_base==state.material_serial
-                    let packet=vloodx.voxel.playback_snapshot(state.world,mut state.material_prior,d)
+                    let packet=vloodx.voxel.playback_snapshot_cached(mut state.world,d)
                     state.material_serial=state.material_serial%2147483647+1
                     let .Some(frame)=vloodx.voxel.next_frame_parallel(mut state.world,v,mut state.history,args.base) else {return mcp.Tool.Result.error("unsupported native view")}
                     return mcp.Tool.Result.structured(StepFrame {snapshot:move packet.state,frame:move frame,material_patch:move packet.material_patch,material_delta:packet.material_delta,material_serial:state.material_serial,material_base:if packet.material_delta {args.material_base} else {0}}) ?? mcp.Tool.Result.error("step_frame_encoding_failed")
@@ -325,8 +396,8 @@ priv fn main_loop() -> u8 needs {std.sys.Stdio,std.tasks.Tasks} {
     try {
         let .Some(world)=vloodx.voxel.scenario(0) else { return 1 }
         let .Some(demo)=vloodx.microcells.new(1,1,1,1,1) else { return 1 }
-        let state=State { history:vloodx.voxel.empty_history(),material_prior:[],material_serial:0,world: move world,micro_demo:move demo,divisions:100,micro_opened:false,micro_x:0,micro_y:0,micro_z:0 }
-        let schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["reset","resize_blocks","mixed_inspect","mixed_heat","cube_inspect","cube_release","resolution","step","step_frame","step_live_frame","erase","frame","release","move","paint","inspect","snapshot","effect","stop_effect","weather_start","weather_stop","throw","drop","ripple","hydro","cfd","breeze","shower","freeze","melt","evaporate","condense","resistance","cut_column","micro_open","micro_slice","micro_set","micro_activate","micro_demo","micro_demo_step"]},"divisions":{"type":"integer","minimum":1,"maximum":10000},"edge_dmm":{"type":"integer","minimum":1,"maximum":10000},"cell_mm":{"type":"integer","minimum":0,"maximum":1000},"gravity_mm":{"type":"integer","minimum":1000,"maximum":25000},"scenario":{"type":"integer","minimum":0,"maximum":19},"steps":{"type":"integer","minimum":1,"maximum":240},"cached":{"type":"boolean"},"compact":{"type":"boolean"},"x":{"type":"integer","minimum":0,"maximum":9999},"y":{"type":"integer","minimum":0,"maximum":9999},"z":{"type":"integer","minimum":0,"maximum":9999},"base":{"type":"integer","minimum":0,"maximum":2147483647},"material_base":{"type":"integer","minimum":0,"maximum":2147483647},"fw":{"type":"integer","minimum":96,"maximum":1920},"fh":{"type":"integer","minimum":96,"maximum":1280},"fit_width":{"type":"integer","minimum":0,"maximum":1920},"fit_height":{"type":"integer","minimum":0,"maximum":1280},"zoom":{"type":"integer","minimum":1,"maximum":16000},"pan_x":{"type":"integer","minimum":-100000,"maximum":100000},"pan_y":{"type":"integer","minimum":-100000,"maximum":100000},"grid":{"type":"boolean"},"shadows":{"type":"boolean"},"detail":{"type":"integer","enum":[0,1,2,4,8,16]},"dx":{"type":"integer","minimum":-1000000,"maximum":1000000},"dy":{"type":"integer","minimum":-1000000,"maximum":1000000},"reach":{"type":"integer","minimum":-192,"maximum":192},"turn":{"type":"integer","minimum":0,"maximum":3},"tx":{"type":"integer","minimum":0,"maximum":191},"ty":{"type":"integer","minimum":0,"maximum":127},"tz":{"type":"integer","minimum":0,"maximum":95},"id":{"type":"integer","minimum":1},"delta_j":{"type":"number","minimum":-100000000,"maximum":100000000},"body_index":{"type":"integer","minimum":0},"material":{"type":"integer","enum":[0,1,2,3,4,5,6,7,8,9,10,11,12,20,25,26,27,28]},"viscosity":{"type":"integer","minimum":64,"maximum":1024},"radius":{"type":"integer","minimum":0,"maximum":3},"kind":{"type":"integer","minimum":1,"maximum":13}},"required":["op"]}"#)?
+        let state=State { history:vloodx.voxel.empty_history(),material_serial:0,world: move world,micro_demo:move demo,divisions:100,micro_opened:false,micro_x:0,micro_y:0,micro_z:0 }
+        let schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"properties":{"op":{"type":"string","enum":["world_contract","shallow_snapshot","shallow_inspect","shallow_pick","shallow_remove","shallow_lift","shallow_checkpoint","shallow_restore","reset","resize_blocks","mixed_inspect","mixed_heat","cube_inspect","cube_release","resolution","step","step_frame","step_live_frame","erase","frame","release","move","paint","inspect","snapshot","effect","stop_effect","weather_start","weather_stop","throw","drop","ripple","hydro","cfd","breeze","shower","freeze","melt","evaporate","condense","resistance","cut_column","micro_open","micro_slice","micro_set","micro_activate","micro_demo","micro_demo_step"]},"divisions":{"type":"integer","minimum":1,"maximum":10000},"edge_dmm":{"type":"integer","minimum":1,"maximum":10000},"cell_mm":{"type":"integer","minimum":0,"maximum":1000},"gravity_mm":{"type":"integer","minimum":1000,"maximum":25000},"scenario":{"type":"integer","minimum":0,"maximum":21},"steps":{"type":"integer","minimum":1,"maximum":240},"cached":{"type":"boolean"},"compact":{"type":"boolean"},"x":{"type":"integer","minimum":0,"maximum":9999},"y":{"type":"integer","minimum":0,"maximum":9999},"z":{"type":"integer","minimum":0,"maximum":9999},"base":{"type":"integer","minimum":0,"maximum":2147483647},"material_base":{"type":"integer","minimum":0,"maximum":2147483647},"fw":{"type":"integer","minimum":96,"maximum":1920},"fh":{"type":"integer","minimum":96,"maximum":1280},"fit_width":{"type":"integer","minimum":0,"maximum":1920},"fit_height":{"type":"integer","minimum":0,"maximum":1280},"zoom":{"type":"integer","minimum":1,"maximum":16000},"pan_x":{"type":"integer","minimum":-100000,"maximum":100000},"pan_y":{"type":"integer","minimum":-100000,"maximum":100000},"grid":{"type":"boolean"},"shadows":{"type":"boolean"},"detail":{"type":"integer","enum":[0,1,2,4,8,16]},"dx":{"type":"integer","minimum":-1000000,"maximum":1000000},"dy":{"type":"integer","minimum":-1000000,"maximum":1000000},"reach":{"type":"integer","minimum":-192,"maximum":192},"turn":{"type":"integer","minimum":0,"maximum":3},"tx":{"type":"integer","minimum":0,"maximum":191},"ty":{"type":"integer","minimum":0,"maximum":127},"tz":{"type":"integer","minimum":0,"maximum":95},"id":{"type":"integer","minimum":1},"delta_j":{"type":"number","minimum":-100000000,"maximum":100000000},"body_index":{"type":"integer","minimum":0},"material":{"type":"integer","enum":[0,1,2,3,4,5,6,7,8,9,10,11,12,20,25,26,27,28]},"viscosity":{"type":"integer","minimum":64,"maximum":1024},"radius":{"type":"integer","minimum":0,"maximum":3},"kind":{"type":"integer","minimum":1,"maximum":13},"origin_x":{"type":"number"},"origin_y":{"type":"number"},"origin_z":{"type":"number"},"dir_x":{"type":"number"},"dir_y":{"type":"number"},"dir_z":{"type":"number"},"limit_m":{"type":"number","exclusiveMinimum":0,"maximum":1000},"checkpoint":{"type":"string","maxLength":16777216}},"required":["op"]}"#)?
         let catalog=mcp.Catalog.new(tools:[mcp.Tool.new("vloodx_lab","Operate an isolated in-memory voxel simulation. Reset, step, edit or inspect. No disk access.",move schema)])?
         let session=mcp.Session.new(mcp.Session.Config.new("vloodx-lab","0.7.5"),move catalog)?
         let runner=mcp.stdio.Runner.new()
@@ -348,5 +419,90 @@ priv fn main_loop() -> u8 needs {std.sys.Stdio,std.tasks.Tasks} {
     } catch {
         mcp.Error { message,.. } => { std.sys.Stdio.eprintln("vloodx-lab: $message"); 1 },
         mcp.stdio.Error { message,.. } => { std.sys.Stdio.eprintln("vloodx-lab: $message"); 1 },
+    }
+}
+
+test "native Lab material row baseline only follows accepted serial and resets with new world" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(world)=vloodx.voxel.new(12,9,8) else {assert false;return}
+        vloodx.voxel.box_fill(mut world,0,0,0,12,9,1,1)
+        let .Some(demo)=vloodx.microcells.new(1,1,1,1,1) else {assert false;return}
+        let state=State{history:vloodx.voxel.empty_history(),material_serial:0,world:move world,micro_demo:move demo,divisions:100,micro_opened:false,micro_x:0,micro_y:0,micro_z:0}
+        let args=Args{op:"step_live_frame",compact:true,fw:96,fh:96,material_base:0}
+        let result=run(mut state,args)
+        let .Some(json)=result.structured else {assert false;return}
+        let .Ok(first)=try std.json.decode<StepFrame>(json.as_str()) else {assert false;return}
+        assert !first.material_delta && first.material_base==0 && first.material_serial==1
+        assert first.snapshot.runs.len()>0
+        assert vloodx.voxel.put(mut state.world,1,1,1,4)
+        args.material_base=first.material_serial
+        args.base=first.frame.serial
+        let result=run(mut state,args)
+        let .Some(json)=result.structured else {assert false;return}
+        let .Ok(next)=try std.json.decode<StepFrame>(json.as_str()) else {assert false;return}
+        assert next.material_delta && next.material_base==1 && next.material_serial==2
+        assert next.snapshot.runs.len()==0 && next.material_patch.len()>0
+        // Same view but stale material base must receive a complete stream.
+        let result=run(mut state,args)
+        let .Some(json)=result.structured else {assert false;return}
+        let .Ok(stale)=try std.json.decode<StepFrame>(json.as_str()) else {assert false;return}
+        assert !stale.material_delta && stale.material_base==0 && stale.material_serial==3
+        assert stale.snapshot.runs.len()>0
+        // Mutable authoritative state starts fresh even when dimensions
+        // are identical. Keep serial protocol monotonic as a Lab reset.
+        let .Some(replacement)=vloodx.voxel.new(12,9,8) else {assert false;return}
+        state.world=move replacement
+        args.material_base=stale.material_serial
+        let result=run(mut state,args)
+        let .Some(json)=result.structured else {assert false;return}
+        let .Ok(fresh)=try std.json.decode<StepFrame>(json.as_str()) else {assert false;return}
+        assert !fresh.material_delta && fresh.material_base==0 && fresh.material_serial==4
+        assert fresh.snapshot.runs==[864u64,0]
+        args.material_base=fresh.material_serial
+        let result=run(mut state,args)
+        let .Some(json)=result.structured else {assert false;return}
+        let .Ok(same)=try std.json.decode<StepFrame>(json.as_str()) else {assert false;return}
+        assert same.material_delta && same.material_base==4 && same.material_serial==5 && same.material_patch.len()==0
+    }
+}
+
+test "native Lab material row baseline preserves supported pool full packets reset restore and actual fractional frame" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(world)=vloodx.voxel.new(7,5,5) else {assert false;return}
+        let .Some(demo)=vloodx.microcells.new(1,1,1,1,1) else {assert false;return}
+        let state=State{history:vloodx.voxel.empty_history(),material_serial:0,world:move world,micro_demo:move demo,divisions:100,micro_opened:false,micro_x:0,micro_y:0,micro_z:0}
+        let initial=run(mut state,Args{op:"step_live_frame",compact:true,fw:96,fh:96})
+        assert initial.structured.is_some() && state.material_serial==1
+        for scene in [20u64,21u64] {
+            let reset=run(mut state,Args{op:"reset",scenario:scene})
+            assert reset.structured.is_some() && vloodx.voxel.shallow_authority(state.world)
+            let accepted=state.material_serial
+            for _ in 0..24 {vloodx.voxel.step(mut state.world,true)}
+            if scene==20 {
+                let changed=run(mut state,Args{op:"shallow_remove",x:2,y:2,z:1})
+                assert changed.structured.is_some()
+            } else {
+                let .Some(block)=vloodx.voxel.shallow_cell(state.world,2,2,1) else {assert false;return}
+                let changed=run(mut state,Args{op:"shallow_lift",x:2,y:2,tx:5,ty:2,id:block.solid_id})
+                assert changed.structured.is_some()
+            }
+            let request=Args{op:"step_live_frame",compact:true,material_base:accepted,fw:96,fh:96}
+            let result=run(mut state,request)
+            let .Some(object)=result.structured else {assert false;return}
+            let .Ok(packet)=try std.json.decode<StepFrame>(object.as_str()) else {assert false;return}
+            assert !packet.material_delta && packet.material_base==0 && packet.material_serial==0 && packet.material_patch.len()==0
+            assert state.material_serial==accepted && packet.snapshot.tick==25 && packet.frame.tick==25
+            assert std.json.encode(packet.snapshot)==std.json.encode(vloodx.voxel.raster_snapshot(state.world))
+            let .Some(saved)=vloodx.voxel.save_world(state.world) else {assert false;return}
+            let restore=run(mut state,Args{op:"shallow_restore",checkpoint:saved})
+            assert restore.structured.is_some() && state.material_serial==accepted+1
+            request.base=packet.frame.serial
+            let result=run(mut state,request)
+            let .Some(object)=result.structured else {assert false;return}
+            let .Ok(fresh)=try std.json.decode<StepFrame>(object.as_str()) else {assert false;return}
+            assert !fresh.material_delta && fresh.material_serial==0 && fresh.material_base==0
+            assert !fresh.frame.delta && fresh.frame.tick==26 && fresh.snapshot.tick==26
+            assert std.json.encode(fresh.snapshot)==std.json.encode(vloodx.voxel.raster_snapshot(state.world))
+        }
     }
 }

@@ -1,0 +1,102 @@
+namespace vloodx.sdk
+
+// One managed source handle becomes one regionized authority. The full
+// regional reservation is conservative and retained for its lifetime.
+priv const REGIONIZED_UNITS:u64=1048576
+@export("vloodx_regionized_prepare")
+pub fn regionized_prepare(source:u64,span:u32,clock_bytes:[u8],mut output:[u8])->u64 {
+    let .Some(maybe)=residency_clock(clock_bytes) else {return 0}
+    let .Some(clock)=maybe else {return 0}
+    let text=std.hot.try_with_box<vloodx.voxel.World,str>(source,|w| {
+        let .Some(p)=vloodx.voxel.prepare_regionized_mixed(w,span.to_u64(),clock) else {return ""}
+        std.json.encode(p)
+    }) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_session_regionized_open")
+pub fn session_regionized_open(context:u64,source:u64,span:u32,clock_bytes:[u8],token_bytes:[u8])->u64 {
+    let .Some(maybe)=residency_clock(clock_bytes) else {return 0}
+    let .Some(clock)=maybe else {return 0}
+    if token_bytes.len()!=64 {return 0}
+    let .Some(token)=read_text(token_bytes) else {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let handle=0u64
+    for i in 0..s.children.len() {
+        let c=s.children[i];if c.kind!=1||c.handle!=source {continue}
+        let reserve=std.num.max(c.units,REGIONIZED_UNITS);let extra=reserve-c.units
+        if extra>s.max_units-s.used_units {break}
+        let .Some(candidate)=std.hot.try_with_box<vloodx.voxel.World,Option<vloodx.voxel.RegionizedMixedWorld>>(source,|w| {
+            vloodx.voxel.stage_regionized_host(w,span.to_u64(),clock,token)
+        }) ?? .None else {break}
+        let .Ok(next)=std.hot.try_box_new<vloodx.voxel.RegionizedMixedWorld>(move candidate) else {break}
+        if !drop_child(c) {let _=std.hot.try_box_drop<vloodx.voxel.RegionizedMixedWorld>(next);break}
+        s.children[i]=Child{handle:next,kind:7,units:reserve};s.used_units+=extra;handle=next;break
+    }
+    if settle(context,move s) {handle}else{0}
+}
+@export("vloodx_regionized_snapshot")
+pub fn regional_snapshot(handle:u64,mut output:[u8])->u64 {
+    let text=std.hot.try_with_box<vloodx.voxel.RegionizedMixedWorld,str>(handle,|w| {std.json.encode(vloodx.voxel.regionized_snapshot(w))}) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_regionized_pose")
+pub fn regional_pose(handle:u64,id:u64,mut output:[u8])->u64 {
+    let text=std.hot.try_with_box<vloodx.voxel.RegionizedMixedWorld,str>(handle,|w| {
+        let .Some(p)=vloodx.voxel.regionized_pose(w,id) else {return ""};std.json.encode(p)
+    }) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_regionized_advance")
+pub fn regional_advance(handle:u64,elapsed_ns:u64,auto_merge:u32,mut output:[u8])->u64 {
+    if output.len()<512||auto_merge>1 {return 0}
+    let text=std.hot.try_with_box_mut<vloodx.voxel.RegionizedMixedWorld,str>(handle,|mut w| {
+        let plan=if auto_merge==1 {vloodx.voxel.advance_regionized_auto_merge(mut w,elapsed_ns)}else{vloodx.voxel.advance_regionized_mixed(mut w,elapsed_ns)}
+        let .Some(p)=plan else {return ""};std.json.encode(p)
+    }) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_regionized_merge_prepare")
+pub fn regional_merge_prepare(handle:u64,first:u64,second:u64,mut output:[u8])->u64 {
+    let text=std.hot.try_with_box<vloodx.voxel.RegionizedMixedWorld,str>(handle,|w| {
+        let .Some(p)=vloodx.voxel.prepare_regionized_merge(w,first,second) else {return ""};std.json.encode(p)
+    }) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_regionized_merge_commit")
+pub fn regional_merge_commit(handle:u64,first:u64,second:u64,token_bytes:[u8])->u32 {
+    if token_bytes.len()!=64 {return 0};let .Some(token)=read_text(token_bytes) else {return 0}
+    std.hot.try_with_box_mut<vloodx.voxel.RegionizedMixedWorld,u32>(handle,|mut w| {if vloodx.voxel.commit_regionized_merge(mut w,first,second,token) {1u32}else{0u32}}) ?? 0
+}
+@export("vloodx_regionized_checkpoint")
+pub fn regional_checkpoint(handle:u64,mut output:[u8])->u64 {
+    let text=std.hot.try_with_box<vloodx.voxel.RegionizedMixedWorld,str>(handle,|w| {vloodx.voxel.save_regionized_mixed(w) ?? ""}) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_session_regionized_retire")
+pub fn session_regionized_retire(context:u64,handle:u64,input:[u8])->u32 {
+    if input.len()==0||input.len()>vloodx.voxel.REGIONIZED_CHECKPOINT_LIMIT {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let done=false
+    for i in 0..s.children.len() {
+        let c=s.children[i];if c.kind!=7||c.handle!=handle {continue}
+        let .Some(cp)=read_stream_text(input) else {break}
+        let equal=std.hot.try_with_box<vloodx.voxel.RegionizedMixedWorld,bool>(handle,|w| {vloodx.voxel.save_regionized_mixed(w)==.Some(cp.clone())}) ?? false
+        if !equal||!drop_child(c) {break}
+        let _=s.children.swap_remove(i) ?? c;s.used_units-=c.units;done=true;break
+    }
+    if settle(context,move s)&&done {1}else{0}
+}
+@export("vloodx_session_regionized_load")
+pub fn session_regionized_load(context:u64,input:[u8])->u64 {
+    if input.len()==0||input.len()>vloodx.voxel.REGIONIZED_CHECKPOINT_LIMIT {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let child=0u64
+    if admit(s,REGIONIZED_UNITS) {
+        if read_stream_text(input) is .Some(cp) {
+            if vloodx.voxel.load_regionized_mixed(cp) is .Some(w) {
+                if std.hot.try_box_new<vloodx.voxel.RegionizedMixedWorld>(move w) is .Ok(h) {child=h}
+            }
+        }
+    }
+    finish_create(context,move s,7,REGIONIZED_UNITS,child)
+}

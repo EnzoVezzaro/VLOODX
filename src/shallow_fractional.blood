@@ -1,0 +1,311 @@
+namespace vloodx.shallow_fractional
+
+// Independent bounded native research authority: one supported flat-bed layer.
+// No owning voxel.World integration, alternate render, or claimed transient CFD.
+pub const Q:u64=256
+priv const MAX_ROOTS:u64=256
+priv const MAX_SHARES:u64=65536
+priv const MAX_RETIRED:u64=65536
+priv const MAX_ID:u64=1000000000
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Root {pub id:u64,pub removed_q:u64}
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Fragment {pub id:u64,pub root:u64,pub cell:u64,pub q:u64}
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Retired {pub id:u64,pub root:u64,pub successor:u64,pub q:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct World {
+    priv version:u64
+    priv width:u64
+    priv depth:u64
+    priv pitch_dmm:u64
+    priv tick:u64
+    priv next_id:u64
+    priv flux_q:u64
+    priv solids:Vec<u64>
+    priv roots:Vec<Root>
+    priv fragments:Vec<Fragment>
+    priv retired:Vec<Retired>
+}
+@derive(std.Json)
+pub struct CellView {pub material:u64,pub solid_id:u64,pub volume_q:u64,pub bottom_m:f64,pub top_m:f64,pub fragments:Vec<Fragment>}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Envelope {payload:str,sha256:str}
+
+pub fn new(width:u64,depth:u64,pitch_dmm:u64)->Option<World> {
+    if width<2 || width>16 || depth<2 || depth>16 || pitch_dmm<1 || pitch_dmm>10000 {return .None}
+    .Some(World{version:1,width,depth,pitch_dmm,tick:0,next_id:1,flux_q:0,solids:Vec.filled(width*depth,0),roots:[],fragments:[],retired:[]})
+}
+priv fn clone_world(w:World)->World {
+    World{version:w.version,width:w.width,depth:w.depth,pitch_dmm:w.pitch_dmm,tick:w.tick,next_id:w.next_id,flux_q:w.flux_q,solids:w.solids.clone(),roots:w.roots.clone(),fragments:w.fragments.clone(),retired:w.retired.clone()}
+}
+// Owning integration accessors. Reservation leaves original identities
+// unchanged and prevents allocating across the owning grid's existing IDs.
+pub fn reserve_ids(mut w:World,next:u64)->bool {
+    if next<w.next_id || next>MAX_ID {return false}
+    w.next_id=next
+    true
+}
+pub fn next_id(w:World)->u64 {w.next_id}
+pub fn ticks(w:World)->u64 {w.tick}
+pub fn width(w:World)->u64 {w.width}
+pub fn depth(w:World)->u64 {w.depth}
+pub fn pitch_dmm(w:World)->u64 {w.pitch_dmm}
+pub fn water_identity_exists(w:World,id:u64)->bool {
+    if root_slot(w,id).is_some() {return true}
+    for f in w.fragments {if f.id==id {return true}}
+    for f in w.retired {if f.id==id {return true}}
+    false
+}
+pub fn validate_world(w:World)->bool {valid(w)}
+pub fn root_count(w:World)->u64 {w.roots.len()}
+pub fn active_root_count(w:World)->u64 {
+    let count:u64=0
+    for r in w.roots {if root_mass_q(w,r.id)>0 {count+=1}}
+    count
+}
+pub fn fragment_count(w:World)->u64 {w.fragments.len()}
+pub fn retired_count(w:World)->u64 {w.retired.len()}
+pub fn volume_q(w:World,cell:u64)->u64 {
+    let q:u64=0
+    for f in w.fragments {if f.cell==cell {q+=f.q}}
+    q
+}
+pub fn total_q(w:World)->u64 {
+    let q:u64=0
+    for f in w.fragments {q+=f.q}
+    q
+}
+pub fn root_mass_q(w:World,id:u64)->u64 {
+    let q:u64=0
+    for f in w.fragments {if f.root==id {q+=f.q}}
+    q
+}
+priv fn root_slot(w:World,id:u64)->Option<u64> {
+    for i in 0..w.roots.len() {if w.roots[i].id==id {return .Some(i)}}
+    .None
+}
+priv fn fresh_id(w:World,id:u64)->bool {
+    id>=w.next_id && id<MAX_ID
+}
+pub fn inspect(w:World,cell:u64)->Option<CellView> {
+    if cell>=w.solids.len() {return .None}
+    let f:Vec<Fragment>=[]
+    for share in w.fragments {if share.cell==cell {f.push(share)}}
+    let q=volume_q(w,cell)
+    let material:u64=if w.solids[cell]!=0 {1}else if q>0 {3}else{0}
+    let h=if material==1 {w.pitch_dmm.to_f64()/10000.0}else{w.pitch_dmm.to_f64()/10000.0*q.to_f64()/Q.to_f64()}
+    .Some(CellView{material,solid_id:w.solids[cell],volume_q:q,bottom_m:0.0,top_m:h,fragments:move f})
+}
+pub fn put_solid(mut w:World,cell:u64,id:u64)->bool {
+    if cell>=w.solids.len() || w.solids[cell]!=0 || volume_q(w,cell)!=0 || !fresh_id(w,id) {return false}
+    w.solids[cell]=id
+    w.next_id=id+1
+    true
+}
+pub fn put_water(mut w:World,cell:u64,id:u64)->bool {
+    if cell>=w.solids.len() || w.solids[cell]!=0 || volume_q(w,cell)!=0 || !fresh_id(w,id) || w.roots.len()>=MAX_ROOTS || w.fragments.len()>=MAX_SHARES {return false}
+    w.roots.push(Root{id,removed_q:0})
+    w.fragments.push(Fragment{id,root:id,cell,q:Q})
+    w.next_id=id+1
+    true
+}
+pub fn lift_solid(mut w:World,from:u64,to:u64,id:u64)->bool {
+    if id==0 || from>=w.solids.len() || to>=w.solids.len() || w.solids[from]!=id || w.solids[to]!=0 || volume_q(w,to)!=0 {return false}
+    w.solids[from]=0
+    w.solids[to]=id
+    true
+}
+pub fn erase_water(mut w:World,cell:u64)->bool {
+    let q=volume_q(w,cell)
+    if cell>=w.solids.len() || q==0 {return false}
+    let count:u64=0
+    for f in w.fragments {if f.cell==cell {count+=1}}
+    if count>MAX_RETIRED-w.retired.len() {return false}
+    let next=clone_world(w)
+    let i:u64=0
+    while i<next.fragments.len() {
+        let f=next.fragments[i]
+        if f.cell!=cell {i+=1;continue}
+        let .Some(root)=root_slot(next,f.root) else {return false}
+        next.roots[root].removed_q+=f.q
+        next.retired.push(Retired{id:f.id,root:f.root,successor:0,q:f.q})
+        let _=next.fragments.swap_remove(i) ?? f
+    }
+    if !valid(next) {return false}
+    w=move next
+    true
+}
+priv fn adjacent(w:World,a:u64,b:u64)->bool {
+    a<w.solids.len() && b<w.solids.len() &&
+        ((a/w.width==b/w.width && (a+1==b || b+1==a)) || a+w.width==b || b+w.width==a)
+}
+// Transfer actual volume through a shared face. The existing root ID never
+// changes. A new fragment ID exists only for a physical partial split into
+// another cell; on reunion retain the receiver and record the retired ID.
+priv fn move_face(mut w:World,from:u64,to:u64,amount:u64)->bool {
+    if amount==0 || !adjacent(w,from,to) || w.solids[from]!=0 || w.solids[to]!=0 ||
+        amount>volume_q(w,from) || amount>Q-volume_q(w,to) {return false}
+    let left=amount
+    while left>0 {
+        let pick=w.fragments.len()
+        for i in 0..w.fragments.len() {
+            if w.fragments[i].cell==from && (pick==w.fragments.len() || w.fragments[i].id<w.fragments[pick].id) {pick=i}
+        }
+        if pick==w.fragments.len() {return false}
+        let f=w.fragments[pick]
+        let q=std.num.min(left,f.q)
+        let receiver=w.fragments.len()
+        for i in 0..w.fragments.len() {if w.fragments[i].cell==to && w.fragments[i].root==f.root {receiver=i;break}}
+        if receiver<w.fragments.len() {
+            if q==f.q {
+                if w.retired.len()>=MAX_RETIRED {return false}
+                w.retired.push(Retired{id:f.id,root:f.root,successor:w.fragments[receiver].id,q:f.q})
+                w.fragments[receiver].q+=q
+                let _=w.fragments.swap_remove(pick) ?? f
+            } else {w.fragments[receiver].q+=q;w.fragments[pick].q-=q}
+        } else if q==f.q {w.fragments[pick].cell=to}
+        else {
+            if w.next_id>=MAX_ID || w.fragments.len()>=MAX_SHARES {return false}
+            w.fragments[pick].q-=q
+            w.fragments.push(Fragment{id:w.next_id,root:f.root,cell:to,q})
+            w.next_id+=1
+        }
+        left-=q
+    }
+    w.flux_q+=amount
+    true
+}
+priv fn face_relax(mut w:World,a:u64,b:u64)->Option<u64> {
+    if w.solids[a]!=0 || w.solids[b]!=0 {return .Some(0)}
+    let av=volume_q(w,a)
+    let bv=volume_q(w,b)
+    let from=if av>bv {a}else{b}
+    let to=if av>bv {b}else{a}
+    let diff=if av>bv {av-bv}else{bv-av}
+    let q=std.num.min(16,diff/2)
+    if q==0 {return .Some(0)}
+    if !move_face(mut w,from,to,q) {return .None}
+    .Some(q)
+}
+// Integer hydrostatic remainder: after all adjacent gradients are <=1,
+// search through actual open faces for a donor >=2 above a low cell. Relay
+// one exact Q unit down this path. Intermediate volumes are unchanged.
+// This lowers global discrete hydrostatic potential, not a calibrated time
+// trajectory; it removes quantization deadlock while keeping face lineage.
+priv fn remainder(mut w:World)->bool {
+    let n=w.solids.len()
+    for start in 0..n {
+        if w.solids[start]!=0 {continue}
+        let low=volume_q(w,start)
+        if low>Q-2 {continue}
+        let parent=Vec.filled(n,n)
+        parent[start]=start
+        let queue:Vec<u64>=[start]
+        let head:u64=0
+        let donor=n
+        while head<queue.len() {
+            let a=queue[head];head+=1
+            if volume_q(w,a)>=low+2 {donor=a;break}
+            for b in 0..n {
+                if parent[b]==n && w.solids[b]==0 && adjacent(w,a,b) {parent[b]=a;queue.push(b)}
+            }
+        }
+        if donor==n {continue}
+        let a=donor
+        while a!=start {
+            let b=parent[a]
+            if !move_face(mut w,a,b,1) {return false}
+            a=b
+        }
+        return true
+    }
+    true
+}
+pub fn advance(mut w:World)->bool {
+    if w.tick>=1000000 {return false}
+    let next=clone_world(w)
+    let moved:u64=0
+    for a in 0..next.solids.len() {
+        if a%next.width+1<next.width {
+            let .Some(q)=face_relax(mut next,a,a+1) else {return false}
+            moved+=q
+        }
+        if a+next.width<next.solids.len() {
+            let .Some(q)=face_relax(mut next,a,a+next.width) else {return false}
+            moved+=q
+        }
+    }
+    if moved==0 && !remainder(mut next) {return false}
+    next.tick+=1
+    if !valid(next) {return false}
+    w=move next
+    true
+}
+priv fn valid(w:World)->bool {
+    if w.version!=1 || w.width<2 || w.width>16 || w.depth<2 || w.depth>16 || w.pitch_dmm<1 || w.pitch_dmm>10000 ||
+        w.solids.len()!=w.width*w.depth || w.tick>1000000 || w.flux_q>w.tick*131072 || w.next_id<1 || w.next_id>MAX_ID ||
+        w.roots.len()>MAX_ROOTS || w.fragments.len()>MAX_SHARES || w.retired.len()>MAX_RETIRED {return false}
+    let ids:Map<u64,u64>=Map.new()
+    let roots:Map<u64,u64>=Map.new()
+    for i in 0..w.roots.len() {
+        let r=w.roots[i]
+        if r.id==0 || r.id>=w.next_id || r.removed_q>Q || roots.contains(r.id) {return false}
+        roots.insert(r.id,i)
+    }
+    for id in w.solids {
+        if id==0 {continue}
+        if id>=w.next_id || ids.contains(id) || roots.contains(id) {return false}
+        ids.insert(id,0)
+    }
+    let totals=Vec.filled(w.solids.len(),0u64)
+    let masses=Vec.filled(w.roots.len(),0u64)
+    let pairs:Map<(u64,u64),bool>=Map.new()
+    for f in w.fragments {
+        let r=roots.get(f.root) ?? MAX_ROOTS
+        if r>=w.roots.len() {return false}
+        if f.id==0 || f.id>=w.next_id || f.q==0 || f.q>Q || f.cell>=w.solids.len() || w.solids[f.cell]!=0 ||
+            ids.contains(f.id) || (roots.contains(f.id) && f.id!=f.root) || pairs.contains((f.root,f.cell)) {return false}
+        ids.insert(f.id,f.root)
+        pairs.insert((f.root,f.cell),true)
+        totals[f.cell]+=f.q
+        masses[r]+=f.q
+        if totals[f.cell]>Q || masses[r]>Q {return false}
+    }
+    let removed=Vec.filled(w.roots.len(),0u64)
+    // Read retired edges backwards: a valid merge successor must either
+    // be currently active or have itself retired later, in the same root.
+    for k in 0..w.retired.len() {
+        let f=w.retired[w.retired.len()-1-k]
+        let root=roots.get(f.root) ?? MAX_ROOTS
+        if root>=w.roots.len() || f.q==0 || f.q>Q || f.id==0 || f.id>=w.next_id || ids.contains(f.id) ||
+            (roots.contains(f.id) && f.id!=f.root) || (f.successor!=0 && (ids.get(f.successor) ?? 0)!=f.root) {return false}
+        ids.insert(f.id,f.root)
+        if f.successor==0 {removed[root]+=f.q;if removed[root]>Q {return false}}
+    }
+    for i in 0..w.roots.len() {
+        let r=w.roots[i]
+        if removed[i]!=r.removed_q || masses[i]+r.removed_q!=Q || (ids.get(r.id) ?? 0)!=r.id {return false}
+    }
+    true
+}
+pub fn checkpoint(w:World)->Option<str> {
+    if !valid(w) {return .None}
+    let payload=std.json.encode(w)
+    let sha256=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload)))
+    .Some(std.json.encode(Envelope{payload:move payload,sha256}))
+}
+pub fn restore(text:str)->Option<World> {
+    if std.bytes.of_str(text).len()>16777216 {return .None}
+    let e=try {std.json.decode<Envelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(e.payload)))!=e.sha256 {return .None}
+    let w=try {std.json.decode<World>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    if !valid(w) {return .None}
+    .Some(move w)
+}

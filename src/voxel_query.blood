@@ -26,18 +26,21 @@ priv fn axis_normal(axis:u64,sign:f64)->vloodx.contact3d.Vec3 {
     if axis==0 {vloodx.contact3d.v(sign,0.0,0.0)} else if axis==1 {vloodx.contact3d.v(0.0,sign,0.0)} else {vloodx.contact3d.v(0.0,0.0,sign)}
 }
 
-// Closed slab intersection. A query beginning inside a shape reports zero
-// distance and zero normal, rather than inventing an entry face.
-priv fn ray_box(origin:vloodx.contact3d.Vec3,unit:vloodx.contact3d.Vec3,lo:vloodx.contact3d.Vec3,hi:vloodx.contact3d.Vec3,limit:f64)->Option<RayInterval> {
-    let enter=0.0
-    let leave=limit
+// Closed global radial interval. A clipped ray beginning inside a shape
+// reports its exact requested start with zero normal. No shifted origin,
+// residual distance subtraction or component tolerance changes ownership.
+// A finite nonzero direction can produce +/- infinity when a plane is
+// beyond representable range; the finite requested interval rejects it.
+priv fn ray_box_interval(origin:vloodx.contact3d.Vec3,unit:vloodx.contact3d.Vec3,lo:vloodx.contact3d.Vec3,hi:vloodx.contact3d.Vec3,minimum:f64,maximum:f64)->Option<RayInterval> {
+    let enter=minimum
+    let leave=maximum
     let normal=vloodx.contact3d.v(0.0,0.0,0.0)
     for axis in 0..3 {
         let o=component(origin,axis)
         let d=component(unit,axis)
         let a=component(lo,axis)
         let b=component(hi,axis)
-        if std.f64.abs(d)<0.000000000001 {
+        if d==0.0 {
             if o<a || o>b {return .None}
         } else {
             let t0=(a-o)/d
@@ -53,6 +56,9 @@ priv fn ray_box(origin:vloodx.contact3d.Vec3,unit:vloodx.contact3d.Vec3,lo:vlood
         }
     }
     .Some(RayInterval{enter,leave,normal})
+}
+priv fn ray_box(origin:vloodx.contact3d.Vec3,unit:vloodx.contact3d.Vec3,lo:vloodx.contact3d.Vec3,hi:vloodx.contact3d.Vec3,limit:f64)->Option<RayInterval> {
+    ray_box_interval(origin,unit,lo,hi,0.0,limit)
 }
 
 // Liquid parcels use their actual physical contact radius, not the larger
@@ -80,52 +86,126 @@ priv fn hit_at(id:u64,material:u8,origin:vloodx.contact3d.Vec3,unit:vloodx.conta
     let p=vloodx.contact3d.add(origin,vloodx.contact3d.mul(unit,interval.enter))
     GeometryHit{id,material,distance_m:interval.enter,x_m:p.x,y_m:p.y,z_m:p.z,nx:interval.normal.x,ny:interval.normal.y,nz:interval.normal.z}
 }
-priv fn boundary_time(origin:f64,d:f64,cell:i64,pitch:f64)->f64 {
-    if d>0.000000000001 {((cell+1).to_f64()*pitch-origin)/d}
-    else if d< -0.000000000001 {(cell.to_f64()*pitch-origin)/d}
-    else {1.0e30}
+// All adjacent cells share the same representable plane. Fine indices
+// are expressed in coarse-cell units *before* multiplying metric pitch;
+// a fine index divisible by n is exactly the corresponding coarse plane.
+priv fn lattice_plane(i:i64,pitch:f64,n:u64)->f64 {
+    if n==1 {i.to_f64()*pitch} else {(i.to_f64()/n.to_f64())*pitch}
+}
+priv fn lattice_point(x:i64,y:i64,z:i64,pitch:f64,n:u64)->vloodx.contact3d.Vec3 {
+    vloodx.contact3d.v(lattice_plane(x,pitch,n),lattice_plane(y,pitch,n),lattice_plane(z,pitch,n))
+}
+priv fn boundary_time(origin:f64,d:f64,cell:i64,pitch:f64,n:u64)->f64 {
+    if d>0.0 {(lattice_plane(cell+1,pitch,n)-origin)/d}
+    else if d<0.0 {(lattice_plane(cell,pitch,n)-origin)/d}
+    // All admitted radial intervals are <=1000m. A parallel axis never
+    // crosses a plane; this sentinel is beyond every valid query interval.
+    else {1.0e300}
 }
 
-// Traverse only the actual fine cells inside an edited coarse envelope.
-// Uniform blocks remain a single slab, so high subdivisions do not expand
-// untouched terrain. All occupancy reads use the linked microcell authority.
-// Static painted cells keep the coarse owner identity; a free grain in air
-// retains its grain ID (zero denotes an unowned painted microcell).
-priv fn edited_grid_hit(w:World,origin:vloodx.contact3d.Vec3,unit:vloodx.contact3d.Vec3,x:i64,y:i64,z:i64,pitch:f64,limit:f64,n:u64,parent:u64)->Option<GeometryHit> {
-    let lo=vloodx.contact3d.v(x.to_f64()*pitch,y.to_f64()*pitch,z.to_f64()*pitch)
-    let hi=vloodx.contact3d.add(lo,vloodx.contact3d.v(pitch,pitch,pitch))
-    let .Some(interval)=ray_box(origin,unit,lo,hi,limit) else {return .None}
-    let q=pitch/n.to_f64()
-    let mnx=x*n.to_i64()
-    let mny=y*n.to_i64()
-    let mnz=z*n.to_i64()
-    let maxx=mnx+n.to_i64()-1
-    let maxy=mny+n.to_i64()-1
-    let maxz=mnz+n.to_i64()-1
-    let p=vloodx.contact3d.add(origin,vloodx.contact3d.mul(unit,interval.enter+q*1e-8))
-    let fx=std.num.max(mnx,std.num.min(maxx,(p.x/q).floor().to_i64()))
-    let fy=std.num.max(mny,std.num.min(maxy,(p.y/q).floor().to_i64()))
-    let fz=std.num.max(mnz,std.num.min(maxz,(p.z/q).floor().to_i64()))
+// Directional ownership at the exact clipped/domain entry, without an
+// artificial forward distance. The projected point gives a nearby cell;
+// compare canonical plane quotients against the original global entry.
+// A forward-facing boundary belongs to the entered cell; an outward
+// domain face can return lo-1/hi+1, a tangent keeps clamped floor.
+priv fn dda_entry_cell(origin:f64,d:f64,enter:f64,pitch:f64,n:u64,lo:i64,hi:i64)->i64 {
+    let p=origin+d*enter
+    let cell=std.num.max(lo,std.num.min(hi,((p/pitch)*n.to_f64()).floor().to_i64()))
+    if d>0.0 {
+        if cell>lo && (lattice_plane(cell,pitch,n)-origin)/d>enter {cell-=1}
+        if (lattice_plane(cell+1,pitch,n)-origin)/d<=enter {cell+=1}
+    } else if d<0.0 {
+        if cell<hi && (lattice_plane(cell+1,pitch,n)-origin)/d>enter {cell+=1}
+        if (lattice_plane(cell,pitch,n)-origin)/d<=enter {cell-=1}
+    } else {
+        if cell>lo && p<lattice_plane(cell,pitch,n) {cell-=1}
+        else if cell<hi && p>=lattice_plane(cell+1,pitch,n) {cell+=1}
+    }
+    cell
+}
+
+// Traverse only actual fine cells inside an edited coarse envelope. Both
+// coarse and fine slab endpoints use the same canonical lattice function.
+// Parent identity stays authoritative for static paint; free grains keep
+// their own IDs. The original ray interval is never rebased to an entry.
+priv fn edited_grid_hit(w:World,origin:vloodx.contact3d.Vec3,unit:vloodx.contact3d.Vec3,x:i64,y:i64,z:i64,pitch:f64,minimum:f64,maximum:f64,n:u64,parent:u64)->Option<GeometryHit> {
+    let lo=lattice_point(x,y,z,pitch,1)
+    let hi=lattice_point(x+1,y+1,z+1,pitch,1)
+    let .Some(interval)=ray_box_interval(origin,unit,lo,hi,minimum,maximum) else {return .None}
+    let mnx=x*n.to_i64();let mny=y*n.to_i64();let mnz=z*n.to_i64()
+    let maxx=mnx+n.to_i64()-1;let maxy=mny+n.to_i64()-1;let maxz=mnz+n.to_i64()-1
+    let fx=dda_entry_cell(origin.x,unit.x,interval.enter,pitch,n,mnx,maxx)
+    let fy=dda_entry_cell(origin.y,unit.y,interval.enter,pitch,n,mny,maxy)
+    let fz=dda_entry_cell(origin.z,unit.z,interval.enter,pitch,n,mnz,maxz)
+    let tx=boundary_time(origin.x,unit.x,fx,pitch,n)
+    let ty=boundary_time(origin.y,unit.y,fy,pitch,n)
+    let tz=boundary_time(origin.z,unit.z,fz,pitch,n)
     for _ in 0..3*n+3 {
         if fx<mnx || fx>maxx || fy<mny || fy>maxy || fz<mnz || fz>maxz {return .None}
         let m=vloodx.microcells.material_at(w.fine,fx.to_u64(),fy.to_u64(),fz.to_u64()) ?? 0
         if m!=0 {
-            let a=vloodx.contact3d.v(fx.to_f64()*q,fy.to_f64()*q,fz.to_f64()*q)
-            let b=vloodx.contact3d.add(a,vloodx.contact3d.v(q,q,q))
-            if ray_box(origin,unit,a,b,limit) is .Some(hit) {
+            let a=lattice_point(fx,fy,fz,pitch,n)
+            let b=lattice_point(fx+1,fy+1,fz+1,pitch,n)
+            if ray_box_interval(origin,unit,a,b,minimum,maximum) is .Some(hit) {
                 let id=if parent!=0 {parent} else {vloodx.microcells.grain_id(w.fine,fx.to_u64(),fy.to_u64(),fz.to_u64())}
                 return .Some(hit_at(id,m,origin,unit,hit))
             }
         }
-        let tx=boundary_time(origin.x,unit.x,fx,q)
-        let ty=boundary_time(origin.y,unit.y,fy,q)
-        let tz=boundary_time(origin.z,unit.z,fz,q)
         let next=std.num.min(tx,std.num.min(ty,tz))
         if next>interval.leave {return .None}
-        let epsilon=std.num.max(1e-14,q*1e-8)
-        if std.f64.abs(tx-next)<epsilon {fx+=if unit.x>0.0 {1} else {-1}}
-        if std.f64.abs(ty-next)<epsilon {fy+=if unit.y>0.0 {1} else {-1}}
-        if std.f64.abs(tz-next)<epsilon {fz+=if unit.z>0.0 {1} else {-1}}
+        if tx==next {fx+=if unit.x>0.0 {1} else {-1};tx=boundary_time(origin.x,unit.x,fx,pitch,n)}
+        if ty==next {fy+=if unit.y>0.0 {1} else {-1};ty=boundary_time(origin.y,unit.y,fy,pitch,n)}
+        if tz==next {fz+=if unit.z>0.0 {1} else {-1};tz=boundary_time(origin.z,unit.z,fz,pitch,n)}
+    }
+    .None
+}
+
+// Internal selection keeps the actual owning cell chosen by DDA. The
+// public geometry/pick ABI stays unchanged, while rendering never has to
+// infer a phase/material owner from a shifted hit-point sample.
+priv struct GridSelection {hit:GeometryHit,key:u64}
+
+// One ordinary grid authority for geometry query, indexed camera, linked
+// paint and shadow queries. Optional compact index is a live read-only
+// material mask; no alternate geometry or duplicated body state.
+priv fn grid_select_interval(w:World,mask:[u8],origin:vloodx.contact3d.Vec3,unit:vloodx.contact3d.Vec3,minimum:f64,maximum:f64)->Option<GridSelection> {
+    if !host_grid_active(w) || !std.f64.is_finite(minimum) || !std.f64.is_finite(maximum) ||
+        minimum<0.0 || maximum<minimum || maximum>1000.0 {return .None}
+    if mask.len()!=0 && (mask.len()!=w.cells.len() || w.linked) {return .None}
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let extent=lattice_point(w.width.to_i64(),w.depth.to_i64(),w.height.to_i64(),pitch,1)
+    let .Some(domain)=ray_box_interval(origin,unit,zero,extent,minimum,maximum) else {return .None}
+    let x=dda_entry_cell(origin.x,unit.x,domain.enter,pitch,1,0,w.width.to_i64()-1)
+    let y=dda_entry_cell(origin.y,unit.y,domain.enter,pitch,1,0,w.depth.to_i64()-1)
+    let z=dda_entry_cell(origin.z,unit.z,domain.enter,pitch,1,0,w.height.to_i64()-1)
+    let tx=boundary_time(origin.x,unit.x,x,pitch,1)
+    let ty=boundary_time(origin.y,unit.y,y,pitch,1)
+    let tz=boundary_time(origin.z,unit.z,z,pitch,1)
+    let indexed=mask.len()!=0
+    let n=if w.linked {vloodx.microcells.stats(w.fine).cells_per_axis} else {0u64}
+    for _ in 0..w.width+w.depth+w.height+3 {
+        if !in_bounds(w,x,y,z) {return .None}
+        let key=ix(w,x,y,z)
+        if n>0 && vloodx.microcells.edited_block(w.fine,key) {
+            if edited_grid_hit(w,origin,unit,x,y,z,pitch,minimum,maximum,n,w.cells[key].id) is .Some(hit) {
+                return .Some(GridSelection{hit:move hit,key})
+            }
+        } else {
+            let material=if indexed {mask[key]} else {w.cells[key].material}
+            if material!=0 {
+                let lo=lattice_point(x,y,z,pitch,1)
+                let hi=lattice_point(x+1,y+1,z+1,pitch,1)
+                if ray_box_interval(origin,unit,lo,hi,minimum,maximum) is .Some(hit) {
+                    return .Some(GridSelection{hit:hit_at(w.cells[key].id,material,origin,unit,hit),key})
+                }
+            }
+        }
+        let next=std.num.min(tx,std.num.min(ty,tz))
+        if next>domain.leave {return .None}
+        if tx==next {x+=if unit.x>0.0 {1} else {-1};tx=boundary_time(origin.x,unit.x,x,pitch,1)}
+        if ty==next {y+=if unit.y>0.0 {1} else {-1};ty=boundary_time(origin.y,unit.y,y,pitch,1)}
+        if tz==next {z+=if unit.z>0.0 {1} else {-1};tz=boundary_time(origin.z,unit.z,z,pitch,1)}
     }
     .None
 }
@@ -138,6 +218,7 @@ priv fn edited_grid_hit(w:World,origin:vloodx.contact3d.Vec3,unit:vloodx.contact
 // not the retained legacy lattice. Mixed mode reads live solid cubes and
 // liquid contacts; other authority modes reject explicitly.
 pub fn geometry_query(w:World,origin:vloodx.contact3d.Vec3,direction:vloodx.contact3d.Vec3,limit_m:f64)->Option<GeometryHit> {
+    if w.shallow_mode {return .None}
     if w.oriented_mode {return .None}
     if !std.f64.is_finite(limit_m) || limit_m<=0.0 || limit_m>1000.0 { return .None }
     for axis in 0..3 {
@@ -198,38 +279,8 @@ pub fn geometry_query(w:World,origin:vloodx.contact3d.Vec3,direction:vloodx.cont
         }
         return move best
     }
-    if !host_grid_active(w) {return .None}
-    let pitch=w.edge_dmm.to_f64()/10000.0
-    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
-    let extent=vloodx.contact3d.v(w.width.to_f64()*pitch,w.depth.to_f64()*pitch,w.height.to_f64()*pitch)
-    let .Some(domain)=ray_box(origin,unit,zero,extent,limit_m) else {return .None}
-    let inside=vloodx.contact3d.add(origin,vloodx.contact3d.mul(unit,domain.enter+pitch*0.00000001))
-    let x=std.num.max(0i64,std.num.min(w.width.to_i64()-1,(inside.x/pitch).floor().to_i64()))
-    let y=std.num.max(0i64,std.num.min(w.depth.to_i64()-1,(inside.y/pitch).floor().to_i64()))
-    let z=std.num.max(0i64,std.num.min(w.height.to_i64()-1,(inside.z/pitch).floor().to_i64()))
-    let n=if w.linked {vloodx.microcells.stats(w.fine).cells_per_axis} else {0u64}
-    for _ in 0..w.width+w.depth+w.height+3 {
-        if !in_bounds(w,x,y,z) {return .None}
-        let key=ix(w,x,y,z)
-        let cell=w.cells[key]
-        if n>0 && vloodx.microcells.edited_block(w.fine,key) {
-            if edited_grid_hit(w,origin,unit,x,y,z,pitch,limit_m,n,cell.id) is .Some(hit) {return .Some(hit)}
-        } else if cell.material!=0 {
-            let lo=vloodx.contact3d.v(x.to_f64()*pitch,y.to_f64()*pitch,z.to_f64()*pitch)
-            let hi=vloodx.contact3d.add(lo,vloodx.contact3d.v(pitch,pitch,pitch))
-            let .Some(hit)=ray_box(origin,unit,lo,hi,limit_m) else {return .None}
-            return .Some(hit_at(cell.id,cell.material,origin,unit,hit))
-        }
-        let tx=boundary_time(origin.x,unit.x,x,pitch)
-        let ty=boundary_time(origin.y,unit.y,y,pitch)
-        let tz=boundary_time(origin.z,unit.z,z,pitch)
-        let next=std.num.min(tx,std.num.min(ty,tz))
-        if next>domain.leave {return .None}
-        if std.f64.abs(tx-next)<0.000000001 {x+=if unit.x>0.0 {1} else {-1}}
-        if std.f64.abs(ty-next)<0.000000001 {y+=if unit.y>0.0 {1} else {-1}}
-        if std.f64.abs(tz-next)<0.000000001 {z+=if unit.z>0.0 {1} else {-1}}
-    }
-    .None
+    let .Some(selected)=grid_select_interval(w,[],origin,unit,0.0,limit_m) else {return .None}
+    .Some(move selected.hit)
 }
 
 test "metric geometry selection finds nearest stable ordinary grid cube without advancing time" {
@@ -367,4 +418,103 @@ test "standalone fine ordinary grain falls through exact edited passage to survi
     assert vloodx.microcells.material_at(m,3,3,9)==.Some(0)
     assert vloodx.microcells.stats(m).settled_particles==1
     assert vloodx.microcells.stats(m).occupied==1017
+}
+
+test "metric geometry directional entry preserves nanometre interior and exact boundary ownership" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    assert put(mut w,2,3,3,4) && put(mut w,4,3,3,1)
+    let first=w.cells[ix(w,2,3,3)].id
+    let right=vloodx.contact3d.v(1.0,0.0,0.0)
+    let left=vloodx.contact3d.v(-1.0,0.0,0.0)
+    let .Some(a)=geometry_query(w,vloodx.contact3d.v(0.749999999,0.875,0.875),right,4.0) else {assert false;return}
+    let .Some(b)=geometry_query(w,vloodx.contact3d.v(0.500000001,0.875,0.875),left,4.0) else {assert false;return}
+    assert a.id==first && a.distance_m==0.0 && a.nx==0.0 && a.x_m==0.749999999
+    assert b.id==first && b.distance_m==0.0 && b.nx==0.0 && b.x_m==0.500000001
+    assert put(mut w,3,3,3,1)
+    let next=w.cells[ix(w,3,3,3)].id
+    let .Some(c)=geometry_query(w,vloodx.contact3d.v(0.75,0.875,0.875),right,1.0) else {assert false;return}
+    let .Some(d)=geometry_query(w,vloodx.contact3d.v(0.75,0.875,0.875),left,1.0) else {assert false;return}
+    assert c.id==next && c.distance_m==0.0 && d.id==first && d.distance_m==0.0
+    let .Some(e)=geometry_query(w,vloodx.contact3d.v(0.0,0.875,0.875),right,0.5) else {assert false;return}
+    assert e.id==first && e.distance_m==0.5 && e.nx== -1.0
+    assert geometry_query(w,vloodx.contact3d.v(0.0,0.875,0.875),right,0.499999999).is_none()
+    assert put(mut w,7,3,3,4) && put(mut w,0,3,3,4)
+    assert geometry_query(w,vloodx.contact3d.v(2.0,0.875,0.875),right,1.0).is_none()
+    assert geometry_query(w,vloodx.contact3d.v(0.0,0.875,0.875),left,1.0).is_none()
+    let tangent_owner=w.cells[ix(w,7,3,3)].id
+    let .Some(t)=geometry_query(w,vloodx.contact3d.v(2.0,0.5,0.875),vloodx.contact3d.v(0.0,1.0,0.0),1.0) else {assert false;return}
+    assert t.id==tangent_owner && t.distance_m==0.25 && t.ny== -1.0
+    assert w.tick==0
+}
+
+test "metric geometry exact diagonal tie differs from real thin crossed cell" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    assert put(mut w,0,1,3,4) && put(mut w,1,1,3,1)
+    let side=w.cells[ix(w,0,1,3)].id
+    let diagonal=w.cells[ix(w,1,1,3)].id
+    let dir=vloodx.contact3d.v(1.0,1.0,0.0)
+    let .Some(a)=geometry_query(w,vloodx.contact3d.v(0.125,0.1250000001,0.875),dir,4.0) else {assert false;return}
+    let .Some(b)=geometry_query(w,vloodx.contact3d.v(0.125,0.125,0.875),dir,4.0) else {assert false;return}
+    assert a.id==side && a.ny== -1.0 && b.id==diagonal && a.distance_m<b.distance_m
+    assert w.tick==0
+}
+
+test "ordinary linked fine entry preserves interior before an emptied adjacent cell" {
+    let .Some(w)=new(4,4,4) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    assert put(mut w,1,1,1,4)
+    let owner=w.cells[ix(w,1,1,1)].id
+    assert refine_at(mut w,4)
+    // q=.0625, cell x6 ends at .4375; x7 and following ray cells are air.
+    assert vloodx.microcells.set_cell(mut w.fine,7,5,5,0)
+    let right=vloodx.contact3d.v(1.0,0.0,0.0)
+    let .Some(h)=geometry_query(w,vloodx.contact3d.v(0.43749999999,0.34375,0.34375),right,0.25) else {assert false;return}
+    assert h.id==owner && h.distance_m==0.0 && h.nx==0.0
+    assert geometry_query(w,vloodx.contact3d.v(0.4375,0.34375,0.34375),right,0.25).is_none()
+}
+
+test "metric geometry canonical lattice high plane and tiny nonzero direction" {
+    let .Some(w)=new(12,8,8) else {assert false;return}
+    assert configure_edge(mut w,1500,9810)
+    assert put(mut w,9,3,3,4)
+    let owner=w.cells[ix(w,9,3,3)].id
+    let left=vloodx.contact3d.v(-1.0,0.0,0.0)
+    let origin=vloodx.contact3d.v(2.0,0.525,0.525)
+    let .Some(h)=geometry_query(w,origin,left,0.5) else {assert false;return}
+    assert h.id==owner && h.x_m==1.5 && h.distance_m==0.5 && h.nx==1.0
+    assert geometry_query(w,origin,left,0.49999999999999994).is_none()
+    // Nonzero transverse motion below any old threshold still crosses.
+    assert configure_edge(mut w,2500,9810)
+    assert put(mut w,2,2,3,4) && put(mut w,2,3,3,1)
+    let row2=w.cells[ix(w,2,2,3)].id
+    let row3=w.cells[ix(w,2,3,3)].id
+    let o=vloodx.contact3d.v(0.0,0.7500000000001,0.875)
+    let .Some(a)=geometry_query(w,o,vloodx.contact3d.v(1.0,-5e-13,0.0),2.0) else {assert false;return}
+    let .Some(b)=geometry_query(w,o,vloodx.contact3d.v(1.0,0.0,0.0),2.0) else {assert false;return}
+    assert a.id==row2 && a.y_m<0.75 && b.id==row3
+    // An overflowing plane quotient is beyond finite radial range, not
+    // a fabricated hit or a trap. A truly parallel axis is distinct.
+    let .Some(c)=geometry_query(w,o,vloodx.contact3d.v(1.0,1e-300,0.0),2.0) else {assert false;return}
+    assert c.id==row3
+    assert w.tick==0
+}
+
+test "ordinary linked fine canonical nonbinary coarse seam and inclusive far" {
+    let .Some(w)=new(12,8,8) else {assert false;return}
+    assert configure_edge(mut w,1500,9810)
+    assert put(mut w,9,3,3,4)
+    let owner=w.cells[ix(w,9,3,3)].id
+    assert refine_at(mut w,8)
+    // Mark an unrelated fine cell edited so the same parent actually takes
+    // the linked fine DDA; the selected row remains occupied at high face.
+    assert vloodx.microcells.set_cell(mut w.fine,72,24,24,0)
+    let o=vloodx.contact3d.v(2.0,0.525,0.525)
+    let d=vloodx.contact3d.v(-1.0,0.0,0.0)
+    let .Some(h)=geometry_query(w,o,d,0.5) else {assert false;return}
+    assert h.id==owner && h.x_m==1.5 && h.distance_m==0.5 && h.nx==1.0
+    assert geometry_query(w,o,d,0.49999999999999994).is_none()
+    for i in 0..w.width+1 {assert lattice_plane(i.to_i64()*8,0.15,8)==lattice_plane(i.to_i64(),0.15,1)}
+    assert w.tick==0
 }

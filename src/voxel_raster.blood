@@ -263,6 +263,74 @@ priv fn sample_water_center(w:World,tag:u64,v:View,scale:f64,ox:f64,oy:f64)->u64
     let shade:u64=if v.shadows && occluded(w,x,y,z) {168} else {256}
     water_light(w,x,y,z,head_at(w,y*w.width+x,z),v.turn,shade,0.5,0.5)
 }
+@derive(Copy)
+priv struct WaterSide {
+    floor:f64
+    light:u64
+}
+// Shared scalar/parallel actual-head interface. A connected lower
+// neighbor closes against its own conserved surface. A solid bank with
+// exposed top can bound only to its physical height, not above it.
+priv fn water_side(w:World,col:u64,z:u64,t:u64,side:u64,mask:u64)->Option<WaterSide> {
+    let dir=(t+side)%4
+    let bit=if side==0 {2u64} else {4u64}
+    let j=adjacent(w,col,dir)
+    if j!=col && w.water.surface[j]>0 && w.water.surface[col]==z+1 && wave_connected(w.water,col,j) {
+        return .Some(WaterSide{floor:elevation_q(w.water,j).to_f64()/256.0,light:if side==0 {400} else {309}})
+    }
+    if (mask&bit)!=0 {return .Some(WaterSide{floor:z.to_f64(),light:256})}
+    if j!=col {
+        let plane=w.width*w.depth
+        let k=z*plane+j
+        if w.cells[k].material!=0 && !liquid_cell(w.cells[k]) &&
+            (k+plane>=w.cells.len() || w.cells[k+plane].material==0) {
+            return .Some(WaterSide{floor:(z+1).to_f64(),light:256})
+        }
+    }
+    .None
+}
+
+// Preserve the exact optical sample count and native ray function, but
+// draw their colors on one continuous actual-head plane. Coplanar
+// optical tiles cannot leave sky/background cracks between them.
+priv fn sampled_water_top(w:World,mut f:Film,x:u64,y:u64,z:u64,u:f64,v:f64,h:f64,owner:u64,shade:u64,samples:u64) {
+    let s=f.scale
+    let cx=f.ox+(u-v)*s
+    let cy=f.oy+((u+v)*0.49-h*0.94)*s
+    let width=f.view.width
+    if cx+s<0.0 || cx-s>=width.to_f64() || cy>=f.clip_y1.to_f64() || cy+s<f.clip_y0.to_f64() {return}
+    let colors:[u64;16]=[0;16]
+    let size=1.0/samples.to_f64()
+    for b in 0..samples {for a in 0..samples {
+        let du=a.to_f64()*size
+        let dv=b.to_f64()*size
+        colors[b*samples+a]=water_light(w,x,y,z,h,f.view.turn,shade,du+size*0.5,dv+size*0.5)
+    }}
+    let left=std.num.max(0,(cx-s).to_i64()).to_u64()
+    let right=std.num.min(width,(cx+s+1.0).to_u64())
+    let base=u+v+h*0.98/0.94
+    let paint=owner<<24
+    f.faces+=1
+    for px in left..right {
+        let q=(px.to_f64()+0.5-cx)/s
+        let r=std.f64.abs(q)
+        if r>=1.0 {continue}
+        let start=cy+r*0.49*s
+        let seam=cy+(2.0-r)*0.49*s
+        if seam<=f.clip_y0.to_f64() || start>=f.clip_y1.to_f64() {continue}
+        let y0=std.num.max(f.clip_y0.to_i64(),start.to_i64()).to_u64()
+        let y1=std.num.min(f.clip_y1,(seam+1.0).to_u64())
+        for py in y0..y1 {
+            let sample=py.to_f64()+0.5
+            if sample<start || sample>=seam {continue}
+            let sum=(sample-cy)/(0.49*s)
+            let a=std.num.min(samples-1,std.num.max(0,((sum+q)*0.5*samples.to_f64()).to_i64()).to_u64())
+            let b=std.num.min(samples-1,std.num.max(0,((sum-q)*0.5*samples.to_f64()).to_i64()).to_u64())
+            write_pixel(mut f,py*width+px,base+sum,paint+colors[b*samples+a])
+        }
+    }
+}
+
 priv fn draw_cell(w:World,mut f:Film,i:u64,mask:u64) {
     draw_cell_prepared(w,mut f,i,mask,.None)
 }
@@ -311,35 +379,21 @@ priv fn draw_cell_prepared(w:World,mut f:Film,i:u64,mask:u64,prepared:Option<u64
         // pixels. All rays originate on the same conserved column top.
         if f.scale>=6.0 && f.view.detail>1 && !f.view.grid {
             let samples=std.num.min(4,f.view.detail)
-            let size=1.0/samples.to_f64()
-            for b in 0..samples {
-                for a in 0..samples {
-                    let du=a.to_f64()*size
-                    let dv=b.to_f64()*size
-                    let sample=water_light(w,x,y,z,h,t,shade,du+size*0.5,dv+size*0.5)
-                    cube(mut f,u+du,v+dv,h,size,0.0,1,owner,sample,256)
-                }
-            }
+            sampled_water_top(w,mut f,x,y,z,u,v,h,owner,shade,samples)
         } else { cube(mut f,u,v,h,1.0,0.0,1,owner,water,256) }
         // Face heights close exactly against lower wet neighbors and dry banks.
         for side in 0..2 {
-            let dir=(t+side)%4
-            let bit=if side==0 { 2u64 } else { 4u64 }
-            let j=adjacent(w,col,dir)
-            let floor=z.to_f64()
-            let side_light:u64=256
-            if j!=col && w.water.surface[j]>0 && w.water.surface[col]==z+1 && wave_connected(w.water,col,j) {
-                floor=elevation_q(w.water,j).to_f64()/256.0
-                // The inter-column step belongs to this optical water
-                // sample. Cancel the solid block's baked side darkening.
-                side_light=if side==0 { 400 } else { 309 }
-            } else if (mask&bit)==0 { continue }
-            if h>floor { cube(mut f,u,v,h,1.0,h-floor,bit,owner,water,side_light) }
+            let bit=if side==0 {2u64} else {4u64}
+            let .Some(edge)=water_side(w,col,z,t,side,mask) else {continue}
+            if h>edge.floor {cube(mut f,u,v,h,1.0,h-edge.floor,bit,owner,water,edge.light)}
         }
         return
     }
     if f.view.detail>1 && !liquid_cell(c) {
-        if !f.view.grid && f.view.detail>=4 && f.scale/f.view.detail.to_f64()<=2.0 && c.material!=6 && c.material!=8 && c.material!=9 && c.material!=11 {
+        if !f.view.grid && c.material!=6 && c.material!=9 &&
+            (c.material==8 || c.material==11 || (f.view.detail>=16 && f.scale>=8.0)) {
+            continuous_detail(mut f,c,x,y,z,u,v,mask,owner,light)
+        } else if !f.view.grid && f.view.detail>=4 && f.scale/f.view.detail.to_f64()<=2.0 && c.material!=6 && c.material!=8 && c.material!=9 && c.material!=11 {
             planar_detail(mut f,c,x,y,z,u,v,mask,owner,light)
         } else { exposed_tiles(mut f,c,x,y,z,u,v,mask,owner,light) }
     } else { cube(mut f,u,v,top,1.0,1.0,mask,owner,surface_rgb(f,c,color,1,x,y,z,1),light) }
@@ -1034,6 +1088,8 @@ pub fn view_valid(v:View)->bool {
         v.zoom<1 || v.zoom>16000 || v.pan_x< -100000 || v.pan_x>100000 || v.pan_y< -100000 || v.pan_y>100000)
 }
 priv fn draw_native_film(mut w:World,v:View)->Option<Film> {
+    if w.shallow_public {return shallow_public_film(mut w,v)}
+    if w.shallow_mode {return .None}
     if w.oriented_mode {return .None}
     if w.mixed_mode {return mixed_body_film(w,v)}
     if !view_valid(v) {return .None}
@@ -1122,16 +1178,9 @@ priv fn wet_primitives(w:World,tag:u64,f:Film)->[WetCube;3] {
     let water=water_light(w,x,y,z,h,t,shade,0.5,0.5)
     cubes[0]=wet_cube(f,u,v,h,0.0,1,owner,water,256)
     for side in 0..2 {
-        let dir=(t+side)%4
         let bit=if side==0 {2u64} else {4u64}
-        let j=adjacent(w,col,dir)
-        let floor=z.to_f64()
-        let side_light:u64=256
-        if j!=col && w.water.surface[j]>0 && w.water.surface[col]==z+1 && wave_connected(w.water,col,j) {
-            floor=elevation_q(w.water,j).to_f64()/256.0
-            side_light=if side==0 {400} else {309}
-        } else if (mask&bit)==0 {continue}
-        if h>floor {cubes[side+1]=wet_cube(f,u,v,h,h-floor,bit,owner,water,side_light)}
+        let .Some(edge)=water_side(w,col,z,t,side,mask) else {continue}
+        if h>edge.floor {cubes[side+1]=wet_cube(f,u,v,h,h-edge.floor,bit,owner,water,edge.light)}
     }
     cubes
 }
@@ -1306,6 +1355,8 @@ priv fn reused_body_strips(mut w:World,v:View)->Film needs {std.tasks.Tasks} {
     independent_body_strips(w,v,false)
 }
 pub fn raster_buffer_parallel(mut w:World,v:View)->Option<NativeRaster> needs {std.tasks.Tasks} {
+    if w.shallow_public {return raster_buffer(mut w,v)}
+    if w.shallow_mode {return .None}
     if w.oriented_mode {return .None}
     if !view_valid(v) {return .None}
     if !body_parallel_supported(w,v) && !grid_parallel_supported(w,v) {return raster_buffer(mut w,v)}
@@ -1340,6 +1391,8 @@ pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<
     .Some(finish_native_frame(w,move f,mut history,base,start))
 }
 pub fn next_frame_parallel(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> needs {std.tasks.Tasks} {
+    if w.shallow_public {return next_frame(mut w,v,mut history,base)}
+    if w.shallow_mode {return .None}
     if w.oriented_mode {return .None}
     if !view_valid(v) {return .None}
     if !body_parallel_supported(w,v) && !grid_parallel_supported(w,v) {return next_frame(mut w,v,mut history,base)}
@@ -1759,5 +1812,67 @@ test "native wet strips write exact direct full-HD RGB and owner with retained s
                 }
             }
         }
+    }
+}
+
+priv fn face_sample_owner(f:Film,u:f64,v:f64,z:f64)->u64 {
+    let x=(f.ox+(u-v)*f.scale).to_i64()
+    let y=(f.oy+((u+v)*0.49-z*0.94)*f.scale).to_i64()
+    if x<0 || y<0 || x>=f.view.width.to_i64() || y>=f.view.height.to_i64() {return 0}
+    f.pixels[y.to_u64()*f.view.width+x.to_u64()]>>26
+}
+
+test "actual variable liquid heads reveal real shoreline faces rather than background cracks" {
+    for t in 0..4 {
+        let .Some(w)=new(8,8,6) else {assert false;return}
+        let plane=w.width*w.depth
+        let col:u64=3*w.width+3
+        let j=adjacent(w,col,t)
+        let k=(if t>=2 {w.depth-1} else {0})*w.width+(if t==1 || t==2 {w.width-1} else {0})
+        assert put(mut w,3,3,2,1)
+        assert put(mut w,(j%w.width).to_i64(),(j/w.width).to_i64(),2,3)
+        assert put(mut w,(k%w.width).to_i64(),(k/w.width).to_i64(),2,3)
+        let _=water_refresh(mut w)
+        w.water.height_q[j]= -128
+        w.water.height_q[k]=128
+        let side=[2u64,8u64,4u64,16u64][t]
+        assert (surface_mask(w,2*plane+col)&side)!=0
+        let v=View{width:640,height:480,turn:t,zoom:1500,pan_x:0,pan_y:0,grid:false,shadows:false,detail:16}
+        let .Some(f)=draw_native_film(mut w,v) else {assert false;return}
+        let u=screen_u(w,3,3,t)
+        let vv=screen_v(w,3,3,t)
+        // Actual bank side above the lower neighboring liquid head.
+        assert face_sample_owner(f,u+1.0,vv+0.5,2.75)==2*plane+col+1
+        assert water_balance(w)==0
+        // Reversed materials: positive liquid head above a real bank.
+        let .Some(b)=new(8,8,6) else {assert false;return}
+        let second=k
+        assert put(mut b,3,3,2,3)
+        assert put(mut b,(j%b.width).to_i64(),(j/b.width).to_i64(),2,1)
+        assert put(mut b,(second%b.width).to_i64(),(second/b.width).to_i64(),2,3)
+        let _=water_refresh(mut b)
+        b.water.height_q[col]=128
+        b.water.height_q[second]= -128
+        let .Some(g)=draw_native_film(mut b,v) else {assert false;return}
+        assert face_sample_owner(g,u+1.0,vv+0.5,3.25)==2*plane+col+1
+        assert water_balance(b)==0
+    }
+}
+
+test "continuous optical water samples cover exactly the real parent head plane" {
+    let .Some(w)=new(8,8,6) else {assert false;return}
+    assert put(mut w,3,3,2,3)
+    let _=water_refresh(mut w)
+    let h=2.75
+    for t in 0..4 {
+        let v=View{width:641,height:473,turn:t,zoom:1500,pan_x:19,pan_y:-7,grid:false,shadows:false,detail:16}
+        let a=camera(w,v)
+        let b=camera(w,v)
+        let u=screen_u(w,3,3,t)
+        let vv=screen_v(w,3,3,t)
+        sampled_water_top(w,mut a,3,3,2,u,vv,h,4,256,4)
+        cube(mut b,u,vv,h,1.0,0.0,1,4,0x168fa5,256)
+        assert a.depth==b.depth
+        for i in 0..a.pixels.len() {assert a.pixels[i]>>24==b.pixels[i]>>24}
     }
 }

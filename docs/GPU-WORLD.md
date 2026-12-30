@@ -92,7 +92,7 @@ are not in this slice.
 `scripts/gpu-bench.mjs parity` loads each scene in two engines, runs 30 ticks
 on the GPU and 30 native CPU ticks, reads the GPU world back into Blood and
 compares every cell, then compares the first 960×540 frame pixel by pixel
-(detail 1, shadows on). Results on 2026-12-29 are in
+(detail 1, shadows on). Results (after merging main at 9910d36) are in
 `benchmarks/results/gpu-world-2026-12-29.txt`:
 
 - Matter: 8 of 10 scenes identical in every cell's material and identity; the
@@ -115,17 +115,17 @@ Caribbean coastal plaza, 192×128×40, 1600×900, medians:
 
 | Engine | step / tick | frame / raster | step + frame |
 | --- | --- | --- | --- |
-| Blood WebAssembly on CPU (Node, 4 vCPU) | 5.5 ms | 21.4 ms | 46.4 ms |
-| WebGPU on llvmpipe (GPU emulated on 4 CPU cores) | 64.4 ms | 114.2 ms | 164.9 ms |
+| Blood WebAssembly on CPU (Node, 4 vCPU) | 5.8 ms | 20.8 ms | 46.0 ms |
+| WebGPU on llvmpipe (GPU emulated on 4 CPU cores) | 48.4 ms | 100.8 ms | 140.6 ms |
 
 Breaking point on llvmpipe (GPU terrain, 1600×900):
 
 | Cells | tick | raster | GPU memory |
 | --- | --- | --- | --- |
-| 4.2 M | 173 ms | 114 ms | 59 MB |
-| 8.4 M | 300 ms | 123 ms | 107 MB |
-| 16.8 M | 525 ms | 185 ms | 203 MB |
-| 33.6 M | 997 ms | 172 ms | 395 MB |
+| 4.2 M | 137 ms | 108 ms | 59 MB |
+| 8.4 M | 257 ms | 119 ms | 107 MB |
+| 16.8 M | 445 ms | 144 ms | 203 MB |
+| 33.6 M | 791 ms | 157 ms | 395 MB |
 | 67.1 M | Blood refuses: one cell buffer would be 256 MB, over this GPU's 128 MB storage binding limit | | |
 
 The raster grows slowly with world size thanks to brick skipping. The tick
@@ -143,4 +143,6 @@ grows linearly because it visits every cell of every layer, settled or not.
 - Splitting cell buffers past the storage binding limit (worlds over 33.5 M
   cells on a 128 MB-binding GPU).
 - Rigid parts: rotation, sliding, part-part impacts, joints between parts.
+- Event physics on the GPU: explosions and bombs, rain, wind, tornadoes,
+  each with its own law acting on every voxel.
 - Real-GPU measurements.

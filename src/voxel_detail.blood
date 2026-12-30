@@ -2,6 +2,24 @@ namespace vloodx.voxel
 
 // Material-scale surface geometry. Uniform blocks keep the collision
 // envelope of their parent. Linked edits carry independent fine occupancy.
+// Deterministic world-space vegetation albedo variation on the finest
+// authored material sampling lattice. Broad clumps and subtle grains
+// have no screen-driven stripes, repeated diagonal veins or time phase.
+@overflow(wrap)
+priv fn vegetation_hash(x:u64,y:u64,z:u64,m:u8)->u64 {
+    let h=x*0x9e3779b185ebca87 ^ y*0xc2b2ae3d27d4eb4f ^ z*0x165667b19e3779f9 ^ m.to_u64()*0x94d049bb133111eb
+    h=(h^(h>>30))*0xbf58476d1ce4e5b9
+    h=(h^(h>>27))*0x94d049bb133111eb
+    h^(h>>31)
+}
+priv fn vegetation_light(m:u8,x:u64,y:u64,z:u64,n:u64)->u64 {
+    let gx=(x*16+8)/n
+    let gy=(y*16+8)/n
+    let gz=(z*16+8)/n
+    let broad=vegetation_hash(gx/4,gy/4,gz/4,m)>>59
+    let grain=vegetation_hash(gx,gy,gz,m)>>60
+    (if m==8 {218u64} else {211u64})+broad+grain/2
+}
 priv fn detail_light(m:u8,x:u64,y:u64,z:u64,face:u64,n:u64)->u64 {
     let noise=((x*137+y*97+z*191+x*y*17)%101)
     if m==9 {
@@ -12,7 +30,7 @@ priv fn detail_light(m:u8,x:u64,y:u64,z:u64,face:u64,n:u64)->u64 {
         let along=if face==2 { y } else { x }
         return if along%n==0 { 184 } else { 217+(along*7)%31+noise/5 }
     }
-    if m==11 || m==8 { return 184+noise*13/10 }
+    if m==11 || m==8 { return vegetation_light(m,x,y,z,n) }
     if m==6 {
         let along=if face==2 { y } else { x }
         return 192+z%n*62/n+(along+z)%n*32/n
@@ -145,6 +163,105 @@ priv fn planar_detail(mut f:Film,c:Voxel,x:u64,y:u64,z:u64,u:f64,v:f64,mask:u64,
     }
 }
 
+// A uniform material face is one exact physical parent plane. Evaluate
+// its n-by-n material microtile at each native pixel center rather than
+// projecting separately rounded coplanar microcubes. Coverage and depth
+// are precisely the parent cube's, with no cracks between texture tiles.
+// Exact material sample on the same world-aligned parent face. The
+// continuous plane renderer calls this on first use of a tile; clipped or
+// hidden tiles need not perform lighting/texture work no pixel can observe.
+priv fn continuous_sample(f:Film,c:Voxel,x:u64,y:u64,z:u64,a:u64,b:u64,side:u64,n:u64,t:u64,pig:u64,light:u64)->u64 {
+    if side==1 {
+        let gx=x*n+tile_x(a,b,t,n)
+        let gy=y*n+tile_y(a,b,t,n)
+        let gz=z*n+n-1
+        let local=detail_light(c.material,gx,gy,gz,1,n)
+        return tint(surface_rgb(f,c,pig,1,gx,gy,gz,n),light*local/256)
+    }
+    let da=if side==2 {n-1} else {a}
+    let db=if side==4 {n-1} else {a}
+    let face=if t%2==0 {side} else {6-side}
+    let gx=x*n+tile_x(da,db,t,n)
+    let gy=y*n+tile_y(da,db,t,n)
+    let gz=z*n+b
+    let local=detail_light(c.material,gx,gy,gz,face,n)
+    tint(surface_rgb(f,c,pig,face,gx,gy,gz,n),(light*local/256)*(if side==2 {64u64} else {83u64})/100)
+}
+
+priv fn continuous_detail(mut f:Film,c:Voxel,x:u64,y:u64,z:u64,u:f64,v:f64,mask:u64,owner:u64,light:u64) {
+    let n=f.view.detail
+    let s=f.scale
+    let cx=f.ox+(u-v)*s
+    let cy=f.oy+((u+v)*0.49-(z+1).to_f64()*0.94)*s
+    let width=f.view.width
+    let height=f.clip_y1
+    if cx+s<0.0 || cx-s>=width.to_f64() || cy>=height.to_f64() || cy+2.0*s<f.clip_y0.to_f64() {return}
+    let left=std.num.max(0,(cx-s).to_i64()).to_u64()
+    let right=std.num.min(width,(cx+s+1.0).to_u64())
+    let base=u+v+(z+1).to_f64()*0.98/0.94
+    let t=f.view.turn
+    let pig=pigment(c)
+    let paint=owner<<24
+    let faces=(mask&1)+(mask>>1&1)+(mask>>2&1)
+    f.faces+=faces
+    f.fine_faces+=faces*n*n
+    // A 24-bit RGB cannot equal the sentinel. This stack-bounded table
+    // has the same n-by-n physical sample lattice as the eager path, but
+    // fills only observed samples. No per-pixel allocation or stale state.
+    let unset:u64=0x1000000
+    let colors:[u64;768]=[0x1000000;768]
+    let n2=n*n
+    for px in left..right {
+        let q=(px.to_f64()+0.5-cx)/s
+        let r=std.f64.abs(q)
+        if r>=1.0 {continue}
+        let start=cy+r*0.49*s
+        let seam=cy+(2.0-r)*0.49*s
+        let end=seam+0.94*s
+        let side=if q>=0.0 {2u64} else {4u64}
+        let low=if (mask&1)!=0 {start} else {seam}
+        let limit=if (mask&side)!=0 {end} else {seam}
+        if limit<=f.clip_y0.to_f64() || low>=height.to_f64() {continue}
+        let y0=std.num.max(f.clip_y0.to_i64(),low.to_i64()).to_u64()
+        let y1=std.num.min(height,(limit+1.0).to_u64())
+        for py in y0..y1 {
+            let sample=py.to_f64()+0.5
+            if sample<low || sample>=limit {continue}
+            let tag=paint
+            let top_face=sample<seam
+            let depth=if top_face {base+(sample-cy)/(0.49*s)} else {base+(2.0-r)-(sample-seam)*0.98/(0.94*0.94*s)}
+            let k=py*width+px
+            // The renderer's only early rejection is strictly behind an
+            // existing sample. On exact ties RGB participates in the native
+            // packed-owner max rule. Recording must capture even hidden
+            // fragments so a later dirty-tile replay can expose them.
+            if !f.recording && depth<f.depth[k-f.clip_offset] {continue}
+            let a:u64=0
+            let b:u64=0
+            let face:u64=1
+            let offset:u64=0
+            if top_face {
+                let sum=(sample-cy)/(0.49*s)
+                a=std.num.min(n-1,std.num.max(0,((sum+q)*0.5*n.to_f64()).to_i64()).to_u64())
+                b=std.num.min(n-1,std.num.max(0,((sum-q)*0.5*n.to_f64()).to_i64()).to_u64())
+            } else {
+                a=std.num.min(n-1,std.num.max(0,((1.0-r)*n.to_f64()).to_i64()).to_u64())
+                b=std.num.min(n-1,std.num.max(0,((1.0-(sample-seam)/(0.94*s))*n.to_f64()).to_i64()).to_u64())
+                face=side
+                offset=if side==2 {n2} else {2*n2}
+                tag+=(if side==2 {1u64} else {2u64})<<24
+            }
+            let index=offset+b*n+a
+            let rgb=colors[index]
+            if rgb==unset {
+                rgb=continuous_sample(f,c,x,y,z,a,b,face,n,t,pig,light)
+                colors[index]=rgb
+            }
+            write_pixel(mut f,k,depth,tag+rgb)
+        }
+    }
+}
+
 priv fn exposed_tiles(mut f:Film,c:Voxel,x:u64,y:u64,z:u64,u:f64,v:f64,mask:u64,owner:u64,light:u64) {
     let n=f.view.detail
     let q=1.0/n.to_f64()
@@ -161,16 +278,14 @@ priv fn exposed_tiles(mut f:Film,c:Voxel,x:u64,y:u64,z:u64,u:f64,v:f64,mask:u64,
                 let local=detail_light(c.material,gx,gy,z*n+n-1,1,n)
                 let layers:u64=0
                 if n>=4 {
-                    if c.material==11 {
-                        // Curved blade arcs grouped around branching veins.
-                        let vein=(gx+gy/2+z)%n
-                        let ridge=std.num.min(vein,n-vein)
-                        layers=(n/2-ridge)/2+(if local>267 { 1 } else { 0 })
-                    } else if c.material==9 {
+                    if c.material==9 {
                         let pitch=n/2
                         let crest=std.num.min(gx%pitch,pitch-gx%pitch)
                         layers=crest/2+(if gy%n==0 || crest>0 { 1 } else { 0 })
-                    } else if c.material==8 && local>301 { layers=1+(gx+gy)%(n/4) }
+                    }
+                    // Uniform grass and foliage are actual authored
+                    // cubes. Material variation does not extrude an
+                    // invented physical step beyond their top plane.
                 }
                 let raised=layers>0
                 let h=layers.to_f64()*q
@@ -301,4 +416,57 @@ test "seam support wakes sleeping grain and deleted air edits invalidate owner p
     assert vloodx.microcells.set_cell(mut w.fine,127,8,0,0)
     let .Some(gone)=raster(mut w,v) else { assert false }
     assert !gone.reused && gone.edited_blocks==1 && gone.pixels==first.pixels
+}
+
+test "continuous material sampling preserves exact parent depth and owner at sixteenfold detail" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    for m in [1u8,4u8,5u8,8u8,10u8,11u8,12u8] {
+        for t in 0..4 {
+            let v=View{width:640,height:480,turn:t,zoom:1500,pan_x:17,pan_y:-13,grid:false,shadows:true,detail:16,surface_materials:true}
+            let a=camera(w,v)
+            let b=camera(w,v)
+            let c=empty()
+            c.material=m
+            let u=screen_u(w,3,3,t)
+            let vv=screen_v(w,3,3,t)
+            continuous_detail(mut a,c,3,3,2,u,vv,7,4,270)
+            cube(mut b,u,vv,3.0,1.0,1.0,7,4,pigment(c),270)
+            assert a.depth==b.depth && a.fine_faces==3*16*16
+            for i in 0..a.pixels.len() {assert a.pixels[i]>>24==b.pixels[i]>>24}
+        }
+    }
+    assert vegetation_light(8,3,5,7,8)==vegetation_light(8,7,11,15,16)
+    assert vegetation_light(11,3,5,7,8)==vegetation_light(11,7,11,15,16)
+}
+
+// Recording/dirty replay still receives every original fragment even when
+// the submitted parent is completely hidden. Exact-depth ties still use
+// the full packed RGB and owner; only strict occlusion can skip sampling.
+test "demand filled continuous detail preserves hidden recording fragments and equal-depth tie" {
+    for m in [1u8,4u8,8u8,11u8,12u8] {
+        let .Some(w)=new(8,8,8) else {assert false;return}
+        assert put(mut w,3,3,2,m)
+        let c=w.cells[ix(w,3,3,2)]
+        for t in 0..4 {
+            let v=View{width:193,height:179,turn:t,zoom:2200,pan_x:0,pan_y:0,shadows:false,grid:false,detail:16,surface_materials:t%2==1}
+            let a=camera(w,v)
+            let b=camera(w,v)
+            let tie=camera(w,v)
+            let u=screen_u(w,3,3,t)
+            let vv=screen_v(w,3,3,t)
+            a.recording=true
+            continuous_detail(mut a,c,3,3,2,u,vv,7,4,265)
+            assert a.fragments.len()>0
+            b.depth=Vec.filled(v.width*v.height,10000.0)
+            b.recording=true
+            continuous_detail(mut b,c,3,3,2,u,vv,7,4,265)
+            assert b.fragments.len()==a.fragments.len()
+            for i in 0..a.fragments.len() {
+                assert a.fragments[i].k==b.fragments[i].k && a.fragments[i].depth==b.fragments[i].depth && a.fragments[i].pixel==b.fragments[i].pixel
+            }
+            tie.depth=a.depth.clone()
+            continuous_detail(mut tie,c,3,3,2,u,vv,7,4,265)
+            assert tie.depth==a.depth && tie.pixels==a.pixels
+        }
+    }
 }

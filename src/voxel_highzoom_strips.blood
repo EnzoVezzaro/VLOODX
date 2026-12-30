@@ -53,25 +53,36 @@ priv fn base_highzoom_parallel(mut w:World,v:View)->Film needs {std.tasks.Tasks}
         let z=w.height-1-zi
         for yi in 0..w.depth {
             let y=if t==0 || t==1 {w.depth-1-yi} else {yi}
-            for xi in 0..w.width {
-                let x=if t==0 || t==3 {w.width-1-xi} else {xi}
-                let i=(z*w.depth+y)*w.width+x
-                let raw=w.mesh.masks[i].to_u64()
-                if raw==0 {continue}
-                let mask=(raw&1)+(if (raw&ub[t])!=0 {2} else {0})+(if (raw&vb[t])!=0 {4} else {0})
-                if mask==0 {continue}
-                f.cells+=1
-                let c=w.cells[i]
-                if liquid_cell(c) {f.water.push(i*8+mask);continue}
-                let u=screen_u(w,x,y,t)
-                let vv=screen_v(w,x,y,t)
-                let cx=f.ox+(u-vv)*s
-                let cy=f.oy+((u+vv)*0.49-(z+1).to_f64()*0.94)*s
-                if cx+s<0.0 || cx-s>=v.width.to_f64() || cy+2.0*s<0.0 || cy-s>=v.height.to_f64() {continue}
-                let low=std.num.max(0,(cy-s-1.0).to_i64()).to_u64()
-                let high=std.num.min(v.height,std.num.max(0,(cy+2.1*s+2.0).to_i64()).to_u64())
-                if low>=high {continue}
-                for k in low/rows..(high-1)/rows+1 {strips[k].tags.push(i*8+mask)}
+            // The mesh cache already tracks exact nonempty x groups in
+            // each row. Skip only proven-empty groups and preserve the
+            // identical near-to-far x order, including clipped last groups.
+            let reverse=t==0 || t==3
+            let row=(z*w.depth+y)*w.mesh.nx
+            for gi in 0..w.mesh.nx {
+                let g=if reverse {w.mesh.nx-1-gi} else {gi}
+                if w.mesh.mask_groups[row+g]==0 {continue}
+                let lo=g*8
+                let hi=std.num.min(lo+8,w.width)
+                for xi in 0..hi-lo {
+                    let x=if reverse {hi-1-xi} else {lo+xi}
+                    let i=(z*w.depth+y)*w.width+x
+                    let raw=w.mesh.masks[i].to_u64()
+                    if raw==0 {continue}
+                    let mask=(raw&1)+(if (raw&ub[t])!=0 {2} else {0})+(if (raw&vb[t])!=0 {4} else {0})
+                    if mask==0 {continue}
+                    f.cells+=1
+                    let c=w.cells[i]
+                    if liquid_cell(c) {f.water.push(i*8+mask);continue}
+                    let u=screen_u(w,x,y,t)
+                    let vv=screen_v(w,x,y,t)
+                    let cx=f.ox+(u-vv)*s
+                    let cy=f.oy+((u+vv)*0.49-(z+1).to_f64()*0.94)*s
+                    if cx+s<0.0 || cx-s>=v.width.to_f64() || cy+2.0*s<0.0 || cy-s>=v.height.to_f64() {continue}
+                    let low=std.num.max(0,(cy-s-1.0).to_i64()).to_u64()
+                    let high=std.num.min(v.height,std.num.max(0,(cy+2.1*s+2.0).to_i64()).to_u64())
+                    if low>=high {continue}
+                    for k in low/rows..(high-1)/rows+1 {strips[k].tags.push(i*8+mask)}
+                }
             }
         }
     }
@@ -126,6 +137,76 @@ test "high zoom native pooled rows match scalar exact f64 depth owners and color
             assert ref.pixels==f.pixels && ref.depth==f.depth && ref.view.detail==16 && f.cells==ref.cells
             let again=grid_parallel_film(mut b,v)
             assert again.pixels==f.pixels && again.depth==f.depth
+        }
+    }
+}
+
+// Four camera directions and clipped final x groups must preserve the
+// complete visible material/owner/depth output, tag order and state after
+// actual edits across both ordinary and two-axis water-top dependencies.
+test "high zoom mask groups preserve ordered tags and clipped odd row parity" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(a)=new(17,11,10) else {assert false;return}
+        let .Some(b)=new(17,11,10) else {assert false;return}
+        floor(mut a,1);floor(mut b,1)
+        box_fill(mut a,1,1,1,4,5,2,3);box_fill(mut b,1,1,1,4,5,2,3)
+        box_fill(mut a,7,7,1,1,3,7,8);box_fill(mut b,7,7,1,1,3,7,8)
+        box_fill(mut a,14,2,1,3,3,5,11);box_fill(mut b,14,2,1,3,3,5,11)
+        assert put(mut a,8,8,7,3) && put(mut b,8,8,7,3)
+        assert put(mut a,8,8,8,1) && put(mut b,8,8,8,1)
+        for pass in 0..2 {
+            if pass==1 {assert erase(mut a,8,8,8) && erase(mut b,8,8,8)}
+            for t in 0..4 {
+                let v=View{width:641,height:473,turn:t,zoom:2900,pan_x:if t%2==0 {13} else {-17},pan_y:if pass==0 {11} else {-9},shadows:true,grid:false,detail:16,surface_materials:t%2==1}
+                let reference=draw_native_film(mut a,v)
+                let .Some(ref)=reference else {assert false;return}
+                let f=grid_parallel_film(mut b,v)
+                assert f.view.detail==16 && f.cells==ref.cells && f.water==ref.water
+                assert f.pixels==ref.pixels && f.depth==ref.depth
+            }
+        }
+    }
+}
+
+// Exact work-count diagnostic, not a wall-clock benchmark. Every group is
+// checked once; only nonempty clipped rows are visited for individual masks.
+test "authored archipelago high zoom group scan reduces exact mask probe count" {
+    let .Some(w)=scenario(15) else {assert false;return}
+    for _ in 0..30 {step(mut w,true)}
+    let _=rebuild(mut w)
+    let full=w.cells.len()
+    let groups=w.mesh.mask_groups.len()
+    let active:u64=0
+    let masks:u64=0
+    for g in 0..groups {
+        if w.mesh.mask_groups[g]==0 {continue}
+        active+=1
+        let lo=(g%w.mesh.nx)*8
+        masks+=std.num.min(w.width,lo+8)-lo
+    }
+    assert active<groups && masks+groups<full
+
+}
+
+// Actual authored water/landscape at the user-visible high zoom ROI. This
+// compares full native packed RGB/owner and f64 depth, not a checksum.
+test "authored archipelago high zoom group scan preserves full native framebuffer" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(a)=scenario(15) else {assert false;return}
+        let .Some(b)=scenario(15) else {assert false;return}
+        for _ in 0..30 {step(mut a,true);step(mut b,true)}
+        for zoom in [6864u64,8000u64] {
+            let v=View{width:1920,height:793,fit_width:1920,fit_height:1080,turn:2,zoom,pan_x:0,pan_y:0,grid:false,shadows:true,surface_materials:true,detail:16}
+            let geom=camera_geometry(a,v)
+            let x:u64=91;let y:u64=40;let z=surface_top(a,y*a.width+x)
+            let u=screen_u(a,x,y,v.turn);let vv=screen_v(a,x,y,v.turn)
+            v.pan_x=(960.0-(geom.ox+(u-vv)*geom.scale)).to_i64()
+            v.pan_y=(396.5-(geom.oy+((u+vv)*0.49-z.to_f64()*0.94)*geom.scale)).to_i64()
+            let .Some(ref)=draw_native_film(mut a,v) else {assert false;return}
+            let f=grid_parallel_film(mut b,v)
+            assert f.view.detail==16 && f.cells==ref.cells && f.water==ref.water
+            assert f.pixels==ref.pixels && f.depth==ref.depth
+            assert water_balance(a)==0 && water_balance(b)==0 && a.tick==b.tick && a.water.height_q==b.water.height_q
         }
     }
 }

@@ -22,13 +22,14 @@ pub struct WaterField {
     priv basin:bool
     priv pressure_q:i64
     priv bed:Vec<u64>
+    priv bed_verified:bool
 }
 
 pub fn water_new(width:u64,depth:u64)->WaterField {
     let n=width*depth
     WaterField { entries:[],stale:true,wet_count:0,wet_ix:[],resistance:0,transfers:0,
         height_q:Vec.filled(n,0),east_q:Vec.filled(n,0),north_q:Vec.filled(n,0),
-        surface:Vec.filled(n,0),next_surface:Vec.filled(n,0),open_sea:false,basin:false,pressure_q:0,bed:Vec.filled(n,0)
+        surface:Vec.filled(n,0),next_surface:Vec.filled(n,0),open_sea:false,basin:false,pressure_q:0,bed:Vec.filled(n,0),bed_verified:false
     }
 }
 
@@ -41,8 +42,9 @@ priv fn wave_clamp(v:i64,low:i64,high:i64)->i64 {
 // zero mean independently within each connected basin to account for removed
 // displacement without leaking a wave across a dry barrier.
 priv fn water_refresh(mut w:World)->u64 {
-    if !w.water.stale { return w.water.wet_count }
+    if !w.water.stale && (w.water.basin || w.water.resistance>0 || w.water.bed_verified) { return w.water.wet_count }
     w.water.stale=false
+    w.water.bed_verified=true
     let n=w.width*w.depth
     for i in 0..n { w.water.next_surface[i]=0 }
     for i in w.dynamic_ix {
@@ -67,6 +69,20 @@ priv fn water_refresh(mut w:World)->u64 {
             if bottom>0 && w.cells[i+(bottom-1)*n].material==0 { bottom=w.water.next_surface[i] }
             if w.water.bed[i]!=bottom { changed=true }
             w.water.bed[i]=bottom
+        } else if w.water.resistance==0 {
+            // Ordinary supported column: encode lowest contiguous liquid
+            // z + 1. Zero is dry, unsupported, or unknown legacy metadata.
+            // This leaves old non-basin checkpoint bed=0 fail closed until
+            // the next actual topology refresh, never guessing connectivity.
+            let top=w.water.next_surface[i]
+            let bed:u64=0
+            if top>0 {
+                let bottom=top
+                while bottom>0 && liquid_cell(w.cells[i+(bottom-1)*n]) {bottom-=1}
+                if bottom==0 || w.cells[i+(bottom-1)*n].material!=0 {bed=bottom+1}
+            }
+            if w.water.bed[i]!=bed {changed=true}
+            w.water.bed[i]=bed
         }
         if w.water.surface[i]!=w.water.next_surface[i] {
             changed=true
@@ -103,9 +119,15 @@ priv fn wave_connected(f:WaterField,a:u64,b:u64)->bool {
     if f.basin {
         return std.num.max(f.bed[a],f.bed[b])<std.num.min(f.surface[a],f.surface[b])
     }
-    // Equal-level adjacent surfaces represent the same local water layer.
-    // Discontinuous falls, dry banks and solid blockers are reflecting edges.
-    f.surface[a]>0 && f.surface[a]==f.surface[b]
+    // Preserve equal-level waves. For a one-parcel depression, only
+    // admit unequal heads when actual contiguous supported liquid columns
+    // overlap across at least one submerged face. Dry banks, sealed walls
+    // and discontinuous falls remain reflecting boundaries.
+    if f.surface[a]==0 || f.surface[b]==0 {return false}
+    if f.surface[a]==f.surface[b] {return true}
+    f.resistance==0 && f.bed[a]>0 && f.bed[b]>0 &&
+        magnitude(f.surface[a].to_i64()-f.surface[b].to_i64())==1 &&
+        std.num.max(f.bed[a]-1,f.bed[b]-1)<std.num.min(f.surface[a],f.surface[b])
 }
 
 priv fn wave_enqueue(f:WaterField,mut visited:Vec<u8>,mut queue:Vec<u64>,a:u64,b:u64) {
@@ -159,7 +181,10 @@ priv fn water_rebalance(mut f:WaterField,width:u64,depth:u64) {
 priv fn wave_transfer(mut f:WaterField,a:u64,b:u64,q:i64)->i64 {
     let ha=f.height_q[a]
     let hb=f.height_q[b]
-    if f.basin {
+    // A real unequal supported head can use the full positive fractional
+    // top-cell interval. Equal-level waves retain their previous ±128
+    // bounds unless a physical refill offset is already outside it.
+    if f.basin || f.surface[a]!=f.surface[b] || magnitude(ha)>128 || magnitude(hb)>128 {
         let available_a=256+ha
         let available_b=256+hb
         let flow=wave_clamp(q,std.num.max(ha-255,1-available_b),std.num.min(available_a-1,255-hb))
@@ -187,7 +212,7 @@ priv fn wave_edge(mut f:WaterField,a:u64,b:u64,north:bool,gravity:bool) {
     if f.open_sea {
         // Keep eight extra fractional bits of momentum. Rounding the
         // pressure gradient first used to stall small waves after ~60 ticks.
-        let velocity=wave_clamp(v*254/256+(if gravity {(f.height_q[a]-f.height_q[b])*16} else {0}),-8192,8192)
+        let velocity=wave_clamp(v*254/256+(if gravity {(elevation_q(f,a)-elevation_q(f,b))*16} else {0}),-8192,8192)
         let requested=velocity/256
         let moved=wave_transfer(mut f,a,b,requested)
         let retained=if moved==requested { velocity } else { moved*256 }
@@ -207,8 +232,11 @@ priv fn wave_edge(mut f:WaterField,a:u64,b:u64,north:bool,gravity:bool) {
         if north { f.north_q[a]=moved } else { f.east_q[a]=moved }
         return
     }
-    let desired=wave_clamp(v*248/256 + (if gravity {(f.height_q[a]-f.height_q[b])/16} else {0}),-32,32)
-    let moved=wave_transfer(mut f,a,b,desired)
+    let head=elevation_q(f,a)-elevation_q(f,b)
+    let desired=wave_clamp(v*248/256 + (if gravity {head/16} else {0}),-32,32)
+    let refill=f.surface[a]!=f.surface[b] || magnitude(f.height_q[a])>128 || magnitude(f.height_q[b])>128
+    let creep=if refill && gravity && desired==0 {if head>1 {1} else if head< -1 {-1} else {0}} else {desired}
+    let moved=wave_transfer(mut f,a,b,creep)
     if north { f.north_q[a]=moved } else { f.east_q[a]=moved }
 }
 
@@ -226,6 +254,7 @@ priv fn ripple_at(mut f:WaterField,x:u64,y:u64,width:u64,depth:u64)->bool {
 
 // Authored surface ripple, e.g. tapping the water. Safe for a closed basin.
 pub fn water_ripple(mut w:World,x:i64,y:i64)->bool {
+    if w.shallow_mode {return false}
     if w.oriented_mode || w.mixed_mode || w.cube_mode {return false}
     if x<0 || y<0 || x.to_u64()>=w.width || y.to_u64()>=w.depth { return false }
     let wet=water_refresh(mut w)
@@ -377,7 +406,12 @@ priv fn advance_surface(mut w:World,cached:bool) {
         if x+1<w.width && !(coupled && inside_flow(w,i) && inside_flow(w,i+1)) { wave_edge(mut w.water,i,i+1,false,gravity) }
         if y+1<w.depth && !(coupled && inside_flow(w,i) && inside_flow(w,i+w.width)) { wave_edge(mut w.water,i,i+w.width,true,gravity) }
     }
-    if gravity && w.water.basin && w.fields[3]==0 && w.tick%16==0 { basin_rest(mut w.water,w.width,w.depth,false) }
+    if gravity && w.fields[3]==0 && w.tick%16==0 {
+        if w.water.basin {basin_rest(mut w.water,w.width,w.depth,false)}
+        else if w.water.resistance==0 && !w.water.open_sea && !w.env.report.flow && w.env.report.ambient_kind==0 && water_amplitude(w)>128 {
+            basin_rest(mut w.water,w.width,w.depth,false)
+        }
+    }
 }
 
 // Signed RLE [runCount, displacementQ]. Empty for 2D or still water.
@@ -485,8 +519,21 @@ test "native wave surface moves to another column and remains deterministic" {
 // face. A dry drop below a lip creates head, even for a one-cell sheet.
 // This keeps waterfall trajectories axis-connected and cannot cross a wall.
 priv fn hydraulic_move(mut w:World,i:u64,x:i64,y:i64,z:i64,sign:i64) {
-    if transfer(mut w,i,x,y,z-1) { return }
     let plane=w.width*w.depth
+    if transfer(mut w,i,x,y,z-1) {
+        // Actual downward entry into a supported wet layer supplies a
+        // conservative surface impulse, not an ambient time animation.
+        let dst=ix(w,x,y,z-1)
+        if dst<plane || w.cells[dst-plane].material!=0 {
+            let column=dst%plane
+            if w.water.entries.len()<64 {
+                let seen=false
+                for prior in w.water.entries {if prior==column {seen=true;break}}
+                if !seen {w.water.entries.push(column)}
+            }
+        }
+        return
+    }
     let head:i64=0
     let j=i
     while j+plane<w.cells.len() && liquid_cell(w.cells[j+plane]) {
@@ -496,6 +543,12 @@ priv fn hydraulic_move(mut w:World,i:u64,x:i64,y:i64,z:i64,sign:i64) {
     let best:i64=0
     let bx=x
     let by=y
+    // A free surface may cross a short supported lip before descending.
+    // Score only contiguous empty face-connected cells at this elevation;
+    // actual transfer is still exactly one face, never a jump or source.
+    let routed:i64=0
+    let route_x=x
+    let route_y=y
     for k in 0..4 {
         let d=(k+w.tick%4)%4
         let tx=x+(if d==0 { sign } else if d==1 { -sign } else { 0 })
@@ -509,7 +562,24 @@ priv fn hydraulic_move(mut w:World,i:u64,x:i64,y:i64,z:i64,sign:i64) {
             bx=tx
             by=ty
         }
+        if delta==0 && best==0 && z>0 {
+            let dx=tx-x
+            let dy=ty-y
+            for distance in 2..7 {
+                let px=x+dx*distance.to_i64()
+                let py=y+dy*distance.to_i64()
+                if !liquid_side_open(w,px,py,z) {break}
+                let fall:i64=0
+                while fall<z && liquid_side_open(w,px,py,z-fall-1) {fall+=1}
+                if fall>0 {
+                    let score=std.num.max(1,fall/distance.to_i64())
+                    if score>routed {routed=score;route_x=tx;route_y=ty}
+                    break
+                }
+            }
+        }
     }
+    if best==0 && routed>0 {best=routed;bx=route_x;by=route_y}
     if best==0 {
         // Retain downhill momentum across shallow, level reaches. Stop at
         // obstacles or when viscous drag consumes the remaining travel.
@@ -520,7 +590,7 @@ priv fn hydraulic_move(mut w:World,i:u64,x:i64,y:i64,z:i64,sign:i64) {
         if budget>=0 && (dx!=0 || dy!=0) && transfer(mut w,i,x+dx,y+dy,z) {
             w.cells[ix(w,x+dx,y+dy,z)].ry=budget.to_i16()
             w.water.transfers+=1
-        } else { w.cells[i].ry=0 }
+        } else { w.cells[i].ry=0;w.cells[i].vx=0;w.cells[i].vy=0 }
         return
     }
     // Dimensionless viscous resistance. Accumulate bounded flux credit in
@@ -542,10 +612,14 @@ priv fn hydraulic_move(mut w:World,i:u64,x:i64,y:i64,z:i64,sign:i64) {
 }
 
 pub fn resistance(mut w:World,value:u64)->bool {
+    if w.shallow_mode {return false}
     if w.oriented_mode || w.mixed_mode || w.cube_mode {return false}
     if value<64 || value>1024 { return false }
     w.resting=false
     w.water.resistance=value.to_i64()
+    // The separate whole-parcel hydraulic mode does not use ordinary
+    // supported-column interval metadata. Preserve volume and clear it.
+    if !w.water.basin {for i in 0..w.water.bed.len() {w.water.bed[i]=0}}
     true
 }
 

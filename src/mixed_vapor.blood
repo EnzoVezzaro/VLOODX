@@ -108,7 +108,7 @@ priv fn segment_hits_cube(a:vloodx.particle_fluid.Vec3,b:vloodx.particle_fluid.V
     enter<exit
 }
 
-priv fn advect_vapor(mut w:World,i:u64) {
+priv fn advect_vapor(mut w:World,i:u64,mut solids:vloodx.cube_broadphase.Index,indexed:bool) {
     let dt=1.0/120.0
     let p=w.vapor[i]
     let sample=vapor_sample(w,i)
@@ -130,9 +130,24 @@ priv fn advect_vapor(mut w:World,i:u64) {
     // Point transport obstruction, not a solid gas collider. Check the
     // complete segment so heterogeneous collider extents cannot be skipped.
     let blocked=false
-    for c in w.solids {
-        if segment_hits_cube(old,pos,c) {blocked=true;break}
+    // The heat index includes heterogeneous half-extents plus a 2-edge
+    // query reach. A segment whose per-axis displacement is at most that
+    // reach cannot hit a cube outside the original candidate neighborhood.
+    // Normal transport is capped at 0.2 edge per tick. Keep exhaustive
+    // scanning for small worlds or any unexpected longer/nonfinite path.
+    let reach=nominal_edge(w)*2.0
+    if indexed && std.f64.abs(pos.x-old.x)<=reach && std.f64.abs(pos.y-old.y)<=reach && std.f64.abs(pos.z-old.z)<=reach {
+        let near=vloodx.cube_broadphase.candidate_span(mut solids,cv(old))
+        for k in near.start..near.end {
+            if segment_hits_cube(old,pos,w.solids[vloodx.cube_broadphase.candidate_index(solids,k)]) {blocked=true;break}
+        }
+    } else {
+        for c in w.solids {
+            if segment_hits_cube(old,pos,c) {blocked=true;break}
+        }
     }
+    // Rotated baffles are not AABB cube candidates. Preserve their separate,
+    // exact oriented segment test.
     if w.baffle is .Some(b) {if vloodx.cuboid.static_box_segment(b,cv(old),cv(pos)) {blocked=true}}
     if blocked {w.vapor[i].velocity=vloodx.particle_fluid.Vec3{x:0.0,y:0.0,z:0.0}}
     else {w.vapor[i].position=pos;w.vapor[i].velocity=pvec(v)}
@@ -144,8 +159,13 @@ priv fn advect_vapor(mut w:World,i:u64) {
     w.ambient_heat_j-=loss
 }
 priv fn advance_vapor(mut w:World) {
-    for i in 0..w.vapor.len() {advect_vapor(mut w,i)}
-    conduct_vapor(mut w)
+    if w.vapor.len()==0 {return}
+    let index=vloodx.cube_broadphase.build(w.solids,nominal_edge(w)*2.0,0.0005)
+    let indexed=w.solids.len()>=vloodx.cube_broadphase.threshold()
+    for i in 0..w.vapor.len() {advect_vapor(mut w,i,mut index,indexed)}
+    // Advection moves vapor only; ordinary solid centers/extents are
+    // unchanged. Reuse the same freshly built ordered index for heat.
+    conduct_vapor_indexed(mut w,mut index)
 }
 
 pub fn vapor_snapshot(w:World)->VaporSnapshot {
@@ -239,4 +259,83 @@ test "vapor nominal material resize preserves live pose and explicitly reconcile
     assert std.f64.abs(after.mass_kg-gas.mass_kg/8.0)<0.000000001
     assert std.f64.abs(after.energy_j-gas.energy_j/8.0)<0.000001
     assert std.f64.abs(snapshot(w).mass_residual_kg)<0.000000001 && std.f64.abs(snapshot(w).energy_residual_j)<0.000001
+}
+
+// Ordinary steam fixture: 256 heterogeneous solid cubes, 16 moving parcels
+// near a cube face and 16 in free air. First-pass full scans cannot exit
+// early: all 8192 solid checks are required. Indexed rows total only 90.
+priv fn local_vapor_fixture()->Option<World> {
+    let .Some(w)=new(vloodx.contact3d.v(6.0,6.0,3.0),0.1) else {return .None}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let moving=vloodx.contact3d.v(-2.4,0.0,0.0)
+    for y in 0..16 {for x in 0..16 {
+        let edge=if (x+y)%2==0 {0.2} else {0.08}
+        let center=vloodx.contact3d.v(0.3+x.to_f64()*0.3,0.3+y.to_f64()*0.3,0.2)
+        if !add_solid(mut w,1+x+16*y,4,center,zero,edge,1800.0) {return .None}
+    }}
+    for x in 0..16 {
+        let edge=if x%2==0 {0.2} else {0.08}
+        let px=0.3+x.to_f64()*0.3+edge*0.5+0.04
+        if !add_water(mut w,1001+x,vloodx.contact3d.v(px,0.3,0.2),moving) ||
+           !add_water(mut w,2001+x,vloodx.contact3d.v(px,0.3,1.4),moving) {return .None}
+    }
+    for id in 1001..1017 {
+        let .Some(a)=identity_slot(w,id) else {return .None}
+        let .Some(b)=identity_slot(w,id+1000) else {return .None}
+        let first=water_sample(w,a.index)
+        let second=water_sample(w,b.index)
+        if !apply_heat(mut w,id,3050000.0*first.mass-first.energy) ||
+           !apply_heat(mut w,id+1000,3050000.0*second.mass-second.energy) {return .None}
+    }
+    while w.water_ids.len()>0 {if !vaporize_parcel(mut w,0) {return .None}}
+    .Some(move w)
+}
+
+test "native ordered local vapor advection preserves exhaustive segment and heat checkpoint parity with 90 of 8192 first-pass checks" {
+    let .Some(a)=local_vapor_fixture() else {assert false;return}
+    let .Some(b)=local_vapor_fixture() else {assert false;return}
+    assert a.solids.len()==256 && a.vapor.len()==32
+    let index=vloodx.cube_broadphase.build(a.solids,nominal_edge(a)*2.0,0.0005)
+    let local:u64=0
+    for p in a.vapor {
+        let span=vloodx.cube_broadphase.candidate_span(mut index,cv(p.position))
+        local+=span.end-span.start
+    }
+    assert local==90 && a.solids.len()*a.vapor.len()==8192
+    let blocked=false
+    for tick in 0..8 {
+        let old=b.vapor.clone()
+        // Exhaustive reference, precisely the original advection path;
+        // heat independently rebuilds the original index after motion.
+        let unused=vloodx.cube_broadphase.empty_index()
+        for i in 0..b.vapor.len() {advect_vapor(mut b,i,mut unused,false)}
+        if tick==0 {
+            for i in 0..b.vapor.len() {
+                for c in b.solids {assert !segment_hits_cube(old[i].position,b.vapor[i].position,c)}
+            }
+        }
+        let .Some(near)=identity_slot(b,1001) else {assert false;return}
+        let .Some(far)=identity_slot(b,2001) else {assert false;return}
+        if old[near.index].velocity.x<0.0 && b.vapor[near.index].velocity.x==0.0 {
+            assert b.vapor[near.index].position.x==old[near.index].position.x
+            blocked=true
+        }
+        assert b.vapor[far.index].position.x<old[far.index].position.x
+        conduct_vapor(mut b)
+        advance_vapor(mut a)
+        let .Some(left)=save_checkpoint(a) else {assert false;return}
+        let .Some(right)=save_checkpoint(b) else {assert false;return}
+        assert left==right
+    }
+    assert blocked && a.thermal_contacts>0 && a.vapor.len()==32
+    assert a.vaporized_count==32 && a.condensed_count==0
+    let done=snapshot(a)
+    assert std.f64.abs(done.mass_residual_kg)<0.000000001
+    assert std.f64.abs(done.energy_residual_j)<0.00001
+    let .Some(saved)=save_checkpoint(a) else {assert false;return}
+    let .Some(restored)=load_checkpoint(saved) else {assert false;return}
+    assert step(mut a,2) && step(mut restored,2)
+    let .Some(left)=save_checkpoint(a) else {assert false;return}
+    let .Some(right)=save_checkpoint(restored) else {assert false;return}
+    assert left==right
 }
