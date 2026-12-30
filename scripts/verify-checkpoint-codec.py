@@ -164,7 +164,7 @@ def run(lib,fixture,mode,samples):
         sdk.leave()
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--lib',type=pathlib.Path,default=ROOT/'build/libvloodx.so');p.add_argument('--fixture',choices=['common','district','sparse','large'],default='common');p.add_argument('--mode',choices=['validate','lz4','zlib','raw','paired'],default='validate');p.add_argument('--samples',type=int,default=4);p.add_argument('--output',type=pathlib.Path)
+    p=argparse.ArgumentParser();p.add_argument('--lib',type=pathlib.Path,default=ROOT/'build'/('libvloodx.dylib' if sys.platform=='darwin' else 'libvloodx.so'));p.add_argument('--fixture',choices=['common','district','sparse','large'],default='common');p.add_argument('--mode',choices=['validate','lz4','zlib','raw','paired'],default='validate');p.add_argument('--samples',type=int,default=4);p.add_argument('--output',type=pathlib.Path)
     a=p.parse_args();assert 1<=a.samples<=32
     if a.mode!='paired':return run(a.lib.resolve(),a.fixture,a.mode,a.samples)
     assert a.output and not a.output.exists()
