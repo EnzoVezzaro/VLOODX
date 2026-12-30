@@ -47,15 +47,28 @@ and occupancy, then propagates root origins only through positive native
 time intervals in original event order. A prefix union of real open faces
 provides conservative weighted distance bounds before every removal.
 Valid native CFL≤.45 and |quantization debt|<1 imply at most 116 quanta
-per face per tick; conservative incoming capacity at a destination
-further bounds distinct mass from a different genesis cell. Actual
+per face per tick. The first step of an ordinary migrated world begins
+with whole roots, zero horizontal momentum and zero debt; its native
+Rusanov wet/dry rest flux gives a stricter pitch-dependent first-step
+upper bound (11Q conservatively at pitch 0.1m; actual first transfer
+10Q). Conservative incoming capacity at a destination accounts for that
+first step and bounds distinct mass from a different genesis cell.
+Additionally, a water family with exactly two ever-existing IDs, both
+live and both exceeding the per-face bound, must occupy adjacent cells:
+a split begins adjacent, the last transfer into that heavy range is
+adjacent, and a whole heavy fragment cannot relocate without an
+additional ID or a retirement. Nonadjacent light fragments and families
+with additional live or retired IDs are not subject to this test. Actual
 whole-cell removals and dry lift endpoints clear possible origins.
 Distinct-root feasible genesis matching is bounded to the 256-cell
 domain; weighted minima and face-distance union overapproximate possible
 transport, not exact ordinary replay. The disconnected authored split
-fails forged tick-zero and tick-one lifts, even with flux128/256 and
-the generated tail ID gap removed. Native genuine multi-edit water
-continuation and initial ID reservation gaps remain supported.
+fails fabricated tick-zero, tick-one, tick-two, and later lift histories,
+even with inflated flux and the generated tail ID gap removed. This is
+necessary lineage feasibility, not authenticated or complete ordinary
+history replay. Genuine adjacent heavy native pairs, nonadjacent light
+shares, multiple roots, retirees, multi-edit continuation and initial ID
+reservation gaps remain supported.
 
 The four authored isolated body cases have known immutable genesis.
 Their water roots and columns remain fixed: exact horizontal momentum,

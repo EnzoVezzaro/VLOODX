@@ -224,10 +224,10 @@ try:
             forged_edit=envelope(dict(version=2,state=dynamic,edits=edits))
             forged_inner=envelope(dict(legacy,version=3,initial_q=256,edit_count=1,water=envelope(water),dynamics=forged_edit))
             invalids.append(envelope(dict(version=1,authority='supported_shallow_v1',state=forged_inner)))
-        for flux,fix_tail in ((128,False),(128,True),(256,True)):
+        for tick,flux,fix_tail in ((1,128,False),(1,128,True),(1,256,True),(2,256,True),(3,256,True),(3,512,True),(12,3072,True)):
             water=json.loads(json.loads(legacy['water'])['payload']);water['flux_q']=flux
             dynamic=json.loads(json.loads(legacy['dynamics'])['payload'])
-            events=[{'kind':2,'tick':1,'from':0,'to':13,'solid_id':28,'removed_q':0,'momentum_x':0.,'momentum_y':0.,
+            events=[{'kind':2,'tick':tick,'from':0,'to':13,'solid_id':28,'removed_q':0,'momentum_x':0.,'momentum_y':0.,
                      'kinetic_j':0.,'potential_j':0.,'discarded_debt':0.}]
             edits=dict(initial_q=256,initial_removed_q=0,removed_q=0,removed_x=0.,removed_y=0.,removed_kinetic=0.,
                        removed_potential=0.,discarded_debt=0.,events=events,fragments=[])

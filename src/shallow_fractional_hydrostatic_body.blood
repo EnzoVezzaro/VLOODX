@@ -452,6 +452,48 @@ priv fn ordinary_generated_ids(w:World)->bool {
     for id in w.solids {if id>=first {return false}}
     true
 }
+// The ordinary transient solver plans one transfer per face per tick;
+// |raw|<=.45*Q and |quantization debt|<1 imply integer transfer <=116.
+priv const ORDINARY_FACE_CAP:u64=116
+// A normal genesis has whole roots (q=Q), dry cells, and exactly zero
+// momentum and debts. Tick-zero removals/lifts preserve that condition.
+// The native Rusanov flux at a wet/dry rest interface gives the first
+// tick's stricter bound; round upward conservatively, including integers.
+priv fn ordinary_first_face_cap(w:World)->u64 {
+    let dx=dx_m(w)
+    let raw=0.5*(G*dx).sqrt()*dx*(1.0/TRANSIENT_HZ.to_f64())*Q.to_f64()/(dx*dx)
+    std.num.min(ORDINARY_FACE_CAP,raw.to_u64()+1)
+}
+// If a family has exactly two ever-existing IDs, both still live, a
+// child can be created only by an adjacent partial transfer (q<=cap).
+// Eventually both IDs may become heavier than cap, but the last entry
+// into that range must be an adjacent partial same-root transfer. Whole
+// relocation of a heavy ID is impossible and a whole merge retires an
+// ID. Other roots/lifts do not move these IDs. Hence two such heavy IDs
+// necessarily remain adjacent, without requiring arbitrary families to
+// be connected (light relocation, extra IDs, and retired IDs are legal).
+priv fn ordinary_two_id_families(w:World,root_ids:Map<u64,u64>)->bool {
+    let count=w.roots.len()
+    let live=Vec.filled(count,0u64);let retired=Vec.filled(count,false)
+    let first=Vec.filled(count,0u64);let second=Vec.filled(count,0u64)
+    for i in 0..w.fragments.len() {
+        let r=root_ids.get(w.fragments[i].root) ?? count
+        if r>=count {return false}
+        if live[r]==0 {first[r]=i}else if live[r]==1 {second[r]=i}
+        live[r]+=1
+    }
+    for f in w.retired {
+        let r=root_ids.get(f.root) ?? count
+        if r>=count {return false}
+        retired[r]=true
+    }
+    for r in 0..count {
+        if live[r]!=2 || retired[r] {continue}
+        let a=w.fragments[first[r]];let b=w.fragments[second[r]]
+        if a.q>ORDINARY_FACE_CAP && b.q>ORDINARY_FACE_CAP && !adjacent(w,a.cell,b.cell) {return false}
+    }
+    true
+}
 priv const ORIGIN_DISTANCE_INF:u64=65536
 // Insert each native open face at most once into a prefix union graph.
 // Incremental all-pairs shortest paths use the old endpoint rows/columns
@@ -468,14 +510,14 @@ priv fn ordinary_distance_edge(mut dist:Vec<u64>,n:u64,a:u64,b:u64) {
         dist[k]=std.num.min(dist[k],std.num.min(da[i]+1+db[j],db[i]+1+da[j]))
     }}
 }
-priv fn ordinary_distance_open(mut dist:Vec<u64>,mut capacity:Vec<u64>,solids:Vec<u64>,width:u64,ticks:u64) {
+priv fn ordinary_distance_open(mut dist:Vec<u64>,mut capacity:Vec<u64>,solids:Vec<u64>,width:u64,ticks:u64,first_cap:u64) {
     let n=solids.len()
     // Valid native CFL<=.45 bounds |raw face q|<=.45*256=115.2.
     // Quantization residual has |debt|<1; integer truncation means
     // at most 116 actual quanta cross a face in either direction/tick.
     // Per-destination incoming capacity is a conservative disjoint
     // mass bound for roots that did not start in that cell.
-    let allowed=std.num.min(Q,116*ticks)
+    let allowed=std.num.min(Q,first_cap+ORDINARY_FACE_CAP*(ticks-1))
     for i in 0..n {
         if solids[i]!=0 {continue}
         if i%width+1<width && solids[i+1]==0 {
@@ -508,6 +550,7 @@ pub fn ordinary_unsplit_origin(w:World,d:Dynamics)->bool {
     let count=w.roots.len()
     let root_ids:Map<u64,u64>=Map.new()
     for i in 0..count {root_ids.insert(w.roots[i].id,i)}
+    if !ordinary_two_id_families(w,root_ids) {return false}
     // Each root started entirely in one cell. The maximum amount found
     // at a single destination (live or actually removed) bounds how
     // much of the original root could have remained unmoved.
@@ -555,7 +598,7 @@ pub fn ordinary_unsplit_origin(w:World,d:Dynamics)->bool {
     for j in 0..d.edits.events.len() {
         let e=d.edits.events[j]
         if e.tick>tick && w.flux_q!=0 {
-            ordinary_distance_open(mut distance,mut capacity,solids,w.width,e.tick-tick)
+            ordinary_distance_open(mut distance,mut capacity,solids,w.width,e.tick-tick,if tick==0 {ordinary_first_face_cap(w)}else{ORDINARY_FACE_CAP})
             ordinary_origin_propagate(mut masks,solids,w.width)
         }
         tick=e.tick
@@ -583,7 +626,7 @@ pub fn ordinary_unsplit_origin(w:World,d:Dynamics)->bool {
     }
     if solids!=w.solids {return false}
     if w.tick>tick && w.flux_q!=0 {
-        ordinary_distance_open(mut distance,mut capacity,solids,w.width,w.tick-tick)
+        ordinary_distance_open(mut distance,mut capacity,solids,w.width,w.tick-tick,if tick==0 {ordinary_first_face_cap(w)}else{ORDINARY_FACE_CAP})
         ordinary_origin_propagate(mut masks,solids,w.width)
     }
     for f in w.fragments {
@@ -760,6 +803,10 @@ test "ordinary shallow origin weights face distance and short-lived native capac
     assert !ordinary_unsplit_origin(w,d)
     w.flux_q=256
     assert !ordinary_unsplit_origin(w,d)
+    d.edits.events[0].tick=2
+    assert valid_dynamics(w,d) && !ordinary_unsplit_origin(w,d)
+    d.edits.events[0].tick=3;w.flux_q=512
+    assert valid_dynamics(w,d) && !ordinary_unsplit_origin(w,d)
 }
 
 test "ordinary shallow origin preserves genuine flowed multi-edit roots and generated IDs" {
@@ -783,4 +830,75 @@ test "ordinary shallow origin preserves genuine flowed multi-edit roots and gene
     let .Some(restored)=restore(cp.clone()) else {assert false;return}
     let .Some(d2)=dynamics_restore(restored,dp.clone()) else {assert false;return}
     assert ordinary_unsplit_origin(restored,d2) && checkpoint(restored)==.Some(cp) && dynamics_checkpoint(restored,d2)==.Some(dp)
+}
+
+// A native two-open-cell column evolves from rest, creates exactly one
+// child and later becomes a heavy adjacent pair; its legitimate checkpoint
+// remains admissible with the strict first-step and family bounds.
+test "ordinary shallow origin admits actual adjacent heavy two-ID family from rest" {
+    let .Some(w)=new(3,2,1000) else {assert false;return}
+    for i in [2u64,3,4,5] {assert put_solid(mut w,i,w.next_id)}
+    assert put_water(mut w,0,w.next_id)
+    let .Some(d)=dynamics_new(w) else {assert false;return}
+    assert ordinary_first_face_cap(w)==11
+    assert advance_transient(mut w,mut d)
+    assert w.flux_q==10 && ordinary_unsplit_origin(w,d)
+    let heavy=false
+    for _ in 0..240 {
+        if !advance_transient(mut w,mut d) {break}
+        if w.fragments.len()==2 && w.retired.len()==0 && w.fragments[0].q>ORDINARY_FACE_CAP && w.fragments[1].q>ORDINARY_FACE_CAP {
+            heavy=true;break
+        }
+    }
+    assert heavy && ordinary_unsplit_origin(w,d)
+    let .Some(cp)=checkpoint(w) else {assert false;return}
+    let .Some(dp)=dynamics_checkpoint(w,d) else {assert false;return}
+    let .Some(wr)=restore(cp) else {assert false;return}
+    let .Some(dr)=dynamics_restore(wr,dp) else {assert false;return}
+    assert ordinary_unsplit_origin(wr,dr)
+}
+// Exact native transfer primitive (not a claim of a solved transient
+// trajectory). A light whole ID can move away from its heavy donor and
+// must not be rejected merely for nonadjacency. A third historical ID or
+// merger can also make a heavy pair nonadjacent; no false constraint.
+test "ordinary shallow origin family bound permits native light relocation and retired ancestry" {
+    let .Some(w)=new(3,2,1000) else {assert false;return}
+    assert put_water(mut w,0,1)
+    assert move_face(mut w,0,1,100) && move_face(mut w,1,2,100)
+    let ids:Map<u64,u64>=Map.new();ids.insert(1,0)
+    assert w.fragments.len()==2 && w.retired.len()==0 && !adjacent(w,w.fragments[0].cell,w.fragments[1].cell)
+    assert ordinary_two_id_families(w,ids)
+    // New fragment then whole merger delivers 28Q to the distant child.
+    assert move_face(mut w,0,1,28) && move_face(mut w,1,2,28)
+    assert w.fragments.len()==2 && w.retired.len()==1
+    assert w.fragments[0].q==128 && w.fragments[1].q==128 && !adjacent(w,w.fragments[0].cell,w.fragments[1].cell)
+    assert ordinary_two_id_families(w,ids)
+    // Removing that actual third-ID history is impossible even though
+    // the remaining shares sum to one whole root.
+    w.retired=[];w.next_id=3
+    assert !ordinary_two_id_families(w,ids)
+}
+
+// Actual native multi-root transient with ordinary wetting, removal,
+// stable obstacle relocation, retirement and restarted continuation.
+test "ordinary shallow origin admits genuine multiple roots and retired nonadjacent light shares" {
+    let .Some(w)=new(5,5,1000) else {assert false;return}
+    assert put_solid(mut w,0,1) && put_water(mut w,6,2) && put_water(mut w,18,3)
+    let .Some(d)=dynamics_new(w) else {assert false;return}
+    assert advance_transient(mut w,mut d) && ordinary_unsplit_origin(w,d)
+    let nonadjacent=false
+    for a in w.fragments {for b in w.fragments {
+        if a.root==b.root && a.id!=b.id && b.q<=ORDINARY_FACE_CAP && !adjacent(w,a.cell,b.cell) {nonadjacent=true}
+    }}
+    assert nonadjacent && w.roots.len()==2
+    assert transient_erase_water(mut w,mut d,6) && w.retired.len()>0
+    assert transient_lift_solid(mut w,mut d,0,24,1) && ordinary_unsplit_origin(w,d)
+    for _ in 0..12 {assert advance_transient(mut w,mut d) && ordinary_unsplit_origin(w,d)}
+    let .Some(cp)=checkpoint(w) else {assert false;return}
+    let .Some(dp)=dynamics_checkpoint(w,d) else {assert false;return}
+    let .Some(wr)=restore(cp) else {assert false;return}
+    let .Some(dr)=dynamics_restore(wr,dp) else {assert false;return}
+    assert ordinary_unsplit_origin(wr,dr)
+    assert advance_transient(mut w,mut d) && advance_transient(mut wr,mut dr)
+    assert checkpoint(w)==checkpoint(wr) && dynamics_checkpoint(w,d)==dynamics_checkpoint(wr,dr)
 }

@@ -71,8 +71,11 @@ on the disconnected split), the previous unshipped draft inner version2,
 a body reassigned to the second equal-volume pocket, an equal-energy
 non-authored neutral pose at tick zero or later, fictitious impacts in free
 flight, an algebraic but physically impossible dense pressure ledger,
-nonzero isolated horizontal projection counters, or fabricated tick-zero/
-tick-one lift history that violates real weighted face distance/capacity.
+nonzero isolated horizontal projection counters, or fabricated historical
+lift histories that violate weighted distance, first-step incoming
+capacity or the two-heavy-fragment family invariant. For ordinary
+kind6 restore these are conservative necessary checks; they do not
+claim replay or authenticity of arbitrary supplied histories.
 The fixed authored body is replayed exactly from its known genesis only
 on external restore; live stepping shares that scalar helper and does
 not replay its past. Normal legacy kind6 removal and static lift checkpoint
