@@ -224,7 +224,44 @@ try:
             forged_edit=envelope(dict(version=2,state=dynamic,edits=edits))
             forged_inner=envelope(dict(legacy,version=3,initial_q=256,edit_count=1,water=envelope(water),dynamics=forged_edit))
             invalids.append(envelope(dict(version=1,authority='supported_shallow_v1',state=forged_inner)))
+        for flux,fix_tail in ((128,False),(128,True),(256,True)):
+            water=json.loads(json.loads(legacy['water'])['payload']);water['flux_q']=flux
+            dynamic=json.loads(json.loads(legacy['dynamics'])['payload'])
+            events=[{'kind':2,'tick':1,'from':0,'to':13,'solid_id':28,'removed_q':0,'momentum_x':0.,'momentum_y':0.,
+                     'kinetic_j':0.,'potential_j':0.,'discarded_debt':0.}]
+            edits=dict(initial_q=256,initial_removed_q=0,removed_q=0,removed_x=0.,removed_y=0.,removed_kinetic=0.,
+                       removed_potential=0.,discarded_debt=0.,events=events,fragments=[])
+            forged_edit=envelope(dict(version=2,state=dynamic,edits=edits))
+            grid=legacy['grid']
+            if fix_tail:
+                water['next_id']=34
+                grid_data=json.loads(json.loads(grid)['payload']);grid_data['next_id']=34
+                grid=envelope(grid_data)
+            forged_inner=envelope(dict(legacy,version=3,initial_q=256,edit_count=1,grid=grid,water=envelope(water),dynamics=forged_edit))
+            invalids.append(envelope(dict(version=1,authority='supported_shallow_v1',state=forged_inner)))
+        if case==0:
+            tiny=json.loads(json.loads(payload['body'])['payload'])
+            tiny['body']['pressure_impulse_kg_ms']+=1e-10
+            tiny['body']['fluid_pressure_impulse_kg_ms']-=1e-10
+            tiny['body']['fluid_bed_impulse_kg_ms']+=1e-10
+            invalids.append(envelope(dict(payload,body=envelope(tiny))))
+        if case==3:
+            dense=json.loads(json.loads(payload['body'])['payload']);db=dense['body']
+            P=-db['body_gravity_impulse_kg_ms']
+            db.update(bottom_m=.035,speed_ms=0.,contact=False,impacts=0,impact_loss_j=0.,support_impulse_kg_ms=0.,
+                      pressure_impulse_kg_ms=P,fluid_pressure_impulse_kg_ms=-P,fluid_bed_impulse_kg_ms=P-db['fluid_gravity_impulse_kg_ms'])
+            invalids.append(envelope(dict(payload,body=envelope(dense))))
         if case==2:
+            # Rehash the exact canonical horizontal dynamics payload and
+            # the body binding too, not merely an outer checksum.
+            dyn_env=json.loads(owned['dynamics'])
+            assert '"dry_projection":0' in dyn_env['payload']
+            dyn_env['payload']=dyn_env['payload'].replace('"dry_projection":0','"dry_projection":1')
+            dyn_env['sha256']=sha(dyn_env['payload'].encode())
+            forged_dynamics=json.dumps(dyn_env,separators=(',',':'))
+            forged_body=json.loads(json.loads(payload['body'])['payload'])
+            forged_body['dynamics_sha']=sha(forged_dynamics.encode())
+            invalids.append(envelope(dict(payload,state=envelope(dict(owned,dynamics=forged_dynamics)),body=envelope(forged_body))))
             for change in (dict(bottom_m=.015),dict(impacts=2)):
                 neutral=json.loads(json.loads(payload['body'])['payload']);neutral['body'].update(change)
                 invalids.append(envelope(dict(payload,body=envelope(neutral))))

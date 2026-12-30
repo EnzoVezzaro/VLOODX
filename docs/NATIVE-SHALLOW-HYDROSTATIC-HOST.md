@@ -70,8 +70,12 @@ checksums are recomputed (including the forged positive transport counter
 on the disconnected split), the previous unshipped draft inner version2,
 a body reassigned to the second equal-volume pocket, an equal-energy
 non-authored neutral pose at tick zero or later, fictitious impacts in free
-flight, or a fabricated tick-zero lift that could not carry water in a
-positive interval. Normal legacy kind6 removal and static lift checkpoint
+flight, an algebraic but physically impossible dense pressure ledger,
+nonzero isolated horizontal projection counters, or fabricated tick-zero/
+tick-one lift history that violates real weighted face distance/capacity.
+The fixed authored body is replayed exactly from its known genesis only
+on external restore; live stepping shares that scalar helper and does
+not replay its past. Normal legacy kind6 removal and static lift checkpoint
 continuation remain supported. Generic host clock accumulator
 follows existing restore semantics; physical tick and body identity remain
 exact. Caller owns storage and exclusive publication.
@@ -93,3 +97,15 @@ visible/occluded real ray, mass/energy/momentum ledger, exact C/MCP/CLI
 checkpoint/frame, 12+28 direct/fresh restoration, rejection and quota.
 The source is not a claim that general fluid buoyancy or all authored
 landscapes work; it is a bounded native owning proof and host capability.
+
+
+## Actual high-tick restore cost
+
+The native C SDK acceptance benchmark constructs genuine supported worlds
+and advances the normal native world to each checkpoint (no synthetic
+tick fields). Five fresh-session loads must preserve actual tick and
+checkpoint bytes. Restore cost includes the exact scalar replay, not
+live simulation, and grows with actual tick. See
+[systemic admission and restore measurements](../benchmarks/results/cloud-shallow-systemic-restore-2026-12-30.json).
+These Linux Cloud numbers are not a hardware, FPS, or engine-wide speed
+claim. No new arbitrary restore limit is introduced.

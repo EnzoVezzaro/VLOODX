@@ -35,30 +35,44 @@ exact body checkpoint bound to actual W/D hashes. The draft earlier v2
 wrapper with the ordinary inner version2 is intentionally no longer accepted.
 Normal shallow public v1 checkpoint serialization stays unchanged. Its
 zero-transport lineage must contain only full original live/retired roots.
-A positive cumulative flux value is not evidence of transport. Admission
-bounds actual flux both above (initial volume times native tick) and below
-(sum of Q minus largest aggregate destination amount of each original
-root, including terminal removals). It reverses actual recorded static
-lifts through their exact stable IDs and occupancy to reconstruct genesis,
-then propagates possible origin cells through face-connected open regions
-only over positive simulated intervals in original event order. Same-tick
-lifts cannot create transport; terminal removals and dry lift endpoints
-clear possible origins. Each whole original root must have a nonempty
-origin intersection and a distinct feasible genesis cell. The bounded
-256-cell model uses four-word bitsets per cell, not per-tick replay.
-The authored disconnected split fails even with fabricated tick-zero lift
-history, forged flux1 or flux128 and all rebuilt checksums.
-At tick zero, body admission requires one of four exact authored
-density/bottom pairs, exact initial energy, zero speed/contact/impact/
-impulses/loss and fresh native dynamics. Neutral and analytic light rest
-poses remain their authored depth with speed within 1e-12 at every tick;
-equal-energy alternate neutral poses are not admitted. All free authored
-body trajectories have zero support/impacts/loss; the dense sealed case
-has exactly one impact, positive loss and positive support. Generic
-hydrostatic energy/impulse validation still applies.
-These are necessary bounded physical/schema invariants, not cryptographic
-proof or complete replay of an arbitrarily fabricated history. No separate
-body clock.
+Once a generated non-root fragment exists, every subsequent allocated
+fragment ID is accounted for in a contiguous live/retired interval ending
+at next_id−1. Historical initial grid reservation gaps remain legitimate.
+A positive cumulative flux value is not evidence of transport. Native
+admission bounds flux above (initial volume times actual tick) and below
+(each original root's total quantity weighted by the minimum actual
+open-face distance from a feasible initial cell to all live and terminally
+removed destinations). It reverses static lifts through exact stable IDs
+and occupancy, then propagates root origins only through positive native
+time intervals in original event order. A prefix union of real open faces
+provides conservative weighted distance bounds before every removal.
+Valid native CFL≤.45 and |quantization debt|<1 imply at most 116 quanta
+per face per tick; conservative incoming capacity at a destination
+further bounds distinct mass from a different genesis cell. Actual
+whole-cell removals and dry lift endpoints clear possible origins.
+Distinct-root feasible genesis matching is bounded to the 256-cell
+domain; weighted minima and face-distance union overapproximate possible
+transport, not exact ordinary replay. The disconnected authored split
+fails forged tick-zero and tick-one lifts, even with flux128/256 and
+the generated tail ID gap removed. Native genuine multi-edit water
+continuation and initial ID reservation gaps remain supported.
+
+The four authored isolated body cases have known immutable genesis.
+Their water roots and columns remain fixed: exact horizontal momentum,
+face debt, wall impulse, dry projection/quantization/limiter counters
+and edits remain zero, with actual initial ledger 256Q. Free-body
+pressure impulse is bounded by the prism's own submerged length, not
+the entire column height; sealed contact includes actual top head.
+External body restoration reconstructs the exact authorized genesis
+and replays the same native scalar motion helper and per-step numeric
+validator used by live stepping, including each actual repeated f64
+ledger addition. The canonical serialized body must match exactly.
+No replay runs during normal live steps. No new tick cap, no
+approximate closed-form substitution or arbitrary history authentication.
+Only the fixed authored isolated hydrostatic trajectories are exactly
+replayed; general ordinary edited-water history is necessary bounded
+physical/schema validation, not cryptographic proof of provenance.
+No separate body clock.
 Fresh-process validation below uses only public native save/load.
 
 ## Native geometry/raster/pick

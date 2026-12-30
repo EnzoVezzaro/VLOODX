@@ -70,13 +70,21 @@ priv fn pressure_force(g:HydroGeometry,z:f64,contact:bool)->f64 {
 priv fn hydro_valid(w:World,d:Dynamics,b:HydroBody)->bool {
     if !valid_dynamics(w,d) || !isolated_cell(w,b.cell) || b.tick!=w.tick || b.start_tick>b.tick || b.id==0 || b.id>=w.next_id || water_identity_exists(w,b.id) || b.initial_q!=volume_q(w,b.cell) || d.px[b.cell]!=0.0 || d.py[b.cell]!=0.0 {return false}
     for id in w.solids {if id==b.id {return false}}
+    hydro_body_numeric_valid(hydro_geometry(w,b),b)
+}
+priv fn hydro_body_numeric_valid(g:HydroGeometry,b:HydroBody)->bool {
+    if b.start_tick>b.tick {return false}
     for f in [b.footprint_m2,b.length_m,b.density_kg_m3,b.bottom_m,b.speed_ms,b.initial_energy_j,b.initial_momentum_kg_ms,b.pressure_impulse_kg_ms,b.body_gravity_impulse_kg_ms,b.support_impulse_kg_ms,b.fluid_pressure_impulse_kg_ms,b.fluid_gravity_impulse_kg_ms,b.fluid_bed_impulse_kg_ms,b.impact_loss_j] {if !finite_s(f) {return false}}
-    let g=hydro_geometry(w,b)
     if b.footprint_m2<=0.0 || b.footprint_m2>=0.9*g.area || b.length_m<=0.0 || b.length_m>g.dx || b.density_kg_m3<50.0 || b.density_kg_m3>20000.0 || b.bottom_m<0.0 || b.bottom_m>2.0*g.dx || habs(b.speed_ms)>5.0 || surface(g,b.bottom_m)>g.dx || b.impact_loss_j<0.0 || b.support_impulse_kg_ms<0.0 || b.impacts>b.tick-b.start_tick {return false}
     if b.contact && (b.bottom_m!=0.0 || b.speed_ms!=0.0) {return false}
     if !b.contact && b.bottom_m==0.0 {return false}
     let elapsed=(b.tick-b.start_tick).to_f64()/TRANSIENT_HZ.to_f64()
-    if habs(b.body_gravity_impulse_kg_ms+g.mass*G*elapsed)>1e-8 || habs(b.fluid_gravity_impulse_kg_ms+RHO*g.volume*G*elapsed)>1e-8 || habs(b.pressure_impulse_kg_ms)>RHO*G*g.body_area*g.dx*elapsed+1e-8 {return false}
+    // Actual free prism force is bounded by its own submerged length,
+    // not the full column height. A sealed trajectory may also experience
+    // downward top gauge pressure bounded by its exact sealed head.
+    let pressure_height=if b.contact {hmax(g.length,hmax(0.0,surface(g,0.0)-g.length))}else{g.length}
+    if !b.contact && b.pressure_impulse_kg_ms< -1e-8 {return false}
+    if habs(b.body_gravity_impulse_kg_ms+g.mass*G*elapsed)>1e-8 || habs(b.fluid_gravity_impulse_kg_ms+RHO*g.volume*G*elapsed)>1e-8 || habs(b.pressure_impulse_kg_ms)>RHO*G*g.body_area*pressure_height*elapsed+1e-8 {return false}
     let energy=hydro_energy(g,b.bottom_m,b.speed_ms)
     if habs(energy+b.impact_loss_j-b.initial_energy_j)>1e-8 || habs(g.mass*b.speed_ms-b.initial_momentum_kg_ms-b.pressure_impulse_kg_ms-b.body_gravity_impulse_kg_ms-b.support_impulse_kg_ms)>1e-8 ||
         habs(b.fluid_pressure_impulse_kg_ms+b.fluid_gravity_impulse_kg_ms+b.fluid_bed_impulse_kg_ms)>1e-8 || habs(b.pressure_impulse_kg_ms+b.fluid_pressure_impulse_kg_ms)>1e-8 {return false}
@@ -182,29 +190,38 @@ priv fn hydro_motion(g:HydroGeometry,b:HydroBody,dt:f64)->Option<HydroMotion> {
         .Some(a)
     }
 }
-pub fn hydrostatic_advance(mut w:World,mut d:Dynamics,mut body:HydroBody)->Option<HydroView> {
-    if !hydro_valid(w,d,body) {return .None}
-    let g=hydro_geometry(w,body)
+// The scalar body trajectory is authoritative and shared by live advance
+// and external authored restore. Preserve the exact native arithmetic,
+// checks and repeated f64 ledger addition order; never replace by an
+// approximate closed-form body/impulse fit.
+priv fn hydro_scalar_step(g:HydroGeometry,body:HydroBody)->Option<HydroBody> {
     let dt=1.0/TRANSIENT_HZ.to_f64()
     let .Some(a)=hydro_motion(g,body,dt) else {return .None}
-    let next=clone_world(w)
-    let dyn=clone_dynamics(d)
     let b=body
     let old_energy=hydro_energy(g,b.bottom_m,b.speed_ms)
     let new_energy=hydro_energy(g,a.z,a.v)
     if habs(old_energy-new_energy-a.loss)>1e-10 || habs(g.mass*(a.v-b.speed_ms)-a.pressure-a.body_gravity-a.support)>1e-10 ||
         habs(a.fluid_pressure+a.fluid_gravity+a.bed)>1e-10 || habs(a.pressure+a.fluid_pressure)>1e-10 {return .None}
-    if !advance_transient(mut next,mut dyn) {return .None}
+    b.tick+=1;b.bottom_m=a.z;b.speed_ms=a.v;b.contact=a.contact
+    b.pressure_impulse_kg_ms+=a.pressure;b.body_gravity_impulse_kg_ms+=a.body_gravity;b.support_impulse_kg_ms+=a.support
+    b.fluid_pressure_impulse_kg_ms+=a.fluid_pressure;b.fluid_gravity_impulse_kg_ms+=a.fluid_gravity;b.fluid_bed_impulse_kg_ms+=a.bed
+    b.impact_loss_j+=a.loss;b.impacts+=a.impact
+    if !hydro_body_numeric_valid(g,b) {return .None}
+    .Some(b)
+}
+pub fn hydrostatic_advance(mut w:World,mut d:Dynamics,mut body:HydroBody)->Option<HydroView> {
+    if !hydro_valid(w,d,body) {return .None}
+    let g=hydro_geometry(w,body)
+    let .Some(b)=hydro_scalar_step(g,body) else {return .None}
+    let next=clone_world(w)
+    let dyn=clone_dynamics(d)
+    if !advance_transient(mut next,mut dyn) || next.tick!=b.tick {return .None}
     // Actual isolated cell must retain its exact q and water lineage.
     for f in w.fragments {if f.cell==body.cell {
         let found=false
         for nf in next.fragments {if nf.id==f.id && nf.root==f.root && nf.cell==f.cell && nf.q==f.q {found=true;break}}
         if !found {return .None}
     }}
-    b.tick=next.tick;b.bottom_m=a.z;b.speed_ms=a.v;b.contact=a.contact
-    b.pressure_impulse_kg_ms+=a.pressure;b.body_gravity_impulse_kg_ms+=a.body_gravity;b.support_impulse_kg_ms+=a.support
-    b.fluid_pressure_impulse_kg_ms+=a.fluid_pressure;b.fluid_gravity_impulse_kg_ms+=a.fluid_gravity;b.fluid_bed_impulse_kg_ms+=a.bed
-    b.impact_loss_j+=a.loss;b.impacts+=a.impact
     let .Some(view)=hydrostatic_view(next,dyn,b) else {return .None}
     w=move next;d=move dyn;body=b
     .Some(move view)
@@ -421,8 +438,68 @@ priv fn ordinary_origin_matching(roots:Vec<u64>,count:u64,n:u64)->bool {
     }
     true
 }
+// An ordinary admitted root starts whole. After the first generated
+// non-root fragment, move_face allocates consecutive IDs and every such
+// ID remains in live or retired lineage. Initial grid reservation may
+// have arbitrary gaps; only the actually generated interval is checked.
+priv fn ordinary_generated_ids(w:World)->bool {
+    let first=MAX_ID;let last:u64=0;let count:u64=0
+    for f in w.fragments {if f.id!=f.root {first=std.num.min(first,f.id);last=std.num.max(last,f.id);count+=1}}
+    for f in w.retired {if f.id!=f.root {first=std.num.min(first,f.id);last=std.num.max(last,f.id);count+=1}}
+    if count==0 {return true}
+    if last+1!=w.next_id || last-first+1!=count {return false}
+    for r in w.roots {if r.id>=first {return false}}
+    for id in w.solids {if id>=first {return false}}
+    true
+}
+priv const ORIGIN_DISTANCE_INF:u64=65536
+// Insert each native open face at most once into a prefix union graph.
+// Incremental all-pairs shortest paths use the old endpoint rows/columns
+// and only edges open in a positive simulated interval before a removal.
+// This safely overapproximates distance while chronological masks below
+// separately constrain ordered reachability. At most 480 undirected faces.
+priv fn ordinary_distance_edge(mut dist:Vec<u64>,n:u64,a:u64,b:u64) {
+    if dist[a*n+b]==1 {return}
+    let da:Vec<u64>=[]
+    let db:Vec<u64>=[]
+    for i in 0..n {da.push(dist[i*n+a]);db.push(dist[i*n+b])}
+    for i in 0..n {for j in 0..n {
+        let k=i*n+j
+        dist[k]=std.num.min(dist[k],std.num.min(da[i]+1+db[j],db[i]+1+da[j]))
+    }}
+}
+priv fn ordinary_distance_open(mut dist:Vec<u64>,mut capacity:Vec<u64>,solids:Vec<u64>,width:u64,ticks:u64) {
+    let n=solids.len()
+    // Valid native CFL<=.45 bounds |raw face q|<=.45*256=115.2.
+    // Quantization residual has |debt|<1; integer truncation means
+    // at most 116 actual quanta cross a face in either direction/tick.
+    // Per-destination incoming capacity is a conservative disjoint
+    // mass bound for roots that did not start in that cell.
+    let allowed=std.num.min(Q,116*ticks)
+    for i in 0..n {
+        if solids[i]!=0 {continue}
+        if i%width+1<width && solids[i+1]==0 {
+            ordinary_distance_edge(mut dist,n,i,i+1)
+            capacity[i]=std.num.min(Q,capacity[i]+allowed);capacity[i+1]=std.num.min(Q,capacity[i+1]+allowed)
+        }
+        if i+width<n && solids[i+width]==0 {
+            ordinary_distance_edge(mut dist,n,i,i+width)
+            capacity[i]=std.num.min(Q,capacity[i]+allowed);capacity[i+width]=std.num.min(Q,capacity[i+width]+allowed)
+        }
+    }
+}
+priv fn ordinary_origin_cost(mut costs:Vec<u64>,mut delivered:Vec<u64>,dist:Vec<u64>,capacity:Vec<u64>,n:u64,root:u64,cell:u64,q:u64) {
+    delivered[root*n+cell]+=q
+    for origin in 0..n {
+        let k=root*n+origin
+        let distance=dist[origin*n+cell]
+        if costs[k]==std.u64.MAX {continue}
+        if distance>=ORIGIN_DISTANCE_INF || (origin!=cell && delivered[root*n+cell]>capacity[cell]) {costs[k]=std.u64.MAX}
+        else {costs[k]+=q*distance}
+    }
+}
 pub fn ordinary_unsplit_origin(w:World,d:Dynamics)->bool {
-    if !valid_dynamics(w,d) || d.edits.initial_removed_q!=0 || w.flux_q>w.tick*d.edits.initial_q {return false}
+    if !valid_dynamics(w,d) || d.edits.initial_removed_q!=0 || w.flux_q>w.tick*d.edits.initial_q || !ordinary_generated_ids(w) {return false}
     if w.flux_q==0 {
         for f in w.fragments {if f.q!=Q || f.id!=f.root {return false}}
         for f in w.retired {if f.q!=Q || f.id!=f.root || f.successor!=0 {return false}}
@@ -469,10 +546,18 @@ pub fn ordinary_unsplit_origin(w:World,d:Dynamics)->bool {
     let masks=Vec.filled(n*4,0u64)
     for i in 0..n {if solids[i]==0 {masks[i*4+i/64]=1u64<<(i%64)}}
     let roots=Vec.filled(count*4,std.u64.MAX)
+    let distance=Vec.filled(n*n,ORIGIN_DISTANCE_INF)
+    for i in 0..n {distance[i*n+i]=0}
+    let capacity=Vec.filled(n,0u64)
+    let costs=Vec.filled(count*n,0u64)
+    let delivered=Vec.filled(count*n,0u64)
     let tick:u64=0
     for j in 0..d.edits.events.len() {
         let e=d.edits.events[j]
-        if e.tick>tick && w.flux_q!=0 {ordinary_origin_propagate(mut masks,solids,w.width)}
+        if e.tick>tick && w.flux_q!=0 {
+            ordinary_distance_open(mut distance,mut capacity,solids,w.width,e.tick-tick)
+            ordinary_origin_propagate(mut masks,solids,w.width)
+        }
         tick=e.tick
         if e.kind==1 {
             if solids[e.from]!=0 {return false}
@@ -483,6 +568,7 @@ pub fn ordinary_unsplit_origin(w:World,d:Dynamics)->bool {
                 let f=d.edits.fragments[at]
                 let r=root_ids.get(f.root) ?? count
                 if r==count || !ordinary_origin_intersect(mut roots,masks,r,e.from) {return false}
+                ordinary_origin_cost(mut costs,mut delivered,distance,capacity,n,r,e.from,f.q)
                 at=following[at]
             }
             ordinary_origin_clear(mut masks,e.from)
@@ -496,10 +582,32 @@ pub fn ordinary_unsplit_origin(w:World,d:Dynamics)->bool {
         }
     }
     if solids!=w.solids {return false}
-    if w.tick>tick && w.flux_q!=0 {ordinary_origin_propagate(mut masks,solids,w.width)}
+    if w.tick>tick && w.flux_q!=0 {
+        ordinary_distance_open(mut distance,mut capacity,solids,w.width,w.tick-tick)
+        ordinary_origin_propagate(mut masks,solids,w.width)
+    }
     for f in w.fragments {
         let r=root_ids.get(f.root) ?? count
         if r==count || !ordinary_origin_intersect(mut roots,masks,r,f.cell) {return false}
+        ordinary_origin_cost(mut costs,mut delivered,distance,capacity,n,r,f.cell,f.q)
+    }
+    // Sum each root's minimal weighted distance over feasible genesis
+    // origins. Independent minima are a conservative lower bound even
+    // before distinct-root matching. Every quantum crossing a face
+    // contributes one actual unit to the cumulative native flux.
+    let weighted:u64=0
+    for r in 0..count {
+        let best=std.u64.MAX
+        for origin in 0..n {
+            let bit=1u64<<(origin%64)
+            let k=r*4+origin/64
+            if (roots[k]&bit)==0 {continue}
+            let cost=costs[r*n+origin]
+            if cost==std.u64.MAX {roots[k]&=(std.u64.MAX^bit)}
+            else {best=std.num.min(best,cost)}
+        }
+        if best==std.u64.MAX || best>w.flux_q-weighted {return false}
+        weighted+=best
     }
     ordinary_origin_matching(roots,count,n)
 }
@@ -512,8 +620,18 @@ pub fn hydrostatic_authored_split(w:World)->bool {
 }
 // Validate authored initial energy and momentum, not an arbitrary
 // otherwise-valid prism at a different location or starting state.
+priv fn hydrostatic_isolated_dynamics(w:World,d:Dynamics)->bool {
+    if d.tick!=w.tick || d.wall_x!=0.0 || d.wall_y!=0.0 || d.dry_projection!=0 || d.quantized_faces!=0 || d.limited_faces!=0 ||
+        d.edits.initial_q!=256 || d.edits.initial_removed_q!=0 || d.edits.removed_q!=0 || d.edits.removed_x!=0.0 || d.edits.removed_y!=0.0 ||
+        d.edits.removed_kinetic!=0.0 || d.edits.removed_potential!=0.0 || d.edits.discarded_debt!=0.0 || d.edits.events.len()!=0 || d.edits.fragments.len()!=0 {return false}
+    for v in d.px {if v!=0.0 {return false}}
+    for v in d.py {if v!=0.0 {return false}}
+    for v in d.residual_x {if v!=0.0 {return false}}
+    for v in d.residual_y {if v!=0.0 {return false}}
+    true
+}
 pub fn hydrostatic_authored_body(w:World,d:Dynamics,b:HydroBody)->bool {
-    if !hydrostatic_authored_split(w) || b.id!=34 || b.cell!=12 || b.start_tick!=0 || b.initial_q!=128 || b.footprint_m2!=0.0025 || b.length_m!=0.04 || b.initial_momentum_kg_ms!=0.0 {return false}
+    if !hydrostatic_isolated_dynamics(w,d) || !hydrostatic_authored_split(w) || b.id!=34 || b.cell!=12 || b.start_tick!=0 || b.initial_q!=128 || b.footprint_m2!=0.0025 || b.length_m!=0.04 || b.initial_momentum_kg_ms!=0.0 {return false}
     let g=hydro_geometry(w,b)
     if w.tick==0 {
         // Energy is degenerate for fully submerged neutral poses. At
@@ -542,6 +660,27 @@ pub fn hydrostatic_authored_body(w:World,d:Dynamics,b:HydroBody)->bool {
     // exactly one dissipative impact and positive support impulse.
     if b.contact {return b.impacts==1 && b.impact_loss_j>0.0 && b.support_impulse_kg_ms>0.0}
     free_ledger
+}
+// The four isolated public fixtures have a known immutable genesis.
+// External restored bodies must equal the exact reachable native scalar
+// trajectory. Live stepping already uses this shared helper and never
+// replays its past; no new tick cap or approximate ledger acceleration.
+pub fn hydrostatic_authored_replay(w:World,d:Dynamics,body:HydroBody)->bool {
+    if !hydro_valid(w,d,body) || !hydrostatic_authored_body(w,d,body) {return false}
+    let g=hydro_geometry(w,body)
+    let z=if body.density_kg_m3==1000.0 {0.01} else if body.density_kg_m3==1500.0 {0.035}
+        else if body.initial_energy_j==hydro_energy(g,0.035,0.0) {0.035}else{0.025}
+    let expected=body
+    expected.tick=0;expected.bottom_m=z;expected.speed_ms=0.0;expected.contact=false
+    expected.pressure_impulse_kg_ms=0.0;expected.body_gravity_impulse_kg_ms=0.0;expected.support_impulse_kg_ms=0.0
+    expected.fluid_pressure_impulse_kg_ms=0.0;expected.fluid_gravity_impulse_kg_ms=0.0;expected.fluid_bed_impulse_kg_ms=0.0
+    expected.impact_loss_j=0.0;expected.impacts=0
+    if !hydro_body_numeric_valid(g,expected) {return false}
+    for _ in 0..body.tick {
+        let .Some(next)=hydro_scalar_step(g,expected) else {return false}
+        expected=next
+    }
+    std.json.encode(expected)==std.json.encode(body)
 }
 pub fn hydrostatic_initial_split(mut w:World,from:u64,to:u64,amount:u64)->bool {
     if !valid(w) || w.tick!=0 || w.flux_q!=0 || from>=w.solids.len() || to>=w.solids.len() || from==to || w.solids[from]!=0 || w.solids[to]!=0 || volume_q(w,from)!=Q || volume_q(w,to)!=0 || amount==0 || amount>=Q || w.next_id>=MAX_ID || w.fragments.len()>=MAX_SHARES {return false}
@@ -576,6 +715,16 @@ test "ordinary shallow origin rejects rehashed isolated split with a forged posi
     assert !ordinary_unsplit_origin(f.water,f.dyn)
     f.water.flux_q=128
     assert !ordinary_unsplit_origin(f.water,f.dyn)
+    // Remove body reservation (tail) and arrange the fake lift after one
+    // positive tick: weighted distance is at least 256, and the opening
+    // cannot transport 128 quanta through one face in one tick.
+    // Generic audit fixture allocates solids after its authored split;
+    // the actual public no-tail-gap host case exercises distance directly.
+    f.dyn.edits.events[0].tick=1
+    assert valid_dynamics(f.water,f.dyn)
+    assert !ordinary_unsplit_origin(f.water,f.dyn)
+    f.water.flux_q=256
+    assert !ordinary_unsplit_origin(f.water,f.dyn)
     // A true ordinary wet/dry front has face-connected fragments.
     let .Some(w)=new(3,3,1000) else {assert false;return}
     assert put_water(mut w,4,1)
@@ -596,4 +745,42 @@ test "ordinary shallow origin accepts genuine chronological lift and removal wit
     // Corrupt the static source order while retaining final solid identity.
     d.edits.events[0].to=3
     assert !ordinary_unsplit_origin(w,d)
+}
+
+test "ordinary shallow origin weights face distance and short-lived native capacity" {
+    let .Some(w)=new(5,5,1000) else {assert false;return}
+    for i in [7u64,11,13,17,9,19] {assert put_solid(mut w,i,w.next_id)}
+    assert put_water(mut w,12,w.next_id)
+    assert hydrostatic_initial_split(mut w,12,14,128)
+    let .Some(d)=dynamics_new(w) else {assert false;return}
+    for _ in 0..12 {assert advance_transient(mut w,mut d)}
+    d.edits.events.push(EditEvent{kind:2,tick:1,from:0,to:13,solid_id:w.solids[13],removed_q:0,momentum_x:0.0,momentum_y:0.0,kinetic_j:0.0,potential_j:0.0,discarded_debt:0.0})
+    w.flux_q=128
+    assert valid_dynamics(w,d) && ordinary_generated_ids(w)
+    assert !ordinary_unsplit_origin(w,d)
+    w.flux_q=256
+    assert !ordinary_unsplit_origin(w,d)
+}
+
+test "ordinary shallow origin preserves genuine flowed multi-edit roots and generated IDs" {
+    let .Some(w)=new(5,5,1000) else {assert false;return}
+    assert put_solid(mut w,0,3)
+    assert put_water(mut w,12,5)
+    // Initial grid reservation can have legitimate historical gaps.
+    assert reserve_ids(mut w,20)
+    let .Some(d)=dynamics_new(w) else {assert false;return}
+    assert transient_lift_solid(mut w,mut d,0,1,3)
+    for _ in 0..12 {assert advance_transient(mut w,mut d)}
+    assert w.flux_q>0 && ordinary_generated_ids(w) && ordinary_unsplit_origin(w,d)
+    assert transient_erase_water(mut w,mut d,12)
+    // Move the same static obstacle back into its dry old position.
+    if volume_q(w,0)>0 {assert transient_erase_water(mut w,mut d,0)}
+    assert volume_q(w,0)==0 && transient_lift_solid(mut w,mut d,1,0,3)
+    for _ in 0..12 {assert advance_transient(mut w,mut d)}
+    assert ordinary_generated_ids(w) && ordinary_unsplit_origin(w,d)
+    let .Some(cp)=checkpoint(w) else {assert false;return}
+    let .Some(dp)=dynamics_checkpoint(w,d) else {assert false;return}
+    let .Some(restored)=restore(cp.clone()) else {assert false;return}
+    let .Some(d2)=dynamics_restore(restored,dp.clone()) else {assert false;return}
+    assert ordinary_unsplit_origin(restored,d2) && checkpoint(restored)==.Some(cp) && dynamics_checkpoint(restored,d2)==.Some(dp)
 }
