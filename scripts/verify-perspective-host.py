@@ -17,6 +17,7 @@ configure=bind('vloodx_world_configure_grid',u32,u64,u32,u32)
 put=bind('vloodx_world_put',u32,u64,i32,i32,i32,u32)
 identity=bind('vloodx_world_id',u64,u64,i32,i32,i32)
 tick=bind('vloodx_world_tick',u64,u64)
+step=bind('vloodx_world_step',u32,u64,u32)
 cap=bind('vloodx_sdk_capabilities',u64)
 support=bind('vloodx_world_perspective_supported',u32,u64)
 contract=bind('vloodx_world_contract',u64,u64,P(u64),size)
@@ -58,6 +59,59 @@ def cli(req,ok=True):
  p=subprocess.run([root/'build/vloodx','world'],input=json.dumps(req),text=True,capture_output=True,timeout=60)
  if ok:assert p.returncode==0,p.stderr;return json.loads(p.stdout)
  assert p.returncode==2 and not p.stdout,(p.returncode,p.stdout[:100],p.stderr)
+def verify_reused_public_words(source):
+ # Use the actual validated owning checkpoint independently; do not
+ # modify the existing high-ID C/MCP/CLI parity fixture.
+ raw=save(source);packed=(C.c_uint8*len(raw)).from_buffer_copy(raw)
+ local=load(packed,len(raw));assert local and support(local)==1
+ width,height=65,33;n=width*height*5;sentinel=0xfedcba9876543210
+ direct=(u64*n)(*([sentinel]*n));meta=(u64*7)(*([sentinel]*7))
+ oversized=(u64*(n+3))(*([sentinel]*(n+3)));oldmeta=(u64*7)(*([sentinel]*7))
+ pointer=C.addressof(direct)
+ def exact(v):
+  a=camera(v);flags=int(v['shadows'])|2*int(v['surface_materials'])
+  before=save(local);t=tick(local)
+  direct[:]=[sentinel]*n;meta[:]=[sentinel]*7
+  oversized[:]=[sentinel]*(n+3);oldmeta[:]=[sentinel]*7
+  assert render(local,width,height,a,12,flags,direct,n,meta,7)==n
+  assert render(local,width,height,a,12,flags,oversized,n+3,oldmeta,7)==n
+  assert C.addressof(direct)==pointer and list(direct)==list(oversized)[:n]
+  assert list(oversized)[n:]==[sentinel]*3 and list(meta)==list(oldmeta)
+  assert list(meta)[:3]==[width,height,t] and list(meta)[5:]==[sentinel]*2
+  assert all(direct[i]!=sentinel for i in range(n)) and save(local)==before and tick(local)==t
+  return hashlib.sha256(struct.pack('<'+'Q'*n,*direct)).hexdigest()
+ try:
+  v=dict(view(width,height),shadows=True,surface_materials=True)
+  first=exact(v)
+  # Paused (no step) same reusable buffer repeatedly gives exact output,
+  # then real camera movement without changing the owning tick/state.
+  assert exact(v)==first and tick(local)==0
+  shifted=dict(v,origin_y_m=.92,forward_y=.13,vertical_fov_deg=70.)
+  second=exact(shifted);assert second!=first and tick(local)==0
+  # Real ordinary model step, same reused address and complete overwrite.
+  assert step(local,1)==1 and tick(local)==1
+  third=exact(shifted)
+  a=camera(shifted);flags=3
+  direct[:]=[sentinel]*n;meta[:]=[sentinel]*7
+  assert render(local,width,height,a,12,flags,direct,n-1,meta,7)==n
+  assert render(local,width,height,a,12,flags,direct,n,meta,4)==0
+  assert render(local,width,height,a,12,4,direct,n,meta,7)==0
+  assert list(direct)==[sentinel]*n and list(meta)==[sentinel]*7
+  rejected=[]
+  def wrong():
+   assert enter()==0
+   try:rejected.append(render(local,width,height,a,12,flags,direct,n,meta,7))
+   finally:leave()
+  thread=threading.Thread(target=wrong);thread.start();thread.join()
+  assert rejected==[0] and list(direct)==[sentinel]*n and list(meta)==[sentinel]*7
+  # The existing resize migration rejects perspective after actual mode
+  # change, not merely after camera zoom. Reuse remains untouched.
+  assert resize(local,1250)==1 and support(local)==0
+  assert render(local,width,height,a,12,flags,direct,n,meta,7)==0
+  assert list(direct)==[sentinel]*n and list(meta)==[sentinel]*7
+  return [first,second,third]
+ finally:assert destroy(local)==1
+
 assert enter()==0
 h=0;control=0
 try:
@@ -110,6 +164,7 @@ try:
  t=threading.Thread(target=wrong_thread);t.start();t.join();assert foreign==[0,0,0]
  now=(u64*len(old))();assert iso(h,96,96,0,1,1000,0,0,0,now,len(now))==len(now)
  assert list(old)==list(now) and save(h)==after_iso and tick(h)==0
+ reused_hashes=verify_reused_public_words(h)
  with MCP() as mcp:
   mcp.world('restore_checkpoint',text=seed)
   mcp.world('put',x=2,y=3,z=3,material=4);mcp.world('put',x=4,y=3,z=3,material=1)
@@ -133,7 +188,7 @@ try:
  cli(dict(new_shallow_pool=False,perspective=v),False)
  assert resize(h,1250)==1 and support(h)==0 and render(h,3,3,a,12,0,None,0,None,0)==0
  assert destroy(h)==1;assert support(h)==0 and render(h,3,3,a,12,0,None,0,None,0)==0;h=0
- print(json.dumps(dict(status='PASS',native='C/MCP/CLI exact pixel words, stable ID, axial/radial depth, true pick, atomic rejects, registered thread ownership, unchanged tick/checkpoint/isometric output',width=3,height=3,owner=near,depth=.5,frame_sha256=hashlib.sha256(struct.pack('<'+'Q'*len(pixels),*pixels)).hexdigest(),max_json_packet_bytes=max_packet,workers=meta[4])))
+ print(json.dumps(dict(status='PASS',native='C/MCP/CLI exact pixel words, stable ID, axial/radial depth, true pick, atomic rejects, registered thread ownership, unchanged tick/checkpoint/isometric output',width=3,height=3,owner=near,depth=.5,frame_sha256=hashlib.sha256(struct.pack('<'+'Q'*len(pixels),*pixels)).hexdigest(),max_json_packet_bytes=max_packet,workers=meta[4],reused_direct_word_hashes=reused_hashes)))
 finally:
  if h:destroy(h)
  leave()

@@ -24,9 +24,27 @@ pub fn world_perspective_render(handle:u64,width:u32,height:u32,camera:[f64],fla
     let required=v.width*v.height*5
     if output.len()<required {return required}
     if metadata.len()<5 {return 0}
-    // Native parallel task provider consumes a lease from the registered
-    // host thread; all row jobs join before returning caller-owned outputs.
+    // The ordinary World handles are exclusively thread-pinned hot slots.
+    // All user-controlled admission (camera, handle, output and metadata
+    // lengths) happens before taking the lease or writing caller memory.
+    // No foreign callback, shared hot handle or reentrant call is made by
+    // these scoped jobs; returning the original lease on the owning thread
+    // is the existing host invariant. No caller output is retained.
     let .Some(w)=std.hot.try_box_take<vloodx.voxel.World>(handle) else {return 0}
+    if output.len()==required {
+        // The exact-length caller slice is overwritten in disjoint native
+        // row tasks, which all join before the lease is returned. Avoid
+        // allocating a second entire PerspectiveFrame and copying words.
+        // Native helper validates actual world/camera/shape before writes.
+        let receipt=provide {std.tasks.PoolTasks} {vloodx.voxel.perspective_render_words_into_parallel(w,v,mut output)}
+        if std.hot.try_box_put<vloodx.voxel.World>(handle,move w).is_some() {return 0}
+        let .Some(f)=receipt else {return 0}
+        metadata[0]=f.width;metadata[1]=f.height;metadata[2]=f.tick;metadata[3]=f.visible_pixels;metadata[4]=f.raster_workers
+        return required
+    }
+    // Oversized buffers keep the established allocation/copy path and
+    // untouched tail; this also remains an independent public oracle for
+    // direct exact-length pointer/lifetime and packed word parity.
     let frame=provide {std.tasks.PoolTasks} {vloodx.voxel.perspective_render_parallel(w,v)}
     if std.hot.try_box_put<vloodx.voxel.World>(handle,move w).is_some() {return 0}
     let .Some(f)=frame else {return 0}

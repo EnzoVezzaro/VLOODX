@@ -37,3 +37,5 @@ Raw native output SHA-256: `9d301946402156b2f59e13e43d4b3bf1800eaef0f29cfc2da930
 Native validation on exact main `917e35f2eed23521b8c5bc6ca4861720c125cddc`: `blood check` passed, all 512/512 native release tests passed (zero failed/refused/skipped), five focused perspective cases passed, configured lint exited zero. The native proof deliberately offers no throughput or frame-rate claim.
 
 The subsequent [indexed native DDA qualification](indexed-dda-qualification.md) preserves exact render output while reducing repeated occupancy and axis-boundary work in ordinary unlinked grids. The original read-only geometry query remains the oracle.
+
+The [reusable native output qualification](reusable-output-qualification.md) measures caller-owned sample and ABI-word outputs independently from legacy allocation; the public C integration uses exact-length buffers and retains the original oversized path. No JSON transport performance or 60/120FPS claim.

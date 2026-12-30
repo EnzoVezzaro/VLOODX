@@ -1,0 +1,129 @@
+namespace vloodx.voxel
+
+@derive(Copy)
+priv struct ReuseDigest {
+    rgb:u64
+    owner:u64
+    axial:u64
+    radial:u64
+    material:u64
+    wet:u64
+}
+@overflow(wrap)
+priv fn reuse_hash_words(d:ReuseDigest,rgb:u64,owner:u64,material:u64,axial:u64,radial:u64)->ReuseDigest {
+    ReuseDigest{rgb:(d.rgb^rgb)*1099511628211,owner:(d.owner^owner)*1099511628211,
+        axial:(d.axial^axial)*1099511628211,radial:(d.radial^radial)*1099511628211,
+        material:(d.material^material)*1099511628211,wet:d.wet+(if material==3 {1u64}else{0u64})}
+}
+priv fn reuse_digest_start()->ReuseDigest {
+    let h:u64=14695981039346656037
+    ReuseDigest{rgb:h,owner:h,axial:h,radial:h,material:h,wet:0}
+}
+priv fn reuse_digest_samples(samples:[PerspectiveSample])->ReuseDigest {
+    let h=reuse_digest_start()
+    for p in samples {h=reuse_hash_words(h,p.rgb,p.owner_id,p.material.to_u64(),std.f64.to_bits(p.depth_m),std.f64.to_bits(p.distance_m))}
+    h
+}
+priv fn reuse_digest_words(words:[u64])->ReuseDigest {
+    let h=reuse_digest_start()
+    for i in 0..words.len()/5 {h=reuse_hash_words(h,words[5*i],words[5*i+1],words[5*i+2],words[5*i+3],words[5*i+4])}
+    h
+}
+priv fn reuse_legacy_receipt(f:PerspectiveFrame)->PerspectiveReceipt {
+    PerspectiveReceipt{width:f.width,height:f.height,tick:f.tick,raster_workers:f.raster_workers,visible_pixels:f.visible_pixels}
+}
+priv fn reuse_view(scene:u64,width:u64,height:u64,ratio:f64)->PerspectiveView {
+    let origin=if scene==17 {vloodx.contact3d.v(8.5-0.7*ratio,3.0+1.8*ratio,3.4)} else {vloodx.contact3d.v(16.625+1.1*ratio,14.875-0.7*ratio,2.6)}
+    let forward=if scene==17 {vloodx.contact3d.sub(vloodx.contact3d.v(6.05,4.0,2.5),origin)} else {vloodx.contact3d.v(0.25+0.7*ratio,-1.0+1.15*ratio,-0.06)}
+    PerspectiveView{width,height,origin_m:origin,forward,up:vloodx.contact3d.v(0.0,0.0,1.0),
+        vertical_fov_deg:62.0,near_m:0.03,far_m:70.0,surface_materials:true,shadows:true}
+}
+// Mode0 legacy allocated samples vs mode1 caller-owned reusable samples.
+// Mode2 direct reusable ABI words vs mode3 legacy allocated samples plus
+// exact existing five-word copy into a preallocated caller output.
+// Identical final output and workload. Only the caller workspace is created
+// outside timers; include entire per-frame render and final receipt/words.
+pub fn perspective_reuse_bench(scene:u64,width:u64,height:u64,count:u64,mode:u64)->u8 needs {std.sys.Stdio,std.tasks.Tasks} {
+    if (scene!=12 && scene!=17) || count<2 || count>120 || mode>3 {return 1}
+    let .Some(w)=scenario(scene) else {return 2}
+    let fixed=reuse_view(scene,width,height,0.5)
+    if !perspective_view_valid(fixed) {return 3}
+    if scene==17 {for _ in 0..30 {step(mut w,true)}}
+    let initial=w.tick;let initial_transfers=w.water.transfers
+    let .Some(before)=perspective_render_parallel(w,fixed) else {return 4}
+    let init_allocs=std.perf.heap_allocs()
+    let init_bytes=std.perf.heap_bytes()
+    let init=std.perf.now_ns()
+    let n=width*height
+    let samples:Vec<PerspectiveSample>=if mode==1 {Vec.filled(n,perspective_miss())}else{[]}
+    let words:Vec<u64>=if mode==2 || mode==3 {Vec.filled(n*5,0u64)}else{[]}
+    std.sys.Stdio.write_out("WORKSPACE mode=$mode samples=${samples.len()} words=${words.len()} init_ns=${std.perf.now_ns()-init} init_allocs=${std.perf.heap_allocs()-init_allocs} init_bytes=${std.perf.heap_bytes()-init_bytes}\n") ?? ()
+    let distinct:Map<u64,bool>=Map.new()
+    let moves:u64=0;let wet:u64=0
+    for i in 0..count {
+        let physics_start=std.perf.now_ns()
+        let moved:u64=0
+        if scene==17 {for _ in 0..2 {step(mut w,true);moved+=w.last_moves};if water_balance(w)!=0 {return 5}}
+        let physics_ns=std.perf.now_ns()-physics_start
+        let v=reuse_view(scene,width,height,i.to_f64()/(count-1).to_f64())
+        let alloc0=std.perf.heap_allocs()
+        let bytes0=std.perf.heap_bytes()
+        let copies0=std.perf.buffer_copies()
+        let render_start=std.perf.now_ns()
+        let render_ns:u64=0
+        let allocations:u64=0
+        let allocated_bytes:u64=0
+        let copies:u64=0
+        let digest=reuse_digest_start()
+        let receipt=PerspectiveReceipt{width:0,height:0,tick:0,raster_workers:0,visible_pixels:0}
+        if mode==0 {
+            let .Some(frame)=perspective_render_parallel(w,v) else {return 6}
+            receipt=reuse_legacy_receipt(frame)
+            render_ns=std.perf.now_ns()-render_start
+            allocations=std.perf.heap_allocs()-alloc0;allocated_bytes=std.perf.heap_bytes()-bytes0;copies=std.perf.buffer_copies()-copies0
+            digest=reuse_digest_samples(frame.samples)
+        } else if mode==1 {
+            let .Some(r)=perspective_render_into_parallel(w,v,mut samples) else {return 7}
+            receipt=r
+            render_ns=std.perf.now_ns()-render_start
+            allocations=std.perf.heap_allocs()-alloc0;allocated_bytes=std.perf.heap_bytes()-bytes0;copies=std.perf.buffer_copies()-copies0
+            digest=reuse_digest_samples(samples)
+        } else if mode==2 {
+            let .Some(r)=perspective_render_words_into_parallel(w,v,mut words) else {return 8}
+            receipt=r
+            render_ns=std.perf.now_ns()-render_start
+            allocations=std.perf.heap_allocs()-alloc0;allocated_bytes=std.perf.heap_bytes()-bytes0;copies=std.perf.buffer_copies()-copies0
+            digest=reuse_digest_words(words)
+        } else {
+            let .Some(frame)=perspective_render_parallel(w,v) else {return 9}
+            receipt=reuse_legacy_receipt(frame)
+            for j in 0..frame.samples.len() {
+                let p=frame.samples[j]
+                words[5*j]=p.rgb;words[5*j+1]=p.owner_id;words[5*j+2]=p.material.to_u64()
+                words[5*j+3]=std.f64.to_bits(p.depth_m);words[5*j+4]=std.f64.to_bits(p.distance_m)
+            }
+            render_ns=std.perf.now_ns()-render_start
+            allocations=std.perf.heap_allocs()-alloc0;allocated_bytes=std.perf.heap_bytes()-bytes0;copies=std.perf.buffer_copies()-copies0
+            digest=reuse_digest_words(words)
+        }
+        if receipt.tick!=w.tick || receipt.width!=width || receipt.height!=height || receipt.visible_pixels==0 {return 10}
+        distinct.insert(digest.rgb,true)
+        moves+=moved;wet+=digest.wet
+        std.sys.Stdio.write_out("FRAME scene=$scene i=$i tick=${w.tick} workers=${receipt.raster_workers} visible=${receipt.visible_pixels} wet=${digest.wet} moves=$moved transfers=${w.water.transfers} ledger=${water_balance(w)} rgb=${digest.rgb} owner=${digest.owner} axial=${digest.axial} radial=${digest.radial} material=${digest.material} physics_ns=$physics_ns render_ns=$render_ns owner_allocs=$allocations owner_bytes=$allocated_bytes owner_copies=$copies\n") ?? ()
+    }
+    let .Some(after)=perspective_render_parallel(w,fixed) else {return 11}
+    let changed:u64=0
+    for i in 0..before.samples.len() {
+        let a=before.samples[i];let b=after.samples[i]
+        if (a.material==3 || b.material==3) && (a.owner_id!=b.owner_id || a.material!=b.material || a.depth_m!=b.depth_m) {changed+=1}
+    }
+    if distinct.len()!=count {return 12}
+    if scene==17 {
+        if changed==0 || moves==0 || wet==0 || w.water.transfers<=initial_transfers || w.tick!=initial+count*2 {return 13}
+        let .Some(cp)=save_world(w) else {return 14}
+        let hash=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(cp)))
+        std.sys.Stdio.write_out("STATE checkpoint_sha256=$hash\n") ?? ()
+    } else {if w.tick!=initial || changed!=0 {return 15}}
+    std.sys.Stdio.write_out("AUDIT scene=$scene width=$width height=$height frames=$count distinct=${distinct.len()} start=$initial end=${w.tick} hz=${model_hz(w)} moves=$moves transfers=${w.water.transfers-initial_transfers} ledger=${water_balance(w)} wet_total=$wet fixed_water_changed=$changed\n") ?? ()
+    0
+}

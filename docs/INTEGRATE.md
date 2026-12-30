@@ -395,7 +395,7 @@ row-major, `[RGB24, full owner ID64, material, axial depth f64 bits,
 radial distance f64 bits]`. A zero/short output returns required count
 without rendering or writes. For adequate output, metadata requires five
 words `[width,height,tick,visible_pixels,raster_workers]`. Invalid input
-returns 0 without writing. Buffers are caller-owned, valid non-null storage for any nonzero length, and must not alias.
+returns 0 without writing. Buffers are caller-owned, valid non-null storage for any nonzero length, and must not alias. A valid exact-length output is fully overwritten directly by scoped native tasks, no intermediate full frame or persistent caller pointer; an oversized buffer retains the original native allocation/copy route and untouched tail. All tasks join before returning the thread-pinned World lease and receipt. See [native reusable output evidence](evidence/benchmarks/2026-12-29-native-perspective/reusable-output-qualification.md).
 A miss has material 0, ID 0, both depths −1, native sky color. A linked
 fine element may have material but ID 0; do not treat ID alone as a miss.
 
