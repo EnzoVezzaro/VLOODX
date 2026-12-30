@@ -11,6 +11,34 @@ pub fn region_partition_swept(w:World)->Option<Vec<StreamBox>> {
     .Some(move boxes)
 }
 pub fn region_partition_pressure(w:World)->(f64,f64) {vloodx.particle_fluid.region_pressure_diagnostics(w.water)}
+// Native array order is part of deterministic neighbor accumulation.
+// Accessors do not clone poses or construct a shadow solver.
+pub fn region_partition_ids(w:World)->(Vec<u64>,Vec<u64>) {
+    let solid:Vec<u64>=[];for c in w.solids {solid.push(c.id)}
+    (move solid,w.water_ids.clone())
+}
+pub fn region_partition_ids_equal(a:World,b:World)->bool {
+    if a.solids.len()!=b.solids.len() || a.water_ids!=b.water_ids {return false}
+    for i in 0..a.solids.len() {if a.solids[i].id!=b.solids[i].id {return false}}
+    true
+}
+priv fn ordered_subsequence(ids:Vec<u64>,rank:Map<u64,u64>)->bool {
+    let previous=0u64
+    for id in ids {
+        let k=rank.get(id) ?? 0
+        if k<=previous {return false};previous=k
+    }
+    true
+}
+pub fn region_partition_ordered_merge_ready(w:World)->bool {
+    if !region_partition_restore_valid(w) {return false}
+    let (before,after)=region_partition_pressure(w)
+    // Initialized or historical zero is not proof of current geometric
+    // zero. This native zero-history union explicitly requires both.
+    // A dense genesis can be perfectly valid to step/restore, not merge.
+    before==0.0&&after==0.0&&vloodx.particle_fluid.region_current_compression(w.water)==0.0
+}
+
 priv fn region_shift(p:vloodx.particle_fluid.Vec3,ox:f64,oy:f64,nx:f64,ny:f64)->Option<vloodx.particle_fluid.Vec3> {
     let x=p.x+ox;let y=p.y+oy
     let local=vloodx.particle_fluid.Vec3{x:x-nx,y:y-ny,z:p.z}
@@ -23,8 +51,11 @@ priv struct RegionLiquidRecord {id:u64,position:vloodx.particle_fluid.Vec3,veloc
 // same native tick/spacing. Actual solids, water IDs, poses, velocities,
 // inertia, energy and additive native diagnostic ledgers are transferred.
 // No active live source survives a successful owning wrapper transition.
-priv fn build_merge_region_partition(a:World,b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64)->Option<World> {
-    if !region_partition_merge_ready(a)||!region_partition_merge_ready(b)||a.ticks!=b.ticks||nominal_edge(a)!=nominal_edge(b)||a.solids.len()+b.solids.len()>64||a.water_ids.len()+b.water_ids.len()>512 {return .None}
+priv fn build_merge_region_partition(a:World,b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64,order:Vec<u64>)->Option<World> {
+    let ranked=order.len()>0
+    if ranked {if !region_partition_ordered_merge_ready(a)||!region_partition_ordered_merge_ready(b) {return .None}}
+    else if !region_partition_merge_ready(a)||!region_partition_merge_ready(b) {return .None}
+    if a.ticks!=b.ticks||nominal_edge(a)!=nominal_edge(b)||a.solids.len()+b.solids.len()>64||a.water_ids.len()+b.water_ids.len()>512 {return .None}
     let p=capture(a);let q=capture(b)
     if p.fluid.pressure_before!=0.0||p.fluid.pressure_after!=0.0||q.fluid.pressure_before!=0.0||q.fluid.pressure_after!=0.0 {return .None}
     // Both original regions retain only cold independent material; combine
@@ -50,7 +81,18 @@ priv fn build_merge_region_partition(a:World,b:World,bounds:vloodx.contact3d.Vec
     }
     ids.sort()
     for i in 1..ids.len() {if ids[i]==ids[i-1] {return .None}}
-    // Stable canonical global ID order independent of merge request order.
+    // Legacy sparse merge keeps exact canonical ID order. Ranked merge
+    // instead preserves the original source lattice enumeration; both
+    // existing native solid/water array orders must be its subsequences.
+    if ranked {
+        if order.len()!=ids.len() {return .None}
+        let rank:Map<u64,u64>=Map.new()
+        for i in 0..order.len() {if rank.contains(order[i]) {return .None};rank.insert(order[i],i+1)}
+        for id in ids {if !rank.contains(id) {return .None}}
+        let (asolid,awater)=region_partition_ids(a);let (bsolid,bwater)=region_partition_ids(b)
+        if !ordered_subsequence(asolid,rank)||!ordered_subsequence(awater,rank)||!ordered_subsequence(bsolid,rank)||!ordered_subsequence(bwater,rank) {return .None}
+        ids=order.clone()
+    }
     let ordered:Vec<SolidSave>=[];let water:Vec<u64>=[];let energy:Vec<f64>=[];let positions:Vec<vloodx.particle_fluid.Vec3>=[];let velocities:Vec<vloodx.particle_fluid.Vec3>=[]
     for id in ids {
         for s in solids {if s.id==id {ordered.push(s.clone());break}}
@@ -61,7 +103,10 @@ priv fn build_merge_region_partition(a:World,b:World,bounds:vloodx.contact3d.Vec
     p.fluid.contacts+=q.fluid.contacts;p.fluid.velocity_clamps+=q.fluid.velocity_clamps
     p.initial_mass_kg+=q.initial_mass_kg;p.placed_energy_j+=q.placed_energy_j;p.edit_mass_kg+=q.edit_mass_kg;p.external_heat_j+=q.external_heat_j;p.resize_energy_j+=q.resize_energy_j
     p.solid_contacts+=q.solid_contacts;p.fluid_contacts+=q.fluid_contacts;p.thermal_contacts+=q.thermal_contacts
-    restore(p)
+    let .Some(out)=restore(p) else {return .None}
+    if ranked {if !region_partition_ordered_merge_ready(out) {return .None}}
+    else if !region_partition_restore_valid(out) {return .None}
+    .Some(move out)
 }
 
 pub fn region_partition_committed(w:World)->bool {
@@ -216,7 +261,15 @@ pub fn region_partition_merge_ready(w:World)->bool {
 }
 pub struct RegionMergeFailure {pub first:World,pub second:World}
 pub fn consume_merge_region_partition(move a:World,move b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64)->Result<World,RegionMergeFailure> {
-    let .Some(out)=build_merge_region_partition(a,b,bounds,ax,ay,bx,by,nx,ny) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
+    let .Some(out)=build_merge_region_partition(a,b,bounds,ax,ay,bx,by,nx,ny,[]) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
+    .Ok(move out)
+}
+
+// The owning regional wrapper supplies the validated union subsequence.
+// No unowned live source survives the consuming commit.
+pub fn consume_merge_region_partition_ordered(move a:World,move b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64,order:Vec<u64>)->Result<World,RegionMergeFailure> {
+    if order.len()==0 {return .Err(RegionMergeFailure{first:move a,second:move b})}
+    let .Some(out)=build_merge_region_partition(a,b,bounds,ax,ay,bx,by,nx,ny,order) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
     .Ok(move out)
 }
 
@@ -280,7 +333,7 @@ test "native regional dense pressure range and exact final geometry preserve gen
     for z in 0..5 {for y in 0..5 {for x in 0..5 {
         assert add_water(mut w,1+x+5*y+25*z,vloodx.contact3d.v(1.0+x.to_f64()*0.125,1.0+y.to_f64()*0.125,1.0+z.to_f64()*0.125),vloodx.contact3d.v(0.0,0.0,0.0))
     }}}
-    assert region_partition_restore_valid(w)&&vloodx.particle_fluid.region_current_compression(w.water)>0.0
+    assert region_partition_restore_valid(w)&&vloodx.particle_fluid.region_current_compression(w.water)>0.0&&!region_partition_ordered_merge_ready(w)
     assert step(mut w,1)&&region_partition_restore_valid(w)
     let (before,after)=region_partition_pressure(w);assert before>0.0
     let p=capture(w);p.fluid.pressure_before=1000.0

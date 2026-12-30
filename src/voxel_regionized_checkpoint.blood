@@ -15,6 +15,9 @@ priv struct RegionalSave {
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct RegionalOrderedSave {version:u64,base:RegionalSave,source_order:Vec<u64>}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct RegionalEnvelope {payload:str,sha256:str}
 
 priv fn regionized_capture(w:RegionizedMixedWorld)->Option<RegionalSave> {
@@ -35,9 +38,17 @@ priv fn regional_encode(p:RegionalSave)->Option<str> {
     if out.len()>REGIONIZED_CHECKPOINT_LIMIT {return .None}
     .Some(move out)
 }
+priv fn regional_encode_ordered(move p:RegionalSave,order:Vec<u64>)->Option<str> {
+    let s=std.json.encode(RegionalOrderedSave{version:2,base:move p,source_order:order.clone()})
+    let out=std.json.encode(RegionalEnvelope{sha256:grid_digest(s),payload:move s})
+    if out.len()>REGIONIZED_CHECKPOINT_LIMIT {return .None}
+    .Some(move out)
+}
 pub fn save_regionized_mixed(w:RegionizedMixedWorld)->Option<str> {
     let .Some(p)=regionized_capture(w) else {return .None}
-    regional_encode(p)
+    if w.source_order.len()==0 {return regional_encode(p)}
+    if !regionized_order_valid(w,w.source_order) {return .None}
+    regional_encode_ordered(move p,w.source_order)
 }
 priv fn region_bounds_overlap(a:MixedTileBounds,b:MixedTileBounds)->bool {
     a.x0<b.x1&&b.x0<a.x1&&a.y0<b.y1&&b.y0<a.y1
@@ -84,18 +95,25 @@ priv fn restore_regionized(p:RegionalSave)->Option<RegionizedMixedWorld> {
         if std.f64.abs(mass-p.original_mass_kg)>guard*mass||std.f64.abs(energy-p.original_energy_j)>guard*energy {return .None}
     }
     let out=RegionizedMixedWorld{width:p.width,depth:p.depth,height:p.height,pitch_dmm:p.pitch_dmm,tick:p.tick,origin_tick:p.origin_tick,origin_hz:p.origin_hz,next_id:p.next_id,
-        source_removed:p.source_removed,source_released:p.source_released,source_contacts:p.source_contacts,tiles:move tiles,clock,revision:p.revision,original_mass_kg:p.original_mass_kg,original_energy_j:p.original_energy_j}
+        source_removed:p.source_removed,source_released:p.source_released,source_contacts:p.source_contacts,tiles:move tiles,source_order:[],clock,revision:p.revision,original_mass_kg:p.original_mass_kg,original_energy_j:p.original_energy_j}
     for t in out.tiles {if !tile_boxes_safe(out,t.bounds,vloodx.mixed_world.stream_boxes(t.world)) {return .None}}
     .Some(move out)
 }
 pub fn load_regionized_mixed(text:str)->Option<RegionizedMixedWorld> {
     if text.len()>REGIONIZED_CHECKPOINT_LIMIT {return .None}
-    try {
-        let e=std.json.decode<RegionalEnvelope>(text)?
-        if grid_digest(e.payload)!=e.sha256 {return .None}
-        let p=std.json.decode<RegionalSave>(e.payload)?
-        restore_regionized(p)
-    } catch {std.json.Bad{..}=>.None}
+    let e=try {std.json.decode<RegionalEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if grid_digest(e.payload)!=e.sha256 {return .None}
+    let p=try {std.json.decode<RegionalSave>(e.payload)?} catch {std.json.Bad{..}=>{
+        let ranked=try {std.json.decode<RegionalOrderedSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+        if ranked.version!=2 {return .None}
+        let .Some(w)=restore_regionized(ranked.base) else {return .None}
+        if !regionized_order_valid(w,ranked.source_order) {return .None}
+        w.source_order=move ranked.source_order
+        return .Some(move w)
+    }}
+    // A v1 document has no proof of original inter-region enumeration.
+    // Restore old bytes and retain the strict legacy independent merge.
+    restore_regionized(p)
 }
 
 // Only a full rectangular neighbor across a genuinely threatened face may

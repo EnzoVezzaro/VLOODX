@@ -102,16 +102,30 @@ token, then consumes two staged actual native local worlds into one native
 union world and atomically retires both previous owners. It preserves actual
 stable physical IDs, global SI positions and velocities, angular velocity,
 edges, density/inertia, enthalpy, native shared tick and additive native
-contact/energy/mass diagnostics. Records use canonical global ID order;
+contact/energy/mass diagnostics. For legacy v1 checkpoints records use canonical global ID order;
 independence admission guarantees no unsolved cross-contact at this
 transition. All participating native pressure-before/after diagnostics must
-still be zero for the existing exact diagnostic merge format. Zero means
-alone are insufficient: each merge's liquid cohort must also satisfy the
-old >4.4-spacing + 1 µm separation on at least one coordinate axis per
+still be zero for the existing exact diagnostic merge format. Legacy zero
+means alone are insufficient: each merge's liquid cohort must also satisfy
+the old >4.4-spacing + 1 µm separation on at least one coordinate axis per
 pair. That rule excludes potentially interactive rows before canonical ID
-reordering. A merge of potentially interacting cohorts or nonzero pressure
-means is explicitly unavailable; no diagnostics reset, fake weighted
-averaging, or hidden continuation past a blocked seam.
+reordering.
+
+The next bounded ranked path records the stable IDs in the **actual
+original lattice traversal** at consuming migration, matching native
+monolithic solid/water enumeration. Existing local native arrays must be
+subsequences of that rank. The immutable source order is bounded by the
+64-region × (64 solids + 512 liquid parcels) quota; no per-particle rank
+sorting or PBF changes occur each tick. Only the rare merge interleaves
+actual records by the original rank, never rewrites a local accumulation
+order by ID. Source/owner IDs and order remain unchanged through each
+staged native tick; current boxes and support must still satisfy the
+no-cross-face proof before removing the former seam. The exact rank is
+bound to the merge token and checkpoint, with membership/subsequence
+validation. A legacy document cannot regenerate the original ordinal.
+Both historical means **and actual current geometric compression** must be exactly zero in each ranked source and the translated merge result. Initialized zero history does not establish zero current density: a genuinely dense genesis can restore and advance but cannot use this zero-compression merge. The inherited checkpoint contract rejects post-tick forged zero history when actual final geometry remains compressed. Nonzero pressure diagnostic merge is still unavailable, because a last mean is not enough to reconstruct the original per-particle summation.
+No diagnostics reset, fake weighted averaging, ghost solver, or hidden
+continuation past a blocked seam.
 Internal former face ceases to exist. That allows actual
 previously-blocked ordinary motion to cross it under native physics without
 an invented boundary effect. Other regions remain actual disjoint owners.
@@ -155,12 +169,31 @@ SI centers and explicit mass/energy edit.
    and per-record mass/enthalpy identical. Exact regional checkpoints
    reloaded and continued byte-identically on every step; unsafe interacting
    frontier retains committed physical digest and pending clock credit.
-   A separate two-neighbor exact-zero-pressure case advances normally but
-   rejects merge, since zero compression does not imply zero kernel support.
+   A separate legacy v1 two-neighbor exact-zero-pressure case advances
+   normally but rejects merge, since zero compression does not imply zero
+   kernel support.
    Native managed C/MCP additionally stepped 250 liquid IDs across two
    independent interior tiles, with positive pressure-before 0.0021114360
    each, exact cross-adapter restart and nonzero merge rejection. No FPS or
    throughput comparison is implied by these correctness tests.
+
+5. Ranked frontier qualification: deliberately reversed ID creation order,
+   exact original rank and per-particle order versus monolithic native control.
+   Both initial cohorts merge at zero mean compression before the first
+   unsafe internal-wall tick; the pending tick commits in the one actual
+   union owner. Over 30 actual native 120 Hz steps each, dilute 16-parcel
+   inflow crosses the former face at tick21 and transfers velocity to the
+   initially stationary opposite cohort at tick25 (zero compression).
+   Denser 36-parcel inflow crosses at tick11, transfers velocity at tick13,
+   and produces actual positive pressure-before at tick16
+   (0.0005070967357845599), peak tick17 (0.006985926239038431), resolved to
+   zero mean compression afterward. Both use unchanged PBF iterations.
+   Every native pose/velocity/pressure and particle order matched monolithic
+   exactly, reported mass/enthalpy residuals remained zero, and regional
+   restart was byte-exact after every tick. Malformed rank membership and
+   local-order swaps reject. Managed C/MCP actual 16 source-ordered ID merge,
+   strict legacy v1 fallback, malformed restore and exact restart passed.
+   No arbitrary active halo, nonzero initial pressure merge or timing claim.
 
 The qualification fixtures are deliberately independent ordinary matter,
 not the authored coastal/river/sea scenes. Their success establishes a real
@@ -168,15 +201,21 @@ regional ownership and seam transition architecture, not full streamed CFD
 or a promise of on-the-fly resizing in those still-unqualified scenes.
 
 ### Native restart and bounded automatic merge
-`save_regionized_mixed(world)` produces a bounded SHA-256-wrapped schema-1
-JSON document containing every authoritative local native mixed checkpoint,
+`save_regionized_mixed(world)` produces a bounded SHA-256-wrapped JSON
+document. Legacy schema1 contains every authoritative local native mixed checkpoint,
 region ID/bounds/order, global allocator and physical tick, source origin
 and counters, total mass/energy, revision, and exact 120 Hz rational clock
 (including fractional and whole-tick backlog). `load_regionized_mixed(text)`
 validates every local checkpoint, the complete nonoverlapping tile cover,
 global unique matter IDs, source allocator ≤1 trillion, source counters ≤10¹⁸, matching local ticks/extent/pitch and conservation
 before constructing the new owner. Source dimensions/rate and committed clock accounting must match the admitted lattice. Exact pending credit remains u64 and is never silently dropped. Limit 32 MiB encoded envelope and 512 KiB
-per local checkpoint. Hash detects corruption, not malicious authorship.
+per local checkpoint. New source owners use schema2 with the exact legacy
+base and `source_order` (unique live IDs in original grid order). Admission
+checks complete set equality, bounds and actual per-tile solid/water
+subsequences; unknown, absent, duplicate and reordered local ranks reject.
+A genuinely restored v1 remains v1 byte-exact and strict old merge-only.
+Hash detects corruption, not malicious authorship: reconstructing an
+entire world or cross-region relative rank is not authenticated provenance.
 Caller owns durable storage, readback and the exclusive world lease; it must
 retire its prior live world before publishing the restored owner. No implied
 filesystem writes or background authority.
@@ -241,3 +280,9 @@ An actual contact-free solid component must be reachable from an admissible prev
 The final XSPH pass can also be bounded when actual kernel support exists. For each participating row, the previous center was within physical bounds, prediction advanced by at most 0.4 spacing and four capped corrections add at most 0.8 spacing. These give pre-XSPH per-component displacement velocity intervals using the actual native inverse time step and conservative coordinate roundoff. First wall damping makes an exact wall normal in an unchanged coordinate identically zero. For each native ordered candidate neighbor, propagate these intervals through the same signed difference, positive kernel multiply, ordered sum/weight accumulation, gain `0.04/max(weight_sum,1)`, addition, damping and speed limit. Binary64 subtraction/addition and division by positive values are monotone in the relevant operands, and signed products take all four endpoint combinations; no arbitrary velocity tolerance or numerical simulation of prior history is introduced. Exact native kernel weights are used in unshifted frames; translated-frame intervals include all possible original support within the existing geometry guard. Include zero at the final stage because damping and a positive scale no greater than one can only reduce magnitude.
 
 Consequently two actual face-adjacent floor parcels with both normal intervals exactly [0,0] cannot acquire positive normal velocity from XSPH even though they interact. The native six-face regression proves the same for every wall normal; the actual elevated-neighbor fixture retains a genuine positive inward floor velocity. This uses the same expanded native CSR on external admission, with bounded per-row interval scratch, and adds no history graph to the ordinary staged solver. The sixth correction reproduces six additional actual malformed C/MCP checkpoint acceptances (interior downward speed, two supported floor rows and four impossible solid wall histories), then rejects them before ownership. Existing exact native staged/host and translated-region behavior remains in scope; no general active mixed-halo or performance claim.
+
+### Ranked union corrected-stack qualification
+
+The exact original ranked native C/MCP implementation erroneously admitted and merged both a genuinely dense initialized 250-parcel zero-history state and a post-tick checkpoint with both histories rehashed to zero despite deliberately compressed final geometry. The corrected ranked gate rejects the genuine dense genesis merge without changing the live native checkpoint; valid genesis load and actual positive-pressure stepping remain supported. The inherited exact external checkpoint density gate rejects the forged post-tick compressed state before native ownership. The original ranked correction qualified against its then-current parent (nine earlier malformed variants, native focused 5 + 8 and actual C/MCP release hosts); the corrected base now adds the full regional admission suite above and all inherited tests remain required on the reconciled head. Previously qualified native evidence: genuine 250-liquid historical pressure-before 0.0021114360492520187 per region, exact checkpoint/restart, and 2352 IDs across 48 owners retained. The corrected v2 dense final checkpoint SHA-256 is `a789b7bb690e8289a1757eab56ebd509bb6e8ab7952404d3dafdeed70ffe7067`.
+
+The existing native tests author source grid Q8 motion directly, then compare both 16/36-particle cases to one actual monolithic control for 30 ticks, including true former-frontier crossing and opposite-cohort response. The public C/MCP grid constructor does not expose Q8 velocity authoring. The host regression authors the equivalent legitimate initial velocity in a genuine native genesis checkpoint, with recomputed nested digests; thereafter all motion and pressure come exclusively from actual native C/MCP physics. Both cases prove a blocked pre-merge tick retained exact pending credit, actual native automatic ownership union, 30 native ticks with former-frontier crossing and opposite-cohort velocity, and exact checkpoint/restart. The 36-particle case also shows actual positive compression. Final C/MCP checkpoint SHA-256: 16 IDs `1663a167cc0489793d3abdb80a3b122ad74f363ffbc173705d46a7ba67d35f8e`; 36 IDs `19e64f08d5426fb32498204fc108563df6e671a3fafdb642a8e5e6d096b15d79`. This is not a new public velocity-edit API or a generalized halo solver.

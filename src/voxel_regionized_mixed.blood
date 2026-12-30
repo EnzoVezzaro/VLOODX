@@ -16,7 +16,10 @@ priv struct MixedTile {id:u64,bounds:MixedTileBounds,world:vloodx.mixed_world.Wo
 pub struct RegionizedMixedWorld {
     priv width:u64,priv depth:u64,priv height:u64,priv pitch_dmm:u64,priv tick:u64,priv origin_tick:u64,priv origin_hz:u64,priv next_id:u64,
     priv source_removed:u64,priv source_released:u64,priv source_contacts:u64,
-    priv tiles:Vec<MixedTile>,priv clock:vloodx.scheduler.ExactClock,priv revision:u64,priv original_mass_kg:f64,priv original_energy_j:f64
+    priv tiles:Vec<MixedTile>,
+    // Empty only for legacy v1 restore. Nonempty is the immutable actual
+    // original lattice traversal order, no rank regenerated from live poses.
+    priv source_order:Vec<u64>,priv clock:vloodx.scheduler.ExactClock,priv revision:u64,priv original_mass_kg:f64,priv original_energy_j:f64
 }
 @derive(std.Json)
 pub struct RegionizedSnapshot {
@@ -99,7 +102,7 @@ priv fn build_regionized(w:World,span:u64,clock:vloodx.scheduler.ExactClock,toke
     let .Some(plan)=prepare_regionized_mixed(w,span,clock) else {return .None}
     if plan.token!=token {return .None}
     let .Some(next_clock)=vloodx.scheduler.rebase_exact_empty(clock,120) else {return .None}
-    let pitch=w.edge_dmm.to_f64()/10000.0;let tiles:Vec<MixedTile>=[]
+    let pitch=w.edge_dmm.to_f64()/10000.0;let tiles:Vec<MixedTile>=[];let source_order:Vec<u64>=[]
     for d in plan.tiles {
         let .Some(local)=vloodx.mixed_world.new(tile_extent(d.bounds,pitch,w.height),pitch) else {return .None}
         tiles.push(MixedTile{id:d.id,bounds:d.bounds,world:move local})
@@ -110,6 +113,7 @@ priv fn build_regionized(w:World,span:u64,clock:vloodx.scheduler.ExactClock,toke
         let o=tile_origin(tiles[k].bounds,pitch);let local=vloodx.contact3d.v(p.x-o.x,p.y-o.y,p.z);let v=source_velocity(w,i)
         let ok=if c.material==3 {vloodx.mixed_world.add_water(mut tiles[k].world,c.id,local,v)} else {vloodx.mixed_world.add_solid(mut tiles[k].world,c.id,c.material,local,v,pitch,solid_density(c.material))}
         if !ok||!vloodx.mixed_world.seed_enthalpy(mut tiles[k].world,c.id,c.heat.to_f64()) {return .None}
+        source_order.push(c.id)
     }
     let mass=0.0;let energy=0.0;let count=0u64
     for t in tiles {
@@ -117,8 +121,10 @@ priv fn build_regionized(w:World,span:u64,clock:vloodx.scheduler.ExactClock,toke
         let s=vloodx.mixed_world.snapshot(t.world);mass+=s.solid_mass_kg+s.water_mass_kg;energy+=s.stored_energy_j;count+=s.solids.len()+s.water.len()
     }
     if count!=w.live {return .None}
-    .Some(RegionizedMixedWorld{width:w.width,depth:w.depth,height:w.height,pitch_dmm:w.edge_dmm,tick:w.tick,origin_tick:w.tick,origin_hz:model_hz(w),next_id:w.next_id,
-        source_removed:w.removed,source_released:w.released_total,source_contacts:w.contacts,tiles:move tiles,clock:next_clock,revision:0,original_mass_kg:mass,original_energy_j:energy})
+    let out=RegionizedMixedWorld{width:w.width,depth:w.depth,height:w.height,pitch_dmm:w.edge_dmm,tick:w.tick,origin_tick:w.tick,origin_hz:model_hz(w),next_id:w.next_id,
+        source_removed:w.removed,source_released:w.released_total,source_contacts:w.contacts,tiles:move tiles,source_order:move source_order,clock:next_clock,revision:0,original_mass_kg:mass,original_energy_j:energy}
+    if !regionized_order_valid(out,out.source_order) {return .None}
+    .Some(move out)
 }
 pub fn consume_regionized_mixed(move w:World,span:u64,clock:vloodx.scheduler.ExactClock,token:str)->Result<RegionizedMixedWorld,World> {
     let .Some(out)=build_regionized(w,span,clock,token) else {return .Err(move w)}
@@ -164,7 +170,8 @@ pub fn regionized_physical_digest(w:RegionizedMixedWorld)->Option<str> {
         let t=w.tiles[k];let .Some(cp)=vloodx.mixed_world.save_checkpoint(t.world) else {return .None}
         rows.push(RegionPhysicalDigest{id,bounds:t.bounds,sha256:grid_digest(cp)})
     }
-    .Some(grid_digest("regionized-physical-1:${w.tick}:${w.next_id}:${w.revision}:${std.json.encode(rows)}"))
+    let state="regionized-physical-1:${w.tick}:${w.next_id}:${w.revision}:${std.json.encode(rows)}"
+    .Some(grid_digest(if w.source_order.len()>0 {"$state:${grid_digest(std.json.encode(w.source_order))}"}else{state}))
 }
 pub fn regionized_pose(w:RegionizedMixedWorld,id:u64)->Option<RegionizedPose> {
     let pitch=tile_pitch(w)
@@ -186,7 +193,7 @@ priv fn regionized_tick(mut w:RegionizedMixedWorld)->bool {
     for t in w.tiles {
         let .Some(cp)=vloodx.mixed_world.save_checkpoint(t.world) else {return false}
         let .Some(local)=vloodx.mixed_world.load_checkpoint(cp) else {return false}
-        if !vloodx.mixed_world.step(mut local,1)||vloodx.mixed_world.ticks(local)!=w.tick-w.origin_tick+1||vloodx.mixed_world.region_partition_stage_checkpoint(local).is_none()||
+        if !vloodx.mixed_world.step(mut local,1)||vloodx.mixed_world.ticks(local)!=w.tick-w.origin_tick+1||vloodx.mixed_world.region_partition_stage_checkpoint(local).is_none()||!vloodx.mixed_world.region_partition_ids_equal(t.world,local)||
             !tile_boxes_safe(w,t.bounds,vloodx.mixed_world.stream_boxes(local)) {return false}
         next.push(MixedTile{id:t.id,bounds:t.bounds,world:move local})
     }
@@ -210,16 +217,52 @@ priv fn merge_tile_bounds(a:MixedTileBounds,b:MixedTileBounds)->Option<MixedTile
     if a.x0==b.x0&&a.x1==b.x1&&(a.y1==b.y0||b.y1==a.y0) {return .Some(MixedTileBounds{x0:a.x0,y0:std.num.min(a.y0,b.y0),x1:a.x1,y1:std.num.max(a.y1,b.y1)})}
     .None
 }
+// Bound global rank storage by the actual published regional quotas.
+// Every stable ID occurs exactly once, and every local solver array must
+// already be a subsequence. A legacy checkpoint cannot invent rank.
+priv fn regionized_order_valid(w:RegionizedMixedWorld,order:Vec<u64>)->bool {
+    if order.len()==0 || order.len()>REGIONIZED_TILE_LIMIT*576 {return false}
+    let rank:Map<u64,u64>=Map.new();let seen:Map<u64,bool>=Map.new()
+    for i in 0..order.len() {let id=order[i];if id==0||id>=w.next_id||rank.contains(id) {return false};rank.insert(id,i+1)}
+    for t in w.tiles {
+        let (solid,water)=vloodx.mixed_world.region_partition_ids(t.world)
+        let previous=0u64
+        for id in solid {let k=rank.get(id) ?? 0;if k<=previous||seen.contains(id) {return false};previous=k;seen.insert(id,true)}
+        previous=0
+        for id in water {let k=rank.get(id) ?? 0;if k<=previous||seen.contains(id) {return false};previous=k;seen.insert(id,true)}
+    }
+    seen.len()==order.len()
+}
+priv fn regionized_union_order(w:RegionizedMixedWorld,a:MixedTile,b:MixedTile)->Option<Vec<u64>> {
+    if w.source_order.len()==0 || !regionized_order_valid(w,w.source_order) {return .None}
+    let ids:Map<u64,bool>=Map.new()
+    let (asolid,awater)=vloodx.mixed_world.region_partition_ids(a.world)
+    let (bsolid,bwater)=vloodx.mixed_world.region_partition_ids(b.world)
+    for id in asolid {if ids.contains(id) {return .None};ids.insert(id,true)}
+    for id in awater {if ids.contains(id) {return .None};ids.insert(id,true)}
+    for id in bsolid {if ids.contains(id) {return .None};ids.insert(id,true)}
+    for id in bwater {if ids.contains(id) {return .None};ids.insert(id,true)}
+    let result:Vec<u64>=[]
+    for id in w.source_order {if ids.contains(id) {result.push(id)}}
+    if result.len()!=ids.len() {return .None}
+    .Some(move result)
+}
 pub fn prepare_regionized_merge(w:RegionizedMixedWorld,first:u64,second:u64)->Option<RegionizedMergePlan> {
     if first==second||w.revision==std.u64.MAX {return .None}
     let a_id=std.num.min(first,second);let b_id=std.num.max(first,second)
     let .Some(ai)=find_tile(w,a_id) else {return .None};let .Some(bi)=find_tile(w,b_id) else {return .None}
     let a=w.tiles[ai];let b=w.tiles[bi]
-    if !vloodx.mixed_world.region_partition_merge_ready(a.world)||!vloodx.mixed_world.region_partition_merge_ready(b.world)||
-        vloodx.mixed_world.solid_count(a.world)+vloodx.mixed_world.solid_count(b.world)>64||vloodx.mixed_world.liquid_count(a.world)+vloodx.mixed_world.liquid_count(b.world)>512 {return .None}
+    if w.source_order.len()>0 {
+        if !vloodx.mixed_world.region_partition_ordered_merge_ready(a.world)||!vloodx.mixed_world.region_partition_ordered_merge_ready(b.world)||regionized_union_order(w,a,b).is_none() {return .None}
+        // No previous admitted tick crossed either artificial face. Current
+        // actual boxes and support must still satisfy that same proof.
+        if !tile_boxes_safe(w,a.bounds,vloodx.mixed_world.stream_boxes(a.world))||!tile_boxes_safe(w,b.bounds,vloodx.mixed_world.stream_boxes(b.world)) {return .None}
+    } else if !vloodx.mixed_world.region_partition_merge_ready(a.world)||!vloodx.mixed_world.region_partition_merge_ready(b.world) {return .None}
+    if vloodx.mixed_world.solid_count(a.world)+vloodx.mixed_world.solid_count(b.world)>64||vloodx.mixed_world.liquid_count(a.world)+vloodx.mixed_world.liquid_count(b.world)>512 {return .None}
     let .Some(bounds)=merge_tile_bounds(a.bounds,b.bounds) else {return .None}
     let .Some(ac)=vloodx.mixed_world.save_checkpoint(a.world) else {return .None};let .Some(bc)=vloodx.mixed_world.save_checkpoint(b.world) else {return .None}
-    let token=grid_digest("regionized-merge-1:${w.tick}:${w.revision}:${std.json.encode(vloodx.scheduler.exact_clock_state(w.clock))}:$a_id:$b_id:${grid_digest(ac)}:${grid_digest(bc)}:${std.json.encode(bounds)}")
+    let key="regionized-merge-1:${w.tick}:${w.revision}:${std.json.encode(vloodx.scheduler.exact_clock_state(w.clock))}:$a_id:$b_id:${grid_digest(ac)}:${grid_digest(bc)}:${std.json.encode(bounds)}"
+    let token=grid_digest(if w.source_order.len()>0 {"$key:${grid_digest(std.json.encode(w.source_order))}"}else{key})
     .Some(RegionizedMergePlan{first:a_id,second:b_id,result:a_id,bounds,tick:w.tick,revision:w.revision,token})
 }
 pub fn commit_regionized_merge(mut w:RegionizedMixedWorld,first:u64,second:u64,token:str)->bool {
@@ -230,7 +273,13 @@ pub fn commit_regionized_merge(mut w:RegionizedMixedWorld,first:u64,second:u64,t
     let ao=tile_origin(a.bounds,pitch);let bo=tile_origin(b.bounds,pitch);let no=tile_origin(plan.bounds,pitch)
     let .Some(ac)=vloodx.mixed_world.save_checkpoint(a.world) else {return false};let .Some(bc)=vloodx.mixed_world.save_checkpoint(b.world) else {return false}
     let .Some(aa)=vloodx.mixed_world.load_checkpoint(ac) else {return false};let .Some(bb)=vloodx.mixed_world.load_checkpoint(bc) else {return false}
-    let .Ok(merged)=vloodx.mixed_world.consume_merge_region_partition(move aa,move bb,tile_extent(plan.bounds,pitch,w.height),ao.x,ao.y,bo.x,bo.y,no.x,no.y) else {return false}
+    let target_extent=tile_extent(plan.bounds,pitch,w.height)
+    let candidate=if w.source_order.len()>0 {
+        let .Some(order)=regionized_union_order(w,a,b) else {return false}
+        if order.len()==0 {vloodx.mixed_world.consume_merge_region_partition(move aa,move bb,target_extent,ao.x,ao.y,bo.x,bo.y,no.x,no.y)}
+        else {vloodx.mixed_world.consume_merge_region_partition_ordered(move aa,move bb,target_extent,ao.x,ao.y,bo.x,bo.y,no.x,no.y,order)}
+    } else {vloodx.mixed_world.consume_merge_region_partition(move aa,move bb,target_extent,ao.x,ao.y,bo.x,bo.y,no.x,no.y)}
+    let .Ok(merged)=move candidate else {return false}
     if !vloodx.mixed_world.region_partition_restore_valid(merged)||vloodx.mixed_world.region_partition_stage_checkpoint(merged).is_none()||!tile_boxes_safe(w,plan.bounds,vloodx.mixed_world.stream_boxes(merged))||
         vloodx.mixed_world.entity_count(merged)!=vloodx.mixed_world.entity_count(a.world)+vloodx.mixed_world.entity_count(b.world) {return false}
     // Retire both previous physical owners only at commit. The region ID
@@ -403,7 +452,8 @@ test "native regionized interacting interior water matches monolithic physics an
     let .Ok(r)=consume_regionized_mixed(move w,32,clock,plan.token) else {assert false;return}
     let .Some(start)=save_regionized_mixed(r) else {assert false;return}
     let .Some(restarted)=load_regionized_mixed(start.clone()) else {assert false;return}
-    assert save_regionized_mixed(restarted)==.Some(start)
+    assert prepare_regionized_merge(r,1,2).is_none()&&prepare_regionized_merge(restarted,1,2).is_none()
+    assert save_regionized_mixed(r)==.Some(start.clone())&&save_regionized_mixed(restarted)==.Some(start)
     let max_position=0.0;let max_velocity=0.0;let max_pressure=0.0
     let pressure_seen=false
     for k in 0..6 {
@@ -464,13 +514,18 @@ test "native regionized interacting liquid seam rejects full global tick before 
 
 // A close but low-compression pair still has nonzero kernel support.
 // Zero pressure means cannot authorize sorted-record owner merge.
-test "native regionized zero-compression interacting neighbors may step but not merge" {
+test "native regionized legacy zero-compression interacting neighbors may step but not merge" {
     let .Some(w)=new(64,32,20) else {assert false;return}
     assert configure_edge(mut w,1250,9810)
     assert put(mut w,15,15,8,3) && put(mut w,16,15,8,3) && put(mut w,47,15,8,3)
     let .Some(clock)=vloodx.scheduler.exact_clock(model_hz(w),2) else {assert false;return}
     let .Some(plan)=prepare_regionized_mixed(w,32,clock) else {assert false;return}
-    let .Ok(r)=consume_regionized_mixed(move w,32,clock,plan.token) else {assert false;return}
+    let .Ok(ranked)=consume_regionized_mixed(move w,32,clock,plan.token) else {assert false;return}
+    // Prior public v1 checkpoint contains no rank: exact old semantics.
+    let .Some(legacy)=regionized_capture(ranked) else {assert false;return}
+    let .Some(v1)=regional_encode(legacy) else {assert false;return}
+    let .Some(r)=load_regionized_mixed(v1.clone()) else {assert false;return}
+    assert r.source_order.len()==0 && save_regionized_mixed(r)==.Some(v1)
     let before=regionized_physical_digest(r);assert before.is_some()
     assert prepare_regionized_merge(r,1,2).is_none() && !commit_regionized_merge(mut r,1,2,"forged") && regionized_physical_digest(r)==before
     let .Some(t)=advance_regionized_mixed(mut r,8333334) else {assert false;return}
@@ -485,4 +540,113 @@ test "native regionized zero-compression interacting neighbors may step but not 
     assert prepare_regionized_merge(r,1,2).is_none() && !commit_regionized_merge(mut r,1,2,"forged") && save_regionized_mixed(r)==.Some(cp.clone()) && regionized_physical_digest(r)==physical
     let .Some(restore)=load_regionized_mixed(cp.clone()) else {assert false;return}
     assert save_regionized_mixed(restore)==.Some(cp)
+}
+
+priv fn test_rank_checkpoint(w:RegionizedMixedWorld,order:Vec<u64>)->Option<str> {
+    let .Some(base)=regionized_capture(w) else {return .None}
+    regional_encode_ordered(move base,order)
+}
+// Deliberately reverse ID creation order relative to the native source
+// grid traversal. Original source ordinal, not ID sort or current pose,
+// must determine the merged PBF row order.
+test "native regionized ranked interacting frontier merges once and follows exact monolithic row order" {
+    let cases=0u64
+    for dense in [false,true] {
+    // The 2×2×2 parcels per side dilute case crossed and transferred
+    // velocity at ticks21/25 but remained below the unilateral pressure
+    // threshold. A denser, faster ordinary inflow tests real compression
+    // separately without changing any native solver parameter.
+    let edge:u64=if dense {3}else{2}
+    let half_count=2*edge*edge;let total=2*half_count
+    let .Some(w)=new(64,32,20) else {assert false;return}
+    assert configure_edge(mut w,1250,9810)
+    for tile in [1u64,0] {for dz in 0..edge {for dy in 0..edge {for x in [1u64,0] {
+        let wx=if tile==0 {28+x}else{34+x};let y=16-dy;let z=9-dz
+        assert put(mut w,wx.to_i64(),y.to_i64(),z.to_i64(),3)
+        if tile==0 {w.cells[ix(w,wx.to_i64(),y.to_i64(),z.to_i64())].vx=if dense {256}else{128}}
+    }}}}
+    let .Some(original)=save_world(w) else {assert false;return}
+    let .Some(control)=load_world(original) else {assert false;return}
+    assert migrate_mixed(mut control,1250)
+    let .Some(clock)=vloodx.scheduler.exact_clock(model_hz(w),2) else {assert false;return}
+    let .Some(plan)=prepare_regionized_mixed(w,32,clock) else {assert false;return}
+    let .Ok(r)=consume_regionized_mixed(move w,32,clock,plan.token) else {assert false;return}
+    assert r.source_order.len()==total && regionized_order_valid(r,r.source_order)
+    let (_,monolithic_ids)=vloodx.mixed_world.region_partition_ids(control.mixed)
+    assert r.source_order==monolithic_ids && r.source_order[0]!=1
+    let .Some(cp)=save_regionized_mixed(r) else {assert false;return}
+    let .Some(restart)=load_regionized_mixed(cp.clone()) else {assert false;return}
+    assert save_regionized_mixed(restart)==.Some(cp.clone()) && restart.source_order==r.source_order
+    // Recomputed valid checksums do not admit missing/duplicated/alien
+    // rank or a rank that changes an existing local solver's order.
+    let duplicate=r.source_order.clone();duplicate[1]=duplicate[0]
+    let .Some(bad)=test_rank_checkpoint(r,duplicate) else {assert false;return}
+    assert load_regionized_mixed(bad).is_none()
+    let missing=r.source_order.clone();let _=missing.swap_remove(missing.len()-1) ?? 0
+    let .Some(bad)=test_rank_checkpoint(r,missing) else {assert false;return}
+    assert load_regionized_mixed(bad).is_none()
+    let alien=r.source_order.clone();alien[0]=r.next_id
+    let .Some(bad)=test_rank_checkpoint(r,alien) else {assert false;return}
+    assert load_regionized_mixed(bad).is_none()
+    let swapped=r.source_order.clone();let id=swapped[0];swapped[0]=swapped[1];swapped[1]=id
+    let .Some(bad)=test_rank_checkpoint(r,swapped) else {assert false;return}
+    assert load_regionized_mixed(bad).is_none() && save_regionized_mixed(r)==.Some(cp.clone())
+    // A reconstructed older envelope cannot invent source ordering and
+    // remains in conservative legacy mode (no interacting merge).
+    let .Some(old)=regionized_capture(r) else {assert false;return}
+    let .Some(v1)=regional_encode(old) else {assert false;return}
+    let .Some(legacy)=load_regionized_mixed(v1.clone()) else {assert false;return}
+    assert legacy.source_order.len()==0 && save_regionized_mixed(legacy)==.Some(v1) && prepare_regionized_merge(legacy,1,2).is_none()
+    let .Some(fresh)=prepare_regionized_merge(r,2,1) else {assert false;return}
+    assert !commit_regionized_merge(mut r,1,2,"wrong") && save_regionized_mixed(r)==.Some(cp)
+    let physical=regionized_physical_digest(r)
+    let .Some(blocked)=advance_regionized_mixed(mut r,8333334) else {assert false;return}
+    let .Some(blocked_restart)=advance_regionized_mixed(mut restart,8333334) else {assert false;return}
+    assert blocked.steps==0 && blocked.blocked && blocked_restart.steps==0 && regionized_physical_digest(r)==physical
+    assert !commit_regionized_merge(mut r,1,2,fresh.token) && regionized_physical_digest(r)==physical
+    // Automatic merge uses the threatened actual frontier, removes the
+    // internal wall, and commits the pending native tick only once.
+    let .Some(first)=advance_regionized_auto_merge(mut r,0) else {assert false;return}
+    let .Some(first_restart)=advance_regionized_auto_merge(mut restart,0) else {assert false;return}
+    assert first.steps==1 && first_restart.steps==1 && !first.blocked && r.revision==1 && r.tiles.len()==1 && r.tick==1
+    let crossed=false;let coupled=false;let pressure_seen=false
+    for k in 0..30 {
+        if k>0 {
+            let .Some(a)=advance_regionized_mixed(mut r,8333334) else {assert false;return}
+            let .Some(b)=advance_regionized_mixed(mut restart,8333334) else {assert false;return}
+            assert a.steps==1 && b.steps==1 && !a.blocked && !b.blocked
+        }
+        step(mut control,true)
+        let (_,ranked_ids)=vloodx.mixed_world.region_partition_ids(r.tiles[0].world)
+        assert ranked_ids==monolithic_ids && r.source_order==monolithic_ids
+        let .Some(c)=mixed_snapshot(control) else {assert false;return}
+        let s=regionized_snapshot(r)
+        let (pre,post)=vloodx.mixed_world.region_partition_pressure(r.tiles[0].world)
+        let (mono_pre,mono_post)=vloodx.mixed_world.region_partition_pressure(control.mixed)
+        assert pre==mono_pre && post==mono_post
+        if pre>0.0 || post>0.0 {pressure_seen=true}
+        for q in c.water {
+            let .Some(v)=regionized_pose(r,q.id) else {assert false;return}
+            assert v.id==q.id&&v.mass_kg==q.mass_kg&&v.energy_j==q.enthalpy_j
+            assert v.center_m.x==q.position.x&&v.center_m.y==q.position.y&&v.center_m.z==q.position.z
+            assert v.velocity_m_s.x==q.velocity.x&&v.velocity_m_s.y==q.velocity.y&&v.velocity_m_s.z==q.velocity.z
+            if q.id>half_count && q.position.x>4.0 {crossed=true}
+            if q.id<=half_count && q.velocity.x>1e-9 {coupled=true}
+        }
+        assert s.tick==k+1&&s.matter_count==total&&s.revision==1&&std.f64.abs(s.mass_residual_kg)<1e-8&&std.f64.abs(s.energy_residual_j)<1e-6
+        let .Some(saved)=save_regionized_mixed(r) else {assert false;return}
+        assert save_regionized_mixed(restart)==.Some(saved.clone())
+        let .Some(readback)=load_regionized_mixed(saved.clone()) else {assert false;return}
+        assert save_regionized_mixed(readback)==.Some(saved) && readback.source_order==monolithic_ids
+        restart=move readback
+    }
+    // Right-side particles start with zero horizontal velocity. Their
+    // actual later nonzero velocity and a left parcel crossing the removed
+    // seam establish real former-frontier interaction. Positive pressure
+    // is required separately in the genuinely denser incoming cohort.
+    assert crossed && coupled
+    assert pressure_seen==dense
+    cases+=1
+    }
+    assert cases==2
 }
