@@ -34,3 +34,9 @@ METRIC zoom=8000 scale=46.15384615384616 detail=16 background=0 owner=9718f0e580
 ## Combined refill and rendering qualification
 
 Rebased on exact PR29 source c7ef46e (merged as main 549e68e), the combined coverage and optional texture changes passed 16 targeted native renderer and ordinary water refill regressions. Native simulation ownership is unchanged. Render geometry is intentionally corrected, so pre-correction image hashes need not match; the opt-in texture changes RGB only. The hosted V8 worker refill regression is also retained in web CI. Target M2 sustained frame pacing is still open.
+
+## Cache dependency and shading toggle regression
+
+The default vegetation appearance intentionally changes even with `surface_materials=false`: the earlier repetitive diagonal relief is replaced with clustered albedo on the true parent plane. This default geometry and anti-moiré correction is distinct from the SI fine clump/fleck factor, which is opt-in; `surface_rgb` leaves pigment unchanged when the flag is false. The existing four-turn false/true texture regression verifies exact depth, ownership, requested detail and fine-face counts, with RGB-only changes.
+
+The new side mask also depends on the occupancy above adjacent liquid. An edit on a low-z tile boundary invalidates only the necessary horizontal neighbors of the tile below, plus the prior axial dependencies; no global invalidation or x/y corner expansion. The original scene17 test retains exact cached/direct surface parity at every one of 32 native water ticks. A four-direction seam removal/re-add regression now covers crossed horizontal/z tile edges. Full native release suite: **469/469**, zero failed/skipped/refused, including the seven refill tests and scalar/parallel parity.
