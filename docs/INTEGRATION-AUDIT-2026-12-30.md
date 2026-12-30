@@ -21,7 +21,7 @@ Repository snapshot:
 - Open PR at review time: #52, a draft WebGPU world experiment.
 - Recent merged work includes #54 (v0.8.1 preparation), #55 (distribution namespace correction), #56 (Tidefall SDK benchmark), and #57 (optional LZ4 checkpoint compression).
 
-This review did not execute Blood compilation, native tests, packaging, browser tests, or target-hardware benchmarks. Results quoted from repository evidence are identified as checked-in claims/records, not newly reproduced results.
+This review began as a source-and-evidence audit. After the initial document was opened, exact-commit CI was run on the PR head (`45c2edd219875fbc109a11107708f357a37bd7e0`) with Blood 0.0.26. The reproduced CI evidence is recorded in the end-to-end validation section below. This remains a bounded CI-host validation, not a manual audit of every source line or a qualification on every target OS/GPU.
 
 ## Integration findings
 
@@ -137,3 +137,56 @@ These are a distinct product layer from the physical solver. They should not be 
 The project is integrated enough to expose meaningful native worlds through SDK, CLI, MCP, and public examples. It is not yet integrated enough to claim one unrestricted physical world across all materials and solver authorities, and it is not a complete game engine.
 
 The most important next engineering milestone is not another isolated solver. It is a demonstrably unified owning world with explicit capability contracts, conserved transfers, active cross-region coupling, and reproducible end-to-end acceptance evidence.
+
+
+## End-to-end validation executed on the PR commit
+
+The following GitHub Actions runs all checked out the exact PR head commit
+`45c2edd219875fbc109a11107708f357a37bd7e0` from
+`docs/integration-audit-2026-12-30`. All three runs completed with conclusion
+`success` on 2026-12-30. The pinned Blood toolchain installation completed
+successfully in the native and Linux package jobs.
+
+| Run | Result | What was actually exercised |
+|---|---|---|
+| [Native validation](https://github.com/EnzoVezzaro/vloodx/actions/runs/52794670526) | PASS | `scripts/validate.sh`: compiler check/test/lint, CLI and MCP builds, SDK, material and physics verifiers, checkpoints, region/residency, rendering, scientific properties, weather, microcells, rigid bodies, environment and raster benchmarks. |
+| [Linux package + WebAssembly](https://github.com/EnzoVezzaro/vloodx/actions/runs/52794670534) | PASS | Linux x64 SDK/agent-tools/distribution build and package checksum/install checks; WebAssembly rebuild equality, hosted worker, water refill, shallow-pool worker/Lab handlers, and display transport. |
+| [Blood/Rust benchmark](https://github.com/EnzoVezzaro/vloodx/actions/runs/52794670538) | PASS | Native Blood tests, sparse and granular benchmark executables, deterministic parity checks, and benchmark artifact upload. |
+
+### Verified integration paths from the native validation log
+
+The native validation log contains successful end-to-end checks for:
+- Native C SDK ↔ MCP exact snapshots, stable IDs, framebuffer owner/RGB parity, and checkpoint continuation.
+- CLI ↔ MCP world parity for dense grid, water/sand, mixed soil/water phase changes, body resize, invalid requests, and restore behavior.
+- Water/ice/water transitions retaining identity, mass and enthalpy; water/ice/vapor/condensation paths and mass ledgers.
+- Mixed soil, steel, quartz, liquid, heat, contacts, and checkpoint state; all 28 catalogue views agree across C/MCP interfaces.
+- Native collision and thermal fixtures with measured mass and energy residuals.
+- Sparse pages, seams/halos, sleep/wake, region plans, region durability, fresh-process restart and exact continuation.
+- Oriented rigid bodies, angular state, pins, connectors, XPBD constraints, and checkpoint parity across C/MCP.
+- Rendering and readback parity, stable ownership, depth-aware picking, worker synchronization, and proof that rendering does not advance physics.
+- Weather modes, rainfall, wind effects, shallow-water flow, microcell grain settling, and environmental benchmarks.
+- Managed SDK resource lifecycle, allocation rollback, quotas, wrong-thread rejection, and independent context ownership.
+
+The log also explicitly reports:
+`SKIP real Codex CLI registration: client not installed; native stdio lifecycle passed.`
+Therefore native MCP stdio lifecycle is tested, but registration against an installed real Codex CLI was not tested in this run.
+
+### What these green runs establish
+
+They establish that the pinned toolchain can build and test the exact PR commit on the available Linux CI host, that the native validation script completed, that the Linux package can be built and staged/installed in the tested flow, and that the listed C/MCP/CLI/WebAssembly integration fixtures passed.
+
+They do **not** establish:
+- Every advertised material has a calibrated physical model or is supported by every solver.
+- Every possible combination of fluid, solid, gas, thermal, oriented, deformable, and region state is supported.
+- General CFD, combustion, fracture, or universal multiphase behavior.
+- macOS packaging/runtime correctness, physical GPU acceleration, or performance on other hardware.
+- Real Codex CLI registration (explicitly skipped because the client was not installed).
+- A full game runtime or production release readiness.
+
+The CI log also contains non-blocking cache-path warnings and Node.js action deprecation warnings. They did not fail the workflows, but should be cleaned up in CI maintenance.
+
+### Revised validation verdict
+
+**The tested Linux-native integration paths are materially stronger than the initial source-only review could establish.** In particular, the native C SDK, MCP, CLI, mixed material/thermal fixtures, checkpoint/region flows, and rendering boundary have actual passing cross-interface evidence. The earlier broad statement that these authorities were not demonstrated to work together needs this qualification: several bounded cross-authority paths are demonstrated and tested. The remaining limitation is generality and coverage of all combinations, not an absence of integration.
+
+Keep the project experimental/pre-alpha, but base the next gap analysis on the explicit unsupported combinations and unqualified target environments above—not on an assumption that the existing native integration is merely disconnected.
