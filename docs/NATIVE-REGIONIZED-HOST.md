@@ -26,7 +26,12 @@ Discover `vloodx_regionized` in tools/list or `vloodx_capabilities`.
    retain time credit; no camera or display dependency.
 4. `merge_prepare` with first/second region IDs returns a token. `merge_commit`
    with the same IDs/token transfers an admitted full-edge rectangular pair.
-   Automatic merge is opt-in and conservatively guarded.
+   Automatic merge is opt-in and conservatively guarded. Dense liquid
+   interactions within one tile use the native solver, provided the full
+   swept interaction halo stays clear of every internal face. Merging
+   regions with nonzero native pressure diagnostics or potentially
+   interacting liquid neighbors remains unavailable; an unsafe frontier
+   retains exact pending clock credit.
 5. `checkpoint_prepare`, `checkpoint_export_chunk` (transfer_id and offset)
    export a bounded native document. Caller verifies SHA-256, durably stores
    it and aborts the completed export transfer. Payload cap 32 MiB.
