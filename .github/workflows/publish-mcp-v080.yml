@@ -1,0 +1,95 @@
+name: Publish v0.8.0 MCP Registry entry
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish exact verified v0.8.0 native MCP bundle metadata
+        type: boolean
+        required: true
+        default: false
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'EnzoVezzaro/vloodx' && github.ref == 'refs/heads/main' && inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Validate exact public release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest=docs/distribution/packages/server.json
+          jq -e '.name == "io.github.enzovezzaro/vloodx" and .version == "0.8.0" and (.packages | length) == 1 and .packages[0].registryType == "mcpb" and .packages[0].identifier == "https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.0/vloodx-v0.8.0-native.mcpb" and .packages[0].fileSha256 == "c9d4293174a1e87fc84f1fddfa9f49bc3561f92e644850fb040f11552fbcc4c4"' "$manifest"
+          curl --fail --location --silent --show-error --max-time 90 --output "$RUNNER_TEMP/vloodx.mcpb" "$(jq -r '.packages[0].identifier' "$manifest")"
+          printf '%s  %s\n' "$(jq -r '.packages[0].fileSha256' "$manifest")" "$RUNNER_TEMP/vloodx.mcpb" | sha256sum --check
+      - name: Check registry for duplicate or conflicting version
+        id: existing
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=$(curl --silent --show-error --max-time 30 -o "$RUNNER_TEMP/registry-before.json" -w '%{http_code}' 'https://registry.modelcontextprotocol.io/v0.1/servers/io.github.enzovezzaro%2Fvloodx/versions/0.8.0')
+          case "$status" in
+            404)
+              jq -e '.status == 404' "$RUNNER_TEMP/registry-before.json"
+              echo "publish=true" >> "$GITHUB_OUTPUT"
+              ;;
+            200)
+              jq -e --slurpfile expected docs/distribution/packages/server.json '.server as $s | $s.name == $expected[0].name and $s.version == $expected[0].version and ($s.packages | length) == 1 and $s.packages == $expected[0].packages' "$RUNNER_TEMP/registry-before.json"
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *) echo "Unexpected registry HTTP $status" >&2; exit 1 ;;
+          esac
+      - name: Install cosign for verified publisher
+        if: steps.existing.outputs.publish == 'true'
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Download and verify official publisher
+        if: steps.existing.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          curl --fail --location --silent --show-error --max-time 90 --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --max-time 30 --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          printf '%s  %s\n' a06c9096dcb9727c13555b6be26c7effa707b01f06a4c561ba7a3635443cf2cc "$archive" | sha256sum --check
+          cosign verify-blob --bundle "$archive.sigstore.json" --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive"
+          tar xzf "$archive" mcp-publisher
+      - name: Publish using short-lived GitHub OIDC identity
+        if: steps.existing.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd docs/distribution/packages
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish
+      - name: Verify public registry response
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            status=$(curl --silent --show-error --max-time 30 -o "$RUNNER_TEMP/registry-after.json" -w '%{http_code}' 'https://registry.modelcontextprotocol.io/v0.1/servers/io.github.enzovezzaro%2Fvloodx/versions/0.8.0')
+            case "$status" in
+              200)
+                jq -e --slurpfile expected docs/distribution/packages/server.json '.server as $s | $s.name == $expected[0].name and $s.version == $expected[0].version and ($s.packages | length) == 1 and $s.packages == $expected[0].packages' "$RUNNER_TEMP/registry-after.json"
+                cat "$RUNNER_TEMP/registry-after.json"
+                exit 0
+                ;;
+              404) jq -e '.status == 404' "$RUNNER_TEMP/registry-after.json" ;;
+              *) echo "Unexpected registry HTTP $status" >&2; exit 1 ;;
+            esac
+            sleep 5
+          done
+          echo "No verified public entry yet" >&2
+          exit 1
