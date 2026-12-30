@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Actual native managed C and MCP regional authority parity and retirement."""
 import ctypes as C
-import hashlib,json,pathlib,subprocess,sys,threading
+import hashlib,json,pathlib,re,subprocess,sys,threading
 root=pathlib.Path(__file__).resolve().parents[1]
 lib=C.CDLL(str(root/'build'/('libvloodx.dylib' if sys.platform=='darwin' else 'libvloodx.so')))
 u32,u64,i32=C.c_uint32,C.c_uint64,C.c_int32
@@ -125,8 +125,22 @@ try:
         assert not m.r('retire_commit',transfer_id=m.upload(cp.decode()))['active']
     assert close(h)==1;h=0
     h2=ctx(1,1048576);assert h2 and load(h2,*arg(b'corrupt'))==0
+    # Recompute the legitimate outer hash around specifically forged source
+    # metadata. A hash only detects corruption; native admission must reject.
+    forged=[]
+    for field,value in (('next_id',10**12+1),('source_removed',10**18+1),('source_released',10**18+1),('source_contacts',10**18+1)):
+        packet=json.loads(cp);payload=packet['payload']
+        payload,n=re.subn(r'("'+field+r'"\s*:\s*)\d+',lambda m:m[1]+str(value),payload,count=1)
+        assert n==1
+        packet['payload']=payload;packet['sha256']=sha(payload)
+        text=json.dumps(packet,separators=(',',':'))
+        assert load(h2,*arg(text))==0 and ledger(h2)==(0,1,0,1048576)
+        forged.append(text)
     r=load(h2,*arg(cp));assert r and get(checkpoint,r)==cp
     with MCP() as m:
+        for text in forged:
+            m.r('load_commit',False,transfer_id=m.upload(text))
+            assert not m.r('status')['active']
         assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active']
         assert m.download().encode()==cp
         for _ in range(4):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)

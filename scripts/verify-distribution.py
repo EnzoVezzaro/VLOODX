@@ -92,12 +92,17 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
              {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}},
              {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"create","width":8,"depth":8,"height":8}}},
              {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"put","x":2,"y":2,"z":3,"material":2}}},
-             {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"step","steps":2}}}]
+             {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"step","steps":2}}},
+             {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"vloodx_regionized","arguments":{"op":"status"}}},
+             {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"vloodx_capabilities","arguments":{}}}]
     out=run([server],input="\n".join(map(json.dumps,request))+"\n")
     replies={r["id"]:r for r in map(json.loads,out.splitlines()) if "id" in r}
     assert replies[1]["result"]["serverInfo"]["version"]==version[1:]
-    assert {"vloodx_world","vloodx_capabilities","vloodx_oriented"}<={t["name"] for t in replies[2]["result"]["tools"]}
-    assert all(not replies[i]["result"].get("isError") for i in (3,4,5))
+    expected_tools={"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks","vloodx_cuboid","vloodx_xpbd","vloodx_oriented","vloodx_stream","vloodx_regionized"}
+    assert {t["name"] for t in replies[2]["result"]["tools"]}==expected_tools
+    assert replies[6]["result"]["structuredContent"]=={"active":False}
+    assert {t["tool"] for t in replies[7]["result"]["structuredContent"]["tools"]}==expected_tools
+    assert all(not replies[i]["result"].get("isError") for i in (3,4,5,6,7))
     # Real external host linked to the *installed* dynamic library/header.
     ext="so" if target=="linux-x64" else "dylib"
     lib=C.CDLL(str(dest/"lib"/f"libvloodx.{ext}"))
@@ -107,7 +112,12 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     assert lib.blood_thread_enter()==0
     try:
         assert lib.vloodx_sdk_version()==manifest["abi_version"]
-        assert lib.vloodx_sdk_capabilities()==manifest["capabilities"]
+        assert lib.vloodx_sdk_capabilities()==manifest["capabilities"]==(1<<37)-1
+        header=(dest/"include/vloodx-sdk.h").read_text()
+        for symbol in ("vloodx_regionized_prepare","vloodx_session_regionized_open","vloodx_regionized_snapshot","vloodx_regionized_pose","vloodx_regionized_advance","vloodx_regionized_merge_prepare","vloodx_regionized_merge_commit","vloodx_regionized_checkpoint","vloodx_session_regionized_retire","vloodx_session_regionized_load"):
+            assert symbol+"(" in header and getattr(lib,symbol)
+        assert (dest/"docs/NATIVE-REGIONIZED-HOST.md").is_file()
+        assert "vloodx_regionized" in (dest/"agent/skills/vloodx-integrate/SKILL.md").read_text()
     finally:
         lib.blood_thread_leave()
     consumer=dest/"smoke-native-consumer"

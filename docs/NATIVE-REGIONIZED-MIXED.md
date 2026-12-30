@@ -141,8 +141,8 @@ region ID/bounds/order, global allocator and physical tick, source origin
 and counters, total mass/energy, revision, and exact 120 Hz rational clock
 (including fractional and whole-tick backlog). `load_regionized_mixed(text)`
 validates every local checkpoint, the complete nonoverlapping tile cover,
-global unique matter IDs, matching local ticks/extent/pitch and conservation
-before constructing the new owner. Limit 32 MiB encoded envelope and 512 KiB
+global unique matter IDs, source allocator ≤1 trillion, source counters ≤10¹⁸, matching local ticks/extent/pitch and conservation
+before constructing the new owner. Source dimensions/rate and committed clock accounting must match the admitted lattice. Exact pending credit remains u64 and is never silently dropped. Limit 32 MiB encoded envelope and 512 KiB
 per local checkpoint. Hash detects corruption, not malicious authorship.
 Caller owns durable storage, readback and the exclusive world lease; it must
 retire its prior live world before publishing the restored owner. No implied
