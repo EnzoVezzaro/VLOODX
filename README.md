@@ -23,6 +23,12 @@ Vloodx is a reusable physical-pixel engine written in [Blood](https://github.com
 - **Interactive editing.** Matter Lab exposes native state, diagnostics, topology and scene controls. Only supported native operations mutate the world.
 - **Agent-ready.** CLI, local stdio MCP, native C ABI, documented capability discovery and reproducible scenarios. Development source adds [ordinary-grid native perspective frame and pick](docs/INTEGRATE.md#native-perspective-view-ordinary-3d-grid), an optical camera over the same physical world, with [bounded measured native render evidence](docs/evidence/benchmarks/2026-12-29-native-perspective/indexed-dda-qualification.md).
 
+## Vloodx: Faultline — presentation film
+
+[![Vloodx Faultline — watch the 22-second Bloodshot presentation](docs/media/vloodx-faultline-poster.png)](https://enzovezzaro.github.io/vloodx/media/vloodx-presentation.mp4)
+
+Original 22-second presentation rendered in Bloodshot (1080p60). Real native engine captures from earlier source and labeled conceptual sequences illustrate the project direction; not a benchmark or a gameplay claim. [Film verification](docs/evidence/VLOODX-FAULTLINE-VERIFICATION.json).
+
 ## Install Vloodx
 
 Vloodx is an **agent-first engine SDK**, with native CLI, MCP and verified skills included in the distribution. Matter Lab is an optional developer testing interface, not part of the product runtime.
