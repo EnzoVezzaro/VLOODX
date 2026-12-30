@@ -3,8 +3,44 @@ namespace vloodx.voxel
 // Explicit quality scope keeps native adapters honest about unsupported authorities.
 pub fn surface_materials_supported(w:World)->bool { w.depth>1 && host_grid_active(w) }
 
+// Optional SI-anchored fine vegetation texture on the same true
+// parent plane. Integer value-noise clumps plus irregular fine flecks,
+// with footprint attenuation of undersampled fine detail. This changes
+// material RGB only, never geometry, depth, owner or simulation state.
+priv fn vegetation_surface_factor(material:u8,face:u64,x:u64,y:u64,z:u64,n:u64,edge_dmm:u64)->u64 {
+    let a=if face==2 {y} else {x}
+    let b=if face==1 {y} else {z}
+    let c=if face==1 {z} else if face==2 {x} else {y}
+    let ax=(a*2+1)*edge_dmm/(2*n)
+    let by=(b*2+1)*edge_dmm/(2*n)
+    let cz=(c*2+1)*edge_dmm/(2*n)
+    let period:u64=if material==8 {600} else {480}
+    let ix=ax/period
+    let iy=by/period
+    let iz=cz/period
+    let fx=ax%period
+    let fy=by%period
+    let h00=vegetation_hash(ix,iy,iz,material)>>59
+    let h10=vegetation_hash(ix+1,iy,iz,material)>>59
+    let h01=vegetation_hash(ix,iy+1,iz,material)>>59
+    let h11=vegetation_hash(ix+1,iy+1,iz,material)>>59
+    let row0=(h00*(period-fx)+h10*fx)/period
+    let row1=(h01*(period-fx)+h11*fx)/period
+    let broad=(row0*(period-fy)+row1*fy)/period
+    let grain_period:u64=if material==8 {155} else {125}
+    let grain=vegetation_hash(ax/grain_period,by/grain_period,cz/grain_period,material)>>59
+    let footprint=std.num.max(1,edge_dmm/n)
+    let fine_weight=std.num.min(256,grain_period*256/footprint).to_i64()
+    let broad_weight=std.num.min(256,period*256/footprint).to_i64()
+    let fine=(grain.to_i64()-15)*fine_weight/256
+    let clump=(broad.to_i64()-15)*broad_weight/256
+    // Contrasting fine flecks remain subtle; no raised false leaf ridges.
+    (256+fine+clump/2).to_u64()
+}
+
 @budget(max_heap_allocs:0)
 priv fn surface_factor(material:u8,face:u64,x:u64,y:u64,z:u64,n:u64,edge_dmm:u64)->u64 {
+    if material==8 || material==11 {return vegetation_surface_factor(material,face,x,y,z,n,edge_dmm)}
     // Native world-space microtile center expressed in deci-mm. All
     // camera turns supply world-aligned (x,y,z), not screen coordinates.
     let profile=if material==1 || material==10 {0u64} else if material==5 || material==28 {1u64} else if material==4 || material==9 {2u64} else if material==12 {3u64} else {return 256}
@@ -27,4 +63,22 @@ test "native SI surface atlas periodic coordinates independent of screen or subd
     assert surface_factor(1,1,0,3,0,1,1000)==surface_factor(1,1,12,3,0,1,1000)
     assert surface_factor(12,2,0,0,0,1,1000)==surface_factor(12,2,0,8,16,1,1000)
     assert surface_factor(3,1,0,0,0,1,1000)==256
+}
+
+test "optional fine vegetation texture is SI anchored and changes only color on actual parent planes" {
+    for m in [8u8,11u8] {
+        for face in [1u64,2u64,4u64] {
+            assert surface_factor(m,face,0,0,0,1,1000)==surface_factor(m,face,0,0,0,2,2000)
+        }
+        let .Some(w)=new(8,8,8) else {assert false;return}
+        assert put(mut w,3,3,2,m)
+        for t in 0..4 {
+            let v=View{width:640,height:480,turn:t,zoom:1500,pan_x:0,pan_y:0,grid:false,shadows:true,detail:16,surface_materials:false}
+            let .Some(a)=draw_native_film(mut w,v) else {assert false;return}
+            v.surface_materials=true
+            let .Some(b)=draw_native_film(mut w,v) else {assert false;return}
+            assert a.depth==b.depth && a.view.detail==b.view.detail && a.fine_faces==b.fine_faces && a.pixels!=b.pixels
+            for i in 0..a.pixels.len() {assert a.pixels[i]>>24==b.pixels[i]>>24}
+        }
+    }
 }
