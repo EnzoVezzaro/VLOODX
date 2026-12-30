@@ -47,6 +47,7 @@ pub struct Fluid {
     priv velocity_scratch:Vec<Vec3>
     priv neighbor_scratch:NeighborGraph
     priv pressure_scratch:PressureNeighbors
+    priv grid_scratch:DenseGrid
     // Opt-in per-tick profiling; disabled in ordinary simulation.
     priv profile_enabled:bool
     priv profile_neighbor_ns:u64
@@ -119,7 +120,7 @@ pub fn new(bounds:Vec3,spacing:f64)->Option<Fluid> {
        bounds.x>80.0 || bounds.y>80.0 || bounds.z>80.0 { return .None }
     .Some(Fluid {
         bounds,spacing,h:spacing*2.0,radius:spacing*0.35,volume:spacing*spacing*spacing,
-        positions:[],velocities:[],seed_index:Map.new(),seed_valid:false,tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0,region_capture:false,region_before_terms:[],region_after_terms:[],jacobi_lambda:[],jacobi_delta:[],previous_scratch:[],velocity_scratch:[],neighbor_scratch:empty_graph(0),pressure_scratch:empty_pressure(),profile_enabled:false,profile_neighbor_ns:0,profile_constraint_ns:0,profile_correction_ns:0,profile_finalize_ns:0
+        positions:[],velocities:[],seed_index:Map.new(),seed_valid:false,tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0,region_capture:false,region_before_terms:[],region_after_terms:[],jacobi_lambda:[],jacobi_delta:[],previous_scratch:[],velocity_scratch:[],neighbor_scratch:empty_graph(0),pressure_scratch:empty_pressure(),grid_scratch:empty_grid(),profile_enabled:false,profile_neighbor_ns:0,profile_constraint_ns:0,profile_correction_ns:0,profile_finalize_ns:0
     })
 }
 
@@ -244,20 +245,39 @@ priv fn neighbors(f:Fluid)->NeighborGraph {
     move g
 }
 
+// Disposable bucket workspace shared by pressure and thermal builds.
+// Rebuild every list from current positions. At most 4096 parcels,
+// 32768 padded bins and 27 candidate entries per parcel.
+priv struct DenseGrid {
+    priv xyz:Vec<(i64,i64,i64)>
+    priv head:Vec<u64>
+    priv next:Vec<u64>
+    priv rows:Vec<u64>
+    priv unique:Vec<u64>
+    priv starts:Vec<u64>
+    priv candidates:Vec<u16>
+    priv bits:Vec<u64>
+    priv support:Vec<u16>
+}
+priv fn empty_grid()->DenseGrid {
+    DenseGrid{xyz:[],head:[],next:[],rows:[],unique:[],starts:[],candidates:[],bits:[],support:[]}
+}
+
 // Compact direct index only for locally occupied dense geometry. Distant
 // sparse domains fall back to the original exact map path.
 priv fn dense_neighbors(f:Fluid,mut g:NeighborGraph,h2:f64)->bool {
-    dense_neighbors_at(f,mut g,f.h,h2)
+    let grid=empty_grid()
+    dense_neighbors_at(f,mut g,f.h,h2,mut grid)
 }
-priv fn dense_neighbors_at(f:Fluid,mut g:NeighborGraph,pitch:f64,h2:f64)->bool {
+priv fn dense_neighbors_at(f:Fluid,mut g:NeighborGraph,pitch:f64,h2:f64,mut grid:DenseGrid)->bool {
     let count=f.positions.len()
-    let xyz:Vec<(i64,i64,i64)>=Vec.with_capacity(count)
+    grid.xyz.clear();grid.xyz.reserve(count)
     let (x0,y0,z0)=bucket_at(f.positions[0],pitch)
     let lx=x0;let ly=y0;let lz=z0
     let hx=x0;let hy=y0;let hz=z0
     for p in f.positions {
         let (x,y,z)=bucket_at(p,pitch)
-        xyz.push((x,y,z))
+        grid.xyz.push((x,y,z))
         lx=std.num.min(lx,x);ly=std.num.min(ly,y);lz=std.num.min(lz,z)
         hx=std.num.max(hx,x);hy=std.num.max(hy,y);hz=std.num.max(hz,z)
     }
@@ -267,52 +287,65 @@ priv fn dense_neighbors_at(f:Fluid,mut g:NeighborGraph,pitch:f64,h2:f64)->bool {
     let nz=(hz-lz+3).to_u64()
     let area=nx*ny*nz
     if area>count*8 || area>32768 {return false}
-    let head:Vec<u64>=Vec.with_capacity(area)
-    let tail:Vec<u64>=Vec.with_capacity(area)
-    let cached:Vec<u64>=Vec.with_capacity(area)
-    for _ in 0..area {head.push(count);tail.push(count);cached.push(count)}
-    let next:Vec<u64>=Vec.with_capacity(count)
-    let cells:Vec<u64>=Vec.with_capacity(count)
-    let unique:Vec<u64>=[]
+    grid.head.clear();grid.head.reserve(area)
+    for _ in 0..area {grid.head.push(count)}
+    grid.next.clear();grid.next.reserve(count)
+    grid.rows.clear();grid.rows.reserve(count)
+    grid.unique.clear();grid.unique.reserve(count)
     for i in 0..count {
-        let (x,y,z)=xyz[i]
+        let (x,y,z)=grid.xyz[i]
         let a=(x-lx+1).to_u64()+nx*((y-ly+1).to_u64()+ny*(z-lz+1).to_u64())
-        cells.push(a);next.push(count)
-        if head[a]==count {head[a]=i;unique.push(a)} else {next[tail[a]]=i}
-        tail[a]=i
+        // Prepend in O(1). Bit extraction below defines the final row order.
+        grid.rows.push(0);grid.next.push(grid.head[a])
+        if grid.head[a]==count {grid.unique.push(a)}
+        grid.head[a]=i
     }
     // Each parcel belongs to at most 27 occupied query cells, so the
     // compact candidate storage has a known maximum. Bit extraction
     // emits indices in the original ascending order without per-cell sort.
-    let starts:Vec<u64>=Vec.with_capacity(unique.len()+1)
-    let candidates:Vec<u16>=Vec.with_capacity(count*27)
-    let bits:Vec<u64>=Vec.filled((count+63)/64,0)
-    starts.push(0)
-    for cell in unique {
+    grid.starts.clear();grid.starts.reserve(grid.unique.len()+1)
+    grid.candidates.clear();grid.candidates.reserve(count*27)
+    grid.bits.clear();grid.bits.reserve((count+63)/64)
+    for _ in 0..((count+63)/64) {grid.bits.push(0)}
+    grid.starts.push(0)
+    for cell in grid.unique {
         let start=cell-nx*ny-nx-1
         for dz in 0..3 {for dy in 0..3 {for dx in 0..3 {
             let a=start+dz*nx*ny+dy*nx+dx
-            let j=head[a]
-            while j!=count {bits[j/64]=bits[j/64]|(1u64<<(j%64));j=next[j]}
+            let j=grid.head[a]
+            while j!=count {grid.bits[j/64]=grid.bits[j/64]|(1u64<<(j%64));j=grid.next[j]}
         }}}
-        cached[cell]=starts.len()-1
-        for word in 0..bits.len() {
-            let mask=bits[word]
+        // Assign the completed candidate row only to parcels in this bin.
+        let member=grid.head[cell]
+        while member!=count {
+            grid.rows[member]=grid.starts.len()-1
+            member=grid.next[member]
+        }
+        for word in 0..grid.bits.len() {
+            let mask=grid.bits[word]
             while mask!=0 {
-                candidates.push((word*64+mask.trailing_zeros()).to_u16())
+                grid.candidates.push((word*64+mask.trailing_zeros()).to_u16())
                 mask=mask&(mask-1)
             }
-            bits[word]=0
+            grid.bits[word]=0
         }
-        starts.push(candidates.len())
+        grid.starts.push(grid.candidates.len())
     }
+    // Every candidate occurs at most once per row. The write cursor can
+    // never exceed the current candidate ordinal, even for a full bin.
+    // Rejected entries are overwritten. Only the accepted prefix is read.
+    if grid.support.len()<count {grid.support=Vec.filled(count,0)}
     for i in 0..count {
         let p=f.positions[i]
-        let row=cached[cells[i]]
-        for k in starts[row]..starts[row+1] {
-            let j=candidates[k].to_u64()
-            if j!=i && length2(minus(p,f.positions[j]))<h2 {g.indices.push(j.to_u16())}
+        let accepted=0u64
+        let row=grid.rows[i]
+        for k in grid.starts[row]..grid.starts[row+1] {
+            let j=grid.candidates[k].to_u64()
+            grid.support[accepted]=j.to_u16()
+            let inside=length2(minus(p,f.positions[j]))<h2
+            accepted+=if inside && j!=i {1u64} else {0u64}
         }
+        for k in 0..accepted {g.indices.push(grid.support[k])}
         g.offsets.push(g.indices.len())
     }
     true
@@ -322,6 +355,10 @@ priv fn rebuild_neighbors(f:Fluid,mut g:NeighborGraph) {
     rebuild_neighbors_radius(f,mut g,f.h)
 }
 priv fn rebuild_neighbors_radius(f:Fluid,mut g:NeighborGraph,pitch:f64) {
+    let grid=empty_grid()
+    rebuild_with_grid(f,mut g,pitch,mut grid)
+}
+priv fn rebuild_with_grid(f:Fluid,mut g:NeighborGraph,pitch:f64,mut grid:DenseGrid) {
     g.offsets.clear()
     g.indices.clear()
     g.offsets.push(0)
@@ -337,7 +374,7 @@ priv fn rebuild_neighbors_radius(f:Fluid,mut g:NeighborGraph,pitch:f64) {
         g.high_water=std.num.max(g.high_water,g.indices.len())
         return
     }
-    if dense_neighbors_at(f,mut g,pitch,h2) {
+    if dense_neighbors_at(f,mut g,pitch,h2,mut grid) {
         g.high_water=std.num.max(g.high_water,g.indices.len())
         return
     }
@@ -406,12 +443,18 @@ priv fn pressure_reuse(f:Fluid,n:PressureNeighbors)->bool {
     }
     true
 }
+priv fn rebuild_cached_grid(mut f:Fluid,mut g:NeighborGraph,pitch:f64) {
+    let grid=move f.grid_scratch
+    f.grid_scratch=empty_grid()
+    rebuild_with_grid(f,mut g,pitch,mut grid)
+    f.grid_scratch=move grid
+}
 priv fn prepare_pressure_candidates(mut f:Fluid,mut n:PressureNeighbors) {
     let mark=if f.profile_enabled {std.perf.now_ns()} else {0u64}
     if !pressure_reuse(f,n) {
         n.reference.clear()
         for p in f.positions {n.reference.push(p)}
-        rebuild_neighbors_radius(f,mut n.expanded,n.pitch)
+        rebuild_cached_grid(mut f,mut n.expanded,n.pitch)
     }
     if f.profile_enabled {f.profile_neighbor_ns+=std.perf.now_ns()-mark}
 }
@@ -845,9 +888,12 @@ pub fn thermal_neighbors(mut f:Fluid)->NeighborGraph {
     if f.positions.len()<512 || f.pressure_scratch.pitch!=f.h+skin || f.pressure_scratch.limit2!=margin*margin {return neighbors(f)}
     // A thermal query consumes one graph. If the shell expired, build just
     // the exact rows and let the next prediction refresh its own candidates.
-    if !pressure_reuse(f,f.pressure_scratch) {return neighbors(f)}
     let g=empty_graph(f.positions.len())
-    filter_pressure_rows(f,f.pressure_scratch,mut g)
+    if pressure_reuse(f,f.pressure_scratch) {filter_pressure_rows(f,f.pressure_scratch,mut g)}
+    else {
+        let pitch=f.h
+        rebuild_cached_grid(mut f,mut g,pitch)
+    }
     move g
 }
 
@@ -1123,6 +1169,42 @@ test "compact adjacency rebuild preserves exact rows after movement and swap rem
         let expected:Vec<u64>=[]
         for j in 0..f.positions.len() {
             if i!=j && length2(minus(f.positions[i],f.positions[j]))<f.h*f.h {expected.push(j)}
+        }
+        assert graph_row(g,i)==expected
+    }
+}
+
+test "dense grid reuses warmed storage and overwrites full support rows after a sparse fallback" {
+    let .Some(f)=tank(8,8,8) else {assert false;return}
+    let pitch=f.h
+    let g=empty_graph(f.positions.len())
+    rebuild_cached_grid(mut f,mut g,pitch)
+    let allocs=std.perf.heap_allocs()
+    let bytes=std.perf.heap_bytes()
+    rebuild_cached_grid(mut f,mut g,pitch)
+    assert std.perf.heap_allocs()==allocs && std.perf.heap_bytes()==bytes
+
+    // Pack one bin, including the self index at every possible ordinal.
+    let original=f.positions.clone()
+    for i in 0..f.positions.len() {f.positions[i]=original[0]}
+    rebuild_cached_grid(mut f,mut g,pitch)
+    for i in 0..f.positions.len() {
+        assert neighbor_end(g,i)-neighbor_start(g,i)==f.positions.len()-1
+        for j in 0..f.positions.len() {
+            if i!=j {assert neighbor_index(g,neighbor_start(g,i)+(if j<i {j} else {j-1}))==j}
+        }
+    }
+    f.positions=move original
+    let first=f.positions[0]
+    f.positions[0]=vec(70.0,70.0,70.0)
+    rebuild_cached_grid(mut f,mut g,pitch)
+    assert neighbor_end(g,0)==0
+    f.positions[0]=first
+    rebuild_cached_grid(mut f,mut g,pitch)
+    for i in 0..f.positions.len() {
+        let expected:Vec<u64>=[]
+        for j in 0..f.positions.len() {
+            if i!=j && length2(minus(f.positions[i],f.positions[j]))<pitch*pitch {expected.push(j)}
         }
         assert graph_row(g,i)==expected
     }
