@@ -53,6 +53,15 @@ pub fn perspective_supported(w:World)->bool {
 priv fn perspective_vector_ok(v:vloodx.contact3d.Vec3)->bool {
     std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
 }
+// Canonical direction uses scale-free component ratios and direct division.
+// The input magnitude guard is retained, but exact proportional ratios
+// (e.g. (3,4,0) and (9,12,0)) produce identical normalized basis.
+priv fn perspective_direction(a:vloodx.contact3d.Vec3)->vloodx.contact3d.Vec3 {
+    let scale=std.num.max(std.f64.abs(a.x),std.num.max(std.f64.abs(a.y),std.f64.abs(a.z)))
+    let q=vloodx.contact3d.v(a.x/scale,a.y/scale,a.z/scale)
+    let n=vloodx.contact3d.norm(q)
+    vloodx.contact3d.v(q.x/n,q.y/n,q.z/n)
+}
 priv fn perspective_basis(v:PerspectiveView)->Option<PerspectiveBasis> {
     if v.width<1 || v.height<1 || v.width>1920 || v.height>1080 || v.width*v.height>2073600 {return .None}
     if !perspective_vector_ok(v.origin_m) || !perspective_vector_ok(v.forward) || !perspective_vector_ok(v.up) {return .None}
@@ -61,12 +70,12 @@ priv fn perspective_basis(v:PerspectiveView)->Option<PerspectiveBasis> {
     let len=vloodx.contact3d.norm(v.forward)
     let up_len=vloodx.contact3d.norm(v.up)
     if !std.f64.is_finite(len) || !std.f64.is_finite(up_len) || len<1e-12 || up_len<1e-12 {return .None}
-    let f=vloodx.contact3d.mul(v.forward,1.0/len)
-    let u=vloodx.contact3d.mul(v.up,1.0/up_len)
+    let f=perspective_direction(v.forward)
+    let u=perspective_direction(v.up)
     let side=vloodx.contact3d.cross(f,u)
     let side_len=vloodx.contact3d.norm(side)
     if !std.f64.is_finite(side_len) || side_len<1e-9 {return .None}
-    let right=vloodx.contact3d.mul(side,1.0/side_len)
+    let right=perspective_direction(side)
     let up=vloodx.contact3d.cross(right,f)
     let half_angle=v.vertical_fov_deg*3.141592653589793/360.0
     let half_y=std.f64.sin(half_angle)/std.f64.cos(half_angle)
@@ -74,6 +83,15 @@ priv fn perspective_basis(v:PerspectiveView)->Option<PerspectiveBasis> {
     // Existing physical query accepts a radial limit of 1000 m. Axial
     // planes must fit that exact radial contract even at the view corners.
     let longest=v.far_m*(1.0+half_x*half_x+half_y*half_y).sqrt()
+    // The rounded basis is not perfectly orthogonal. Also bound the
+    // actual four corner direction lengths, conservatively including
+    // the full frustum rather than only the interior pixel centers.
+    for x in [-half_x,half_x] {
+        for y in [-half_y,half_y] {
+            let q=vloodx.contact3d.add(f,vloodx.contact3d.add(vloodx.contact3d.mul(right,x),vloodx.contact3d.mul(up,y)))
+            longest=std.num.max(longest,v.far_m*vloodx.contact3d.norm(q))
+        }
+    }
     if !std.f64.is_finite(longest) || longest>1000.0 ||
         std.f64.abs(v.origin_m.x)+longest>1000000.0 ||
         std.f64.abs(v.origin_m.y)+longest>1000000.0 ||
@@ -82,21 +100,24 @@ priv fn perspective_basis(v:PerspectiveView)->Option<PerspectiveBasis> {
 }
 pub fn perspective_view_valid(v:PerspectiveView)->bool {perspective_basis(v).is_some()}
 
-priv fn perspective_ray(v:PerspectiveView,b:PerspectiveBasis,x:u64,y:u64)->vloodx.contact3d.Vec3 {
+// A camera ray is parametrized in axial metres from its original origin.
+// The forward coefficient is one by construction, even when rounded
+// binary64 basis dot-products are not exactly orthonormal. Traverse q
+// directly with the caller's closed axial interval; never convert a clip
+// plane through a rounded dot or shifted origin. The radial receipt is
+// derived once from the selected axial parameter and the actual ray length.
+@derive(Copy)
+priv struct PerspectiveRay {q:vloodx.contact3d.Vec3,scale:f64}
+priv fn perspective_ray(v:PerspectiveView,b:PerspectiveBasis,x:u64,y:u64)->PerspectiveRay {
     let u=(2.0*(x.to_f64()+0.5)/v.width.to_f64()-1.0)*b.half_x
     let t=(1.0-2.0*(y.to_f64()+0.5)/v.height.to_f64())*b.half_y
+    if u==0.0 && t==0.0 {return PerspectiveRay{q:b.forward,scale:1.0}}
     let q=vloodx.contact3d.add(b.forward,vloodx.contact3d.add(vloodx.contact3d.mul(b.right,u),vloodx.contact3d.mul(b.up,t)))
-    vloodx.contact3d.mul(q,1.0/vloodx.contact3d.norm(q))
+    PerspectiveRay{q,scale:vloodx.contact3d.norm(q)}
 }
-// One original camera origin and global radial interval. The ray was
-// normalized once by perspective_ray; clipping and geometry use that
-// identical direction (no shifted origin or residual far subtraction).
-priv fn perspective_ray_selection(w:World,mask:[u8],v:PerspectiveView,b:PerspectiveBasis,ray:vloodx.contact3d.Vec3)->Option<GridSelection> {
-    let cosine=vloodx.contact3d.dot(ray,b.forward)
-    if cosine<=0.0 {return .None}
-    grid_select_interval(w,mask,v.origin_m,ray,v.near_m/cosine,v.far_m/cosine)
+priv fn perspective_ray_selection(w:World,mask:[u8],v:PerspectiveView,ray:PerspectiveRay)->Option<GridSelection> {
+    grid_select_interval(w,mask,v.origin_m,ray.q,v.near_m,v.far_m)
 }
-
 // Frame-local compact occupancy is derived entirely from the live ordinary
 // lattice. Never retained across a model step, edit, scene, or restore.
 // Linked fine occupancy keeps the original exact query (including air paint).
@@ -110,10 +131,21 @@ priv fn perspective_occupancy(w:World,v:PerspectiveView)->Vec<u8> {
 
 // Pixel selection uses precisely the same camera, sample center, global
 // clipping and native grid authority as the framebuffer.
-pub fn perspective_pick(w:World,v:PerspectiveView,x:u64,y:u64)->Option<GeometryHit> {
+// Exact camera-specific selected axial depth travels with the hit. Do not
+// reconstruct it by projecting a rounded hit point onto the basis.
+pub struct PerspectiveSelection {pub hit:GeometryHit,pub depth_m:f64}
+pub fn perspective_pick_with_depth(w:World,v:PerspectiveView,x:u64,y:u64)->Option<PerspectiveSelection> {
     if !perspective_supported(w) || x>=v.width || y>=v.height {return .None}
     let .Some(b)=perspective_basis(v) else {return .None}
-    let .Some(selected)=perspective_ray_selection(w,[],v,b,perspective_ray(v,b,x,y)) else {return .None}
+    let ray=perspective_ray(v,b,x,y)
+    let .Some(selected)=perspective_ray_selection(w,[],v,ray) else {return .None}
+    let h=selected.hit
+    let depth=h.distance_m
+    h.distance_m=depth*ray.scale
+    .Some(PerspectiveSelection{hit:move h,depth_m:depth})
+}
+pub fn perspective_pick(w:World,v:PerspectiveView,x:u64,y:u64)->Option<GeometryHit> {
+    let .Some(selected)=perspective_pick_with_depth(w,v,x,y) else {return .None}
     .Some(move selected.hit)
 }
 
@@ -172,17 +204,16 @@ priv fn perspective_hit_color(w:World,mask:[u8],v:PerspectiveView,selected:GridS
 priv fn perspective_sample(w:World,mask:[u8],v:PerspectiveView,b:PerspectiveBasis,x:u64,y:u64)->PerspectiveSample {
     let ray=perspective_ray(v,b,x,y)
     let sample=perspective_miss()
-    let .Some(selected)=perspective_ray_selection(w,mask,v,b,ray) else {
-        sample.rgb=perspective_sky(ray)
+    let .Some(selected)=perspective_ray_selection(w,mask,v,ray) else {
+        sample.rgb=perspective_sky(vloodx.contact3d.mul(ray.q,1.0/ray.scale))
         return sample
     }
     let hit=selected.hit
-    let point=vloodx.contact3d.v(hit.x_m,hit.y_m,hit.z_m)
     sample.owner_id=hit.id
     sample.material=hit.material
-    sample.distance_m=hit.distance_m
-    sample.depth_m=vloodx.contact3d.dot(vloodx.contact3d.sub(point,v.origin_m),b.forward)
-    sample.rgb=perspective_hit_color(w,mask,v,selected,ray)
+    sample.distance_m=hit.distance_m*ray.scale
+    sample.depth_m=hit.distance_m
+    sample.rgb=perspective_hit_color(w,mask,v,selected,ray.q)
     sample
 }
 priv fn perspective_rows(w:World,mask:[u8],v:PerspectiveView,b:PerspectiveBasis,first:u64,mut rows:[PerspectiveSample]) {
@@ -497,6 +528,78 @@ test "native perspective original global interval canonical planes tiny directio
         let .Some(tiny)=perspective_render(w,v) else {assert false;return}
         let .Some(t)=perspective_pick(w,v,16,16) else {assert false;return}
         assert tiny.samples[16*33+16].owner_id==row2 && t.id==row2 && t.y_m<0.75
+        assert w.tick==0
+    }
+}
+
+
+test "native perspective canonical oblique axial clipping scale and directional boundaries" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=new(8,8,8) else {assert false;return}
+        assert configure_edge(mut w,2500,9810)
+        assert put(mut w,2,3,3,4)
+        let id=w.cells[ix(w,2,3,3)].id
+        let v=perspective_test_view(vloodx.contact3d.v(0.25,0.25,0.875),vloodx.contact3d.v(3.0,4.0,0.0))
+        v.width=33;v.height=33;v.far_m=0.625
+        let .Some(a)=perspective_render_parallel(w,v) else {assert false;return}
+        let .Some(p)=perspective_pick_with_depth(w,v,16,16) else {assert false;return}
+        assert p.hit.id==id && p.depth_m==0.625 && p.hit.distance_m==0.625 && p.hit.y_m==0.75 && p.hit.ny== -1.0
+        assert a.samples[16*33+16].owner_id==id && a.samples[16*33+16].depth_m==p.depth_m
+        v.forward=vloodx.contact3d.v(9.0,12.0,0.0);v.up=vloodx.contact3d.v(0.0,0.0,3.0)
+        let .Some(b)=perspective_render(w,v) else {assert false;return}
+        for i in 0..a.samples.len() {assert sample_equal(a.samples[i],b.samples[i])}
+        v.far_m=0.6249999999999999
+        assert perspective_pick(w,v,16,16).is_none()
+        v.far_m=2.0;v.near_m=0.625
+        assert put(mut w,2,2,3,1)
+        let previous=w.cells[ix(w,2,2,3)].id
+        let .Some(n)=perspective_pick_with_depth(w,v,16,16) else {assert false;return}
+        assert n.hit.id==id && n.depth_m==0.625 && n.hit.ny==0.0
+        v.near_m=0.6249999999999999
+        let .Some(before)=perspective_pick_with_depth(w,v,16,16) else {assert false;return}
+        assert before.hit.id==previous && before.depth_m==v.near_m
+        v.near_m=0.6250000000000001
+        let .Some(after)=perspective_pick_with_depth(w,v,16,16) else {assert false;return}
+        assert after.hit.id==id && after.depth_m==v.near_m
+        assert w.tick==0
+    }
+}
+
+test "native perspective off center closed axial interval exact linked and ordinary frame pick" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=new(8,8,8) else {assert false;return}
+        assert configure_edge(mut w,2500,9810)
+        assert put(mut w,2,3,3,4)
+        let id=w.cells[ix(w,2,3,3)].id
+        let v=perspective_test_view(vloodx.contact3d.v(0.0,0.875,0.875),vloodx.contact3d.v(1.0,0.0,0.0))
+        v.width=33;v.height=33;v.far_m=0.5
+        let x:u64=20;let y:u64=16
+        for mode in 0..2 {
+            if mode==1 {
+                assert refine_at(mut w,8)
+                // Mark the actual owner as edited while leaving the
+                // off-center ray's ingress intact.
+                assert vloodx.microcells.set_cell(mut w.fine,16,24,24,0)
+            }
+            let .Some(p)=perspective_pick_with_depth(w,v,x,y) else {assert false;return}
+            assert p.hit.id==id && p.depth_m==0.5 && p.hit.distance_m>p.depth_m && p.hit.x_m==0.5 && p.hit.nx== -1.0
+            let .Some(a)=perspective_render_parallel(w,v) else {assert false;return}
+            assert a.samples[y*v.width+x].owner_id==id && a.samples[y*v.width+x].depth_m==p.depth_m && a.samples[y*v.width+x].distance_m==p.hit.distance_m
+            v.far_m=0.49999999999999994
+            assert perspective_pick(w,v,x,y).is_none()
+            v.far_m=0.5000000000000001
+            let .Some(plus)=perspective_pick_with_depth(w,v,x,y) else {assert false;return}
+            assert plus.hit.id==id && plus.depth_m==0.5
+            v.far_m=0.5
+        }
+        // Reverse off-center direction: entry at the high face of the
+        // same edited envelope, including exact far and just-short.
+        v.origin_m=vloodx.contact3d.v(1.25,0.875,0.875)
+        v.forward=vloodx.contact3d.v(-1.0,0.0,0.0)
+        let .Some(back)=perspective_pick_with_depth(w,v,x,y) else {assert false;return}
+        assert back.hit.id==id && back.depth_m==0.5 && back.hit.nx==1.0
+        v.far_m=0.49999999999999994
+        assert perspective_pick(w,v,x,y).is_none()
         assert w.tick==0
     }
 }
