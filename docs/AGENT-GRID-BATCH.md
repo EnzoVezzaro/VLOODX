@@ -119,3 +119,14 @@ checkpoint after a further tick. This is a real workload-specific
 agent-authoring improvement, not 100× simulation, FPS, or M2 performance.
 
 [Raw individual traces and invariant hashes](evidence/benchmarks/2026-12-30-agent-grid-batch/results.json).
+
+### Independent comparison after reconciliation with main
+
+The actual exact PR #42 native release binary was independently built against clean `main` with the same pinned compiler and workload. All 126 process trials passed exact parity. This confirms the original result, with more conservative observed tails:
+
+| Inserts | full p50 → batch | compact p50 → batch | Full/compact p95 (= sample max) → batch |
+|---|---:|---:|---:|
+| 64 | 8.521 → 0.581 ms (14.7×) | 7.119 → 0.581 ms (12.3×) | See raw evidence |
+| 512 | 115.606 → 1.279 ms (90.4×) | 73.709 → 1.279 ms (57.6×) | 163.800 / 102.574 → 4.123 ms |
+
+At 512 inserts, 513 RPCs become three and total wire traffic drops by 148.4× versus full responses and 103.7× versus compact responses. Single edits remain better on the existing route. No whole-engine or native simulation FPS improvement is implied. [Exact-head independent trace](evidence/benchmarks/2026-12-30-agent-grid-batch/results-exact-main.json).
