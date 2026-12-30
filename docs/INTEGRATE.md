@@ -95,7 +95,7 @@ cc -Iinclude examples/sdk/native_consumer.c -Llib -lvloodx \
 | ABI 1 function | Contract |
 |---|---|
 | `vloodx_sdk_version()` | 1, experimental ABI revision |
-| `vloodx_sdk_capabilities()` | 274877906943 (current development source): bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission, bit 12 native dry cube constraints, bit 13 atomic sparse region transitions, bit 14 bounded native oriented multi-body world, bit 15 native foreign-thread pooled framebuffer, bit 16 actual cube material state, bit 17 per-world capability contract, bit 18 measured medium dry contact residual, bit 19 native vapor inspection, bit 20 native material catalogue and admission profiles, bit 21 native oriented raster, bit 22 closed mixed domain transition, bit 23 owning mixed matter edits, bit 24 native retained soil moisture, bit 25 owning dry oriented migration/snapshot/frame; bit 26 consuming sparse-to-mixed authority bridge; bit 27 owning oriented center-distance XPBD link APIs; bit 28 native mixed stationary rotated baffle; bit 29 managed native mixed suspension; bit 30 oriented local-anchor constraints; bit 31 bounded managed native spatial stream; bit 32 optional native grid surface materials; bit 33 native tensile connector limits/events; bit 34 native angular cone constraints; bit 35 material axial elastic bars; bit 36 bounded managed regionized native mixed authority; bit 37 supported shallow owning native World; additive ABI 1 exports |
+| `vloodx_sdk_capabilities()` | 824633720831 (current development source; bit 38 reserved/unadvertised, bit 39 native ordinary perspective and pick): bit 0 native framebuffer, bit 1 host tick and metric-grid configuration, bit 2 ordinary weather, bit 3 native fixtures and independent bodies, bit 4 direct dense checkpoint and grid move, bit 5 sparse world, bit 6 caller-owned sparse streaming, bit 7 separate coupled native continuous authority, bit 8 native sparse sensible heat/moisture, bit 9 same-world mixed migration, bit 10 native ordinary geometry query, bit 11 managed aggregate host admission, bit 12 native dry cube constraints, bit 13 atomic sparse region transitions, bit 14 bounded native oriented multi-body world, bit 15 native foreign-thread pooled framebuffer, bit 16 actual cube material state, bit 17 per-world capability contract, bit 18 measured medium dry contact residual, bit 19 native vapor inspection, bit 20 native material catalogue and admission profiles, bit 21 native oriented raster, bit 22 closed mixed domain transition, bit 23 owning mixed matter edits, bit 24 native retained soil moisture, bit 25 owning dry oriented migration/snapshot/frame; bit 26 consuming sparse-to-mixed authority bridge; bit 27 owning oriented center-distance XPBD link APIs; bit 28 native mixed stationary rotated baffle; bit 29 managed native mixed suspension; bit 30 oriented local-anchor constraints; bit 31 bounded managed native spatial stream; bit 32 optional native grid surface materials; bit 33 native tensile connector limits/events; bit 34 native angular cone constraints; bit 35 material axial elastic bars; bit 36 bounded managed regionized native mixed authority; bit 37 supported shallow owning native World; additive ABI 1 exports |
 | `vloodx_world_create(w,d,h)` | uint64 handle or 0; bounded by native core |
 | `vloodx_world_destroy(handle)` | 1 success, 0 invalid/retired/wrong-thread |
 | `vloodx_world_put/erase(...)` | 1 success; 0 rejected; single voxel |
@@ -369,3 +369,55 @@ lifecycle, native local MCP, source admission, exact clock, checkpoint
 readback and guarded merge contract.
 
 The bounded supported shallow owner (kind6, per-world bits21–23, global bit37) has dedicated C and existing-world MCP/CLI operations for actual fractional water/roots, supported obstacle lift, exact native frames and checkpoint restart. See [supported shallow host contract](NATIVE-SHALLOW-HOST.md). It is not unrestricted 3D liquid/thermal or authored landscape simulation.
+
+### Native perspective view (ordinary 3D grid)
+
+The additive ABI 1 capability bit 39 and per-world operation bit 25 admit a
+metric pinhole camera only on a live ordinary **3D grid**. Use
+`vloodx_world_perspective_supported(handle)` to discover actual support.
+Unsupported body, mixed, oriented, shallow, planar, stale and foreign-thread
+handles reject. Existing isometric frame APIs remain unchanged.
+
+`vloodx_world_perspective_render(handle,width,height,camera,camera_len,flags,output,output_len,metadata,metadata_len)`
+uses the native Blood row task provider on the registered owning thread.
+`camera[12]` contains origin xyz (m), forward xyz, up xyz, vertical FOV
+(degrees), near and far planes (m). Forward/up need finite nonzero and
+non-collinear directions; FOV 10–150°, near ≥0, far >near and the furthest
+corner ray ≤1000 m. Origin plus extent bounded to 1,000,000 m. Width
+1–1920, height 1–1080, product ≤2,073,600. Flags 1 shadows, 2 surface
+material recipes, combinations 0–3 only.
+
+Return required/written count of **u64 words**: five per pixel, x-fastest
+row-major, `[RGB24, full owner ID64, material, axial depth f64 bits,
+radial distance f64 bits]`. A zero/short output returns required count
+without rendering or writes. For adequate output, metadata requires five
+words `[width,height,tick,visible_pixels,raster_workers]`. Invalid input
+returns 0 without writing. Buffers are caller-owned, valid non-null storage for any nonzero length, and must not alias.
+A miss has material 0, ID 0, both depths −1, native sky color. A linked
+fine element may have material but ID 0; do not treat ID alone as a miss.
+
+`vloodx_world_perspective_pick(handle,width,height,camera,camera_len,flags,x,y,metadata,metadata_len,output,output_len)`
+queries the same native camera sample center and near/far clipping.
+Returns 0 invalid/unavailable, 1 valid miss (no writes), 2 hit.
+Hit metadata `[owner ID64,material]`; output f64 `[axial depth,radial distance,
+hit xyz (m),normal xyz]`. All reads leave the existing world and clock intact.
+
+A perspective ray keeps its original camera origin and a canonical camera-space direction q = forward + u·right + v·up. Its parameter is axial metres: the caller’s near and far values are passed directly as a closed global interval, never converted through a rounded dot product. An exact far-plane face is included, and a clipped ray beginning inside a voxel reports that owner at the requested near plane with zero entry normal. Returned axial depth is the selected parameter; the hit point is origin + q·depth and radial distance is depth·|q| (the exact center has a unit radial scale). Normalized basis directions use scale-free component ratios; exactly proportional ratio inputs produce identical rays. The separate ordinary geometry-query API retains a normalized radial-distance parameter. Adjacent ordinary and linked fine cells share canonical lattice-plane coordinates, only exactly zero direction is parallel, and distinct representable crossings are never collapsed by an epsilon. The renderer carries the selected cell identity into live phase/moisture and SI material sampling without a shifted hit-point lookup.
+
+MCP tool discovery is descriptive; current authority bit25 and exact request validation still apply. A camera or pixel key on any other operation, including a transfer or residency command, is rejected before stateful dispatch even when explicitly null. A frame rejects a pixel key; a pick requires it.
+
+MCP `perspective_frame` / `perspective_pick` use an explicit nested
+`perspective` object with `width,height,origin_x_m,origin_y_m,origin_z_m,
+forward_x,forward_y,forward_z,up_x,up_y,up_z,vertical_fov_deg,near_m,far_m`
+and optional booleans `shadows,surface_materials`. Pick also takes
+`pixel:{x,y}`. Bounded diagnostic JSON frames ≤128×96, not an interactive
+transport; owner IDs and IEEE-754 bit words are decimal strings so JS
+does not round u64. CLI `vloodx world` accepts the same final
+`perspective` and optional `perspective_pixel` request fields after
+ordinary commands. Both return the actual owning native result, not a
+second renderer. CLI uses scalar native reference; CPU task count is
+reported separately from exact pixels. No new physical steps, no GPU
+or production frame-time claim. Native ordinary lattice water is
+occupied cube geometry, not arbitrary continuous water optics.
+
+See [native perspective geometry and indexed-render measurements](evidence/benchmarks/2026-12-29-native-perspective/README.md). The indexed renderer builds fresh material occupancy each admitted frame, preserves exact native hit samples, and does not retain stale rendered state. The [independent corrected qualification](evidence/benchmarks/2026-12-29-native-perspective/independent-qualification.md) records the preceding numeric contract; all earlier render performance measurements are historical until the current global-interval and canonical-lattice path is independently requalified. Neither is a Full-HD frame-time guarantee, presented FPS, or global engine throughput claim.
