@@ -87,6 +87,8 @@ Scene 13 exceeds the ordinary grid checkpoint limit. The complete benchmark
 still needs an equivalent reference display sink and native depth and state
 instrumentation. Neither mode opts into fallback.
 
+See [exact SDK M2 validation](GPU-M2-VALIDATION.md) for the subsequent cold and warm measurements.
+
 ## Historical evidence at 7330a4f
 
 [Recorded functional run](../benchmarks/gpu/m2-functional.json) used an

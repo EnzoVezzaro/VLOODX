@@ -1,5 +1,6 @@
 """Check complete strict SDK diagnostic logs independently of the runtime."""
 import collections
+import gzip
 import json
 import math
 import re
@@ -21,7 +22,10 @@ def stats(samples):
 
 
 def audit(path):
-    meta, *runs = map(json.loads, Path(path).read_text().splitlines())
+    raw = Path(path).read_bytes()
+    if raw.startswith(b"\x1f\x8b"):
+        raw = gzip.decompress(raw)
+    meta, *runs = map(json.loads, raw.splitlines())
     require(meta["baseline"] == BASE and meta["qualified"] is False, "provenance")
     paired = len(runs) == 50
     modes = ("cpu", "display", "direct") if paired else ("cpu", "display")
@@ -37,7 +41,10 @@ def audit(path):
         fixture, mode, duration = expected
         require((run["fixture"], run["mode"], run["duration"]) == expected, "order")
         rows = run["frames"]
-        require(run["exit"] == 0 and len(rows) == {"warm": 300, "short": 6}.get(duration, 1), "count")
+        if run["exit"] != 0:
+            stage = rows[-1].get("error_stage") if rows else "no frames"
+            raise ValueError(f"{mode} {duration} {fixture} failed at {stage}")
+        require(len(rows) == {"warm": 300, "short": 6}.get(duration, 1), "count")
         group = groups[duration + "/" + mode]
         if duration == "cold":
             group["process_ns"].append(run["process_ns"])

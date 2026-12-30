@@ -175,6 +175,6 @@ validate the validator logic, not a GPU. The implementation includes no
 GPU kernel, rendering code or benchmarks. A producer should emit this schema
 from the exact native and authorized candidate host instrumentation.
 
-**Current status** — [M2 functional results](GPU-HOST-DISCOVERY.md)
-cover an SDK frame copied to Metal and read back exactly. Display confirmation
-failed. Matched performance qualification remains pending.
+**Current status** — [M2 measurements and raw evidence](GPU-M2-VALIDATION.md)
+confirm real SDK display in completed runs. Intermittent first-frame failures
+and a paired p95 regression block promotion.
