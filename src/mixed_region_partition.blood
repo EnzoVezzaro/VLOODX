@@ -80,13 +80,21 @@ pub fn region_partition_committed(w:World)->bool {
 // steps never perform thermal/phase/soil exchange. Do not accept a forged
 // redistribution of fixed matter energy even if the aggregate ledger agrees.
 pub fn region_partition_checkpoint_valid(w:World)->bool {
-    if !region_partition_committed(w) {return false}
+    if !region_partition_committed(w)||!vloodx.particle_fluid.region_evolved_motion_valid(w.water) {return false}
     let energy=vloodx.particle_fluid.parcel_mass(w.water)*417680.0
     for e in w.water_energy {if e!=energy {return false}}
     for i in 0..w.solids.len() {
         let c=w.solids[i];let mass=dry_solid_mass(w,i);let cp=solid_cp(w,c.material)
         if c.material==3||!vloodx.materials.grid_supported(c.material.to_u32())||c.density!=vloodx.materials.admitted_bulk_density(c.material)||vloodx.contact3d.cube_edge(c)!=nominal_edge(w) {return false}
-        if w.ticks==0&&(vloodx.contact3d.norm(c.body.velocity)>nominal_edge(w)*48.0||c.body.omega.x!=0.0||c.body.omega.y!=0.0||c.body.omega.z!=0.0) {return false}
+        // Cold regional solids have no pair impulse, no initial spin, and
+        // the existing ground impulse is centered vertical with friction0.
+        // Hence omega remains exactly zero and horizontal components cannot
+        // increase; x/y walls may zero a component. Do not cap free-fall z
+        // as if it were the separate liquid solver's velocity.
+        if c.body.omega.x!=0.0||c.body.omega.y!=0.0||c.body.omega.z!=0.0 {return false}
+        let v=c.body.velocity
+        if w.ticks==0 {if vloodx.contact3d.norm(v)>nominal_edge(w)*48.0 {return false}}
+        else if v.x*v.x+v.y*v.y>vloodx.particle_fluid.region_speed_limit2(nominal_edge(w)) {return false}
         let seeded=(cp*20.0)*mass;let added=mass*cp*20.0
         if w.solid_energy[i]!=seeded&&w.solid_energy[i]!=added {return false}
     }
@@ -103,8 +111,8 @@ pub fn region_partition_checkpoint_valid(w:World)->bool {
 pub fn region_partition_restore_valid(w:World)->bool {
     if !region_partition_checkpoint_valid(w) {return false}
     if w.ticks==0 {return true}
-    let (_,after)=region_partition_pressure(w)
-    vloodx.particle_fluid.region_current_compression(w.water)==after
+    let (before,after)=region_partition_pressure(w)
+    before<=vloodx.particle_fluid.region_before_geometry_bound(w.water)&&vloodx.particle_fluid.region_current_compression(w.water)==after
 }
 
 // Every candidate must remain fully natively serializable before publish.
@@ -215,4 +223,37 @@ test "native regional dense pressure range and exact final geometry preserve gen
     for i in 1..p.fluid.positions.len() {let q=p.fluid.positions[i];p.fluid.positions[i]=vloodx.particle_fluid.Vec3{x:origin.x+(q.x-origin.x)*0.5,y:origin.y+(q.y-origin.y)*0.5,z:origin.z+(q.z-origin.z)*0.5}}
     let .Some(bad)=restore(p) else {assert false;return}
     assert vloodx.particle_fluid.region_current_compression(bad.water)>0.0&&!region_partition_restore_valid(bad)
+}
+
+test "native regional evolved liquid speed and wall sign preserve actual native clamped motion" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    assert add_water(mut w,1,vloodx.contact3d.v(1.0,1.0,1.5),vloodx.contact3d.v(6.0,0.0,0.0))
+    assert add_water(mut w,2,vloodx.contact3d.v(2.0,2.0,0.125*0.35),vloodx.contact3d.v(0.0,0.0,-0.5))
+    assert step(mut w,1)&&region_partition_restore_valid(w)&&region_partition_stage_checkpoint(w).is_some()
+    let p=capture(w);assert p.fluid.velocity_clamps>0&&p.fluid.velocities[1].z==0.0
+    let good=p.clone();p.fluid.velocities[0]=vloodx.particle_fluid.Vec3{x:12.0,y:0.0,z:0.0}
+    let .Some(bad)=restore(p) else {assert false;return};assert !region_partition_restore_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
+    good.fluid.velocities[1]=vloodx.particle_fluid.Vec3{x:0.0,y:0.0,z:-0.5}
+    let .Some(bad)=restore(good) else {assert false;return};assert !region_partition_restore_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
+}
+
+test "native regional six isolated final parcels bound historical first-projection mean to zero" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    for i in 0..6 {assert add_water(mut w,i+1,vloodx.contact3d.v(0.5+(i%3).to_f64()*0.75,0.5+(i/3).to_f64()*0.75,1.5),vloodx.contact3d.v(0.0,0.0,0.0))}
+    assert step(mut w,1)&&region_partition_restore_valid(w)
+    assert vloodx.particle_fluid.region_before_geometry_bound(w.water)==0.0
+    let p=capture(w);p.fluid.pressure_before=0.1
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert vloodx.particle_fluid.region_pressure_range_valid(bad.water)&&!region_partition_restore_valid(bad)
+}
+
+test "native regional actual isolated solid ground and wall motion preserve zero spin and bounded horizontal speed" {
+    let .Some(w)=new(vloodx.contact3d.v(2.0,2.0,4.0),0.125) else {assert false;return}
+    assert add_solid(mut w,1,8,vloodx.contact3d.v(1.0,1.0,0.2),vloodx.contact3d.v(3.0,2.0,-1.0),0.125,vloodx.materials.admitted_bulk_density(8))
+    for _ in 0..60 {assert step(mut w,1)&&region_partition_restore_valid(w)}
+    assert w.solids[0].body.position.z==0.0625&&w.solids[0].body.velocity.x==0.0&&w.solids[0].body.omega.x==0.0&&w.solids[0].body.omega.y==0.0&&w.solids[0].body.omega.z==0.0
+    let p=capture(w);p.solids[0].omega=vloodx.particle_fluid.Vec3{x:1.0,y:0.0,z:0.0}
+    let .Some(bad)=restore(p) else {assert false;return};assert !region_partition_restore_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
+    p.solids[0].omega=vloodx.particle_fluid.Vec3{x:0.0,y:0.0,z:0.0};p.solids[0].velocity=vloodx.particle_fluid.Vec3{x:12.0,y:0.0,z:0.0}
+    let .Some(bad)=restore(p) else {assert false;return};assert !region_partition_restore_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
 }

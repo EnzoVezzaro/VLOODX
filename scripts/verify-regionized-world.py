@@ -141,11 +141,53 @@ def check_regional_cold_admission():
                 assert not m.r('retire_commit',transfer_id=m.upload(cp.decode()))['active']
     finally:assert close(h)==1
 
+
+# All rows are actual native source cold material. Six isolated waters have
+# no attainable first-pass neighbors after bounded native correction, and
+# the independent solid cannot acquire spin or horizontal acceleration.
+def regional_evolved_fixture(h):
+    w=create(h,64,32,24);assert w and cfg(w,1250,9810)==1
+    for x in (5,11,17):
+        for y in (5,11):assert put(w,x,y,10,3)==1
+    assert put(w,45,10,10,8)==1
+    cs=regional_encode(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0));p=obj(prepare,w,32,*arg(cs));r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
+    return r
+def regional_bad_liquid_speed(local):
+    assert local['ticks']>0
+    local['fluid']['velocities'][0]={'x':12.0,'y':0.0,'z':0.0}
+def regional_bad_isolated_before(local):
+    assert len(local['water_ids'])==6 and local['fluid']['pressure_before']==0.0
+    local['fluid']['pressure_before']=0.1
+def regional_bad_outward_wall(local):
+    local['fluid']['positions'][0]['z']=local['fluid']['spacing']*0.35
+    local['fluid']['velocities'][0]={'x':0.0,'y':0.0,'z':-0.5}
+def regional_bad_solid_spin(local):
+    assert len(local['solids'])==1;local['solids'][0]['omega']={'x':1.0,'y':0.0,'z':0.0}
+def regional_bad_solid_horizontal(local):
+    local['solids'][0]['velocity']={'x':12.0,'y':0.0,'z':0.0}
+def check_regional_evolved_admission():
+    h=ctx(1,1048576);assert h
+    try:
+        r=regional_evolved_fixture(h);assert clockstep(r,8333334)['steps']==1
+        cp=get(checkpoint,r);assert retire(h,r,*arg(cp))==1
+        forged=[('evolved liquid speed 12',regional_rewrite(cp,1,regional_bad_liquid_speed)),('six isolated historical pressure-before 0.1',regional_rewrite(cp,1,regional_bad_isolated_before)),('evolved liquid outward wall',regional_rewrite(cp,1,regional_bad_outward_wall)),('evolved isolated solid spin',regional_rewrite(cp,2,regional_bad_solid_spin)),('evolved isolated solid horizontal speed 12',regional_rewrite(cp,2,regional_bad_solid_horizontal))]
+        with MCP() as m:
+            for name,text in forged:
+                assert load(h,*arg(text))==0 and ledger(h)==(0,1,0,1048576)
+                m.r('load_commit',False,transfer_id=m.upload(text));assert not m.r('status')['active']
+                print('recomputed nested regional',name,'rejected by actual C/MCP, fresh owner unchanged')
+            r=load(h,*arg(cp));assert r and get(checkpoint,r)==cp
+            assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active'] and m.download().encode()==cp
+            for _ in range(3):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+            end=get(checkpoint,r);assert end==m.download().encode();print('native evolved six-water/solid legitimate exact continuation',hashlib.sha256(end).hexdigest())
+    finally:assert close(h)==1
+
 assert enter()==0
 h=small=h2=0
 try:
     assert cap()&(1<<36)
     check_regional_cold_admission()
+    check_regional_evolved_admission()
     small=ctx(1,25600);assert small;w=fixture(small)
     cs=json.dumps(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0),separators=(',',':'))
     plan=obj(prepare,w,16,*arg(cs))
