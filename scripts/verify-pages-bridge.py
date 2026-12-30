@@ -40,6 +40,8 @@ try:
     assert code==200 and headers["Access-Control-Allow-Origin"]==SITE and json.loads(data)["state"]["occupied"]>0
     code,headers,_=request("GET","/",{"Origin":SITE})
     assert code==200 and not headers.get("Access-Control-Allow-Origin")
+    code,headers,data=request("GET","/lab-labels.mjs")
+    assert code==200 and "javascript" in headers["Content-Type"] and data==(ROOT/"studio/lab-labels.mjs").read_bytes()
     print("PASS: automatic and manual Pages pairing on loopback, real Blood state, wrong token/origin denied, token readable only by the Pages origin.")
 finally:
     server.terminate();server.wait(timeout=5)
