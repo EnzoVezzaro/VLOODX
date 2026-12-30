@@ -1,0 +1,150 @@
+namespace vloodx.voxel
+
+// Bounded ordinary-grid authoring transaction. Deliberately insertion-only,
+// not arbitrary edits/steps, body migration or a distributed world lock.
+pub const GRID_PUT_BATCH_LIMIT:u64=512
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GridPutCell {pub x:i64,pub y:i64,pub z:i64,pub material:u8}
+@derive(Copy)
+priv struct PreparedGridPut {index:u64,material:u8}
+pub struct GridPutPlan {
+    priv width:u64
+    priv depth:u64
+    priv height:u64
+    priv edge_dmm:u64
+    priv tick:u64
+    priv next_id:u64
+    priv entries:Vec<PreparedGridPut>
+}
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GridPutBatchProfile {
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+    pub edge_dmm:u64
+}
+pub fn grid_put_batch_profile_matches(w:World,p:GridPutBatchProfile)->bool {
+    grid_put_batch_supported(w) && w.width==p.width && w.depth==p.depth && w.height==p.height && w.edge_dmm==p.edge_dmm
+}
+@derive(std.Json)
+pub struct GridPutBatchStatus {
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+    pub edge_dmm:u64
+    pub tick:str
+    pub next_id:str
+    pub max_cells:u64
+}
+@derive(std.Json)
+pub struct GridPutBatchReceipt {
+    pub tick:str
+    pub first_id:str
+    pub next_id:str
+    pub committed:u64
+}
+priv fn grid_put_batch_supported(w:World)->bool {
+    host_grid_active(w) && !w.linked && w.cells.len()==w.width*w.depth*w.height
+}
+pub fn grid_put_batch_status(w:World)->Option<GridPutBatchStatus> {
+    if !grid_put_batch_supported(w) {return .None}
+    .Some(GridPutBatchStatus{width:w.width,depth:w.depth,height:w.height,edge_dmm:w.edge_dmm,
+        tick:"${w.tick}",next_id:"${w.next_id}",max_cells:GRID_PUT_BATCH_LIMIT})
+}
+// Prepare allocates only bounded indices and a duplicate set, not a world
+// clone/checkpoint or framebuffer. All currently fallible insertion guards
+// are checked up front. The unlinked ordinary branch has no per-put fallible
+// microcell mutation. Plan fields are private and never accepted as host data.
+pub fn grid_put_batch_prepare(w:World,cells:[GridPutCell],expected_tick:u64,expected_next_id:u64)->Option<GridPutPlan> {
+    if !grid_put_batch_supported(w) || w.tick!=expected_tick || w.next_id!=expected_next_id ||
+        cells.len()<1 || cells.len()>GRID_PUT_BATCH_LIMIT || cells.len()>std.u64.MAX-w.next_id {return .None}
+    let entries:Vec<PreparedGridPut>=[]
+    let seen:Map<u64,bool>=Map.new()
+    for cell in cells {
+        if !in_bounds(w,cell.x,cell.y,cell.z) || !vloodx.materials.grid_supported(cell.material.to_u32()) {return .None}
+        let i=ix(w,cell.x,cell.y,cell.z)
+        if w.cells[i].material!=0 || seen.contains(i) {return .None}
+        seen.insert(i,true)
+        entries.push(PreparedGridPut{index:i,material:cell.material})
+    }
+    .Some(GridPutPlan{width:w.width,depth:w.depth,height:w.height,edge_dmm:w.edge_dmm,
+        tick:w.tick,next_id:w.next_id,entries:move entries})
+}
+pub fn grid_put_batch_receipt(p:GridPutPlan)->GridPutBatchReceipt {
+    GridPutBatchReceipt{tick:"${p.tick}",first_id:"${p.next_id}",next_id:"${p.next_id+p.entries.len()}",committed:p.entries.len()}
+}
+// Recheck current owner/tick/pitch and every target before mutating. The
+// private plan is consumed once. Native insert order is request order; IDs
+// are contiguous and untouched rejected batches allocate no ID. No callbacks
+// or yielding tasks enter the mutator. This is not a cross-process lease.
+pub fn grid_put_batch_commit(mut w:World,move p:GridPutPlan)->bool {
+    if !grid_put_batch_supported(w) || w.width!=p.width || w.depth!=p.depth || w.height!=p.height ||
+        w.edge_dmm!=p.edge_dmm || w.tick!=p.tick || w.next_id!=p.next_id ||
+        p.entries.len()>std.u64.MAX-w.next_id {return false}
+    for e in p.entries {
+        if e.index>=w.cells.len() || w.cells[e.index].material!=0 {return false}
+    }
+    for e in p.entries {put_accepted(mut w,e.index,e.material)}
+    true
+}
+
+test "native grid put batch exact ordinary sequential identity state and raster" {
+    let .Some(a)=new(16,16,4) else {assert false;return}
+    let .Some(b)=new(16,16,4) else {assert false;return}
+    assert configure_edge(mut a,2500,9810) && configure_edge(mut b,2500,9810)
+    let cells:Vec<GridPutCell>=[]
+    for y in 0..16 {for x in 0..16 {
+        let material:u8=if (x+y)%7==0 {2}else if (x+y)%11==0 {3}else{4}
+        let c=GridPutCell{x:x.to_i64(),y:y.to_i64(),z:1,material}
+        cells.push(c)
+        assert put(mut a,c.x,c.y,c.z,material)
+    }}
+    let .Some(status)=grid_put_batch_status(b) else {assert false;return}
+    assert status.tick=="0" && status.next_id=="1" && status.max_cells==512
+    let .Some(plan)=grid_put_batch_prepare(b,cells,0,1) else {assert false;return}
+    let receipt=grid_put_batch_receipt(plan)
+    assert receipt.first_id=="1" && receipt.next_id=="257" && receipt.committed==256 && receipt.tick=="0"
+    assert grid_put_batch_commit(mut b,move plan)
+    assert save_world(a)==save_world(b) && save_world(b).is_some() && a.tick==0 && b.tick==0
+    let v=View{width:320,height:240,turn:0,detail:1,zoom:1000,pan_x:0,pan_y:0,shadows:false,grid:false,surface_materials:false}
+    let .Some(f)=raster_buffer(mut a,v) else {assert false;return}
+    let .Some(g)=raster_buffer(mut b,v) else {assert false;return}
+    assert f.pixels==g.pixels
+    step(mut a,true);step(mut b,true)
+    assert save_world(a)==save_world(b) && a.tick==1 && b.tick==1
+}
+
+test "native grid put batch rejects malformed occupied duplicate stale and quota atomically" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)
+    assert put(mut w,2,2,1,1)
+    let valid=GridPutCell{x:1,y:1,z:1,material:4}
+    let occupied=GridPutCell{x:2,y:2,z:1,material:4}
+    let before=save_world(w)
+    assert before.is_some()
+    assert grid_put_batch_prepare(w,[],0,w.next_id).is_none()
+    assert grid_put_batch_prepare(w,[valid,occupied],0,w.next_id).is_none()
+    assert grid_put_batch_prepare(w,[valid,valid],0,w.next_id).is_none()
+    assert grid_put_batch_prepare(w,[valid,GridPutCell{x:8,y:0,z:0,material:4}],0,w.next_id).is_none()
+    assert grid_put_batch_prepare(w,[valid,GridPutCell{x:0,y:0,z:0,material:0}],0,w.next_id).is_none()
+    assert grid_put_batch_prepare(w,[valid],1,w.next_id).is_none() && grid_put_batch_prepare(w,[valid],0,w.next_id+1).is_none()
+    let oversized=Vec.filled(513,valid)
+    assert grid_put_batch_prepare(w,oversized,0,w.next_id).is_none() && save_world(w)==before
+    let .Some(stale)=grid_put_batch_prepare(w,[valid],0,w.next_id) else {assert false;return}
+    assert put(mut w,3,3,1,1)
+    let after_put=save_world(w)
+    assert !grid_put_batch_commit(mut w,move stale) && save_world(w)==after_put
+    assert resize_blocks(mut w,1250)
+    assert grid_put_batch_status(w).is_none() && grid_put_batch_prepare(w,[valid],w.tick,w.next_id).is_none()
+}
+
+
+test "native grid put batch checks maximum identity range without writes" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    w.next_id=std.u64.MAX-1
+    let cells=[GridPutCell{x:1,y:1,z:1,material:1},GridPutCell{x:2,y:2,z:1,material:1}]
+    assert grid_put_batch_prepare(w,cells,0,w.next_id).is_none()
+    assert w.next_id==std.u64.MAX-1 && w.live==0 && w.tick==0
+}
