@@ -102,3 +102,5 @@ CLI and product MCP checks exact native checkpoints and data parity, real
 dry cube resize and mixed water/soil phase transition, and bounded error paths.
 The installed-package smoke also invokes the actual distributed CLI and
 restores its native checkpoint. No browser dependency.
+
+For a final native ordinary 3D grid camera observation, supply the bounded nested `perspective` object and optional `perspective_pixel` after the batch commands. Discovery and exact sample semantics are described in [native perspective integration](INTEGRATE.md#native-perspective-view-ordinary-3d-grid). No model time advances during rendering/picking; diagnostic JSON is not a real-time transport.

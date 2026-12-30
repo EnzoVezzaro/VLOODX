@@ -143,11 +143,184 @@ def check_regional_cold_admission():
                 assert not m.r('retire_commit',transfer_id=m.upload(cp.decode()))['active']
     finally:assert close(h)==1
 
+
+# All rows are actual native source cold material. Six isolated waters have
+# no attainable first-pass neighbors after bounded native correction, and
+# the independent solid cannot acquire spin or horizontal acceleration.
+def regional_evolved_fixture(h):
+    w=create(h,64,32,24);assert w and cfg(w,1250,9810)==1
+    for x in (5,11,17):
+        for y in (5,11):assert put(w,x,y,10,3)==1
+    assert put(w,45,10,10,8)==1
+    cs=regional_encode(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0));p=obj(prepare,w,32,*arg(cs));r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
+    return r
+def regional_bad_liquid_speed(local):
+    assert local['ticks']>0
+    local['fluid']['velocities'][0]={'x':12.0,'y':0.0,'z':0.0}
+def regional_bad_isolated_before(local):
+    assert len(local['water_ids'])==6 and local['fluid']['pressure_before']==0.0
+    local['fluid']['pressure_before']=0.1
+def regional_bad_outward_wall(local):
+    local['fluid']['positions'][0]['z']=local['fluid']['spacing']*0.35
+    local['fluid']['velocities'][0]={'x':0.0,'y':0.0,'z':-0.5}
+def regional_bad_solid_spin(local):
+    assert len(local['solids'])==1;local['solids'][0]['omega']={'x':1.0,'y':0.0,'z':0.0}
+def regional_bad_solid_horizontal(local):
+    local['solids'][0]['velocity']={'x':12.0,'y':0.0,'z':0.0}
+def check_regional_evolved_admission():
+    h=ctx(1,1048576);assert h
+    try:
+        r=regional_evolved_fixture(h);assert clockstep(r,8333334)['steps']==1
+        cp=get(checkpoint,r);assert retire(h,r,*arg(cp))==1
+        forged=[('evolved liquid speed 12',regional_rewrite(cp,1,regional_bad_liquid_speed)),('six isolated historical pressure-before 0.1',regional_rewrite(cp,1,regional_bad_isolated_before)),('evolved liquid outward wall',regional_rewrite(cp,1,regional_bad_outward_wall)),('evolved isolated solid spin',regional_rewrite(cp,2,regional_bad_solid_spin)),('evolved isolated solid horizontal speed 12',regional_rewrite(cp,2,regional_bad_solid_horizontal))]
+        with MCP() as m:
+            for name,text in forged:
+                assert load(h,*arg(text))==0 and ledger(h)==(0,1,0,1048576)
+                m.r('load_commit',False,transfer_id=m.upload(text));assert not m.r('status')['active']
+                print('recomputed nested regional',name,'rejected by actual C/MCP, fresh owner unchanged')
+            r=load(h,*arg(cp));assert r and get(checkpoint,r)==cp
+            assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active'] and m.download().encode()==cp
+            for _ in range(3):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+            end=get(checkpoint,r);assert end==m.download().encode();print('native evolved six-water/solid legitimate exact continuation',hashlib.sha256(end).hexdigest())
+    finally:assert close(h)==1
+
+
+def regional_geometry_fixture(h,rows,compress=False):
+    w=create(h,64,32,24);assert w and cfg(w,1250,9810)==1
+    for x,y,z,m in rows:assert put(w,x,y,z,m)==1
+    cs=regional_encode(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0));p=obj(prepare,w,32,*arg(cs));r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
+    if compress:
+        cp=get(checkpoint,r);assert retire(h,r,*arg(cp))==1
+        def compress_genesis(l):
+            p=l['fluid']['positions'];c=p[0].copy()
+            for q in p:
+                for k in ('x','y','z'):q[k]=c[k]+.4*(q[k]-c[k])
+        t=regional_rewrite(cp,1,compress_genesis);r=load(h,*arg(t));assert r
+    assert clockstep(r,8333334)['steps']==1
+    cp=get(checkpoint,r);assert retire(h,r,*arg(cp))==1
+    return cp
+def regional_overlap(l):l['fluid']['positions'][0]=l['solids'][0]['position'].copy()
+def regional_contact(l):l['fluid']['contacts']=1
+def regional_huge(l):l['solids'][0]['velocity']['z']=-100000.0
+def regional_mass(l):l['initial_mass_kg']+=l['initial_mass_kg']*1e-10
+def regional_energy(l):l['placed_energy_j']+=l['placed_energy_j']*1e-10
+
+def check_regional_geometry_admission():
+    h=ctx(1,1048576);assert h
+    try:
+        solo=regional_geometry_fixture(h,[(8,8,10,3),(18,8,10,8)])
+        sparse=regional_geometry_fixture(h,[(12,12,12,3),(9,12,12,3),(15,12,12,3),(12,9,12,3),(12,15,12,3),(12,12,15,3)])
+        # Native grid has no fractional genesis placement API. Rehash
+        # admissible source-coordinate seeds at .4 spacing, then actually
+        # load and advance native C; no forged evolved diagnostic is used.
+        dense=regional_geometry_fixture(h,[(14+x,14+y,10+z,3) for x in range(5) for y in range(5) for z in range(5)],True)
+        rows=json.loads(json.loads(dense)['payload'])['base']['tiles']
+        d=json.loads(json.loads(rows[0]['checkpoint'])['payload'])
+        assert d['fluid']['pressure_before']>0.0 and d['fluid']['pressure_after']>0.0
+        print('actual native compressed source fixture first/final',d['fluid']['pressure_before'],d['fluid']['pressure_after'])
+        cases=[('committed overlap',solo,regional_overlap),('axial3s historical pressure',sparse,regional_bad_pressure_field('pressure_before',.01)),('zero-before real nonzero-after geometry',dense,regional_bad_pressure_field('pressure_before',0.0)),('interior wall count',solo,regional_contact),('unsteppable solid',solo,regional_huge),('cold mass ledger',solo,regional_mass),('cold energy ledger',solo,regional_energy)]
+        with MCP() as m:
+            for name,cp,mut in cases:
+                t=regional_rewrite(cp,1,mut)
+                assert load(h,*arg(t))==0 and ledger(h)==(0,1,0,1048576)
+                m.r('load_commit',False,transfer_id=m.upload(t))
+                assert not m.r('status')['active']
+                print('recomputed nested regional',name,'rejected by actual C/MCP, fresh owner unchanged')
+            for field in ('original_mass_kg','original_energy_j'):
+                wrapper=json.loads(json.loads(solo)['payload']);base=wrapper.get('base',wrapper);base[field]+=base[field]*1e-10
+                t=regional_envelope(wrapper)
+                assert load(h,*arg(t))==0 and ledger(h)==(0,1,0,1048576)
+                m.r('load_commit',False,transfer_id=m.upload(t));assert not m.r('status')['active']
+                print('recomputed outer regional',field,'rejected by actual C/MCP, fresh owner unchanged')
+            for cp in (solo,sparse,dense):
+                r=load(h,*arg(cp));assert r and get(checkpoint,r)==cp
+                assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active'] and m.download().encode()==cp
+                assert retire(h,r,*arg(cp))==1
+                assert not m.r('retire_commit',transfer_id=m.upload(cp.decode()))['active']
+    finally:assert close(h)==1
+
+
+def regional_bad_upward_solid(l):l['solids'][0]['velocity']['z']=1000.0
+def regional_bad_inward_wall(axis,upper=False):
+    def mutate(l):
+        f=l['fluid'];r=f['spacing']*.35
+        f['positions'][0][axis]=f['bounds'][axis]-r if upper else r
+        f['velocities'][0]={'x':0.,'y':0.,'z':0.}
+        f['velocities'][0][axis]=-6. if upper else 6.
+    return mutate
+def check_regional_kinematic_admission():
+    h=ctx(1,1048576);assert h
+    try:
+        cp=regional_geometry_fixture(h,[(8,8,10,3),(18,8,10,8)])
+        # Tile one's physical faces: x lower; both y, both z. Its
+        # x upper is an artificial tile frontier, not a physical wall.
+        cases=[('solid upward 1000',regional_bad_upward_solid),('isolated liquid inward floor',regional_bad_inward_wall('z')),('isolated liquid inward ceiling',regional_bad_inward_wall('z',True)),('isolated liquid inward x lower',regional_bad_inward_wall('x')),('isolated liquid inward y lower',regional_bad_inward_wall('y')),('isolated liquid inward y upper',regional_bad_inward_wall('y',True))]
+        with MCP() as m:
+            for name,mut in cases:
+                t=regional_rewrite(cp,1,mut)
+                assert load(h,*arg(t))==0 and ledger(h)==(0,1,0,1048576)
+                m.r('load_commit',False,transfer_id=m.upload(t));assert not m.r('status')['active']
+                print('recomputed native regional',name,'rejected by actual C/MCP, fresh owner unchanged')
+            r=load(h,*arg(cp));assert r and get(checkpoint,r)==cp
+            assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active'] and m.download().encode()==cp
+            for _ in range(3):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+            end=get(checkpoint,r);assert end==m.download().encode()
+    finally:assert close(h)==1
+
+
+def regional_bad_solid_down(l):l['solids'][0]['velocity']['z']=-300.
+def regional_bad_shared_floor(l):
+    f=l['fluid'];assert len(f['positions'])==2 and f['contacts']==2
+    assert all(p['z']==f['spacing']*.35 for p in f['positions'])
+    assert all(v['z']==0. for v in f['velocities'])
+    f['velocities'][0]['z']=6.
+def regional_bad_solid_wall(axis,upper=False):
+    def mutate(l):
+        c=l['solids'][0];r=l['fluid']['spacing']*.5
+        c['position'][axis]=l['fluid']['bounds'][axis]-r if upper else r
+        c['velocity']={'x':0.,'y':0.,'z':0.};c['velocity'][axis]=-1. if upper else 1.
+    return mutate
+def regional_shared_floor_fixture(h):
+    w=create(h,64,32,24);assert w and cfg(w,1250,9810)==1
+    for x in (8,9):assert put(w,x,8,0,3)==1
+    cs=regional_encode(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0));p=obj(prepare,w,32,*arg(cs));r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
+    for _ in range(20):
+        assert clockstep(r,8333334)['steps']==1
+        t=get(checkpoint,r)
+        local=json.loads(json.loads(json.loads(json.loads(t)['payload'])['base']['tiles'][0]['checkpoint'])['payload']);f=local['fluid']
+        if f['contacts']==2 and all(p['z']==f['spacing']*.35 for p in f['positions']):break
+    assert f['contacts']==2 and all(p['z']==f['spacing']*.35 for p in f['positions'])
+    assert retire(h,r,*arg(t))==1;return t
+def check_regional_coupled_kinematic_admission():
+    h=ctx(1,1048576);assert h
+    try:
+        solo=regional_geometry_fixture(h,[(8,8,10,3),(18,8,10,8)])
+        pair=regional_shared_floor_fixture(h)
+        cases=[('solid interior down300',solo,regional_bad_solid_down),('two supported floor normals',pair,regional_bad_shared_floor),('solid impossible x lower',solo,regional_bad_solid_wall('x')),('solid impossible y lower',solo,regional_bad_solid_wall('y')),('solid impossible y upper',solo,regional_bad_solid_wall('y',True)),('solid impossible floor rising',solo,regional_bad_solid_wall('z'))]
+        with MCP() as m:
+            for name,cp,mut in cases:
+                t=regional_rewrite(cp,1,mut)
+                assert load(h,*arg(t))==0 and ledger(h)==(0,1,0,1048576)
+                m.r('load_commit',False,transfer_id=m.upload(t));assert not m.r('status')['active']
+                print('recomputed native regional',name,'rejected by actual C/MCP, fresh owner unchanged')
+            for cp in (solo,pair):
+                r=load(h,*arg(cp));assert r and get(checkpoint,r)==cp
+                assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active'] and m.download().encode()==cp
+                for _ in range(3):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+                end=get(checkpoint,r);assert end==m.download().encode()
+                assert retire(h,r,*arg(end))==1
+                assert not m.r('retire_commit',transfer_id=m.upload(end.decode()))['active']
+    finally:assert close(h)==1
+
 assert enter()==0
 h=small=h2=0
 try:
     assert cap()&(1<<36)
     check_regional_cold_admission()
+    check_regional_evolved_admission()
+    check_regional_geometry_admission()
+    check_regional_kinematic_admission()
+    check_regional_coupled_kinematic_admission()
     small=ctx(1,25600);assert small;w=fixture(small)
     cs=json.dumps(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0),separators=(',',':'))
     plan=obj(prepare,w,16,*arg(cs))

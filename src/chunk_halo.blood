@@ -24,6 +24,28 @@ priv fn empty_sample(inside:bool,available:bool)->Sample {
     Sample { inside_world:inside,available,cell:vloodx.chunks.Cell { id:0,material:0,moved_tick:0 } }
 }
 
+// Exact native single-sample path: no dense halo allocation or enumeration.
+// Coordinates and availability remain identical to snapshot/at.
+pub fn coordinate_valid(w:vloodx.chunks.World,coordinate:vloodx.chunks.ChunkCoord)->bool {
+    let s=vloodx.chunks.stats(w)
+    coordinate.x<(s.width+15)/16 && coordinate.y<(s.depth+15)/16 && coordinate.z<(s.height+15)/16
+}
+
+pub fn sample_at(w:vloodx.chunks.World,coordinate:vloodx.chunks.ChunkCoord,x:i64,y:i64,z:i64)->Option<Sample> {
+    if !coordinate_valid(w,coordinate) || x< -1 || y< -1 || z< -1 || x>16 || y>16 || z>16 {return .None}
+    let wx=(coordinate.x*16).to_i64()+x
+    let wy=(coordinate.y*16).to_i64()+y
+    let wz=(coordinate.z*16).to_i64()+z
+    if wx<0 || wy<0 || wz<0 {return .Some(empty_sample(false,false))}
+    if vloodx.chunks.get(w,wx.to_u64(),wy.to_u64(),wz.to_u64()) is .Some(cell) {
+        return .Some(Sample{inside_world:true,available:true,cell})
+    }
+    if vloodx.chunks.in_logical_bounds(w,wx.to_u64(),wy.to_u64(),wz.to_u64()) {
+        return .Some(empty_sample(true,false))
+    }
+    .Some(empty_sample(false,false))
+}
+
 // A halo is valid for a logical chunk coordinate, including allocated,
 // sleeping, and not-yet-allocated chunks. Read only; never allocates a chunk.
 pub fn snapshot(w:vloodx.chunks.World,coordinate:vloodx.chunks.ChunkCoord)->Option<Halo> {
@@ -122,4 +144,68 @@ test "halo distinguishes unloaded storage from known empty and outside-world" {
     let .Some(next)=snapshot(w,vloodx.chunks.ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
     let .Some(ready)=at(next,16,1,1) else {assert false;return}
     assert ready.inside_world && ready.available
+}
+
+// The legacy whole-halo path intentionally remains an independent oracle.
+priv fn exhaustive_direct(w:vloodx.chunks.World,c:vloodx.chunks.ChunkCoord)->bool {
+    let .Some(h)=snapshot(w,c) else {return false}
+    if h.samples.len()!=SAMPLE_COUNT {return false}
+    for z in 0..18 {for y in 0..18 {for x in 0..18 {
+        let lx=x.to_i64()-1
+        let ly=y.to_i64()-1
+        let lz=z.to_i64()-1
+        if sample_at(w,c,lx,ly,lz)!=at(h,lx,ly,lz) {return false}
+    }}}
+    true
+}
+
+test "direct sparse halo exact full parity including pages and thermal identity" {
+    let .Some(w)=vloodx.chunks.new(33,33,33,8) else {assert false;return}
+    let a=vloodx.chunks.ChunkCoord{x:0,y:0,z:0}
+    let b=vloodx.chunks.ChunkCoord{x:1,y:0,z:0}
+    let edge=vloodx.chunks.ChunkCoord{x:2,y:2,z:2}
+    assert vloodx.chunks.put(mut w,15,15,15,4)
+    assert vloodx.chunks.put(mut w,16,15,15,5)
+    assert vloodx.chunks.put(mut w,15,16,15,6)
+    assert vloodx.chunks.put(mut w,15,15,16,7)
+    assert vloodx.chunks.put(mut w,16,16,16,8)
+    assert vloodx.chunks.put(mut w,32,32,32,4)
+    assert vloodx.chunks.add_heat(mut w,16,16,16,8000)
+    assert vloodx.chunks.add_moisture(mut w,16,16,16,100)
+    assert vloodx.chunks.sleep(mut w,16,15,15)
+    let saved=vloodx.chunks.save_checkpoint(w)
+    assert saved.is_some()
+    assert exhaustive_direct(w,a) && exhaustive_direct(w,b) && exhaustive_direct(w,edge)
+    let .Some(thermal)=sample_at(w,a,16,16,16) else {assert false;return}
+    assert thermal.cell.id==5 && thermal.cell.heat_mj==8000 && thermal.cell.moisture_mg==100
+    assert sample_at(w,a,-2,0,0).is_none() && sample_at(w,a,0,17,0).is_none() && sample_at(w,a,0,0,17).is_none()
+    assert sample_at(w,vloodx.chunks.ChunkCoord{x:std.u64.MAX,y:0,z:0},0,0,0).is_none()
+    assert vloodx.chunks.save_checkpoint(w)==saved
+    let .Some(page)=vloodx.chunks.evict_chunk(mut w,b) else {assert false;return}
+    let paged=vloodx.chunks.save_checkpoint(w)
+    assert paged.is_some() && exhaustive_direct(w,a) && exhaustive_direct(w,b)
+    let .Some(unloaded)=sample_at(w,a,16,15,15) else {assert false;return}
+    assert unloaded.inside_world && !unloaded.available && unloaded.cell.id==0
+    assert vloodx.chunks.save_checkpoint(w)==paged
+    assert vloodx.chunks.restore_chunk(mut w,page)
+    let .Some(restored)=sample_at(w,a,16,15,15) else {assert false;return}
+    assert restored.available && restored.cell.id==2
+}
+
+test "direct sparse halo exact closed-window and unallocated edge parity" {
+    let .Some(w)=vloodx.chunks.new(17,17,33,4) else {assert false;return}
+    assert vloodx.chunks.put(mut w,4,4,16,2)
+    let bounds=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:1,x1:0,y1:0,z1:1}
+    let .Some(p)=vloodx.chunks.prepare_region(w,bounds) else {assert false;return}
+    assert vloodx.chunks.switch_region(mut w,bounds,p.world_version,p.tick,p.token,[]).is_some()
+    let c=vloodx.chunks.ChunkCoord{x:0,y:0,z:1}
+    let saved=vloodx.chunks.save_checkpoint(w)
+    assert saved.is_some() && exhaustive_direct(w,c)
+    let .Some(closed)=sample_at(w,c,4,4,-1) else {assert false;return}
+    let .Some(empty)=sample_at(w,c,5,5,0) else {assert false;return}
+    let .Some(grain)=sample_at(w,c,4,4,0) else {assert false;return}
+    assert closed.inside_world && !closed.available && closed.cell.id==0
+    assert empty.inside_world && empty.available && empty.cell.id==0
+    assert grain.available && grain.cell.id==1
+    assert vloodx.chunks.save_checkpoint(w)==saved
 }

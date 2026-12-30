@@ -309,3 +309,9 @@ at `62752b3`. The report keeps the earlier Azure results separate.
 | Granular p99, ms | 0.644 | 0.785 |
 | Granular 100 ticks, ms | 59.935 | 70.680 |
 | Granular peak RSS, KiB | 3,144 | 3,740 |
+
+## Native ordinary-grid perspective
+
+[Indexed exact DDA qualification](../docs/evidence/benchmarks/2026-12-29-native-perspective/indexed-dda-qualification.md): actual moving 640×360 camera, active spillway versus static coastal geometry with native shadows, matched ABBA on Cloud, all 480 frame digests exact. Extended six-run Full-HD moving-camera evaluation shows indexed A paired median render gains 21–27% in actual active water, still far from 60/120FPS. All 360 Full-HD receipts exact; separate empty-brick experiment rejected. No global 100× performance claim.
+
+- [Corrected native C perspective direct output](../docs/evidence/benchmarks/2026-12-29-native-perspective/reusable-output-qualification.md): actual same-library exact-sized vs oversized public caller buffers, wet/coastal FHD and low resolution, all channels and state receipts exact. No FPS claim.

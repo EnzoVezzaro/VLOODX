@@ -97,6 +97,8 @@ def measure(binary,n,mode,profile_alloc=False):
   continued=m.checkpoint()
   parity=dict(initial=sha(initial.encode()),checkpoint=sha(checkpoint.encode()),full=sha(encoded(normalized(full))),compact=sha(encoded(normalized(compact))),frame=sha(frame['pixels'].encode()),visible=frame['visible_pixels'],continued=sha(continued.encode()))
   return stats,parity
+def perspective_camera():return dict(width=3,height=3,origin_x_m=0.,origin_y_m=.875,origin_z_m=.875,forward_x=1.,forward_y=0.,forward_z=0.,up_x=0.,up_y=0.,up_z=1.,vertical_fov_deg=60.,near_m=0.,far_m=4.)
+
 def malformed(binary):
  with MCP(binary) as m:
   m.setup();before=m.checkpoint();s=m.world('grid_put_batch_status')
@@ -115,6 +117,9 @@ def malformed(binary):
   # Explicit JSON null is not a valid required batch value.
   for name in ('grid_cells','expected_grid_tick','expected_grid_next_id','expected_grid_profile'):
    batch(m,c,status=s,ok=False,**{name:None});assert m.checkpoint()==before
+  # Valid batch arguments cannot carry any camera-only key, even null.
+  for extra in (dict(perspective=perspective_camera()),dict(pixel=dict(x=1,y=1)),dict(perspective=None),dict(pixel=None)):
+   batch(m,c,status=s,ok=False,**extra);assert m.checkpoint()==before
   r=batch(m,c,status=s);after=m.checkpoint()
   assert r['committed']==2 and r['next_id']=='3'
   batch(m,cells(3),status=s,ok=False);assert m.checkpoint()==after
@@ -144,7 +149,8 @@ def route_field_exclusivity(binary):
          dict(expected_grid_tick='99'),dict(expected_grid_next_id='99'),
          dict(expected_grid_profile=dict(width=24,depth=24,height=4,edge_dmm=2500)),
          dict(grid_cells=None),dict(expected_grid_tick=None),
-         dict(expected_grid_next_id=None),dict(expected_grid_profile=None)]
+         dict(expected_grid_next_id=None),dict(expected_grid_profile=None),
+         dict(perspective=perspective_camera()),dict(pixel=dict(x=1,y=1)),dict(perspective=None),dict(pixel=None)]
  def same(a,b,op,**kw):
   for wrong in fields:b.world(op,ok=False,**kw,**wrong)
   x=a.world(op,**kw);y=b.world(op,**kw)

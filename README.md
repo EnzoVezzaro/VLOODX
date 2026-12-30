@@ -21,7 +21,7 @@ Vloodx is a reusable physical-pixel engine written in [Blood](https://github.com
 - **Native worlds.** Bounded 2D cellular and 3D voxel models, independent physical cubes, native sparse regions and separate oriented/continuous authorities. Sparse microcells and active scheduling keep local detail tractable.
 - **Natural phenomena.** Native surface waves, granular materials, atmospheric water transport, [bounded mixed soil/steel/quartz and water phases](docs/NATIVE-MIXED-MATERIALS.md), with explicit numerical contracts.
 - **Interactive editing.** Matter Lab exposes native state, diagnostics, topology and scene controls. Only supported native operations mutate the world.
-- **Agent-ready.** CLI, local stdio MCP, native C ABI, documented capability discovery and reproducible scenarios.
+- **Agent-ready.** CLI, local stdio MCP, native C ABI, documented capability discovery and reproducible scenarios. Development source adds [ordinary-grid native perspective frame and pick](docs/INTEGRATE.md#native-perspective-view-ordinary-3d-grid), an optical camera over the same physical world, with [bounded measured native render evidence](docs/evidence/benchmarks/2026-12-29-native-perspective/indexed-dda-qualification.md).
 
 ## Install Vloodx
 
