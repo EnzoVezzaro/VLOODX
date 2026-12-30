@@ -42,6 +42,11 @@ try:
     assert code==200 and not headers.get("Access-Control-Allow-Origin")
     code,headers,data=request("GET","/lab-labels.mjs")
     assert code==200 and "javascript" in headers["Content-Type"] and data==(ROOT/"studio/lab-labels.mjs").read_bytes()
+    for index in (20,21):
+        name=f"thumbnails/{index:02}.webp"
+        code,headers,data=request("GET","/"+name)
+        assert code==200 and headers["Content-Type"]=="image/webp"
+        assert data==(ROOT/"studio"/name).read_bytes()==(ROOT/"docs/lab"/name).read_bytes()
     print("PASS: automatic and manual Pages pairing on loopback, real Blood state, wrong token/origin denied, token readable only by the Pages origin.")
 finally:
     server.terminate();server.wait(timeout=5)

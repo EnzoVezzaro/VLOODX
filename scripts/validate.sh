@@ -66,6 +66,7 @@ python3 scripts/verify-physics.py
 blood build vloodx.landscape_benchmark.main --release -o build/vloodx-landscapes
 ./build/vloodx-landscapes
 node scripts/verify-depth.mjs
+node scripts/verify-display-transport.mjs
 python3 scripts/verify-micro-wave.py
 blood build vloodx.microcells.main --release -o build/vloodx-microcells
 ./build/vloodx-microcells
