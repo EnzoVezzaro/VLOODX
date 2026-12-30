@@ -189,7 +189,8 @@ try:
         first=get(checkpoint,r);assert first==m.download().encode()
         # Read genuine per-region native pressure diagnostics from checkpoint.
         # They are means, not separate forces or synthetic visual metadata.
-        locals_=json.loads(json.loads(first)['payload'])['tiles']
+        packet=json.loads(json.loads(first)['payload']);assert packet['version']==2
+        locals_=packet['base']['tiles'];assert len(packet['source_order'])==250
         pressure=[json.loads(json.loads(t['checkpoint'])['payload'])['fluid']['pressure_before'] for t in locals_]
         assert len(pressure)==2 and min(pressure)>0.0,pressure
         assert merge_prepare(r,1,2,None,0)==0;m.r('merge_prepare',False,first=1,second=2)
@@ -204,6 +205,57 @@ try:
         for _ in range(2):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
         end=get(checkpoint,r);assert end==m.download().encode()
         print('native two-owner interacting water C/MCP checkpoint/restart',len(dense),'stable IDs, pressure-before',pressure,'SHA256',hashlib.sha256(end).hexdigest())
+    assert close(h)==1;h=0
+    # Ranked zero-compression local neighbors: source IDs intentionally
+    # authored in reverse tile/row order; actual global grid enumeration
+    # rather than ID sort is the persisted merge order. Host C and MCP
+    # share exact rank, native arrays, merge and restart checkpoint bytes.
+    h=ctx(1,1048576);assert h
+    w=create(h,64,32,20);assert w and cfg(w,1250,9810)==1
+    ranked_cells=[(28+x if tile==0 else 34+x,y,z,3) for tile in (1,0) for z in (9,8) for y in (16,15) for x in (1,0)]
+    for x,y,z,matter in ranked_cells:assert put(w,x,y,z,matter)==1
+    cs=json.dumps(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0),separators=(',',':'))
+    expected=[i+1 for i,c in sorted(enumerate(ranked_cells),key=lambda row:(row[1][2],row[1][1],row[1][0]))]
+    assert expected!=sorted(expected)
+    def rank_envelope(data):
+        payload=json.dumps(data,separators=(',',':'))
+        return json.dumps(dict(payload=payload,sha256=sha(payload)),separators=(',',':'))
+    with MCP() as m:
+        m.r('source_create',width=64,depth=32,height=20);m.w('configure_grid',edge_dmm=1250,gravity_mm=9810)
+        for x,y,z,matter in ranked_cells:m.w('put',x=x,y=y,z=z,material=matter)
+        m.w('clock_configure',max_steps=2)
+        p=obj(prepare,w,32,*arg(cs));mp=m.r('prepare',span_cells=32);assert p==mp
+        r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
+        assert m.r('open',span_cells=32,token=mp['token'])['active']
+        before=get(checkpoint,r);assert before==m.download().encode()
+        packet=json.loads(json.loads(before)['payload']);assert packet['version']==2 and packet['source_order']==expected
+        legacy=rank_envelope(packet['base'])
+        invalids=[rank_envelope(dict(packet,source_order=expected[:-1])),rank_envelope(dict(packet,source_order=[expected[0]]+expected[:-1])),rank_envelope(dict(packet,source_order=[expected[1],expected[0]]+expected[2:])),rank_envelope(dict(packet,source_order=[len(expected)+1]+expected[1:]))]
+        assert retire(h,r,*arg(before))==1;assert not m.r('retire_commit',transfer_id=m.upload(before.decode()))['active']
+        for invalid in invalids:
+            assert load(h,*arg(invalid))==0 and ledger(h)==(0,1,0,1048576)
+            m.r('load_commit',False,transfer_id=m.upload(invalid));assert not m.r('status')['active']
+        r=load(h,*arg(legacy));assert r
+        assert m.r('load_commit',transfer_id=m.upload(legacy))['active']
+        # The genuine native re-encoder defines canonical floating JSON
+        # spelling; the reconstructed Python envelope need not be bytewise.
+        legacy_native=get(checkpoint,r);assert legacy_native==m.download().encode()
+        assert json.loads(json.loads(legacy_native)['payload'])['version']==1
+        assert merge_prepare(r,1,2,None,0)==0;m.r('merge_prepare',False,first=1,second=2)
+        assert retire(h,r,*arg(legacy_native))==1;assert not m.r('retire_commit',transfer_id=m.upload(legacy_native.decode()))['active']
+        r=load(h,*arg(before));assert r and m.r('load_commit',transfer_id=m.upload(before.decode()))['active']
+        mp=m.r('merge_prepare',first=1,second=2);p=obj(merge_prepare,r,1,2);assert p==mp
+        assert merge_commit(r,1,2,*arg(p['token']))==1;m.r('merge_commit',first=1,second=2,token=mp['token'])
+        merged=get(checkpoint,r);assert merged==m.download().encode()
+        ranked=json.loads(json.loads(merged)['payload']);assert ranked['source_order']==expected and len(ranked['base']['tiles'])==1
+        native=json.loads(json.loads(ranked['base']['tiles'][0]['checkpoint'])['payload']);assert native['water_ids']==expected
+        for _ in range(6):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+        final=get(checkpoint,r);assert final==m.download().encode()
+        assert retire(h,r,*arg(final))==1;assert not m.r('retire_commit',transfer_id=m.upload(final.decode()))['active']
+        r=load(h,*arg(final));assert r and m.r('load_commit',transfer_id=m.upload(final.decode()))['active']
+        assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+        end=get(checkpoint,r);assert end==m.download().encode()
+        print('native ordered zero-compression C/MCP merge checkpoint/restart',len(expected),'source-ordered IDs, SHA256',hashlib.sha256(end).hexdigest())
     assert close(h)==1;h=0
 finally:
     for c in (h,small,h2):
