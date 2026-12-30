@@ -31,8 +31,11 @@ Discover `vloodx_regionized` in tools/list or `vloodx_capabilities`.
    swept interaction halo stays clear of every internal face. Merging
    regions with nonzero native pressure diagnostics remains unavailable.
    Legacy v1 additionally excludes potentially interacting neighbors.
-   Newly originated ranked v2 worlds can merge zero-compression cohorts
+   Newly originated ranked v2 worlds can merge cohorts only when historical
+   diagnostics and actual current geometric compression are all exactly zero,
    while preserving actual native source ordinal; malformed rank rejects.
+   A dense initialized zero-history checkpoint may load and advance but not
+   use this zero-compression merge.
    An unsafe frontier retains exact pending clock credit.
 5. `checkpoint_prepare`, `checkpoint_export_chunk` (transfer_id and offset)
    export a bounded native document. Caller verifies SHA-256, durably stores
