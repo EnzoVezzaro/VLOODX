@@ -59,8 +59,11 @@ The owning checkpoint explicitly validates version2 and authority
 binding stable body ID34 and center cell12, and body checkpoint bound to
 exact solver state. Native host restore accepts this validated public schema,
 not the private inner packet, reconstructed legacy wrappers even when both
-checksums are recomputed, the previous unshipped draft inner version2, or a
-body reassigned to the second equal-volume pocket. Generic host clock accumulator
+checksums are recomputed (including the forged positive transport counter
+on the disconnected split), the previous unshipped draft inner version2,
+a body reassigned to the second equal-volume pocket, or an equal-energy
+non-authored neutral pose at tick zero. Normal legacy kind6 removal and
+static lift checkpoint continuation remain supported. Generic host clock accumulator
 follows existing restore semantics; physical tick and body identity remain
 exact. Caller owns storage and exclusive publication.
 

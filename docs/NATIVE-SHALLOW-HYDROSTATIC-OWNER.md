@@ -33,13 +33,20 @@ version2, a dedicated embedded owned packet version4 where reserved body
 ID34 and center cell12 are bound independently of the body payload, plus
 exact body checkpoint bound to actual W/D hashes. The draft earlier v2
 wrapper with the ordinary inner version2 is intentionally no longer accepted.
-Normal shallow public v1 checkpoint serialization stays unchanged; its
-zero-transport lineage must contain only full original live/retired roots,
-so a complete outer and inner downgrade cannot reclassify the authored
-initial split as ordinary editable water. Center body admission checks the
-fixed immutable fixture geometry and the exact four authored initial
-conditions. This is physical/schema validation, not cryptographic proof of
-provenance against a completely invented new world. No separate body clock.
+Normal shallow public v1 checkpoint serialization stays unchanged. Its
+zero-transport lineage must contain only full original live/retired roots;
+a positive cumulative flux value is not evidence of transport. Native
+admission bounds flux by initial volume times actual tick and requires all
+live and terminally removed fragments of each root to share one historical
+face-connected open component. Validated static lift endpoints are included
+in the historical-open union so actual later obstacle changes do not falsely
+invalidate earlier transport. The disconnected authored split fails even
+with a forged positive flux and fully rebuilt legacy wrapper/checksums.
+At tick zero, body admission requires one of the four exact authored
+density/bottom pairs, zero speed/contact/impact/impulses/loss and fresh
+native dynamics; equal-energy alternate neutral poses are not admitted.
+These are necessary physical/schema invariants, not cryptographic proof
+or complete replay of an arbitrarily fabricated history. No separate body clock.
 Fresh-process validation below uses only public native save/load.
 
 ## Native geometry/raster/pick

@@ -184,7 +184,23 @@ try:
         relocated=envelope(body_packet)
         wrong=envelope(dict(payload,body=relocated))
         both=envelope(dict(payload,state=envelope(dict(owned,body_cell=14)),body=relocated))
-        invalids=[private,envelope(dict(payload,version=1)),downgrade,deep,old_draft,wrong,both]
+        # A positive cumulative flux scalar is not transport provenance.
+        # Keep the actual disconnected native water/dynamics, forge flux=1,
+        # then recompute the complete nested legacy envelope and checksum.
+        forged_water=json.loads(json.loads(legacy['water'])['payload'])
+        assert forged_water['tick']==12 and forged_water['flux_q']==0
+        forged_water['flux_q']=1
+        flux_inner=envelope(dict(legacy,water=envelope(forged_water)))
+        forged_flux=envelope(dict(version=1,authority='supported_shallow_v1',state=flux_inner))
+        invalids=[private,envelope(dict(payload,version=1)),downgrade,deep,old_draft,wrong,both,forged_flux]
+        if case==2:
+            genesis=json.loads(json.loads(initial)['payload'])
+            for z,contact in ((.015,False),(0.,True)):
+                neutral=json.loads(json.loads(genesis['body'])['payload'])
+                assert neutral['body']['bottom_m']==.01 and neutral['body']['tick']==0
+                neutral['body']['bottom_m']=z
+                neutral['body']['contact']=contact
+                invalids.append(envelope(dict(genesis,body=envelope(neutral))))
         for invalid in invalids:
             assert load(h2,*arg(invalid))==0 and ledger(h2)==(0,1,0,1048576)
             assert cli(dict(checkpoint=invalid,save_checkpoint=True),False)['error']=='invalid_initial_world'
