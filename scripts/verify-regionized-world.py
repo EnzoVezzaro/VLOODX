@@ -237,6 +237,34 @@ def check_regional_geometry_admission():
                 assert not m.r('retire_commit',transfer_id=m.upload(cp.decode()))['active']
     finally:assert close(h)==1
 
+
+def regional_bad_upward_solid(l):l['solids'][0]['velocity']['z']=1000.0
+def regional_bad_inward_wall(axis,upper=False):
+    def mutate(l):
+        f=l['fluid'];r=f['spacing']*.35
+        f['positions'][0][axis]=f['bounds'][axis]-r if upper else r
+        f['velocities'][0]={'x':0.,'y':0.,'z':0.}
+        f['velocities'][0][axis]=-6. if upper else 6.
+    return mutate
+def check_regional_kinematic_admission():
+    h=ctx(1,1048576);assert h
+    try:
+        cp=regional_geometry_fixture(h,[(8,8,10,3),(18,8,10,8)])
+        # Tile one's physical faces: x lower; both y, both z. Its
+        # x upper is an artificial tile frontier, not a physical wall.
+        cases=[('solid upward 1000',regional_bad_upward_solid),('isolated liquid inward floor',regional_bad_inward_wall('z')),('isolated liquid inward ceiling',regional_bad_inward_wall('z',True)),('isolated liquid inward x lower',regional_bad_inward_wall('x')),('isolated liquid inward y lower',regional_bad_inward_wall('y')),('isolated liquid inward y upper',regional_bad_inward_wall('y',True))]
+        with MCP() as m:
+            for name,mut in cases:
+                t=regional_rewrite(cp,1,mut)
+                assert load(h,*arg(t))==0 and ledger(h)==(0,1,0,1048576)
+                m.r('load_commit',False,transfer_id=m.upload(t));assert not m.r('status')['active']
+                print('recomputed native regional',name,'rejected by actual C/MCP, fresh owner unchanged')
+            r=load(h,*arg(cp));assert r and get(checkpoint,r)==cp
+            assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active'] and m.download().encode()==cp
+            for _ in range(3):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+            end=get(checkpoint,r);assert end==m.download().encode()
+    finally:assert close(h)==1
+
 assert enter()==0
 h=small=h2=0
 try:
@@ -244,6 +272,7 @@ try:
     check_regional_cold_admission()
     check_regional_evolved_admission()
     check_regional_geometry_admission()
+    check_regional_kinematic_admission()
     small=ctx(1,25600);assert small;w=fixture(small)
     cs=json.dumps(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0),separators=(',',':'))
     plan=obj(prepare,w,16,*arg(cs))
