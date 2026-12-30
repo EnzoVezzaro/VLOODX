@@ -1,0 +1,186 @@
+namespace vloodx.voxel
+
+// Bounded explicit native hydrostatic body capability. Legacy host
+// adapters must not interpret the reserved frame owner as lattice ID.
+@derive(std.Json)
+pub struct ShallowNativeBodyView {
+    pub physics:vloodx.shallow_fractional.HydroView
+    pub frame_owner_index:u64
+    pub material:u8
+    pub center_x_m:f64
+    pub center_y_m:f64
+    pub bottom_m:f64
+    pub top_m:f64
+    pub surface_m:f64
+    pub footprint_edge_m:f64
+}
+@derive(Copy)
+pub struct ShallowHydroBox {pub lo:vloodx.contact3d.Vec3,pub hi:vloodx.contact3d.Vec3,pub body:bool,pub frame_owner_index:u64}
+pub fn shallow_hydrostatic_authority(w:World)->bool {w.shallow_public && w.shallow_hydro.is_some()}
+pub fn shallow_native_body_view(w:World)->Option<ShallowNativeBodyView> {
+    if !w.shallow_public {return .None}
+    let .Some(b)=w.shallow_hydro else {return .None}
+    let .Some(d)=w.shallow_dynamics else {return .None}
+    let .Some(p)=vloodx.shallow_fractional.hydrostatic_view(w.shallow,d,b) else {return .None}
+    let pitch=w.edge_dmm.to_f64()/10000.0
+    let base=w.shallow_z.to_f64()*pitch
+    .Some(ShallowNativeBodyView{physics:p,frame_owner_index:w.cells.len()+1,material:4,center_x_m:((b.cell%w.width).to_f64()+0.5)*pitch,center_y_m:((b.cell/w.width).to_f64()+0.5)*pitch,bottom_m:base+p.bottom_m,top_m:base+p.top_m,surface_m:base+p.surface_m,footprint_edge_m:std.f64.sqrt(b.footprint_m2)})
+}
+// Exact immutable authored topology. The two separate q128 pockets
+// share one initial water root but only the center supports a body.
+priv fn shallow_hydro_fixture_state(w:World)->bool {
+    if !w.shallow_mode || w.width!=5 || w.depth!=5 || w.height!=5 || w.edge_dmm!=1000 || w.shallow_z!=1 || w.shallow_origin_tick!=0 || w.live!=31 || !vloodx.shallow_fractional.hydrostatic_authored_split(w.shallow) {return false}
+    let .Some(d)=w.shallow_dynamics else {return false}
+    if vloodx.shallow_fractional.dynamics_edit_count(d)!=0 {return false}
+    for i in 0..w.cells.len() {
+        let id=if i<25 {i+1} else if i==32 {26}else if i==36 {27}else if i==38 {28}else if i==42 {29}else if i==34 {30}else if i==44 {31}else{0}
+        let material=if i<25 {1}else if id!=0 {4}else{0}
+        if w.cells[i].id!=id || w.cells[i].material.to_u64()!=material {return false}
+    }
+    true
+}
+priv fn shallow_hydro_valid(w:World)->bool {
+    if w.shallow_hydro.is_none() {return true}
+    if !w.shallow_public || !shallow_hydro_fixture_state(w) || w.next_id!=35 {return false}
+    let .Some(b)=w.shallow_hydro else {return false}
+    let .Some(d)=w.shallow_dynamics else {return false}
+    if !vloodx.shallow_fractional.hydrostatic_authored_body(w.shallow,d,b) {return false}
+    shallow_native_body_view(w).is_some()
+}
+// Internal authored fixture admission only. No general-purpose attachment
+// operation on existing public kind6 worlds, or on the second pocket.
+priv fn shallow_attach_hydrostatic(mut w:World,x:u64,y:u64,footprint_m2:f64,length_m:f64,density:f64,bottom_m:f64,speed_ms:f64)->bool {
+    if !w.shallow_public || w.shallow_hydro.is_some() || !shallow_hydro_fixture_state(w) || w.next_id!=34 || w.tick!=0 || x!=2 || y!=2 || footprint_m2!=0.0025 || length_m!=0.04 || speed_ms!=0.0 {return false}
+    let admitted=(density==500.0 && (bottom_m==0.025 || bottom_m==0.035)) || (density==1000.0 && bottom_m==0.01) || (density==1500.0 && bottom_m==0.035)
+    if !admitted {return false}
+    let .Some(saved)=shallow_save_owned(w) else {return false}
+    let .Some(next)=shallow_load_owned(saved) else {return false}
+    let .Some(d)=next.shallow_dynamics else {return false}
+    let .Some(b)=vloodx.shallow_fractional.hydrostatic_body_new(mut next.shallow,d,y*w.width+x,footprint_m2,length_m,density,bottom_m,speed_ms) else {return false}
+    next.shallow_dynamics=.Some(move d)
+    next.shallow_public=true
+    next.shallow_hydro=.Some(b)
+    next.next_id=vloodx.shallow_fractional.next_id(next.shallow)
+    if !shallow_validate_owned(next) || shallow_save_public(next).is_none() {return false}
+    w=move next
+    true
+}
+priv fn shallow_load_hydro_public(payload:str)->Option<World> {
+    let p=try {std.json.decode<ShallowHydroPublicPacket>(payload)?} catch {std.json.Bad{..}=>return .None}
+    if p.version!=2 || p.authority!="supported_shallow_hydrostatic_v1" {return .None}
+    if std.bytes.of_str(p.state).len()>WORLD_CHECKPOINT_BYTES {return .None}
+    let e=try {std.json.decode<GridEnvelope>(p.state)?} catch {std.json.Bad{..}=>return .None}
+    if grid_digest(e.payload)!=e.sha256 {return .None}
+    let owned=try {std.json.decode<ShallowOwnedHydroPacket>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    if owned.version!=4 || owned.body_id!=34 || owned.body_cell!=12 {return .None}
+    // Reuse the normal owned hydraulic validation, but only after the
+    // independent embedded body owner contract has been checked.
+    let inner=std.json.encode(ShallowOwnedTransientPacket{version:2,grid:move owned.grid,water:move owned.water,dynamics:move owned.dynamics,z:owned.z,origin_tick:owned.origin_tick})
+    let .Some(w)=shallow_load_transient(inner) else {return .None}
+    let .Some(d)=w.shallow_dynamics else {return .None}
+    let .Some(body)=vloodx.shallow_fractional.hydrostatic_restore(w.shallow,d,p.body) else {return .None}
+    if body.id!=owned.body_id || body.cell!=owned.body_cell || !vloodx.shallow_fractional.hydrostatic_authored_replay(w.shallow,d,body) {return .None}
+    w.shallow_dynamics=.Some(move d)
+    w.shallow_public=true
+    w.shallow_hydro=.Some(body)
+    if !shallow_validate_owned(w) {return .None}
+    .Some(move w)
+}
+// Explicit originally authored fractional pool. Actual single water root
+// split into two isolated pockets before Dynamics/tick exists; no fake
+// transfer history and no duplicate mass. Body type 0 light release,
+// 1 light exact rest, 2 neutral immersed, 3 dense release.
+pub fn shallow_supported_hydrostatic_pool(case_id:u64)->Option<World> {
+    if case_id>3 {return .None}
+    let .Some(w)=new(5,5,5) else {return .None}
+    if !configure_edge(mut w,1000,9810) {return .None}
+    floor(mut w,1)
+    for i in [7u64,11,13,17,9,19] {if !put(mut w,(i%5).to_i64(),(i/5).to_i64(),1,4) {return .None}}
+    if !put(mut w,2,2,1,3) || !shallow_migrate(mut w,1) {return .None}
+    if !vloodx.shallow_fractional.hydrostatic_initial_split(mut w.shallow,12,14,128) {return .None}
+    w.next_id=vloodx.shallow_fractional.next_id(w.shallow)
+    if !shallow_enable_transient(mut w) {return .None}
+    w.shallow_public=true
+    let density=if case_id<2 {500.0}else if case_id==2 {1000.0}else{1500.0}
+    let z=if case_id==0 {0.025}else if case_id==1 {0.035}else if case_id==2 {0.01}else{0.035}
+    if !shallow_attach_hydrostatic(mut w,2,2,0.0025,0.04,density,z,0.0) {return .None}
+    .Some(move w)
+}
+priv fn hydro_add_box(mut boxes:Vec<ShallowHydroBox>,x0:f64,x1:f64,y0:f64,y1:f64,z0:f64,z1:f64,body:bool,index:u64) {
+    if x1>x0 && y1>y0 && z1>z0 {boxes.push(.{lo:vloodx.contact3d.v(x0,y0,z0),hi:vloodx.contact3d.v(x1,y1,z1),body,frame_owner_index:index})}
+}
+// Single source of actual pick/raster geometry: disjoint rectangular
+// water ring plus center below and above the prism. Never fill water
+// into the displaced prism volume.
+pub fn shallow_hydro_boxes(w:World)->Option<Vec<ShallowHydroBox>> {
+    let .Some(b)=shallow_native_body_view(w) else {return .None}
+    let dx=w.edge_dmm.to_f64()/10000.0
+    let x0=(b.physics.cell%w.width).to_f64()*dx
+    let y0=(b.physics.cell/w.width).to_f64()*dx
+    let x1=x0+dx;let y1=y0+dx
+    let z0=w.shallow_z.to_f64()*dx
+    let n=(dx-b.footprint_edge_m)*0.5
+    let a=x0+n;let c=x1-n;let l=y0+n;let h=y1-n
+    let owner=w.shallow_z*w.width*w.depth+b.physics.cell+1
+    let top=b.surface_m
+    let boxes:Vec<ShallowHydroBox>=[]
+    hydro_add_box(mut boxes,x0,a,y0,y1,z0,top,false,owner)
+    hydro_add_box(mut boxes,c,x1,y0,y1,z0,top,false,owner)
+    hydro_add_box(mut boxes,a,c,y0,l,z0,top,false,owner)
+    hydro_add_box(mut boxes,a,c,h,y1,z0,top,false,owner)
+    hydro_add_box(mut boxes,a,c,l,h,z0,std.num.min(b.bottom_m,top),false,owner)
+    hydro_add_box(mut boxes,a,c,l,h,std.num.max(b.top_m,z0),top,false,owner)
+    hydro_add_box(mut boxes,a,c,l,h,b.bottom_m,b.top_m,true,b.frame_owner_index)
+    .Some(move boxes)
+}
+// Axis-aligned rectangular prism projected using exactly the same
+// isometric camera and depth equation as native cube(). Body ring is
+// a disjoint box decomposition, not a painted flat-water overlay.
+priv fn hydro_rect(mut f:Film,u0:f64,u1:f64,v0:f64,v1:f64,z0:f64,z1:f64,owner:u64,color:u64,light:u64) {
+    let s=f.scale
+    let sx0=f.ox+(u0-v1)*s;let sx1=f.ox+(u1-v0)*s
+    let sy0=f.oy+((u0+v0)*0.49-z1*0.94)*s
+    let sy1=f.oy+((u1+v1)*0.49-z0*0.94)*s
+    if sx1<=0.0 || sx0>=f.view.width.to_f64() || sy1<=f.clip_y0.to_f64() || sy0>=f.clip_y1.to_f64() {return}
+    let left=std.num.max(0,sx0.to_i64()).to_u64();let right=std.num.min(f.view.width,(sx1+1.0).to_u64())
+    let low=std.num.max(f.clip_y0.to_i64(),sy0.to_i64()).to_u64();let high=std.num.min(f.clip_y1,(sy1+1.0).to_u64())
+    let k=0.94/(2.0*0.49)
+    let paint=(owner*4)<<24
+    let roof=paint+tint(color,light)
+    let side_u=paint+(1u64<<24)+tint(color,light*64/100)
+    let side_v=paint+(2u64<<24)+tint(color,light*83/100)
+    f.faces+=3
+    for y in low..high {for x in left..right {
+        let xx=(x.to_f64()+0.5-f.ox)/s
+        let yy=(y.to_f64()+0.5-f.oy)/s/0.49
+        let ub=0.5*(xx+yy);let vb=0.5*(-xx+yy)
+        let enter=std.num.max(z0,std.num.max((u0-ub)/k,(v0-vb)/k))
+        let zu=(u1-ub)/k;let zv=(v1-vb)/k
+        let exit=std.num.min(z1,std.num.min(zu,zv))
+        if exit<=enter {continue}
+        let u=ub+k*exit;let v=vb+k*exit
+        let depth=u+v+exit*0.98/0.94
+        let pixel=if exit==z1 {roof}else if exit==zu {side_u}else{side_v}
+        write_pixel(mut f,y*f.view.width+x,depth,pixel)
+    }}
+}
+priv fn shallow_hydro_render(w:World,mut f:Film,v:View)->bool {
+    let .Some(b)=shallow_native_body_view(w) else {return false}
+    let .Some(boxes)=shallow_hydro_boxes(w) else {return false}
+    let dx=w.edge_dmm.to_f64()/10000.0
+    let x=b.physics.cell%w.width
+    let y=b.physics.cell/w.width
+    let z=w.shallow_z
+    let shade:u64=if v.shadows && occluded(w,x,y,z) {168}else{256}
+    let water=water_light(w,x,y,z,b.surface_m/dx,v.turn,shade,0.5,0.5)
+    for box in boxes {
+        let x0=box.lo.x/dx;let x1=box.hi.x/dx;let y0=box.lo.y/dx;let y1=box.hi.y/dx
+        let u0=if v.turn==0 {x0}else if v.turn==1 {y0}else if v.turn==2 {w.width.to_f64()-x1}else{w.depth.to_f64()-y1}
+        let u1=if v.turn==0 {x1}else if v.turn==1 {y1}else if v.turn==2 {w.width.to_f64()-x0}else{w.depth.to_f64()-y0}
+        let v0=if v.turn==0 {y0}else if v.turn==1 {w.width.to_f64()-x1}else if v.turn==2 {w.depth.to_f64()-y1}else{x0}
+        let v1=if v.turn==0 {y1}else if v.turn==1 {w.width.to_f64()-x0}else if v.turn==2 {w.depth.to_f64()-y0}else{x1}
+        hydro_rect(mut f,u0,u1,v0,v1,box.lo.z/dx,box.hi.z/dx,box.frame_owner_index,if box.body {0xd9895b}else{water},256)
+    }
+    f.cells+=2
+    true
+}

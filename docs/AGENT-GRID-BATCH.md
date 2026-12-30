@@ -130,3 +130,16 @@ The actual exact PR #42 native release binary was independently built against cl
 | 512 | 115.606 → 1.279 ms (90.4×) | 73.709 → 1.279 ms (57.6×) | 163.800 / 102.574 → 4.123 ms |
 
 At 512 inserts, 513 RPCs become three and total wire traffic drops by 148.4× versus full responses and 103.7× versus compact responses. Single edits remain better on the existing route. No whole-engine or native simulation FPS improvement is implied. [Exact-head independent trace](evidence/benchmarks/2026-12-30-agent-grid-batch/results-exact-main.json).
+
+### Unified owning hydrostatic route
+
+The existing world tool keeps its batch admission and single accepted
+insertion mutator. When the explicit supported hydrostatic authority is
+available, one raw structured key-presence check precedes every dispatch:
+the four batch fields are exclusive to grid_put_batch, hydrostatic_case_id
+to shallow_create_hydrostatic_pool, and obstacle to shallow_create_pool.
+Irrelevant values AND explicit null reject before mutations, checkpoint
+transfer/residency serials or clock changes. The matched correctness-only
+1/64/512 validation retains the native checkpoint, full/compact snapshot,
+RGB/owner frame and continuation hashes. Historical performance numbers
+are not new measurements of the unified source.
