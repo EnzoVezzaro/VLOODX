@@ -633,13 +633,17 @@ priv fn pack_film(f:Film,start:u64,history:FrameHistory,base:u64)->Frame {
 
 pub struct FrameHistory {
     priv previous:Vec<u64>
+    // Disposable workspace, independent of the delta base. At full HD
+    // these two vectors retain at most 2 * 2,073,600 eight-byte samples.
+    priv mixed_depth:Vec<f64>
+    priv mixed_spare:Vec<u64>
     priv serial:u64
     priv width:u64
     priv height:u64
 }
 
 pub fn empty_history()->FrameHistory {
-    FrameHistory { previous:[],serial:0,width:0,height:0 }
+    FrameHistory { previous:[],mixed_depth:[],mixed_spare:[],serial:0,width:0,height:0 }
 }
 
 pub fn raster(mut w:World,v:View)->Option<Frame> {
@@ -767,14 +771,24 @@ priv fn independent_cube(mut f:Film,u:f64,v:f64,top:f64,size:f64,owner:u64,roof_
         // far; a conservative epsilon retains identical floating ties.
         let bound=far+0.00000001
         let side=if q>=0.0 {a} else {b}
-        for y in y0..y1 {
+        // y + 0.5 < seam iff y < ceil(seam - 0.5). Clamp before
+        // converting negative boundaries to unsigned row indices.
+        let split=std.num.max(y0,std.num.min(y1,std.num.max(0,(seam-0.5).ceil().to_i64()).to_u64()))
+        let grid=f.view.grid && s>4.0
+        for y in y0..split {
             let k=y*width+x
             if f.depth[k]>bound {continue}
             let py=y.to_f64()+0.5
-            if py<start || py>=end {continue}
-            let d=if py<seam {base+(py-cy)/(0.49*scale)} else {far-(py-seam)*0.98/(0.94*0.94*scale)}
-            let pixel=if py<seam {roof} else {side}
-            if f.view.grid && s>4.0 && (py-start<0.85 || (py>=seam && py-seam<0.85)) {pixel=(pixel>>24<<24)+0x243446}
+            let d=base+(py-cy)/(0.49*scale)
+            let pixel=if grid && py-start<0.85 {(roof>>24<<24)+0x243446} else {roof}
+            if d>f.depth[k] || (d==f.depth[k] && pixel>f.pixels[k]) {f.depth[k]=d;f.pixels[k]=pixel}
+        }
+        for y in split..y1 {
+            let k=y*width+x
+            if f.depth[k]>bound {continue}
+            let py=y.to_f64()+0.5
+            let d=far-(py-seam)*0.98/(0.94*0.94*scale)
+            let pixel=if grid && py-seam<0.85 {(side>>24<<24)+0x243446} else {side}
             if d>f.depth[k] || (d==f.depth[k] && pixel>f.pixels[k]) {f.depth[k]=d;f.pixels[k]=pixel}
         }
     }
@@ -1020,10 +1034,25 @@ priv fn mixed_shape(mut f:Film,w:World,pitch:f64,position:vloodx.particle_fluid.
     independent_cube(mut f,u,v,top,size,index*4,tint(color,light),tint(color,light*64/100),tint(color,light*83/100))
     f.cells+=1
 }
-priv fn mixed_body_film(w:World,v:View)->Option<Film> {
+priv fn mixed_body_film(w:World,v:View,mut history:FrameHistory)->Option<Film> {
     let .Some(s)=mixed_snapshot(w) else {return .None}
     let .Some(vapor)=mixed_vapor_snapshot(w) else {return .None}
-    let f=camera(w,v)
+    let f=camera_geometry(w,v)
+    let count=v.width*v.height
+    // Drop mismatched storage before growing either buffer. Equal-area
+    // reshapes are safe because every sample is initialized again.
+    if history.mixed_depth.len()!=count {history.mixed_depth=[]}
+    if history.mixed_spare.len()!=count {history.mixed_spare=[]}
+    if history.mixed_depth.len()==count {
+        f.depth=move history.mixed_depth
+        history.mixed_depth=[]
+        f.depth.items.fill(-10000.0)
+    } else {f.depth=Vec.filled(count,-10000.0)}
+    if history.mixed_spare.len()==count {
+        f.pixels=move history.mixed_spare
+        history.mixed_spare=[]
+        f.pixels.items.fill(0x101b28)
+    } else {f.pixels=Vec.filled(count,0x101b28)}
     f.mixed_mode=true
     // Mixed parcels and collider cubes expose one actual shape per body,
     // never pretend to have grid microtiles or optical surface subdivisions.
@@ -1073,11 +1102,15 @@ pub fn view_valid(v:View)->bool {
         v.zoom<1 || v.zoom>16000 || v.pan_x< -100000 || v.pan_x>100000 || v.pan_y< -100000 || v.pan_y>100000)
 }
 priv fn draw_native_film(mut w:World,v:View)->Option<Film> {
+    let scratch=empty_history()
+    draw_frame_film(mut w,v,mut scratch)
+}
+priv fn draw_frame_film(mut w:World,v:View,mut history:FrameHistory)->Option<Film> {
     if w.shallow_public {return shallow_public_film(mut w,v)}
     if w.shallow_mode {return .None}
     if w.oriented_mode {return .None}
-    if w.mixed_mode {return mixed_body_film(w,v)}
     if !view_valid(v) {return .None}
+    if w.mixed_mode {return mixed_body_film(w,v,mut history)}
     if w.cube_mode { return .Some(independent_body_film(w,v)) }
     if rigid_scene(w) { return .Some(rigid_film(w,v)) }
     let _=rebuild(mut w)
@@ -1359,6 +1392,12 @@ priv fn finish_native_frame(w:World,move f:Film,mut history:FrameHistory,base:u6
     history.serial=result.serial
     history.width=f.view.width
     history.height=f.view.height
+    // Only rotate the old pixels after packing has consumed the delta base.
+    if f.mixed_mode {
+        history.mixed_depth=move f.depth
+        if history.previous.len()==f.pixels.len() {history.mixed_spare=move history.previous}
+        else {history.mixed_spare=[]}
+    } else {history.mixed_depth=[];history.mixed_spare=[]}
     history.previous=move f.pixels
     if w.linked {
         let stats=vloodx.microcells.stats(w.fine)
@@ -1372,7 +1411,7 @@ priv fn finish_native_frame(w:World,move f:Film,mut history:FrameHistory,base:u6
 }
 pub fn next_frame(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> {
     let start=std.perf.now_ns()
-    let .Some(f)=draw_native_film(mut w,v) else {return .None}
+    let .Some(f)=draw_frame_film(mut w,v,mut history) else {return .None}
     .Some(finish_native_frame(w,move f,mut history,base,start))
 }
 pub fn next_frame_parallel(mut w:World,v:View,mut history:FrameHistory,base:u64)->Option<Frame> needs {std.tasks.Tasks} {
@@ -1627,6 +1666,36 @@ priv fn mixed_roof_seen(r:NativeRaster,index:u64,color:u64)->bool {
     let rgb=tint(color,270)
     for p in r.pixels {if p>>24==tag && p&0xffffff==rgb {return true}}
     false
+}
+
+test "mixed frame scratch resets across movement reshape invalid views and mode changes" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure(mut w,200,9810)
+    assert put(mut w,2,2,2,4) && put(mut w,5,5,4,3)
+    assert migrate_mixed(mut w,1000)
+    let h=empty_history()
+    let v=View{width:160,height:120,turn:0,zoom:1000,pan_x:0,pan_y:0,grid:false,shadows:true,detail:8}
+    let serial=0u64
+    for i in 0..6 {
+        if i==2 {v.pan_y=1000}
+        if i==3 {v.pan_y=0;v.width=120;v.height=160}
+        if i==4 {v.width=200;v.height=150}
+        step(mut w,true)
+        let .Some(frame)=next_frame(mut w,v,mut h,serial) else {assert false;return}
+        let .Some(raw)=raster_buffer(mut w,v) else {assert false;return}
+        assert raw.pixels==h.previous && h.mixed_depth.len()==v.width*v.height
+        assert frame.delta==(i==1 || i==2 || i==5)
+        if i==2 {assert frame.visible_pixels==0}
+        if i==1 || i==5 {assert h.mixed_spare.len()==h.previous.len()}
+        serial=frame.serial
+    }
+    v.width=1921
+    assert next_frame(mut w,v,mut h,serial).is_none() && h.serial==serial
+    assert raster_buffer(mut w,v).is_none()
+    v.width=200
+    let .Some(other)=new(8,8,8) else {assert false;return}
+    assert next_frame(mut other,v,mut h,0).is_some()
+    assert h.mixed_depth.len()==0 && h.mixed_spare.len()==0
 }
 
 test "mixed full cube depth rejection preserves clipped pixels grid and owner ties" {
