@@ -6,9 +6,9 @@ The owner is advancing engine code separately. This distribution work is based e
 | --- | --- |
 | GitHub Releases | Public v0.8.0 pre-alpha; Linux x64 and macOS ARM64 archives and release checksum downloaded and verified. |
 | GitHub Pages | Public landing, Matter Lab and interim Bloodshot film already published. |
-| Product Hunt | Private draft created, approved icon and 3 authentic native-render gallery images saved. No date booked or public launch yet. Owner chooses date and confirms final scheduling. |
-| MCPB | Locally built from both actual public archives, verified SHA and manifest, Linux x64 native stdio smoke passed; Apple Silicon Mach-O verified, host client install not tested. Pending release asset upload. |
-| MCP Registry | Candidate server.json validates against the official schema. Do not publish until the exact MCPB is publicly downloadable, checksum verified, and publisher authorization confirmed. |
+| Product Hunt | Owner confirmed launch scheduled for Dec 31 at 00:01 Pacific / 03:01 Eastern. Approved icon and 3 authentic native-render gallery images saved. Public listing not yet live. |
+| MCPB | [Published](https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.0/vloodx-v0.8.0-native.mcpb) on v0.8.0; fresh anonymous download matched SHA. Linux x64 and Apple Silicon M2 runtime smoke passed; specific desktop-client import not tested. |
+| MCP Registry | Candidate server.json validated; asset publicly verified. Exact 0.8.0 manual OIDC publication workflow prepared; registry entry still unlisted pending successful run. |
 | Other official channels | See CHANNELS.md. No claim of submission without receipt or listing without live link. |
 
 ## Gallery
@@ -29,5 +29,9 @@ python3 docs/distribution/packages/smoke-mcpb.py /tmp/mcpb/vloodx-v0.8.0-native.
 
 - Linux smoke: unpack in a directory with spaces; preserve executable bits; verify both native binary digests; JSON-RPC initialize reported vloodx 0.8.0, tools/list returned 16 native tools; capabilities query, ordinary 8×8×8 world creation, put, step and inspect returned stable ID 1 and material 2 at the ground. No network or weapon-specific operations.
 - Schema check: official MCPB 0.3 manifest and registry server schema 2025-12-11 validated with JSON Schema.
-- Exact bundle: 3,685,113 bytes, SHA-256 `c9d4293174a1e87fc84f1fddfa9f49bc3561f92e644850fb040f11552fbcc4c4`. Build is deterministic for these pinned bytes and Python ZIP compression implementation. The registry manifest deliberately points to the intended release asset, pending actual publication verification.
-- Support not yet proved: import by a specific desktop client or local Mac runtime; the underlying public native Mac release was already built through official CI. Release metadata is not a certification of every client.
+- Exact bundle: 3,685,113 bytes, SHA-256 `c9d4293174a1e87fc84f1fddfa9f49bc3561f92e644850fb040f11552fbcc4c4`. Build is deterministic for these pinned bytes and Python ZIP compression implementation. The registry manifest points to the now-published asset; anonymous download returned the exact expected SHA.
+- Support not yet proved: import by a specific desktop client. Apple Silicon M2 native launch and the same seven-response JSON-RPC smoke passed with ID 1 and material 2; no user settings or engine code changed. Release metadata is not a certification of every client.
+
+## Registry publication
+
+The one-time manual workflow `.github/workflows/publish-mcp-v080.yml` posts only this exact already-published v0.8.0 package, from main, using narrowly scoped GitHub OIDC. It verifies the package SHA and the official publisher signature, checks for existing identical metadata, rejects a conflicting version, and verifies the public registry entry after publication. No repository token or registry secret is transferred. No automatic PR or tag publishing.
