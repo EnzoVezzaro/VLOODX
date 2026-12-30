@@ -2,6 +2,11 @@
 
 Original independent source audit of `b10766e`; first-table implementation status refreshed at PR21 `693ce284a98d3b967978e0d0eb10d23256d83a9e` (2026-12-29). This is a **release acceptance checklist**, not a claim that all functionality is implemented. The [engine evidence plan](ENGINE-EVIDENCE-PLAN.md) governs scientific qualification. The independent status below uses code, checked-in benchmark artifacts and named tests. It does not rerun target-hardware performance or certify an exact current package.
 
+
+### Recent independently reviewed progress
+
+PR29–31 qualified bounded connected surface refill, exact high-zoom coverage, and ordinary finite spillway discharge. PR32 qualifies 48 native regions / 2,352 stable IDs across a C-to-fresh-MCP checkpoint and exact continued state, including malformed allocator/counter rejection, 16-tool discovery, and Linux/macOS ARM64 package CI. This does not qualify active-fluid halos, arbitrary regional resizing, general free-body flotation, or a production release. See [regional host](NATIVE-REGIONIZED-HOST.md), [material gate](MATERIAL-WORLD-GATE.md) and [finite spillway](NATIVE-SPILLWAY-HYDRAULICS.md). Actual M2 camera-motion latency and exact pixel evidence are in [camera benchmark](M2-HIGH-ZOOM-CAMERA-BENCHMARK.md) and [demand-filled sampling](NATIVE-DEMAND-MATERIAL-SAMPLING.md). The 120 Hz p95 target remains unmet.
+
 ## Prioritized gates
 
 | Priority | Actual state / observed risk | Required production gate |
