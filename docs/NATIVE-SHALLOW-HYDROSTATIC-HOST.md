@@ -33,9 +33,9 @@ edits, resize, weather, native attach and arbitrary relabel are rejected.
 The unified native MCP route performs one structural JSON key-presence
 check before dispatch: hydrostatic_case_id is exclusive to the explicit
 hydrostatic create operation, obstacle to ordinary shallow create, and
-all four batch fields to grid_put_batch. An irrelevant value or explicit
+all four batch fields to grid_put_batch, and camera/pixel fields to their matching perspective operations. An irrelevant value or explicit
 null rejects before authority, checkpoint-transfer or ordinary mutation.
-The tool roster remains 16 and the union world operation enum has 91
+The tool roster remains 16 and the union world operation enum has 93
 entries; ordinary batch semantics and schema bounds remain unchanged.
 
 Managed same-thread C:
