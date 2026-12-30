@@ -1,0 +1,199 @@
+namespace vloodx.voxel
+
+// Exact native regional checkpoint. Caller owns storage and the single-owner
+// lease; a checkpoint is a document, not a second running world.
+pub const REGIONIZED_CHECKPOINT_LIMIT:u64=33554432
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RegionalSaveTile {id:u64,bounds:MixedTileBounds,checkpoint:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RegionalSave {
+    version:u64,width:u64,depth:u64,height:u64,pitch_dmm:u64,tick:u64,origin_tick:u64,origin_hz:u64,next_id:u64,
+    source_removed:u64,source_released:u64,source_contacts:u64,revision:u64,original_mass_kg:f64,original_energy_j:f64,
+    clock:vloodx.scheduler.ExactClockState,tiles:Vec<RegionalSaveTile>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RegionalEnvelope {payload:str,sha256:str}
+
+priv fn regionized_capture(w:RegionizedMixedWorld)->Option<RegionalSave> {
+    let tiles:Vec<RegionalSaveTile>=[]
+    // Preserve actual physical owner order (including after swap-remove).
+    for t in w.tiles {
+        let .Some(cp)=vloodx.mixed_world.save_checkpoint(t.world) else {return .None}
+        if cp.len()>524288 {return .None}
+        tiles.push(RegionalSaveTile{id:t.id,bounds:t.bounds,checkpoint:move cp})
+    }
+    .Some(RegionalSave{version:1,width:w.width,depth:w.depth,height:w.height,pitch_dmm:w.pitch_dmm,tick:w.tick,origin_tick:w.origin_tick,origin_hz:w.origin_hz,next_id:w.next_id,
+        source_removed:w.source_removed,source_released:w.source_released,source_contacts:w.source_contacts,revision:w.revision,original_mass_kg:w.original_mass_kg,original_energy_j:w.original_energy_j,
+        clock:vloodx.scheduler.exact_clock_state(w.clock),tiles:move tiles})
+}
+priv fn regional_encode(p:RegionalSave)->Option<str> {
+    let s=std.json.encode(p)
+    let out=std.json.encode(RegionalEnvelope{sha256:grid_digest(s),payload:move s})
+    if out.len()>REGIONIZED_CHECKPOINT_LIMIT {return .None}
+    .Some(move out)
+}
+pub fn save_regionized_mixed(w:RegionizedMixedWorld)->Option<str> {
+    let .Some(p)=regionized_capture(w) else {return .None}
+    regional_encode(p)
+}
+priv fn region_bounds_overlap(a:MixedTileBounds,b:MixedTileBounds)->bool {
+    a.x0<b.x1&&b.x0<a.x1&&a.y0<b.y1&&b.y0<a.y1
+}
+priv fn restore_regionized(p:RegionalSave)->Option<RegionizedMixedWorld> {
+    if p.version!=1||p.width<1||p.depth<2||p.height<1||p.width>192||p.depth>128||p.height>96||
+       p.pitch_dmm<200||p.pitch_dmm>4000||p.width*p.pitch_dmm>800000||p.depth*p.pitch_dmm>800000||p.height*p.pitch_dmm>800000||
+       p.width*p.depth*p.height>1048576||p.tick>1000000000||p.origin_tick>p.tick||
+       (p.origin_hz!=60&&p.origin_hz!=vloodx.microcells.rate(p.pitch_dmm))||
+       p.next_id<2||p.next_id>1000000000000||p.source_removed>COUNTER_LIMIT||p.source_released>COUNTER_LIMIT||p.source_contacts>COUNTER_LIMIT||p.tiles.len()==0||p.tiles.len()>REGIONIZED_TILE_LIMIT||p.revision>REGIONIZED_TILE_LIMIT-p.tiles.len()||
+       p.clock.hz!=120||p.clock.committed_ticks<p.tick-p.origin_tick||p.clock.committed_ticks>p.tick||
+       !std.f64.is_finite(p.original_mass_kg)||p.original_mass_kg<=0.0||!std.f64.is_finite(p.original_energy_j)||p.original_energy_j<0.0 {return .None}
+    let .Some(clock)=vloodx.scheduler.restore_exact_clock_state(p.clock) else {return .None}
+    let pitch=p.pitch_dmm.to_f64()/10000.0
+    let tiles:Vec<MixedTile>=[];let ids:Map<u64,bool>=Map.new();let area=0u64
+    let mass=0.0;let energy=0.0
+    for i in 0..p.tiles.len() {
+        let t=p.tiles[i];let b=t.bounds
+        if t.id==0||t.id>REGIONIZED_TILE_LIMIT||b.x0>=b.x1||b.y0>=b.y1||b.x1>p.width||b.y1>p.depth||t.checkpoint.len()>524288 {return .None}
+        for j in 0..i {if p.tiles[j].id==t.id||region_bounds_overlap(p.tiles[j].bounds,b) {return .None}}
+        area+=(b.x1-b.x0)*(b.y1-b.y0)
+        let .Some(local)=vloodx.mixed_world.load_checkpoint(t.checkpoint) else {return .None}
+        if !vloodx.mixed_world.region_partition_committed(local)||vloodx.mixed_world.ticks(local)!=p.tick-p.origin_tick||vloodx.mixed_world.nominal_edge(local)!=pitch {return .None}
+        let s=vloodx.mixed_world.snapshot(local);let e=tile_extent(b,pitch,p.height)
+        if s.bounds.x!=e.x||s.bounds.y!=e.y||s.bounds.z!=e.z {return .None}
+        for c in s.solids {if c.id==0||c.id>=p.next_id||ids.contains(c.id)||c.edge_m!=pitch {return .None};ids.insert(c.id,true)}
+        for q in s.water {if q.id==0||q.id>=p.next_id||ids.contains(q.id)||q.nominal_edge_m!=pitch {return .None};ids.insert(q.id,true)}
+        mass+=s.solid_mass_kg+s.water_mass_kg;energy+=s.stored_energy_j
+        tiles.push(MixedTile{id:t.id,bounds:b,world:move local})
+    }
+    if area!=p.width*p.depth||ids.len()==0||std.f64.abs(mass-p.original_mass_kg)>0.00000001*std.num.max(1.0,mass)||std.f64.abs(energy-p.original_energy_j)>0.00000001*std.num.max(1.0,energy) {return .None}
+    let out=RegionizedMixedWorld{width:p.width,depth:p.depth,height:p.height,pitch_dmm:p.pitch_dmm,tick:p.tick,origin_tick:p.origin_tick,origin_hz:p.origin_hz,next_id:p.next_id,
+        source_removed:p.source_removed,source_released:p.source_released,source_contacts:p.source_contacts,tiles:move tiles,clock,revision:p.revision,original_mass_kg:p.original_mass_kg,original_energy_j:p.original_energy_j}
+    for t in out.tiles {if !tile_boxes_safe(out,t.bounds,vloodx.mixed_world.stream_boxes(t.world)) {return .None}}
+    .Some(move out)
+}
+pub fn load_regionized_mixed(text:str)->Option<RegionizedMixedWorld> {
+    if text.len()>REGIONIZED_CHECKPOINT_LIMIT {return .None}
+    try {
+        let e=std.json.decode<RegionalEnvelope>(text)?
+        if grid_digest(e.payload)!=e.sha256 {return .None}
+        let p=std.json.decode<RegionalSave>(e.payload)?
+        restore_regionized(p)
+    } catch {std.json.Bad{..}=>.None}
+}
+
+// Only a full rectangular neighbor across a genuinely threatened face may
+// be merged. At most one ownership transition per bounded host call. If a
+// staged merge cannot admit a native physical tick, original state stays put.
+priv fn threatened_neighbor(w:RegionizedMixedWorld,a:MixedTile,b:MixedTile)->bool {
+    if merge_tile_bounds(a.bounds,b.bounds).is_none() {return false}
+    let .Some(boxes)=vloodx.mixed_world.region_partition_swept(a.world) else {return false}
+    let h=2.0*tile_pitch(w)+0.001;let e=tile_extent(a.bounds,tile_pitch(w),w.height)
+    for q in boxes {
+        if (a.bounds.x0==b.bounds.x1&&q.lo.x-h<=0.0)||(a.bounds.x1==b.bounds.x0&&q.hi.x+h>=e.x)||
+           (a.bounds.y0==b.bounds.y1&&q.lo.y-h<=0.0)||(a.bounds.y1==b.bounds.y0&&q.hi.y+h>=e.y) {return true}
+    }
+    false
+}
+pub fn advance_regionized_auto_merge(mut w:RegionizedMixedWorld,elapsed_ns:u64)->Option<RegionizedAdvance> {
+    let .Some(first)=advance_regionized_mixed(mut w,elapsed_ns) else {return .None}
+    if !first.blocked||first.steps!=0 {return .Some(first)}
+    let ids:Vec<u64>=[];for t in w.tiles {ids.push(t.id)};ids.sort()
+    for i in 0..ids.len() {for j in i+1..ids.len() {
+        let .Some(ai)=find_tile(w,ids[i]) else {return .Some(first)};let .Some(bi)=find_tile(w,ids[j]) else {return .Some(first)}
+        if !threatened_neighbor(w,w.tiles[ai],w.tiles[bi])&&!threatened_neighbor(w,w.tiles[bi],w.tiles[ai]) {continue}
+        let .Some(plan)=prepare_regionized_merge(w,ids[i],ids[j]) else {continue}
+        let .Some(cp)=save_regionized_mixed(w) else {return .Some(first)}
+        let .Some(candidate)=load_regionized_mixed(cp) else {return .Some(first)}
+        if !commit_regionized_merge(mut candidate,plan.first,plan.second,plan.token) {continue}
+        let .Some(next)=advance_regionized_mixed(mut candidate,0) else {continue}
+        if next.steps==0 {continue}
+        w=move candidate
+        return .Some(next)
+    }}
+    .Some(first)
+}
+
+test "native regional checkpoint exact restart and automatic bounded crossing" {
+    let .Some(w)=new(32,16,20) else {assert false;return}
+    assert configure_edge(mut w,1250,9810)
+    assert put(mut w,11,5,6,3)&&put(mut w,25,5,6,8)
+    w.cells[ix(w,11,5,6)].vx=64
+    let .Some(clock)=vloodx.scheduler.exact_clock(model_hz(w),2) else {assert false;return}
+    let .Some(plan)=prepare_regionized_mixed(w,16,clock) else {assert false;return}
+    let .Ok(r)=consume_regionized_mixed(move w,16,clock,plan.token) else {assert false;return}
+    let .Some(a)=advance_regionized_mixed(mut r,8333334) else {assert false;return}
+    assert a.steps==1&&a.clock.credit_units==80
+    let .Some(cp)=save_regionized_mixed(r) else {assert false;return}
+    assert load_regionized_mixed("x${cp}").is_none()
+    let .Some(restarted)=load_regionized_mixed(cp) else {assert false;return}
+    assert save_regionized_mixed(restarted)==.Some(cp.clone())
+    let .Some(p)=regionized_capture(r) else {assert false;return}
+    // Recomputed outer hashes do not bypass the source grid's native
+    // allocator/counter/domain bounds or exact clock admission.
+    p.next_id=1000000000001
+    let .Some(forged_next)=regional_encode(p) else {assert false;return}
+    assert load_regionized_mixed(forged_next).is_none()
+    p.next_id=3
+    p.source_removed=COUNTER_LIMIT+1
+    let .Some(forged_removed)=regional_encode(p) else {assert false;return}
+    assert load_regionized_mixed(forged_removed).is_none()
+    p.source_removed=0;p.source_released=COUNTER_LIMIT+1
+    let .Some(forged_released)=regional_encode(p) else {assert false;return}
+    assert load_regionized_mixed(forged_released).is_none()
+    p.source_released=0;p.source_contacts=COUNTER_LIMIT+1
+    let .Some(forged_contacts)=regional_encode(p) else {assert false;return}
+    assert load_regionized_mixed(forged_contacts).is_none()
+    p.source_contacts=0
+    let c=p.clock
+    p.clock.committed_ticks=p.tick+1
+    let .Some(forged_clock)=regional_encode(p) else {assert false;return}
+    assert load_regionized_mixed(forged_clock).is_none()
+    p.clock=c;p.clock.max_steps=33
+    let .Some(forged_steps)=regional_encode(p) else {assert false;return}
+    assert load_regionized_mixed(forged_steps).is_none()
+    p.clock=c
+    let origin=p.origin_hz;p.origin_hz=1000
+    let .Some(forged_origin)=regional_encode(p) else {assert false;return}
+    assert load_regionized_mixed(forged_origin).is_none()
+    p.origin_hz=origin
+    assert save_regionized_mixed(r)==.Some(cp.clone())
+    p.tiles[1].id=p.tiles[0].id
+    let .Some(forged)=regional_encode(p) else {assert false;return}
+    assert load_regionized_mixed(forged).is_none()
+    p.tiles[1].id=2;p.tiles[1].checkpoint=p.tiles[0].checkpoint.clone()
+    let .Some(duplicate)=regional_encode(p) else {assert false;return}
+    assert load_regionized_mixed(duplicate).is_none()
+    p.tiles[1].bounds=p.tiles[0].bounds
+    let .Some(overlap)=regional_encode(p) else {assert false;return}
+    assert load_regionized_mixed(overlap).is_none()
+    // Stop at a genuinely blocked frontier and restart with outstanding
+    // whole-tick credit before automatic merge.
+    let blocked=false
+    for _ in 0..200 {
+        let .Some(x)=advance_regionized_mixed(mut r,8333334) else {assert false;return}
+        let .Some(y)=advance_regionized_mixed(mut restarted,8333334) else {assert false;return}
+        assert x.steps==y.steps
+        if x.blocked {blocked=true;break}
+    }
+    assert blocked&&regionized_snapshot(r).clock.credit_units>=1000000000
+    let .Some(waiting)=save_regionized_mixed(r) else {assert false;return}
+    let .Some(loaded)=load_regionized_mixed(waiting) else {assert false;return}
+    restarted=move loaded
+    assert save_regionized_mixed(restarted)==.Some(waiting.clone())
+    let crossed=false
+    for _ in 0..240 {
+        let .Some(x)=advance_regionized_auto_merge(mut r,8333334) else {assert false;return}
+        let .Some(y)=advance_regionized_auto_merge(mut restarted,8333334) else {assert false;return}
+        assert x.steps==y.steps&&x.clock.credit_units==y.clock.credit_units
+        assert save_regionized_mixed(r)==save_regionized_mixed(restarted)
+        let .Some(p)=regionized_pose(r,1) else {assert false;return}
+        if p.center_m.x>2.05 {crossed=true;break}
+    }
+    assert crossed&&regionized_snapshot(r).tiles.len()==1&&regionized_snapshot(r).revision==1
+    let .Some(last)=save_regionized_mixed(r) else {assert false;return}
+    let .Some(restored)=load_regionized_mixed(last) else {assert false;return}
+    assert save_regionized_mixed(restored)==.Some(last.clone())
+}

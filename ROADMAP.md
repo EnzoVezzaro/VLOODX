@@ -73,7 +73,7 @@ Source snapshot reviewed: PR21 `693ce28` (development source, not a published st
 - [ ] GPU compute/render backend and scalar conformance suite.
 
 ## M9 — Developer SDK and agent tooling
-- [x] Native headless 3D CLI, experimental C ABI 1, 15 scoped development MCP tools, installer/agent helper and skills.
+- [x] Native headless 3D CLI, experimental C ABI 1, 16 scoped development MCP tools, installer/agent helper and skills.
 - [ ] Stable versioned C ABI, host bindings, ownership and thread-safety rules.
 - [ ] CLI for import, validate, simulate, inspect, benchmark, replay and package.
 - [ ] Full MCP tool/resource/prompt coverage with authorization and resource limits.

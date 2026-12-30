@@ -47,7 +47,7 @@ vloodx-agent setup codex # opt-in: register MCP + integration skill
 
 For headless native 3D automation, pipe a bounded JSON world batch into `vloodx world`; see [CLI world workflow](docs/HEADLESS-WORLD-CLI.md).
 
-Agents can call the bundled native MCP tools `vloodx_simulate` and `vloodx_world` to create, edit, step and inspect isolated state. Development source at PR21 (`693ce28`) declares 15 native tools, including `vloodx_stream` for bounded empty regions, isolated sleeping-stone pages and strictly inactive cold-liquid paging. Consult capability discovery rather than assuming the published pre-alpha package has these additions. Always query `vloodx_capabilities` for the actual version and supported world operations. See the [agent-first integration guide](docs/INTEGRATE.md) and [MCP contract](agent/mcp/README.md). Registration is explicit; the installer does not change your agent settings. Use `vloodx-agent teardown codex|claude` to remove only a registration created by the helper and left unchanged.
+Agents can call the bundled native MCP tools `vloodx_simulate` and `vloodx_world` to create, edit, step and inspect isolated state. Development source declares 16 native tools, including `vloodx_stream` for bounded empty regions, isolated sleeping-stone pages and strictly inactive cold-liquid paging, and `vloodx_regionized` for bounded native cold regional ownership and checkpoint restart. Consult capability discovery rather than assuming the published pre-alpha package has these additions. Always query `vloodx_capabilities` for the actual version and supported world operations. See the [agent-first integration guide](docs/INTEGRATE.md) and [MCP contract](agent/mcp/README.md). Registration is explicit; the installer does not change your agent settings. Use `vloodx-agent teardown codex|claude` to remove only a registration created by the helper and left unchanged.
 
 ### Embed Vloodx in your application
 
@@ -87,7 +87,7 @@ Source audit: PR21 [`693ce28`](https://github.com/EnzoVezzaro/vloodx/commit/693c
 
 See [production readiness](docs/PRODUCTION-READINESS.md), [scientific conformance](docs/SEEDED-SCIENTIFIC-CONFORMANCE.md), [stream contract](docs/NATIVE-MIXED-STREAM-HOST.md), [axial elasticity](docs/NATIVE-AXIAL-MATERIAL-ELASTICITY.md), and [measured performance](docs/PERFORMANCE-120-PLAN.md).
 
-Ordinary lattice water supports conservative [connected surface refill](docs/NATIVE-WATER-REFILL.md) and bounded [finite gravity-driven spillway flow](docs/NATIVE-SPILLWAY-HYDRAULICS.md). General dry fractional wetting and free-body flotation remain open [material qualification gates](docs/MATERIAL-WORLD-GATE.md). The [native high-zoom coverage contract](docs/NATIVE-HIGH-ZOOM-COVERAGE.md) documents physical geometry, exact ownership and optional SI material shading; no sustained 120 FPS claim is made.
+Ordinary lattice water supports conservative [connected surface refill](docs/NATIVE-WATER-REFILL.md) and bounded [finite gravity-driven spillway flow](docs/NATIVE-SPILLWAY-HYDRAULICS.md). General dry fractional wetting and free-body flotation remain open [material qualification gates](docs/MATERIAL-WORLD-GATE.md). The [native high-zoom coverage contract](docs/NATIVE-HIGH-ZOOM-COVERAGE.md) documents physical geometry, exact ownership and optional SI material shading; no sustained 120 FPS claim is made. See the [measured M2 camera-motion benchmark](docs/M2-HIGH-ZOOM-CAMERA-BENCHMARK.md) for current native latency and exact fixture.
 
 ## Physics
 

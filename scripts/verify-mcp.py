@@ -304,7 +304,7 @@ result = subprocess.run([server], input="\n".join(map(json.dumps,requests))+"\n"
 replies = {r["id"]:r for r in map(json.loads,result.stdout.splitlines()) if "id" in r}
 assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
 assert {"tools","resources","prompts"} <= replies[1]["result"]["capabilities"].keys()
-assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks","vloodx_cuboid","vloodx_xpbd","vloodx_oriented","vloodx_stream"}
+assert {t["name"] for t in replies[2]["result"]["tools"]} == {"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks","vloodx_cuboid","vloodx_xpbd","vloodx_oriented","vloodx_stream","vloodx_regionized"}
 a,b,c = [replies[i]["result"]["structuredContent"] for i in (3,4,5)]
 assert a == b
 assert a["pixels"] != c["pixels"]
@@ -398,6 +398,11 @@ assert result(315)["kind"]==1 and result(315)["mass_g"]==100
 assert len(result(320)["materials"])==28 and result(321)["name"]=="water" and replies[322]["result"]["isError"]
 assert {c["tool"] for c in result(323)["tools"]}=={t["name"] for t in replies[2]["result"]["tools"]}
 assert result(323)["source_only"] and result(323)["not_implemented"]
+regional_cap=next(c for c in result(323)["tools"] if c["tool"]=="vloodx_regionized")
+assert "64 tiles" in regional_cap["limit"] and "not arbitrary" in regional_cap["limit"]
+regional_schema=next(t["inputSchema"] for t in replies[2]["result"]["tools"] if t["name"]=="vloodx_regionized")
+assert regional_schema["additionalProperties"] is False
+assert set(regional_schema["properties"]["op"]["enum"])=={"status","source_create","prepare","open","snapshot","pose","advance","merge_prepare","merge_commit","checkpoint_prepare","checkpoint_export_chunk","checkpoint_import_begin","checkpoint_import_append","checkpoint_transfer_abort","retire_commit","load_commit"}
 print("PASS: native bounded shallow-water flow conserves volume, thermal sample mass/energy ledger, read-only material catalogue, actual MCP capability discovery.")
 assert result(330)["world"]["capacity"]==1_280_000_000_000 and result(333)["world"]["allocated_chunks"]==3
 assert result(334)["inside_world"] and result(334)["cell"]["id"]==2

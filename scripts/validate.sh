@@ -47,6 +47,7 @@ python3 scripts/verify-resource-lifecycle.py --cycles 12 --mcp-cycles 12
 python3 scripts/verify-sparse-mixed-bridge.py
 python3 scripts/verify-world-residency.py
 python3 scripts/verify-world-stream.py
+python3 scripts/verify-regionized-world.py
 python3 scripts/verify-world-cold-liquid-page.py
 python3 scripts/verify-mixed-baffle.py
 python3 scripts/verify-region-runtime.py
