@@ -4,7 +4,8 @@
 static int sequence(NSString *mode, NSString *length, NSString *fixture, NSString *file) {
     BOOL rain=[fixture isEqual:@"rain"];
     BOOL cpu=[mode isEqual:@"cpu"];
-    BOOL display=[mode isEqual:@"display"];
+    BOOL direct=[mode isEqual:@"direct"];
+    BOOL display=direct || [mode isEqual:@"display"];
     BOOL restore=[length isEqual:@"restore"];
     BOOL warm=[length isEqual:@"warm"];
     if ((!rain && ![fixture isEqual:@"grid"]) || (!cpu && !display && ![mode isEqual:@"verify"]) ||
@@ -50,7 +51,7 @@ static int sequence(NSString *mode, NSString *length, NSString *fixture, NSStrin
         NSMutableDictionary *r=[NSMutableDictionary dictionary];
         if (!host) host=[[VloodxPresenter alloc] initWithView:window.contentView device:device
             width:w height:h options:cpu ? VloodxCPUOnly : VloodxMetalStrict];
-        ok=[host submit:pixels count:n serial:i+1 verify:!cpu report:r];
+        ok=[host submit:pixels count:n serial:i+1 verify:!cpu && !direct report:r];
         double t3=CACurrentMediaTime();
         r[@"tick"]=@(vloodx_world_tick(world));
         r[@"model_ns"]=@((t1-t0)*1e9);
@@ -61,7 +62,7 @@ static int sequence(NSString *mode, NSString *length, NSString *fixture, NSStrin
         r[@"packed_sha256"]=digest(pixels,n*sizeof *pixels);
         r[@"device"]=device.name ?: [NSNull null];
         ok=ok && vloodx_world_tick(world)==tick+1 && ![r[@"fallback"] boolValue] &&
-           (cpu || [r[@"verified_pixels"] unsignedLongLongValue]==n);
+           (cpu || (direct ? [r[@"command_completed"] boolValue] && [r[@"readback_bytes"] unsignedLongLongValue]==0 : [r[@"verified_pixels"] unsignedLongLongValue]==n));
         if (display) {
             double stamp=[r[@"presented_time_s"] doubleValue];
             ok=ok && stamp>previous && [r[@"presented"] boolValue];

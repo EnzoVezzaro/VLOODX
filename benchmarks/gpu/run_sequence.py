@@ -34,7 +34,11 @@ def run():
     parser.add_argument("output", type=Path)
     parser.add_argument("--target", choices=["cpu", "verify", "display"], default="cpu")
     parser.add_argument("--abba", action="store_true", help="run FHD rain diagnostic after grid gate")
+    parser.add_argument("--paired-display", action="store_true",
+                        help="compare verified and direct display with identical native workloads")
     args = parser.parse_args()
+    if args.paired_display and not args.abba:
+        parser.error("--paired-display requires --abba")
     if args.abba and args.target != "display":
         parser.error("require confirmed display before rain series")
     sdk = args.sdk.resolve()
@@ -68,14 +72,14 @@ def run():
             for idx, row in enumerate(rows, 2 if duration == "restore" else 1):
                 if not row["accepted"] or row["tick"] != idx or row["fallback"]:
                     raise ValueError("invalid SDK frame")
-                if mode == "display" and not row["presented"]:
+                if mode in ("display", "direct") and not row["presented"]:
                     raise ValueError("display unconfirmed")
                 trace.append((idx, row["packed_sha256"], row.get("checkpoint_sha256"), row.get("floor_id")))
             return trace
 
         expected = collect("cpu", "short", "grid")
         saved = checkpoint.read_bytes()
-        for mode in dict.fromkeys(["cpu", args.target]):
+        for mode in dict.fromkeys(["cpu", args.target] + (["direct"] if args.paired_display else [])):
             if mode != "cpu" and collect(mode, "short", "grid") != expected:
                 raise ValueError("live packed pixels, ID or state mismatch")
             if checkpoint.read_bytes() != saved or collect(mode, "restore", "grid") != expected[1:2]:
@@ -84,7 +88,8 @@ def run():
             for duration, cycles in (("cold", 10), ("warm", 1)):
                 reference = None
                 for _ in range(cycles):
-                    for mode in ("cpu", "display", "display", "cpu"):
+                    pair = ("display", "direct") if args.paired_display else ("cpu", "display")
+                    for mode in (*pair, *reversed(pair)):
                         rows = collect(mode, duration, "rain")
                         if reference is not None and rows != reference:
                             raise ValueError("rain frame mismatch")
