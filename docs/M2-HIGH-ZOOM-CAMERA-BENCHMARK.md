@@ -20,7 +20,7 @@ No production changes or live Matter Lab modification. Free disk always >=3.10Gi
 
 ## Reproduce in isolated source trees
 
-The archived fixture files under `benchmarks/fixtures/highzoom-camera/` can be copied into an isolated archive of each exact source revision, not the live checkout. Use the same pinned native Blood 0.0.26 compiler, isolated build/cache, and eight native workers. Run the four binaries A/B/B/A sequentially on an idle M2; archive JSON lines and compare native state and full frame hashes. Use `summarize.py` on the four raw traces. The measured traces are retained as `benchmarks/results/m2-highzoom-camera-M*.jsonl`.
+The archived Blood fixture templates use `.blood.txt` so the normal compiler does not discover duplicate diagnostics. They can be copied into an isolated archive of each exact source revision, not the live checkout. Use the same pinned native Blood 0.0.26 compiler, isolated build/cache, and eight native workers. Run the four binaries A/B/B/A sequentially on an idle M2; archive JSON lines and compare native state and full frame hashes. Use `summarize.py` on the four raw traces. The measured traces are retained as `benchmarks/results/m2-highzoom-camera-M*.jsonl`.
 
 ```sh
 # With REPO containing both exact commits and HARNESS pointing to the fixtures.
@@ -28,8 +28,8 @@ mkdir -p "$WORK"
 for rev in c7ef46e e933d78; do
   mkdir -p "$WORK/$rev"
   git -C "$REPO" archive "$rev" | tar -x -C "$WORK/$rev"
-  cp "$HARNESS/voxel_moving_trace.blood" "$WORK/$rev/src/voxel_pr30_highzoom_trace_temp.blood"
-  cp "$HARNESS/native_trace.blood" "$WORK/$rev/src/native_pr30_highzoom_trace.blood"
+  cp "$HARNESS/voxel_moving_trace.blood.txt" "$WORK/$rev/src/voxel_pr30_highzoom_trace_temp.blood"
+  cp "$HARNESS/native_trace.blood.txt" "$WORK/$rev/src/native_pr30_highzoom_trace.blood"
   (cd "$WORK/$rev"; BLOOD_JOBS=1 BLOOD_CACHE_DIR="$WORK/cache-$rev" blood build vloodx.native_pr30_highzoom_trace.main --release --symbols -o "$WORK/$rev/native-highzoom-trace")
 done
 BLOOD_THREADS=8 "$WORK/c7ef46e/native-highzoom-trace" > MA1.jsonl
