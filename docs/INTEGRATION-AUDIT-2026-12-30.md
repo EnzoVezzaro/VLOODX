@@ -465,3 +465,99 @@ identifies the dominant current phase, the first implementation PR should
 change one bottleneck only, preserve the four Jacobi iterations and all
 participants, and pass the same 600-tick state/checkpoint/conservation gate
 before its before/after evidence is added here.
+
+
+## Performance north star: pursue structural 10×–100× opportunities
+
+The long-term ambition is to keep finding and validating large acceleration
+opportunities across VLOODX—not to stop after incremental improvements. A
+10×–100× result is a target for investigation, not a claim or a promise that
+every subsystem can achieve it. Large gains are most likely when an algorithm
+or representation removes repeated work, improves locality, reduces
+synchronization, or avoids evaluating inactive state.
+
+### Optimization principles
+
+1. **Measure the work, not just the function.** Attribute end-to-end frame/tick
+   time to simulation, neighbor construction, pressure, phase transitions,
+   thermal transport, region streaming, checkpointing, rendering, and host/API
+   overhead.
+2. **Search for algorithmic leverage first.** Before micro-optimizing arithmetic,
+   test whether work can be made incremental, spatially local, sparse,
+   hierarchical, batched, fused, cached with correct invalidation, or skipped
+   when state is unchanged.
+3. **Exploit temporal coherence safely.** Reuse stable topology, active sets,
+   contact candidates, dirty regions, and render data when validity can be
+   proven. Invalidation must be explicit and covered by adversarial tests.
+4. **Separate simulation from presentation.** Rendering, camera movement,
+   readback, and diagnostics must not trigger unnecessary physics work or
+   serialize independent pipelines.
+5. **Scale by active work.** Track cost against active cells/particles/contacts
+   as well as total world size. A sparse world should not pay dense-world costs.
+6. **Parallelize only after profiling.** Measure partitioning, scheduling,
+   synchronization, memory bandwidth and determinism costs. Parallel code that
+   merely moves the bottleneck or changes physical results is not a win.
+7. **Preserve scientific behavior.** No speedup is accepted by silently
+   reducing solver iterations, dropping participants, weakening conservation,
+   changing collision semantics, or lowering output quality. Any approximation
+   must be an explicit, separately qualified accuracy/performance mode.
+
+### Cross-engine optimization map
+
+| Subsystem | High-leverage opportunities to investigate | Required evidence |
+|---|---|---|
+| Dense fluids and pressure | Incremental neighbor topology; cell-linked or hierarchical search; reuse of stable pair sets; local pressure updates; SIMD-friendly SoA; fused passes where dependency-safe | Per-stage profile, exact state/checkpoint parity, mass/energy residuals, convergence and stability |
+| Sparse voxel/chunk storage | Better hash/index layout; compact hot/cold data; active-chunk iteration; batched queries/edits; cache-aware scans; allocator and page-residency reduction | Lookup/edit/scan throughput, occupancy scaling, peak RSS, checksums and boundary/halo parity |
+| Thermal and phase changes | Dirty-frontier propagation; local material-row specialization; event-driven updates where physically valid; reuse of conductivity/material data | Energy ledger, phase identity, latent heat and cross-boundary tests |
+| Rigid bodies and contacts | Broadphase hierarchy; persistent contact manifolds; swept bounds; island decomposition; warm starts with deterministic ordering | Contact/constraint parity, penetration and energy drift, dense and sparse scaling |
+| Granular and deformable matter | Active-frontier scheduling; chunk-local updates; conflict-free batches; material-specific kernels | Exact deterministic fixture results, settling/compaction behavior, conservation |
+| Rendering and camera | Visibility/occlusion culling; tile/strip raster work; incremental invalidation; lower-copy output; asynchronous readback; camera-space cache reuse | RGB/depth/owner parity, p50/p95/p99 at 720p/FHD/4K, cold and moving-camera traces |
+| Regions and streaming | Demand-driven activation; hierarchical residency; batched cross-region exchange; asynchronous persistence; avoiding global scans | Seam/halo continuity, restart/replay, bounded memory and latency under churn |
+| Checkpoints and replay | Incremental/delta snapshots; deduplicated immutable pages; parallel codec work; zero-copy serialization where safe | Byte-exact/lossless restore, continuation parity, encode/decode latency and peak memory |
+| Runtime, SDK and MCP | Batch APIs; fewer boundary crossings; caller-owned buffers; amortized validation; reduced copying and allocation | End-to-end application latency, lifecycle/rollback tests, stable IDs and API parity |
+
+### Benchmark ladder and targets
+
+Use several workload scales so an optimization cannot win only on a toy fixture:
+
+- **Kernel:** isolated operation and data-structure cost.
+- **Subsystem:** representative dense, sparse, boundary-heavy and worst-case fixture.
+- **World:** multi-material, multi-region 600+ tick evolution.
+- **End-to-end:** physics + render + camera + API/streaming, with realistic
+  resolution and interaction.
+- **Sustained:** long-running workloads that expose thermal/cache/allocator
+  drift and p95/p99 regressions.
+
+For each subsystem, maintain its own baseline and budgets. The current reference
+budgets remain 16.67 ms per tick/frame for 60 Hz and 8.33 ms for 120 Hz; they
+must be measured end-to-end as well as per-stage. Track throughput per active
+element, memory per active element, scaling curves, p50/p95/p99 and worst-case
+tails. A 100× kernel speedup is not an engine-level 100× improvement unless
+the complete workload benefits.
+
+### How a 100× claim is accepted
+
+A claimed 100× acceleration must name the exact operation and workload, show
+matched before/after runs on the same hardware and toolchain, publish raw
+samples and scaling curves, and pass all relevant correctness gates. Report
+whether the gain is kernel-only, subsystem-level or end-to-end. Include any
+trade-offs (memory, startup, accuracy, energy, determinism, device dependence).
+Where no 100× opportunity is found, record the measured ceiling and move to the
+next bottleneck rather than distorting the benchmark.
+
+### Ongoing discovery loop
+
+After each accepted improvement:
+
+1. Re-profile the full representative workload; the bottleneck may have moved.
+2. Inspect flamegraphs/counters and source paths for newly dominant costs.
+3. Search the repository's existing benchmark history and merged PRs before
+   proposing a change; mark solved paths as regression guards.
+4. Create one focused experiment and compare against a reproducible baseline.
+5. Add only validated results to this audit, then repeat across the next
+   highest-impact subsystem.
+
+This is an ongoing engineering objective, not a finite optimization checklist.
+The engine is not considered "fast enough" merely because one benchmark passes;
+the goal is scalable physical simulation and rendering with explicit, preserved
+correctness.
