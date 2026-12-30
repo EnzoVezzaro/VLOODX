@@ -4,6 +4,19 @@ namespace vloodx.voxel
 // authority. Masks: top=1, +X=2, -X=4, +Y=8, -Y=16. Buried cells pack as 0.
 // Each nonzero packed value is material*32 + visible face mask. A closed
 // bottom is not drawn by the fixed upper hemisphere camera.
+// A top water-material neighbor can expose a strip of the actual bank
+// or higher liquid column when its conserved head is below the nominal
+// voxel ceiling. Keep this potential face in the topology cache; native
+// water depth then occludes the submerged part on every frame. Depend on
+// material/occupancy only, so phase changes never leave a stale mask.
+priv fn exposed_lattice_side(w:World,i:u64,j:u64,plane:u64)->bool {
+    if w.cells[j].material==0 {return true}
+    if w.cells[j].material!=3 {return false}
+    if j+plane<w.cells.len() && w.cells[j+plane].material!=0 {return false}
+    // Neighboring unburied water tops already use their actual relative
+    // heights to close the interface in draw_cell_prepared.
+    w.cells[i].material!=3 || (i+plane<w.cells.len() && w.cells[i+plane].material!=0)
+}
 pub fn surface_mask(w:World,i:u64)->u64 {
     if i>=w.cells.len() || w.cells[i].material==0 { return 0 }
     let x=i%w.width
@@ -12,10 +25,10 @@ pub fn surface_mask(w:World,i:u64)->u64 {
     let plane=w.width*w.depth
     let mask:u64=0
     if z+1>=w.height || w.cells[i+plane].material==0 { mask+=1 }
-    if x+1>=w.width || w.cells[i+1].material==0 { mask+=2 }
-    if x==0 || w.cells[i-1].material==0 { mask+=4 }
-    if y+1>=w.depth || w.cells[i+w.width].material==0 { mask+=8 }
-    if y==0 || w.cells[i-w.width].material==0 { mask+=16 }
+    if x+1>=w.width || exposed_lattice_side(w,i,i+1,plane) { mask+=2 }
+    if x==0 || exposed_lattice_side(w,i,i-1,plane) { mask+=4 }
+    if y+1>=w.depth || exposed_lattice_side(w,i,i+w.width,plane) { mask+=8 }
+    if y==0 || exposed_lattice_side(w,i,i-w.width,plane) { mask+=16 }
     mask
 }
 
@@ -100,7 +113,18 @@ priv fn invalidate(mut w:World,i:u64) {
     if x%8==7 && x+1<w.width { mark_tile(mut w.mesh,k+1) }
     if y%8==0 && y>0 { mark_tile(mut w.mesh,k-nx) }
     if y%8==7 && y+1<w.depth { mark_tile(mut w.mesh,k+nx) }
-    if z%8==0 && z>0 { mark_tile(mut w.mesh,k-layer) }
+    if z%8==0 && z>0 {
+        let below=k-layer
+        mark_tile(mut w.mesh,below)
+        // A side mask beside water reads the water cell's upper neighbor.
+        // An edit on a lower-z tile boundary therefore also invalidates
+        // the horizontal neighbors of the cell below, including diagonal
+        // (x,z) or (y,z) tile seams. No corner in x and y is read.
+        if x%8==0 && x>0 {mark_tile(mut w.mesh,below-1)}
+        if x%8==7 && x+1<w.width {mark_tile(mut w.mesh,below+1)}
+        if y%8==0 && y>0 {mark_tile(mut w.mesh,below-nx)}
+        if y%8==7 && y+1<w.depth {mark_tile(mut w.mesh,below+nx)}
+    }
     if z%8==7 && z+1<w.height { mark_tile(mut w.mesh,k+layer) }
 }
 
@@ -209,5 +233,33 @@ test "cached terrain stays exact across waves, phase and occupancy edits" {
         let b=snapshot(w)
         assert a.runs==b.runs && a.surface_runs==b.surface_runs && a.phase_marks==b.phase_marks
         assert a.airborne_loose==b.airborne_loose && a.loose_cells==b.loose_cells
+    }
+}
+
+// The water-top dependency crosses two tile axes. The side of a real bank
+// at z=7 can change when a cell at z=8 above neighboring water is edited.
+test "water top side dependency invalidates diagonal lower tile seams" {
+    for turn in 0..4 {
+        let .Some(w)=new(17,17,10) else {assert false;return}
+        let wx:i64=if turn==0 {8} else if turn==1 {7} else {10}
+        let wy:i64=if turn==2 {8} else if turn==3 {7} else {10}
+        let bx:i64=if turn==0 {7} else if turn==1 {8} else {10}
+        let by:i64=if turn==2 {7} else if turn==3 {8} else {10}
+        let face:u64=if turn==0 {2} else if turn==1 {4} else if turn==2 {8} else {16}
+        assert put(mut w,bx,by,7,1)
+        assert put(mut w,wx,wy,7,3)
+        assert put(mut w,wx,wy,8,1)
+        let bank=ix(w,bx,by,7)
+        let before=cached_snapshot(mut w)
+        assert before.surface_runs==surface_runs(w)
+        assert (w.mesh.masks[bank].to_u64() & face)==0
+        assert erase(mut w,wx,wy,8)
+        let exposed=cached_snapshot(mut w)
+        assert exposed.surface_runs==surface_runs(w)
+        assert (w.mesh.masks[bank].to_u64() & face)!=0
+        assert put(mut w,wx,wy,8,3)
+        let covered=cached_snapshot(mut w)
+        assert covered.surface_runs==surface_runs(w)
+        assert (w.mesh.masks[bank].to_u64() & face)==0
     }
 }
