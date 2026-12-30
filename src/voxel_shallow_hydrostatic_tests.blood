@@ -1,0 +1,91 @@
+namespace vloodx.voxel
+
+priv fn hydro_box_volume(box:ShallowHydroBox)->f64 {
+    (box.hi.x-box.lo.x)*(box.hi.y-box.lo.y)*(box.hi.z-box.lo.z)
+}
+test "native owning hydrostatic body one normal clock exact water geometry frame ray and checkpoint" {
+    let .Some(w)=shallow_supported_hydrostatic_pool(0) else {assert false;return}
+    let .Some(initial)=shallow_native_body_view(w) else {assert false;return}
+    assert initial.physics.id!=0 && initial.frame_owner_index==w.cells.len()+1 && initial.physics.water_volume_q==128
+    assert host_world_contract(w).kind==7 && host_world_contract(w).operations==(2097152|16777216|256|16) && model_hz(w)==120
+    for _ in 0..12 {step(mut w,true)}
+    let .Some(b)=shallow_native_body_view(w) else {assert false;return}
+    assert w.tick==12 && b.physics.tick==12 && b.physics.id==initial.physics.id
+    assert b.bottom_m>initial.bottom_m
+    let .Some(cell)=shallow_cell(w,2,2,1) else {assert false;return}
+    assert cell.volume_q==128 && cell.top_m==b.surface_m && cell.fragments.len()==1
+    let .Some(boxes)=shallow_hydro_boxes(w) else {assert false;return}
+    let water=0.0;let solid=0.0
+    for box in boxes {if box.body {solid+=hydro_box_volume(box)}else{water+=hydro_box_volume(box)}}
+    assert std.f64.abs(water-b.physics.water_volume_m3)<1e-14
+    assert std.f64.abs(solid-b.footprint_edge_m*b.footprint_edge_m*(b.top_m-b.bottom_m))<1e-14
+    let top=vloodx.contact3d.v(b.center_x_m,b.center_y_m,0.45)
+    let down=vloodx.contact3d.v(0.0,0.0,-1.0)
+    let .Some(hit)=shallow_pick(w,top,down,1.0) else {assert false;return}
+    assert hit.cell.solid_id==b.physics.id && hit.cell.index+1==b.frame_owner_index && hit.cell.material==b.material
+    assert std.f64.abs(hit.distance_m-(0.45-b.top_m))<1e-12
+    let .Some(waterhit)=shallow_pick(w,vloodx.contact3d.v(0.205,0.205,0.45),down,1.0) else {assert false;return}
+    assert waterhit.cell.material==3 && waterhit.cell.volume_q==128 && waterhit.cell.solid_id==0
+    assert std.f64.abs(waterhit.distance_m-(0.45-b.surface_m))<1e-12
+    let views:u64=0
+    for turn in 0..4 {
+        let v=View{width:640,height:480,turn,zoom:1600,pan_x:0,pan_y:0,shadows:false,grid:false,detail:1}
+        let .Some(f)=draw_native_film(mut w,v) else {assert false;return}
+        let .Some(raw)=raster_buffer(mut w,v) else {assert false;return}
+        let history=empty_history()
+        let .Some(frame)=next_frame(mut w,v,mut history,0) else {assert false;return}
+        assert raw.pixels==f.pixels && raw.pixels==history.previous && frame.tick==12
+        let seen:u64=0
+        let wet:u64=0
+        for p in raw.pixels {if p>>26==b.frame_owner_index {seen+=1};if p>>26==cell.index+1 {wet+=1}}
+        assert seen>0 && wet>0
+        // Center of actual exposed prism roof maps to its packed owner
+        // and the same affine depth as exact body geometry.
+        let u=screen_u(w,2,2,turn)+0.5
+        let vv=screen_v(w,2,2,turn)+0.5
+        let topz=b.top_m/0.1
+        let px=(f.ox+(u-vv)*f.scale).to_u64()
+        let py=(f.oy+((u+vv)*0.49-topz*0.94)*f.scale).to_u64()
+        assert f.pixels[py*v.width+px]>>26==b.frame_owner_index
+        let expected=((py.to_f64()+0.5-f.oy)/f.scale+topz*0.94)/0.49+topz*0.98/0.94
+        assert std.f64.abs(f.depth[py*v.width+px]-expected)<1e-10
+        views+=1
+    }
+    assert views==4
+    let .Some(saved)=save_world(w) else {assert false;return}
+    assert !shallow_remove_water(mut w,2,2,1) && !shallow_lift_static(mut w,1,2,0,0,w.cells[36].id)
+    assert save_world(w)==.Some(saved.clone())
+    let .Some(host)=load_host_world(saved.clone()) else {assert false;return}
+    assert shallow_hydrostatic_authority(host)&&save_world(host)==.Some(saved.clone())
+    let .Some(restored)=load_world(saved.clone()) else {assert false;return}
+    assert save_world(restored)==.Some(saved) && shallow_hydrostatic_authority(restored)
+    for _ in 0..16 {step(mut w,true);step(mut restored,true)}
+    assert save_world(w)==save_world(restored) && w.tick==28
+}
+test "native owning hydrostatic body analytic light neutral and dense actual owner steps" {
+    let count:u64=0
+    for case_id in 0..4 {
+        let .Some(w)=shallow_supported_hydrostatic_pool(case_id) else {assert false;return}
+        let .Some(initial)=shallow_native_body_view(w) else {assert false;return}
+        for _ in 0..240 {step(mut w,true)}
+        let .Some(final)=shallow_native_body_view(w) else {assert false;return}
+        assert w.tick==240 && final.physics.tick==240 && initial.physics.id==final.physics.id
+        assert final.physics.water_volume_q==128 && final.physics.energy_ledger_residual_j<1e-8
+        assert final.physics.body_momentum_residual_kg_ms<1e-8 && final.physics.fluid_vertical_equilibrium_residual_kg_ms<1e-8
+        let .Some(saved)=save_world(w) else {assert false;return}
+        let .Some(restored)=load_world(saved.clone()) else {assert false;return}
+        assert save_world(restored)==.Some(saved)
+        if case_id==0 {assert final.bottom_m>initial.bottom_m}
+        if case_id==1 {assert std.f64.abs(final.physics.bottom_m-0.035)<1e-10}
+        if case_id==2 {assert std.f64.abs(final.physics.bottom_m-0.01)<1e-10 && std.f64.abs(final.physics.speed_ms)<1e-10}
+        if case_id==3 {assert final.physics.contact && final.physics.bottom_m==0.0 && final.physics.impacts==1 && final.physics.impact_loss_j>0.0}
+        // Submerged neutral/dense have actual water above the body, so
+        // the overhead ray must not falsely pick through it.
+        if case_id>=2 {
+            let .Some(hit)=shallow_pick(w,vloodx.contact3d.v(final.center_x_m,final.center_y_m,0.45),vloodx.contact3d.v(0.0,0.0,-1.0),1.0) else {assert false;return}
+            assert hit.cell.material==3 && hit.cell.solid_id==0 && std.f64.abs(hit.cell.top_m-final.surface_m)<1e-12
+        }
+        count+=1
+    }
+    assert count==4
+}

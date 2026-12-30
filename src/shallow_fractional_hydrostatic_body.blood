@@ -1,0 +1,361 @@
+namespace vloodx.shallow_fractional
+
+// Bounded quasi-static vertical body in the SAME actual shallow World.
+// One fluid column physically isolated by native static/domain walls,
+// centered vertical prism, fixed horizontal footprint. No duplicate
+// water volume, no vertical fluid inertia, waves, rotation or arbitrary
+// wet-body horizontal coupling. Body state is additive to W/D only.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HydroBody {
+    pub id:u64,pub cell:u64,pub tick:u64,pub start_tick:u64,pub footprint_m2:f64,pub length_m:f64,pub density_kg_m3:f64,
+    pub bottom_m:f64,pub speed_ms:f64,pub contact:bool,pub initial_q:u64,
+    pub initial_energy_j:f64,pub initial_momentum_kg_ms:f64,
+    pub pressure_impulse_kg_ms:f64,pub body_gravity_impulse_kg_ms:f64,pub support_impulse_kg_ms:f64,
+    pub fluid_pressure_impulse_kg_ms:f64,pub fluid_gravity_impulse_kg_ms:f64,pub fluid_bed_impulse_kg_ms:f64,
+    pub impact_loss_j:f64,pub impacts:u64
+}
+@derive(Copy)
+priv struct HydroGeometry { area:f64,volume:f64,dx:f64,body_area:f64,length:f64,mass:f64 }
+@derive(Copy,std.Json)
+pub struct HydroView {
+    pub id:u64,pub cell:u64,pub tick:u64,pub bottom_m:f64,pub top_m:f64,pub speed_ms:f64,pub surface_m:f64,
+    pub water_volume_q:u64,pub water_volume_m3:f64,pub water_mass_kg:f64,pub displaced_m3:f64,pub submerged_m:f64,
+    pub body_mass_kg:f64,pub body_pressure_force_n:f64,pub fluid_pressure_force_n:f64,pub bed_pressure_force_n:f64,
+    pub body_support_force_n:f64,pub body_kinetic_j:f64,pub body_potential_j:f64,pub water_potential_j:f64,
+    pub total_energy_j:f64,pub impact_loss_j:f64,pub energy_ledger_residual_j:f64,
+    pub pressure_impulse_kg_ms:f64,pub body_gravity_impulse_kg_ms:f64,pub support_impulse_kg_ms:f64,
+    pub fluid_pressure_impulse_kg_ms:f64,pub fluid_gravity_impulse_kg_ms:f64,pub fluid_bed_impulse_kg_ms:f64,
+    pub body_momentum_residual_kg_ms:f64,pub fluid_vertical_equilibrium_residual_kg_ms:f64,
+    pub equal_opposite_pressure_residual_kg_ms:f64,pub geometric_volume_residual_m3:f64,pub contact:bool,pub impacts:u64
+}
+@derive(Copy)
+priv struct HydroMotion {
+    z:f64,v:f64,contact:bool,pressure:f64,body_gravity:f64,support:f64,fluid_pressure:f64,fluid_gravity:f64,bed:f64,loss:f64,impact:u64
+}
+priv fn hmin(a:f64,b:f64)->f64 { if a<b {a}else{b} }
+priv fn hmax(a:f64,b:f64)->f64 { if a>b {a}else{b} }
+priv fn habs(a:f64)->f64 { if a<0.0 {-a}else{a} }
+priv fn hsq(a:f64)->f64 { a*a }
+priv fn isolated_cell(w:World,i:u64)->bool {
+    if i>=w.solids.len() || w.solids[i]!=0 || volume_q(w,i)==0 {return false}
+    if i%w.width>0 && w.solids[i-1]==0 {return false}
+    if i%w.width+1<w.width && w.solids[i+1]==0 {return false}
+    if i>=w.width && w.solids[i-w.width]==0 {return false}
+    if i+w.width<w.solids.len() && w.solids[i+w.width]==0 {return false}
+    true
+}
+priv fn hydro_geometry(w:World,b:HydroBody)->HydroGeometry {
+    let dx=dx_m(w)
+    HydroGeometry{area:dx*dx,volume:volume_q(w,b.cell).to_f64()*dx*dx*dx/Q.to_f64(),dx,body_area:b.footprint_m2,length:b.length_m,mass:b.density_kg_m3*b.footprint_m2*b.length_m}
+}
+// V=A h-B l, l=clamp(h-z,0,L). Solve exactly for h.
+priv fn submerged(g:HydroGeometry,z:f64)->f64 {hmax(0.0,hmin(g.length,(g.volume-g.area*z)/(g.area-g.body_area)))}
+priv fn surface(g:HydroGeometry,z:f64)->f64 {(g.volume+g.body_area*submerged(g,z))/g.area}
+priv fn water_pe(g:HydroGeometry,z:f64)->f64 {
+    let l=submerged(g,z)
+    let h=surface(g,z)
+    // Integral rho g z' dV of actual liquid, subtract fluid excluded
+    // by the prism; stable product avoids difference of large squares.
+    0.5*RHO*G*(g.area*hsq(h)-g.body_area*l*(2.0*z+l))
+}
+priv fn hydro_energy(g:HydroGeometry,z:f64,v:f64)->f64 {0.5*g.mass*hsq(v)+g.mass*G*(z+0.5*g.length)+water_pe(g,z)}
+priv fn pressure_force(g:HydroGeometry,z:f64,contact:bool)->f64 {
+    // Free: actual bottom and top gauge pressures yield rho g B l.
+    // Sealed floor contact: underside not wetted, top pressure acts
+    // down; remaining free bed area supplies fluid reaction.
+    if contact {-RHO*G*g.body_area*hmax(0.0,surface(g,z)-(z+g.length))}
+    else {RHO*G*g.body_area*submerged(g,z)}
+}
+priv fn hydro_valid(w:World,d:Dynamics,b:HydroBody)->bool {
+    if !valid_dynamics(w,d) || !isolated_cell(w,b.cell) || b.tick!=w.tick || b.start_tick>b.tick || b.id==0 || b.id>=w.next_id || water_identity_exists(w,b.id) || b.initial_q!=volume_q(w,b.cell) || d.px[b.cell]!=0.0 || d.py[b.cell]!=0.0 {return false}
+    for id in w.solids {if id==b.id {return false}}
+    for f in [b.footprint_m2,b.length_m,b.density_kg_m3,b.bottom_m,b.speed_ms,b.initial_energy_j,b.initial_momentum_kg_ms,b.pressure_impulse_kg_ms,b.body_gravity_impulse_kg_ms,b.support_impulse_kg_ms,b.fluid_pressure_impulse_kg_ms,b.fluid_gravity_impulse_kg_ms,b.fluid_bed_impulse_kg_ms,b.impact_loss_j] {if !finite_s(f) {return false}}
+    let g=hydro_geometry(w,b)
+    if b.footprint_m2<=0.0 || b.footprint_m2>=0.9*g.area || b.length_m<=0.0 || b.length_m>g.dx || b.density_kg_m3<50.0 || b.density_kg_m3>20000.0 || b.bottom_m<0.0 || b.bottom_m>2.0*g.dx || habs(b.speed_ms)>5.0 || surface(g,b.bottom_m)>g.dx || b.impact_loss_j<0.0 || b.support_impulse_kg_ms<0.0 || b.impacts>b.tick-b.start_tick {return false}
+    if b.contact && (b.bottom_m!=0.0 || b.speed_ms!=0.0) {return false}
+    if !b.contact && b.bottom_m==0.0 {return false}
+    let elapsed=(b.tick-b.start_tick).to_f64()/TRANSIENT_HZ.to_f64()
+    if habs(b.body_gravity_impulse_kg_ms+g.mass*G*elapsed)>1e-8 || habs(b.fluid_gravity_impulse_kg_ms+RHO*g.volume*G*elapsed)>1e-8 || habs(b.pressure_impulse_kg_ms)>RHO*G*g.body_area*g.dx*elapsed+1e-8 {return false}
+    let energy=hydro_energy(g,b.bottom_m,b.speed_ms)
+    if habs(energy+b.impact_loss_j-b.initial_energy_j)>1e-8 || habs(g.mass*b.speed_ms-b.initial_momentum_kg_ms-b.pressure_impulse_kg_ms-b.body_gravity_impulse_kg_ms-b.support_impulse_kg_ms)>1e-8 ||
+        habs(b.fluid_pressure_impulse_kg_ms+b.fluid_gravity_impulse_kg_ms+b.fluid_bed_impulse_kg_ms)>1e-8 || habs(b.pressure_impulse_kg_ms+b.fluid_pressure_impulse_kg_ms)>1e-8 {return false}
+    true
+}
+pub fn hydrostatic_body_new(mut w:World,d:Dynamics,cell:u64,footprint_m2:f64,length_m:f64,density_kg_m3:f64,bottom_m:f64,speed_ms:f64)->Option<HydroBody> {
+    if !valid_dynamics(w,d) || !isolated_cell(w,cell) || w.next_id>=MAX_ID {return .None}
+    let next=clone_world(w)
+    let id=next.next_id
+    if !reserve_ids(mut next,id+1) {return .None}
+    let b=HydroBody{id,cell,tick:next.tick,start_tick:next.tick,footprint_m2,length_m,density_kg_m3,bottom_m,speed_ms,contact:bottom_m==0.0 && speed_ms==0.0,initial_q:volume_q(next,cell),
+        initial_energy_j:0.0,initial_momentum_kg_ms:0.0,pressure_impulse_kg_ms:0.0,body_gravity_impulse_kg_ms:0.0,support_impulse_kg_ms:0.0,fluid_pressure_impulse_kg_ms:0.0,fluid_gravity_impulse_kg_ms:0.0,fluid_bed_impulse_kg_ms:0.0,impact_loss_j:0.0,impacts:0}
+    let g=hydro_geometry(next,b)
+    if b.footprint_m2<=0.0 || b.footprint_m2>=0.9*g.area {return .None}
+    b.initial_energy_j=hydro_energy(g,b.bottom_m,b.speed_ms)
+    b.initial_momentum_kg_ms=g.mass*b.speed_ms
+    if !hydro_valid(next,d,b) {return .None}
+    w=move next
+    .Some(b)
+}
+pub fn hydrostatic_view(w:World,d:Dynamics,b:HydroBody)->Option<HydroView> {
+    if !hydro_valid(w,d,b) {return .None}
+    let g=hydro_geometry(w,b)
+    let z=b.bottom_m
+    let h=surface(g,z)
+    let l=submerged(g,z)
+    let pressure=pressure_force(g,z,b.contact)
+    let bed=RHO*G*h*(if b.contact {g.area-g.body_area}else{g.area})
+    let support=if b.contact {g.mass*G-pressure}else{0.0}
+    let kinetic=0.5*g.mass*hsq(b.speed_ms)
+    let body_pe=g.mass*G*(z+0.5*g.length)
+    let pe=water_pe(g,z)
+    let energy=kinetic+body_pe+pe
+    .Some(HydroView{id:b.id,cell:b.cell,tick:b.tick,bottom_m:z,top_m:z+g.length,speed_ms:b.speed_ms,surface_m:h,water_volume_q:volume_q(w,b.cell),water_volume_m3:g.volume,water_mass_kg:RHO*g.volume,displaced_m3:g.body_area*l,submerged_m:l,body_mass_kg:g.mass,
+        body_pressure_force_n:pressure,fluid_pressure_force_n:-pressure,bed_pressure_force_n:bed,body_support_force_n:support,body_kinetic_j:kinetic,body_potential_j:body_pe,water_potential_j:pe,total_energy_j:energy,impact_loss_j:b.impact_loss_j,energy_ledger_residual_j:habs(energy+b.impact_loss_j-b.initial_energy_j),
+        pressure_impulse_kg_ms:b.pressure_impulse_kg_ms,body_gravity_impulse_kg_ms:b.body_gravity_impulse_kg_ms,support_impulse_kg_ms:b.support_impulse_kg_ms,fluid_pressure_impulse_kg_ms:b.fluid_pressure_impulse_kg_ms,fluid_gravity_impulse_kg_ms:b.fluid_gravity_impulse_kg_ms,fluid_bed_impulse_kg_ms:b.fluid_bed_impulse_kg_ms,
+        body_momentum_residual_kg_ms:habs(g.mass*b.speed_ms-b.initial_momentum_kg_ms-b.pressure_impulse_kg_ms-b.body_gravity_impulse_kg_ms-b.support_impulse_kg_ms),
+        fluid_vertical_equilibrium_residual_kg_ms:habs(b.fluid_pressure_impulse_kg_ms+b.fluid_gravity_impulse_kg_ms+b.fluid_bed_impulse_kg_ms),equal_opposite_pressure_residual_kg_ms:habs(b.pressure_impulse_kg_ms+b.fluid_pressure_impulse_kg_ms),
+        geometric_volume_residual_m3:habs(g.area*h-g.body_area*l-g.volume),contact:b.contact,impacts:b.impacts})
+}
+// Exact segment-average of piecewise affine submerged overlap, with
+// analytic breakpoints. Algebraic discrete gradient of actual water PE;
+// no approximate gravity correction or empirical damping.
+priv fn average_submerged(g:HydroGeometry,a:f64,b:f64)->f64 {
+    if a==b {return submerged(g,a)}
+    let lo=hmin(a,b);let hi=hmax(a,b)
+    let full=(g.volume-(g.area-g.body_area)*g.length)/g.area
+    let dry=g.volume/g.area
+    let p=hmax(lo,hmin(hi,full))
+    let q=hmax(p,hmin(hi,dry))
+    (0.5*(submerged(g,lo)+submerged(g,p))*(p-lo)+0.5*(submerged(g,p)+submerged(g,q))*(q-p)+0.5*(submerged(g,q)+submerged(g,hi))*(hi-q))/(hi-lo)
+}
+priv fn mean_force(g:HydroGeometry,a:f64,b:f64)->f64 {G*(RHO*g.body_area*average_submerged(g,a,b)-g.mass)}
+priv fn free_equation(g:HydroGeometry,z:f64,v:f64,target:f64,dt:f64)->f64 {target-z-dt*v-0.5*dt*dt*mean_force(g,z,target)/g.mass}
+priv fn free_motion(g:HydroGeometry,z:f64,v:f64,target:f64,dt:f64)->HydroMotion {
+    let l=average_submerged(g,z,target)
+    let pressure=RHO*G*g.body_area*l*dt
+    let body_gravity=-g.mass*G*dt
+    // Independently integrate actual bed pressure using average h from
+    // exact displacement geometry. Quasi-static vertical fluid impulse
+    // balance, not a stored vertical momentum degree of freedom.
+    let h=(g.volume+g.body_area*l)/g.area
+    HydroMotion{z:target,v:v+dt*mean_force(g,z,target)/g.mass,contact:false,pressure,body_gravity,support:0.0,fluid_pressure:-pressure,fluid_gravity:-RHO*g.volume*G*dt,bed:RHO*G*g.area*h*dt,loss:0.0,impact:0}
+}
+priv fn held_motion(g:HydroGeometry,dt:f64)->HydroMotion {
+    let pressure=pressure_force(g,0.0,true)*dt
+    let gravity=-g.mass*G*dt
+    let bed=RHO*G*(g.area-g.body_area)*surface(g,0.0)*dt
+    HydroMotion{z:0.0,v:0.0,contact:true,pressure,body_gravity:gravity,support:-gravity-pressure,fluid_pressure:-pressure,fluid_gravity:-RHO*g.volume*G*dt,bed,loss:0.0,impact:0}
+}
+priv fn hydro_motion(g:HydroGeometry,b:HydroBody,dt:f64)->Option<HydroMotion> {
+    if b.contact {return .Some(held_motion(g,dt))}
+    let z=b.bottom_m;let v=b.speed_ms
+    if free_equation(g,z,v,0.0,dt)>=0.0 {
+        // The physical free trajectory reaches the bed inside this tick.
+        // Solve event time exactly in the same discrete-gradient equation.
+        if surface(g,0.0)>g.dx {return .None}
+        let lo=0.0;let hi=dt
+        for _ in 0..64 {
+            let mid=0.5*(lo+hi)
+            if free_equation(g,z,v,0.0,mid)<0.0 {lo=mid}else{hi=mid}
+        }
+        let time=0.5*(lo+hi)
+        let a=free_motion(g,z,v,0.0,time)
+        if a.v>0.0 || habs(free_equation(g,z,v,0.0,time))>1e-12 {return .None}
+        let held=held_motion(g,dt-time)
+        // Explicit perfectly inelastic floor collision, not continuous
+        // damping. Bed impulse arrests actual arrival momentum.
+        .Some(HydroMotion{z:0.0,v:0.0,contact:true,pressure:a.pressure+held.pressure,body_gravity:a.body_gravity+held.body_gravity,support:-g.mass*a.v+held.support,
+            fluid_pressure:a.fluid_pressure+held.fluid_pressure,fluid_gravity:a.fluid_gravity+held.fluid_gravity,bed:a.bed+held.bed,loss:0.5*g.mass*hsq(a.v),impact:1})
+    } else {
+        let lo=0.0
+        let hi=hmin(2.0*g.dx,z+habs(v)*dt+0.5*dt*dt*G*(1.0+RHO*g.body_area*g.length/g.mass))
+        if free_equation(g,z,v,hi,dt)<0.0 {return .None}
+        for _ in 0..64 {
+            let mid=0.5*(lo+hi)
+            if free_equation(g,z,v,mid,dt)<0.0 {lo=mid}else{hi=mid}
+        }
+        let target=0.5*(lo+hi)
+        if target<=0.0 || surface(g,target)>g.dx {return .None}
+        let a=free_motion(g,z,v,target,dt)
+        if habs(target-z-0.5*dt*(v+a.v))>1e-12 {return .None}
+        .Some(a)
+    }
+}
+pub fn hydrostatic_advance(mut w:World,mut d:Dynamics,mut body:HydroBody)->Option<HydroView> {
+    if !hydro_valid(w,d,body) {return .None}
+    let g=hydro_geometry(w,body)
+    let dt=1.0/TRANSIENT_HZ.to_f64()
+    let .Some(a)=hydro_motion(g,body,dt) else {return .None}
+    let next=clone_world(w)
+    let dyn=clone_dynamics(d)
+    let b=body
+    let old_energy=hydro_energy(g,b.bottom_m,b.speed_ms)
+    let new_energy=hydro_energy(g,a.z,a.v)
+    if habs(old_energy-new_energy-a.loss)>1e-10 || habs(g.mass*(a.v-b.speed_ms)-a.pressure-a.body_gravity-a.support)>1e-10 ||
+        habs(a.fluid_pressure+a.fluid_gravity+a.bed)>1e-10 || habs(a.pressure+a.fluid_pressure)>1e-10 {return .None}
+    if !advance_transient(mut next,mut dyn) {return .None}
+    // Actual isolated cell must retain its exact q and water lineage.
+    for f in w.fragments {if f.cell==body.cell {
+        let found=false
+        for nf in next.fragments {if nf.id==f.id && nf.root==f.root && nf.cell==f.cell && nf.q==f.q {found=true;break}}
+        if !found {return .None}
+    }}
+    b.tick=next.tick;b.bottom_m=a.z;b.speed_ms=a.v;b.contact=a.contact
+    b.pressure_impulse_kg_ms+=a.pressure;b.body_gravity_impulse_kg_ms+=a.body_gravity;b.support_impulse_kg_ms+=a.support
+    b.fluid_pressure_impulse_kg_ms+=a.fluid_pressure;b.fluid_gravity_impulse_kg_ms+=a.fluid_gravity;b.fluid_bed_impulse_kg_ms+=a.bed
+    b.impact_loss_j+=a.loss;b.impacts+=a.impact
+    let .Some(view)=hydrostatic_view(next,dyn,b) else {return .None}
+    w=move next;d=move dyn;body=b
+    .Some(move view)
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HydroSave {body:HydroBody,water_sha:str,dynamics_sha:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HydroEnvelope {payload:str,sha256:str}
+priv fn hydro_digest(s:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s)))}
+pub fn hydrostatic_checkpoint(w:World,d:Dynamics,b:HydroBody)->Option<str> {
+    if !hydro_valid(w,d,b) {return .None}
+    let .Some(wp)=checkpoint(w) else {return .None}
+    let .Some(dp)=dynamics_checkpoint(w,d) else {return .None}
+    let payload=std.json.encode(HydroSave{body:b,water_sha:hydro_digest(wp),dynamics_sha:hydro_digest(dp)})
+    let sha256=hydro_digest(payload)
+    .Some(std.json.encode(HydroEnvelope{payload:move payload,sha256}))
+}
+pub fn hydrostatic_restore(w:World,d:Dynamics,text:str)->Option<HydroBody> {
+    if std.bytes.of_str(text).len()>65536 {return .None}
+    let e=try {std.json.decode<HydroEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if hydro_digest(e.payload)!=e.sha256 {return .None}
+    let s=try {std.json.decode<HydroSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    let .Some(wp)=checkpoint(w) else {return .None}
+    let .Some(dp)=dynamics_checkpoint(w,d) else {return .None}
+    if hydro_digest(wp)!=s.water_sha || hydro_digest(dp)!=s.dynamics_sha || !hydro_valid(w,d,s.body) {return .None}
+    .Some(s.body)
+}
+
+priv struct HydroFixture {water:World,dyn:Dynamics,body:HydroBody}
+priv fn hydro_fixture(density:f64,z:f64,v:f64)->Option<HydroFixture> {hydro_fixture_config(0.0025,0.04,density,z,v)}
+priv fn hydro_fixture_config(area:f64,length:f64,density:f64,z:f64,v:f64)->Option<HydroFixture> {
+    let .Some(w)=new(5,5,1000) else {return .None}
+    // Initial real fractional root split between two isolated pockets.
+    // No prior motion is implied. Both fragments belong to one actual
+    // native root and sum to Q exactly.
+    w.roots.push(.{id:1,removed_q:0})
+    w.fragments.push(.{id:1,root:1,cell:12,q:128})
+    w.fragments.push(.{id:2,root:1,cell:14,q:128})
+    w.next_id=3
+    for i in [7u64,11,13,17,9,19] {if !put_solid(mut w,i,w.next_id) {return .None}}
+    let .Some(d)=dynamics_new(w) else {return .None}
+    let .Some(b)=hydrostatic_body_new(mut w,d,12,area,length,density,z,v) else {return .None}
+    .Some(HydroFixture{water:move w,dyn:move d,body:b})
+}
+@derive(std.Json)
+pub struct HydroQualification {
+    pub name:str,pub steps:u64,pub completed:u64,pub initial:HydroView,pub final:HydroView,
+    pub min_bottom_m:f64,pub max_bottom_m:f64,pub max_energy_residual_j:f64,pub max_body_impulse_residual_kg_ms:f64,pub max_fluid_equilibrium_residual_kg_ms:f64,
+    pub max_equal_opposite_pressure_residual_kg_ms:f64,pub max_volume_residual_m3:f64,pub checkpoint_exact:bool,pub rollback_exact:bool,pub initial_owner_bound_sha256:str,pub final_owner_bound_sha256:str,pub root_mass_q:u64,pub owner_water_q:u64
+}
+pub fn hydro_qualify(case_id:u64,steps:u64)->Option<HydroQualification> {
+    let density=if case_id<2 {500.0}else if case_id==2 {1000.0}else{1500.0}
+    let z=if case_id==0 {0.025}else if case_id==1 {0.035}else if case_id==2 {0.01}else{0.035}
+    let name=if case_id==0 {"light released below equilibrium"}else if case_id==1 {"light analytic rest"}else if case_id==2 {"neutral submerged"}else{"dense floor"}
+    let .Some(f)=hydro_fixture(density,z,0.0) else {return .None}
+    let .Some(initial)=hydrostatic_view(f.water,f.dyn,f.body) else {return .None}
+    let .Some(initial_cp)=hydrostatic_checkpoint(f.water,f.dyn,f.body) else {return .None}
+    let lo=z;let hi=z;let completed:u64=0
+    let energy=0.0;let body_impulse=0.0;let fluid_impulse=0.0;let pressure=0.0;let volume=0.0
+    let restart=true;let rollback=true
+    for i in 0..steps {
+        let .Some(w0)=checkpoint(f.water) else {return .None}
+        let .Some(d0)=dynamics_checkpoint(f.water,f.dyn) else {return .None}
+        let .Some(b0)=hydrostatic_checkpoint(f.water,f.dyn,f.body) else {return .None}
+        let .Some(r)=hydrostatic_advance(mut f.water,mut f.dyn,mut f.body) else {
+            rollback=checkpoint(f.water)==.Some(w0) && dynamics_checkpoint(f.water,f.dyn)==.Some(d0) && hydrostatic_checkpoint(f.water,f.dyn,f.body)==.Some(b0)
+            break
+        }
+        completed+=1
+        lo=hmin(lo,r.bottom_m);hi=hmax(hi,r.bottom_m)
+        energy=hmax(energy,r.energy_ledger_residual_j);body_impulse=hmax(body_impulse,r.body_momentum_residual_kg_ms)
+        fluid_impulse=hmax(fluid_impulse,r.fluid_vertical_equilibrium_residual_kg_ms);pressure=hmax(pressure,r.equal_opposite_pressure_residual_kg_ms);volume=hmax(volume,r.geometric_volume_residual_m3)
+        if i==steps/2 {
+            // Actual water/dynamics/body round-trip, then independently
+            // advance one tick and compare exact serialized owners.
+            let .Some(wp)=checkpoint(f.water) else {return .None}
+            let .Some(dp)=dynamics_checkpoint(f.water,f.dyn) else {return .None}
+            let .Some(bp)=hydrostatic_checkpoint(f.water,f.dyn,f.body) else {return .None}
+            let .Some(wr)=restore(wp) else {return .None}
+            let .Some(dr)=dynamics_restore(wr,dp) else {return .None}
+            let .Some(br)=hydrostatic_restore(wr,dr,bp) else {return .None}
+            let wc=clone_world(f.water);let dc=clone_dynamics(f.dyn);let bc=f.body
+            if hydrostatic_advance(mut wr,mut dr,mut br).is_none() || hydrostatic_advance(mut wc,mut dc,mut bc).is_none() {restart=false}
+            else {restart=checkpoint(wr)==checkpoint(wc) && dynamics_checkpoint(wr,dr)==dynamics_checkpoint(wc,dc) && hydrostatic_checkpoint(wr,dr,br)==hydrostatic_checkpoint(wc,dc,bc)}
+        }
+    }
+    let .Some(final)=hydrostatic_view(f.water,f.dyn,f.body) else {return .None}
+    let .Some(final_cp)=hydrostatic_checkpoint(f.water,f.dyn,f.body) else {return .None}
+    .Some(HydroQualification{name:name.clone(),steps,completed,initial,final,min_bottom_m:lo,max_bottom_m:hi,max_energy_residual_j:energy,max_body_impulse_residual_kg_ms:body_impulse,max_fluid_equilibrium_residual_kg_ms:fluid_impulse,max_equal_opposite_pressure_residual_kg_ms:pressure,max_volume_residual_m3:volume,checkpoint_exact:restart,rollback_exact:rollback,initial_owner_bound_sha256:hydro_digest(initial_cp),final_owner_bound_sha256:hydro_digest(final_cp),root_mass_q:root_mass_q(f.water,1),owner_water_q:total_q(f.water)})
+}
+test "isolated owning fractional prismatic hydrostatic light neutral and dense exact energy and floor" {
+    let checked:u64=0
+    for i in 0..4 {
+        let .Some(r)=hydro_qualify(i,240) else {assert false;return}
+        assert r.completed==240 && r.checkpoint_exact && r.rollback_exact
+        assert r.initial.id==r.final.id && r.initial.water_volume_q==r.final.water_volume_q && r.final.water_volume_q==128
+        assert r.root_mass_q==Q && r.owner_water_q==Q && r.initial_owner_bound_sha256!=r.final_owner_bound_sha256
+        assert r.max_energy_residual_j<1e-8 && r.max_body_impulse_residual_kg_ms<1e-8 && r.max_fluid_equilibrium_residual_kg_ms<1e-8
+        assert r.max_equal_opposite_pressure_residual_kg_ms<1e-10 && r.max_volume_residual_m3<1e-15
+        if i==0 {assert r.max_bottom_m>0.035 && r.min_bottom_m<0.035 && r.final.impacts==0}
+        if i==1 {assert habs(r.final.bottom_m-0.035)<1e-10 && habs(r.final.speed_ms)<1e-10}
+        if i==2 {assert habs(r.final.bottom_m-0.01)<1e-10 && habs(r.final.speed_ms)<1e-10}
+        if i==3 {assert r.final.contact && r.final.bottom_m==0.0 && r.final.speed_ms==0.0 && r.final.impacts==1 && r.final.impact_loss_j>0.0 && r.final.body_support_force_n>0.0}
+        checked+=1
+    }
+    assert checked==4
+}
+test "owning fractional prismatic hydrostatic body rejects capacity and mismatched owner checkpoint atomically" {
+    let .Some(f)=hydro_fixture(500.0,0.035,0.0) else {assert false;return}
+    let .Some(w0)=checkpoint(f.water) else {assert false;return}
+    let .Some(d0)=dynamics_checkpoint(f.water,f.dyn) else {assert false;return}
+    let .Some(b0)=hydrostatic_checkpoint(f.water,f.dyn,f.body) else {assert false;return}
+    // Invalid oversized displacement exceeds physical column capacity.
+    assert hydrostatic_body_new(mut f.water,f.dyn,12,0.008,0.09,500.0,0.001,0.0).is_none()
+    assert checkpoint(f.water)==.Some(w0) && dynamics_checkpoint(f.water,f.dyn)==.Some(d0)
+    assert hydrostatic_checkpoint(f.water,f.dyn,f.body)==.Some(b0.clone())
+    assert hydrostatic_restore(f.water,f.dyn,b0).is_some()
+    assert hydrostatic_advance(mut f.water,mut f.dyn,mut f.body).is_some()
+    assert hydrostatic_restore(f.water,f.dyn,b0).is_none()
+}
+
+
+test "owning fractional prismatic hydrostatic rejects moving overcapacity before owner or body mutation" {
+    let .Some(f)=hydro_fixture_config(0.008,0.09,1500.0,0.039,-0.5) else {assert false;return}
+    let .Some(w0)=checkpoint(f.water) else {assert false;return}
+    let .Some(d0)=dynamics_checkpoint(f.water,f.dyn) else {assert false;return}
+    let .Some(b0)=hydrostatic_checkpoint(f.water,f.dyn,f.body) else {assert false;return}
+    // Initial corrected h=.094 m is admissible; the actual downward
+    // step would exceed .1 m column capacity. No hidden spill/clamp.
+    assert hydrostatic_advance(mut f.water,mut f.dyn,mut f.body).is_none()
+    assert checkpoint(f.water)==.Some(w0) && dynamics_checkpoint(f.water,f.dyn)==.Some(d0)
+    assert hydrostatic_checkpoint(f.water,f.dyn,f.body)==.Some(b0)
+}
+
+// Authored initial condition, not a physical timestep: split one actual
+// water root at tick zero into two empty native cells. This is used by
+// the explicit supported hydrostatic pool constructor before Dynamics
+// exists. Identity and exact conserved root shares remain authoritative.
+pub fn hydrostatic_initial_split(mut w:World,from:u64,to:u64,amount:u64)->bool {
+    if !valid(w) || w.tick!=0 || w.flux_q!=0 || from>=w.solids.len() || to>=w.solids.len() || from==to || w.solids[from]!=0 || w.solids[to]!=0 || volume_q(w,from)!=Q || volume_q(w,to)!=0 || amount==0 || amount>=Q || w.next_id>=MAX_ID || w.fragments.len()>=MAX_SHARES {return false}
+    let next=clone_world(w)
+    let slot=next.fragments.len()
+    for i in 0..next.fragments.len() {if next.fragments[i].cell==from {if slot!=next.fragments.len() {return false};slot=i}}
+    if slot>=next.fragments.len() || next.fragments[slot].q!=Q || next.fragments[slot].id!=next.fragments[slot].root {return false}
+    let f=next.fragments[slot]
+    next.fragments[slot].q-=amount
+    next.fragments.push(Fragment{id:next.next_id,root:f.root,cell:to,q:amount})
+    next.next_id+=1
+    if !valid(next) {return false}
+    w=move next
+    true
+}

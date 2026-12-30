@@ -97,7 +97,10 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
              {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"vloodx_capabilities","arguments":{}}},
              {"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"create","width":8,"depth":8,"height":8}}},
              {"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"shallow_create_pool","obstacle":False}}},
-             {"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"shallow_report"}}}]
+             {"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"shallow_report"}}},
+             {"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"create","width":8,"depth":8,"height":8}}},
+             {"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"shallow_create_hydrostatic_pool","hydrostatic_case_id":1}}},
+             {"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"vloodx_world","arguments":{"op":"shallow_hydrostatic_body"}}}]
     out=run([server],input="\n".join(map(json.dumps,request))+"\n")
     replies={r["id"]:r for r in map(json.loads,out.splitlines()) if "id" in r}
     assert replies[1]["result"]["serverInfo"]["version"]==version[1:]
@@ -105,9 +108,10 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     assert {t["name"] for t in replies[2]["result"]["tools"]}==expected_tools
     assert replies[6]["result"]["structuredContent"]=={"active":False}
     assert {t["tool"] for t in replies[7]["result"]["structuredContent"]["tools"]}==expected_tools
-    assert all(not replies[i]["result"].get("isError") for i in (3,4,5,6,7,8,9,10))
+    assert all(not replies[i]["result"].get("isError") for i in (3,4,5,6,7,8,9,10,11,12,13))
     assert replies[9]["result"]["structuredContent"]["wet_cells"]==9
     assert replies[10]["result"]["structuredContent"]["volume_q"]==2304
+    assert replies[13]["result"]["structuredContent"]["physics"]["id"]==34 and replies[13]["result"]["structuredContent"]["physics"]["water_volume_q"]==128
     # Real external host linked to the *installed* dynamic library/header.
     ext="so" if target=="linux-x64" else "dylib"
     lib=C.CDLL(str(dest/"lib"/f"libvloodx.{ext}"))
@@ -117,12 +121,16 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     assert lib.blood_thread_enter()==0
     try:
         assert lib.vloodx_sdk_version()==manifest["abi_version"]
-        assert lib.vloodx_sdk_capabilities()==manifest["capabilities"]==(1<<38)-1
+        assert lib.vloodx_sdk_capabilities()==manifest["capabilities"]==(1<<39)-1
         header=(dest/"include/vloodx-sdk.h").read_text()
         for symbol in ("vloodx_regionized_prepare","vloodx_session_regionized_open","vloodx_regionized_snapshot","vloodx_regionized_pose","vloodx_regionized_advance","vloodx_regionized_merge_prepare","vloodx_regionized_merge_commit","vloodx_regionized_checkpoint","vloodx_session_regionized_retire","vloodx_session_regionized_load"):
             assert symbol+"(" in header and getattr(lib,symbol)
         for symbol in ("vloodx_session_shallow_pool_create","vloodx_session_shallow_migrate","vloodx_world_shallow_snapshot","vloodx_world_shallow_cell","vloodx_world_shallow_pick","vloodx_world_shallow_report","vloodx_world_shallow_remove_water","vloodx_world_shallow_lift_static"):
             assert symbol+"(" in header and getattr(lib,symbol)
+        for symbol in ("vloodx_session_shallow_hydrostatic_pool_create","vloodx_world_shallow_hydrostatic_body"):
+            assert symbol+"(" in header and getattr(lib,symbol)
+        assert (dest/"docs/NATIVE-SHALLOW-HYDROSTATIC-HOST.md").is_file()
+        assert "shallow_create_hydrostatic_pool" in (dest/"agent/skills/vloodx-integrate/SKILL.md").read_text()
         assert (dest/"docs/NATIVE-SHALLOW-HOST.md").is_file()
         assert "shallow_create_pool" in (dest/"agent/skills/vloodx-integrate/SKILL.md").read_text()
         assert (dest/"docs/NATIVE-REGIONIZED-HOST.md").is_file()
