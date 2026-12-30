@@ -103,12 +103,11 @@ A stale token, wrong ID, oversized combined region, invalid translated
 position or unsafe remaining internal halo rejects atomically.
 
 This initial merge is a real ownership transition, **not** general region
-split/evict or neighbor exchange. Actual regionized checkpoint persistence,
-public managed SDK/MCP adapters, active pressure/contact halos,
+split/evict or neighbor exchange. Active pressure/contact halos,
 thermally active regions, retained moisture/topology and large authored
 open-sea/basin conversion remain unqualified. No size edit on these regional
-solvers is claimed. The next architectural steps are exact per-region
-persistence, safe dynamic region split/merge/reassignment preserving original
+solvers is claimed. The next architectural steps are independently durable
+per-region paging, safe dynamic region split/reassignment preserving original
 order and exact history, shared active pressure/contact/thermal exchange,
 and only then real large-world collider-size editing with unchanged initial
 SI centers and explicit mass/energy edit.
@@ -134,3 +133,28 @@ The qualification fixtures are deliberately independent ordinary matter,
 not the authored coastal/river/sea scenes. Their success establishes a real
 regional ownership and seam transition architecture, not full streamed CFD
 or a promise of on-the-fly resizing in those still-unqualified scenes.
+
+### Native restart and bounded automatic merge
+`save_regionized_mixed(world)` produces a bounded SHA-256-wrapped schema-1
+JSON document containing every authoritative local native mixed checkpoint,
+region ID/bounds/order, global allocator and physical tick, source origin
+and counters, total mass/energy, revision, and exact 120 Hz rational clock
+(including fractional and whole-tick backlog). `load_regionized_mixed(text)`
+validates every local checkpoint, the complete nonoverlapping tile cover,
+global unique matter IDs, matching local ticks/extent/pitch and conservation
+before constructing the new owner. Limit 32 MiB encoded envelope and 512 KiB
+per local checkpoint. Hash detects corruption, not malicious authorship.
+Caller owns durable storage, readback and the exclusive world lease; it must
+retire its prior live world before publishing the restored owner. No implied
+filesystem writes or background authority.
+
+`advance_regionized_auto_merge(world, elapsed_ns)` is opt-in. An ordinary
+guarded tick runs first; only if it commits zero ticks and has pending work
+does the method consider a full-edge neighbor with an actual threatened
+internal face. Stable ascending region IDs choose the candidate. A staged
+native merge and native catch-up tick must both succeed before replacing the
+old owners. At most one union per host call. Incompatible/oversized/contact
+frontiers retain exact pending clock credit. It does not handle arbitrary
+coupled fluid crossings, thermal halos, partition splitting or active
+occupied paging. The bounded public C/MCP ownership and resource contract is documented in
+[NATIVE-REGIONIZED-HOST.md](NATIVE-REGIONIZED-HOST.md).

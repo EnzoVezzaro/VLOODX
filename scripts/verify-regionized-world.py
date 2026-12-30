@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Actual native managed C and MCP regional authority parity and retirement."""
+import ctypes as C
+import hashlib,json,pathlib,subprocess,sys,threading
+root=pathlib.Path(__file__).resolve().parents[1]
+lib=C.CDLL(str(root/'build'/('libvloodx.dylib' if sys.platform=='darwin' else 'libvloodx.so')))
+u32,u64,i32=C.c_uint32,C.c_uint64,C.c_int32
+ptr=C.POINTER(C.c_uint8);sz=C.c_size_t
+
+def bind(n,r,*a):
+    f=getattr(lib,n);f.restype=r;f.argtypes=a;return f
+enter=bind('blood_thread_enter',i32);leave=bind('blood_thread_leave',None)
+cap=bind('vloodx_sdk_capabilities',u64)
+ctx=bind('vloodx_session_create',u64,u32,u64);close=bind('vloodx_session_destroy',u32,u64)
+create=bind('vloodx_session_world_create',u64,u64,u32,u32,u32)
+cfg=bind('vloodx_world_configure_grid',u32,u64,u32,u32)
+put=bind('vloodx_world_put',u32,u64,i32,i32,i32,u32)
+hz=bind('vloodx_world_model_hz',u64,u64)
+step=bind('vloodx_world_step',u32,u64,u32)
+prepare=bind('vloodx_regionized_prepare',u64,u64,u32,ptr,sz,ptr,sz)
+open_region=bind('vloodx_session_regionized_open',u64,u64,u64,u32,ptr,sz,ptr,sz)
+snapshot=bind('vloodx_regionized_snapshot',u64,u64,ptr,sz)
+pose=bind('vloodx_regionized_pose',u64,u64,u64,ptr,sz)
+advance=bind('vloodx_regionized_advance',u64,u64,u64,u32,ptr,sz)
+merge_prepare=bind('vloodx_regionized_merge_prepare',u64,u64,u64,u64,ptr,sz)
+merge_commit=bind('vloodx_regionized_merge_commit',u32,u64,u64,u64,ptr,sz)
+checkpoint=bind('vloodx_regionized_checkpoint',u64,u64,ptr,sz)
+retire=bind('vloodx_session_regionized_retire',u32,u64,u64,ptr,sz)
+load=bind('vloodx_session_regionized_load',u64,u64,ptr,sz)
+stats=bind('vloodx_session_stats',u64,u64,C.POINTER(u64),sz)
+
+def arg(t):
+    b=t.encode() if isinstance(t,str) else t
+    return (C.c_uint8*len(b)).from_buffer_copy(b),len(b)
+def get(fn,*a):
+    n=fn(*a,None,0);assert 0<n<=33554432,(fn.__name__,n)
+    b=(C.c_uint8*n)();assert fn(*a,b,n)==n;return bytes(b)
+def obj(fn,*a):return json.loads(get(fn,*a))
+def ledger(h):
+    b=(u64*4)();assert stats(h,b,4)==4;return tuple(b)
+def clockstep(h,ns):
+    b=(C.c_uint8*512)();n=advance(h,ns,1,b,512);assert 0<n<=512
+    return json.loads(bytes(b[:n]))
+def sha(t):return hashlib.sha256(t.encode()).hexdigest()
+cells=[(5,5,6,3),(25,5,6,8),(40,5,6,8),(60,5,6,3),(72,5,6,8)]
+def fixture(h):
+    w=create(h,80,16,20);assert w and cfg(w,1250,9810)==1
+    for x,y,z,m in cells:assert put(w,x,y,z,m)==1
+    return w
+
+class MCP:
+    def __enter__(self):
+        self.p=subprocess.Popen([root/'build/vloodx-mcp'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        self.i=0;self.req('initialize',dict(protocolVersion='2025-03-26',capabilities={},clientInfo=dict(name='regional-native',version='1')));return self
+    def __exit__(self,*_):
+        self.p.stdin.close();self.p.terminate();self.p.wait(timeout=10)
+    def req(self,m,p):
+        self.i+=1;self.p.stdin.write(json.dumps(dict(jsonrpc='2.0',id=self.i,method=m,params=p))+'\n');self.p.stdin.flush()
+        while True:
+            line=self.p.stdout.readline();assert line
+            r=json.loads(line)
+            if r.get('id')==self.i:return r
+    def call(self,tool,op,ok=True,**a):
+        r=self.req('tools/call',dict(name=tool,arguments=dict(op=op,**a)));err=bool(r.get('error') or r.get('result',{}).get('isError'))
+        assert err!=ok,(op,str(r)[:800]);return r.get('result',{}).get('structuredContent')
+    def w(self,op,ok=True,**a):return self.call('vloodx_world',op,ok,**a)
+    def r(self,op,ok=True,**a):return self.call('vloodx_regionized',op,ok,**a)
+    def upload(self,t):
+        m=self.r('checkpoint_import_begin',bytes=len(t),sha256=sha(t));i=m['transfer_id']
+        for off in range(0,len(t),m['chunk_bytes']):self.r('checkpoint_import_append',transfer_id=i,offset=off,text=t[off:off+m['chunk_bytes']])
+        return i
+    def download(self):
+        m=self.r('checkpoint_prepare');i=m['transfer_id'];t=''.join(self.r('checkpoint_export_chunk',transfer_id=i,offset=o)['text'] for o in range(0,m['bytes'],m['chunk_bytes']))
+        assert sha(t)==m['sha256'];self.r('checkpoint_transfer_abort',transfer_id=i);return t
+    def fixture(self):
+        self.r('source_create',width=80,depth=16,height=20);self.w('configure_grid',edge_dmm=1250,gravity_mm=9810)
+        for x,y,z,m in cells:self.w('put',x=x,y=y,z=z,material=m)
+        self.w('clock_configure',max_steps=2)
+
+assert enter()==0
+h=small=h2=0
+try:
+    assert cap()&(1<<36)
+    small=ctx(1,25600);assert small;w=fixture(small)
+    cs=json.dumps(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0),separators=(',',':'))
+    plan=obj(prepare,w,16,*arg(cs))
+    assert open_region(small,w,16,*arg(cs),*arg(plan['token']))==0
+    assert ledger(small)==(1,1,25600,25600) and hz(w)>0
+    assert close(small)==1;small=0
+    h=ctx(1,1048576);assert h;w=fixture(h)
+    with MCP() as m:
+        assert 'vloodx_regionized' in {t['name'] for t in m.req('tools/list',{})['result']['tools']}
+        m.fixture();p=obj(prepare,w,16,*arg(cs));mp=m.r('prepare',span_cells=16)
+        assert p==mp,(p,mp)
+        bad='0'*64
+        assert open_region(h,w,16,*arg(cs),*arg(bad))==0 and hz(w)>0
+        m.r('open',False,span_cells=16,token=bad)
+        r=open_region(h,w,16,*arg(cs),*arg(p['token']));assert r and step(w,1)==0 and ledger(h)==(1,1,1048576,1048576)
+        assert m.r('open',span_cells=16,token=mp['token'])['active']
+        assert obj(snapshot,r)==m.r('snapshot')
+        m.w('snapshot',False);m.call('vloodx_stream','open',False);m.call('vloodx_microcells','stats',False,target='world')
+        assert snapshot(w,None,0)==0 and pose(r,900,None,0)==0
+        errors=[]
+        def wrong_thread():
+            try:
+                assert enter()==0
+                try: assert snapshot(r,None,0)==0 and retire(h,r,*arg(b'wrong'))==0
+                finally:leave()
+            except BaseException as e:errors.append(e)
+        t=threading.Thread(target=wrong_thread);t.start();t.join();assert not errors
+        before=get(checkpoint,r);assert before==m.download().encode()
+        assert advance(r,8333334,1,None,0)==0 and get(checkpoint,r)==before
+        a=clockstep(r,8333334);assert a==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+        assert a['steps']==1 and a['clock']['credit_units']==80
+        assert obj(pose,r,1)==m.r('pose',id=1)
+        mp=m.r('merge_prepare',first=1,second=2);p=obj(merge_prepare,r,1,2);assert p==mp
+        assert merge_commit(r,1,2,*arg(bad))==0;m.r('merge_commit',False,first=1,second=2,token=bad)
+        assert merge_commit(r,1,2,*arg(p['token']))==1
+        m.r('merge_commit',first=1,second=2,token=mp['token'])
+        assert obj(snapshot,r)==m.r('snapshot')
+        cp=get(checkpoint,r);assert cp==m.download().encode()
+        assert retire(h,r,*arg(before))==0 and get(checkpoint,r)==cp
+        m.r('retire_commit',False,transfer_id=m.upload(before.decode()));assert m.download().encode()==cp
+        assert retire(h,r,*arg(cp))==1 and snapshot(r,None,0)==0 and ledger(h)==(0,1,0,1048576)
+        assert not m.r('retire_commit',transfer_id=m.upload(cp.decode()))['active']
+    assert close(h)==1;h=0
+    h2=ctx(1,1048576);assert h2 and load(h2,*arg(b'corrupt'))==0
+    r=load(h2,*arg(cp));assert r and get(checkpoint,r)==cp
+    with MCP() as m:
+        assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active']
+        assert m.download().encode()==cp
+        for _ in range(4):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+        end=get(checkpoint,r);assert end==m.download().encode()
+        print('native regionized managed C/MCP parity SHA256',hashlib.sha256(end).hexdigest())
+    assert close(h2)==1;h2=0
+    # Genuine aggregate source larger than public single mixed solid capacity.
+    # The source is native, not a fabricated checkpoint or client solver.
+    h=ctx(1,1048576);assert h
+    w=create(h,128,96,24);assert w and cfg(w,1250,9810)==1
+    for ty in range(6):
+        for tx in range(8):
+            for z in (4,6,8):
+                for y in (4,6,8,10):
+                    for x in (4,6,8,10):assert put(w,tx*16+x,ty*16+y,z,8)==1
+            assert put(w,tx*16+5,ty*16+5,16,3)==1
+    cs=json.dumps(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0),separators=(',',':'))
+    p=obj(prepare,w,16,*arg(cs));assert len(p['tiles'])==48
+    r=open_region(h,w,16,*arg(cs),*arg(p['token']));assert r
+    s=obj(snapshot,r);assert s['matter_count']==2352 and len(s['tiles'])==48
+    assert clockstep(r,8333334)['steps']==1
+    cp=get(checkpoint,r);assert retire(h,r,*arg(cp))==1
+    assert close(h)==1;h=0
+    with MCP() as m:
+        assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active']
+        assert m.download().encode()==cp
+        s=m.r('snapshot');assert s['matter_count']==2352 and len(s['tiles'])==48
+        assert m.r('advance',elapsed_ns=8333334)['steps']==1
+        p=m.r('pose',id=1);assert p['id']==1 and p['center_m']['z']<0.5625
+        print('native 48-owner aggregate checkpoint C->fresh MCP',len(cp),'bytes, 2352 IDs')
+finally:
+    for c in (h,small,h2):
+        if c:close(c)
+    leave()
