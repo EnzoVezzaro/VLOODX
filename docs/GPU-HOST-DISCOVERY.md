@@ -2,7 +2,7 @@
 
 Date: 2026-12-29. This is a device-presence record, not a performance result.
 
-## Host result
+## Initial host result
 
 On the development MacBook Pro (Mac14,7), macOS 26.6.2 reported an Apple M2
 with a 10-core integrated GPU and Metal support. A direct, lightweight query
@@ -19,7 +19,7 @@ The query used `MTLCreateSystemDefaultDevice()`, `MTLDevice.name`, and
 buffer, allocate a render target, submit work, or measure execution. The
 device's registry identifier and machine serial are intentionally omitted.
 
-## What this establishes
+## Scope of the initial probe
 
 - The host operating system exposes a real Apple M2 Metal device.
 - The device reports support for Metal's Mac 2 GPU family.
@@ -33,33 +33,41 @@ package. Blood's native window host can present externally owned textures or
 pixels, but this source/API capability alone does not prove Vloodx has a
 working native presenter for completed Vloodx frames.
 
-## Current Vloodx boundary
+## Optional macOS SDK consumer
 
-PR37 at its starting revision changes only the qualification plan and the
-read-only evidence validator; it contains no Metal adapter, no GPU renderer,
-and no GPU compute kernel. The actual native frame can remain authoritative
-and can be presented through a future opt-in host adapter, but that adapter
-must first demonstrate a supported path from a completed Blood frame to the
-window host. It must retain owner/depth/picking data and keep rendering,
-presentation, and physical simulation clocks separate.
+[metal_present.m](../examples/sdk/metal_present.m) consumes a completed native
+Blood SDK frame. The host uses AppKit and Metal blits without shaders.
+The default CPU mode leaves Metal unqueried. The SDK exports RGB24 and face
+owner in a packed word. Depth stays internal and cannot be checked through
+this API. The host transfers color only and retains the original owner data.
+It permits one synchronous frame, checks the exact element count before
+allocation, waits for command completion, and verifies every BGRA byte before
+requesting display. Exit 3 retains the CPU frame on failure. This example
+does not redraw a fallback window. The test-loss case injects a nil device
+before submission. Physical device removal during flight remains untested.
 
-The first implementation gate is therefore a capability report with distinct
-states for `system_device_available`, `vloodx_presenter_available`, and
-`active_presentation_backend`. A host-level Metal result must never silently
-be reported as a Vloodx Metal presentation result. Native CPU output remains
-the default; unavailable or lost optional presentation must preserve that
-output and the committed simulation state.
+Run from the repository root on macOS with a matching SDK build directory
+containing vloodx-sdk.h and libvloodx.dylib. Only the consumer is compiled.
 
-## Next safe check
+```sh
+python3 benchmarks/gpu/metal_smoke.py build
+python3 benchmarks/gpu/metal_smoke.py build --present
+```
 
-On the exact pinned Blood 0.0.26 APIs, trace whether a native Vloodx host can
-wrap/present an already-completed native pixel frame without running any
-shader or changing its bytes. If supported, implement this as an explicit
-optional presentation adapter and test native-frame, owner, depth, pick,
-clock, restart, and device-loss parity. If the host binding or pixel/texture
-ownership contract is absent, report that concrete blocker and keep the
-capability as unavailable. Do not add a custom FFI bridge, choose a shader
-language, or claim GPU raster/compute from this discovery probe.
+[Recorded functional run](../benchmarks/gpu/m2-functional.json) used an
+existing arm64 SDK with the recorded binary and header hashes. Its source
+revision is unconfirmed. The fixture creates an 8³ world with a floor and
+a falling cell, advances one tick and captures 322 × 240 with padded GPU rows.
+Two fresh offscreen processes verified all 77,280 pixels. Packed words and
+checkpoint bytes were unchanged within each process and hashes matched the
+CPU process. The display run failed with exit 3 despite successful readback.
+AppKit reported a visible window but the drawable callback returned zero
+presented time. The runner exits 1 for that combined result.
+
+Keep display experimental. Repeat with the exact baseline SDK, resolve
+display confirmation, and verify depth through native instrumentation
+before the coordinated matched performance study. This small check measures
+neither throughput nor physical display rate.
 
 ## Provenance
 
