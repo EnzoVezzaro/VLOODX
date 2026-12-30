@@ -4,8 +4,10 @@ The ordinary lattice water model combines stable liquid voxel identities with an
 integer Q8 subcell free-surface displacement and conservative edge flux. A
 surface hole one voxel lower than an adjacent wet column can now receive volume
 through the exposed free surface if the actual contiguous supported water
-intervals share a submerged face. Closed barriers, vertically disjoint pools,
-and unsupported falling parcels do not make pressure connections.
+intervals share a submerged face. In this new unequal-height path, closed
+barriers, vertically disjoint pools, and unsupported falling parcels do not
+make pressure connections. Legacy equal-height wave connections retain their
+previous behavior and are not a general fluid contact model.
 
 Native surface pressure uses the total elevation, not just wave displacement.
 The two incident column displacements account for each transfer with opposite
