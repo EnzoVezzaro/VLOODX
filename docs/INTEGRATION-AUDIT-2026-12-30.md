@@ -561,3 +561,32 @@ This is an ongoing engineering objective, not a finite optimization checklist.
 The engine is not considered "fast enough" merely because one benchmark passes;
 the goal is scalable physical simulation and rendering with explicit, preserved
 correctness.
+
+
+### First instrumented CI profile result — 2026-12-30
+
+The first run of the new 600-tick profile completed successfully on GitHub
+Actions Ubuntu 24.04 x86_64 with Blood 0.0.26:
+
+- Candidate: `087a7b41a84f7d1c98694cd76b7727365a220e1a`
+- Workload: 1,025 solids + 4,095 liquid parcels, 600 ticks.
+- Whole tick: p50 **19.238 ms**, p95 **22.351 ms**, p99 **22.784 ms**.
+- Tick budget: 99/600 under 16.67 ms (60 Hz); 17/600 under 8.33 ms (120 Hz).
+- Phase p50/p95: gravity + solid support **1.830/2.105 ms**; liquid pressure
+  **9.284/9.515 ms**; mixed coupling **5.600/6.429 ms**; thermal + phase
+  **2.172/4.451 ms**; diagnostics **0.219/0.233 ms**. Vapor + moisture was
+  zero for this fixture.
+- Heap allocations: **23,217**; allocated bytes: **969,249,348**; buffer copies: **0**.
+- Correctness gate: PASS — exact pinned final-state and checkpoint hashes,
+  10,726,705 water contacts, 6,177,421 thermal contacts, zero mass residual,
+  energy residual 7.33137130737e-5 J.
+- Workflow: [run 52803986242](https://github.com/EnzoVezzaro/vloodx/actions/runs/52803986242).
+  Raw profile artifact: [dense-mixed-pressure-profile](https://github.com/EnzoVezzaro/vloodx/actions/runs/52803986242/artifacts/18263141209).
+
+**Interpretation:** on this CI host and instrumented workload, liquid pressure
+is the largest measured phase by p50, followed by mixed coupling. This is the
+first actionable profiling result, not yet a code-speedup claim. The run is
+not a matched M2 comparison; use it to choose and validate the next experiment,
+then confirm any claimed device-level gain on matched M2 runs. The workflow,
+native validation, language comparison and distribution checks all completed
+successfully for this candidate.
