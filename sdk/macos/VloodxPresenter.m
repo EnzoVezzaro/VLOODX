@@ -9,18 +9,6 @@ static BOOL reject(NSMutableDictionary *report, NSString *stage) {
     return NO;
 }
 
-API_AVAILABLE(macos(14.0))
-@interface VloodxDisplaySource : NSObject <CAMetalDisplayLinkDelegate>
-@property(strong) id<CAMetalDrawable> frame;
-@end
-
-@implementation VloodxDisplaySource
-- (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {
-    link.paused=YES;
-    self.frame=update.drawable;
-}
-@end
-
 @implementation VloodxPresenter {
     NSView *target;
     CAMetalLayer *layer;
@@ -90,21 +78,7 @@ API_AVAILABLE(macos(14.0))
         for (unsigned x=0;x<w;x++) row[x]=0xff000000u|(pixels[y*w+x]&0xffffffu);
     }
     info[@"pack_ns"]=@((CACurrentMediaTime()-start)*1e9);
-    id<CAMetalDrawable> drawable=nil;
-    if (target && !last) {
-        if (@available(macOS 14.0, *)) {
-            VloodxDisplaySource *source=[VloodxDisplaySource new];
-            CAMetalDisplayLink *link=[[CAMetalDisplayLink alloc] initWithMetalLayer:layer];
-            link.delegate=source;
-            [link addToRunLoop:NSRunLoop.currentRunLoop forMode:NSDefaultRunLoopMode];
-            double deadline=CACurrentMediaTime()+1;
-            while (!source.frame && CACurrentMediaTime()<deadline)
-                [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
-            drawable=source.frame;
-            [link invalidate];
-            if (!drawable) return reject(info,@"view_refresh_timeout");
-        } else return reject(info,@"requires_macos_14");
-    } else if (target) drawable=[layer nextDrawable];
+    id<CAMetalDrawable> drawable=[layer nextDrawable];
     id<MTLTexture> texture=target ? drawable.texture : offscreen;
     if (!texture || texture.width!=w || texture.height!=h) return reject(info,@"texture");
     id<MTLCommandBuffer> command = [queue commandBuffer];
