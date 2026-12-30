@@ -171,6 +171,40 @@ try:
         assert m.r('advance',elapsed_ns=8333334)['steps']==1
         p=m.r('pose',id=1);assert p['id']==1 and p['center_m']['z']<0.5625
         print('native 48-owner aggregate checkpoint C->fresh MCP',len(cp),'bytes, 2352 IDs')
+    # Actual interacting dense interior water, not sparse independent
+    # particles. C and MCP construct the same native source lattice.
+    h=ctx(1,1048576);assert h
+    w=create(h,64,32,24);assert w and cfg(w,1250,9810)==1
+    dense=[(tile*32+x,y,z,3) for tile in range(2) for z in range(10,15) for y in range(14,19) for x in range(14,19)]
+    for x,y,z,matter in dense:assert put(w,x,y,z,matter)==1
+    cs=json.dumps(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0),separators=(',',':'))
+    with MCP() as m:
+        m.r('source_create',width=64,depth=32,height=24);m.w('configure_grid',edge_dmm=1250,gravity_mm=9810)
+        for x,y,z,matter in dense:m.w('put',x=x,y=y,z=z,material=matter)
+        m.w('clock_configure',max_steps=2)
+        p=obj(prepare,w,32,*arg(cs));mp=m.r('prepare',span_cells=32);assert p==mp
+        r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
+        assert m.r('open',span_cells=32,token=mp['token'])['active']
+        assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+        first=get(checkpoint,r);assert first==m.download().encode()
+        # Read genuine per-region native pressure diagnostics from checkpoint.
+        # They are means, not separate forces or synthetic visual metadata.
+        locals_=json.loads(json.loads(first)['payload'])['tiles']
+        pressure=[json.loads(json.loads(t['checkpoint'])['payload'])['fluid']['pressure_before'] for t in locals_]
+        assert len(pressure)==2 and min(pressure)>0.0,pressure
+        assert merge_prepare(r,1,2,None,0)==0;m.r('merge_prepare',False,first=1,second=2)
+        assert get(checkpoint,r)==first==m.download().encode()
+        for _ in range(5):
+            a=clockstep(r,8333334);assert a==m.r('advance',elapsed_ns=8333334,auto_merge=True) and a['steps']==1 and not a['blocked']
+        last=get(checkpoint,r);assert last==m.download().encode()
+        s=obj(snapshot,r);assert s==m.r('snapshot') and s['matter_count']==250 and s['tick']==6 and abs(s['mass_residual_kg'])<1e-7 and abs(s['energy_residual_j'])<1e-6
+        assert retire(h,r,*arg(last))==1;assert not m.r('retire_commit',transfer_id=m.upload(last.decode()))['active']
+        r=load(h,*arg(last));assert r and get(checkpoint,r)==last
+        assert m.r('load_commit',transfer_id=m.upload(last.decode()))['active']
+        for _ in range(2):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+        end=get(checkpoint,r);assert end==m.download().encode()
+        print('native two-owner interacting water C/MCP checkpoint/restart',len(dense),'stable IDs, pressure-before',pressure,'SHA256',hashlib.sha256(end).hexdigest())
+    assert close(h)==1;h=0
 finally:
     for c in (h,small,h2):
         if c:close(c)

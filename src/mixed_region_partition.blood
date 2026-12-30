@@ -1,21 +1,16 @@
 namespace vloodx.mixed_world
 
-// Strict initial independent native region frontier proof. All motion still
-// uses the real mixed solver. No alternate regional equations or hidden
-// halo copy of physical matter. Preserve zero pressure diagnostics so a
-// bounded native merge can combine actual checkpoint metadata exactly.
+// Each tile uses the same native mixed scheduler. Cold liquid parcels
+// may interact with other parcels in THEIR OWN tile; the owning regional
+// scheduler must still keep all swept geometries plus the kernel halo
+// strictly away from every artificial internal face. No ghost matter,
+// cross-region pressure or separate equations are admitted by this gate.
 pub fn region_partition_swept(w:World)->Option<Vec<StreamBox>> {
     let .Some(boxes)=stream_swept_boxes(w) else {return .None}
-    if w.baffle.is_some()||w.water_ids.len()>512 {return .None}
-    let p=vloodx.particle_fluid.checkpoint(w.water)
-    if p.pressure_before!=0.0||p.pressure_after!=0.0 {return .None}
-    let gap=nominal_edge(w)*4.4+0.000001
-    for i in 0..p.positions.len() {for j in 0..i {
-        let a=p.positions[i];let b=p.positions[j]
-        if std.f64.abs(a.x-b.x)<=gap&&std.f64.abs(a.y-b.y)<=gap&&std.f64.abs(a.z-b.z)<=gap {return .None}
-    }}
+    if w.baffle.is_some() || !region_partition_committed(w) {return .None}
     .Some(move boxes)
 }
+pub fn region_partition_pressure(w:World)->(f64,f64) {vloodx.particle_fluid.region_pressure_diagnostics(w.water)}
 priv fn region_shift(p:vloodx.particle_fluid.Vec3,ox:f64,oy:f64,nx:f64,ny:f64)->Option<vloodx.particle_fluid.Vec3> {
     let x=p.x+ox;let y=p.y+oy
     let local=vloodx.particle_fluid.Vec3{x:x-nx,y:y-ny,z:p.z}
@@ -29,7 +24,7 @@ priv struct RegionLiquidRecord {id:u64,position:vloodx.particle_fluid.Vec3,veloc
 // inertia, energy and additive native diagnostic ledgers are transferred.
 // No active live source survives a successful owning wrapper transition.
 priv fn build_merge_region_partition(a:World,b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64)->Option<World> {
-    if !sleeping_scope(a)||!sleeping_scope(b)||a.ticks!=b.ticks||nominal_edge(a)!=nominal_edge(b)||a.solids.len()+b.solids.len()>64||a.water_ids.len()+b.water_ids.len()>512 {return .None}
+    if !region_partition_merge_ready(a)||!region_partition_merge_ready(b)||a.ticks!=b.ticks||nominal_edge(a)!=nominal_edge(b)||a.solids.len()+b.solids.len()>64||a.water_ids.len()+b.water_ids.len()>512 {return .None}
     let p=capture(a);let q=capture(b)
     if p.fluid.pressure_before!=0.0||p.fluid.pressure_after!=0.0||q.fluid.pressure_before!=0.0||q.fluid.pressure_after!=0.0 {return .None}
     // Both original regions retain only cold independent material; combine
@@ -71,8 +66,28 @@ priv fn build_merge_region_partition(a:World,b:World,bounds:vloodx.contact3d.Vec
 
 pub fn region_partition_committed(w:World)->bool {
     if !sleeping_scope(w) {return false}
+    let (before,after)=region_partition_pressure(w)
+    std.f64.is_finite(before)&&std.f64.is_finite(after)&&before>=0.0&&after>=0.0
+}
+// Retain the original exact diagnostic merge contract. Nonzero per-tile
+// pressure means are native diagnostics, not authority, but cannot yet be
+// combined by the existing exact zero-pressure merge format. Reject a
+// merge (including automatic frontier merge) rather than reset them.
+pub fn region_partition_merge_ready(w:World)->bool {
+    if !region_partition_committed(w) {return false}
+    let (before,after)=region_partition_pressure(w)
+    if before!=0.0 || after!=0.0 {return false}
+    // Zero mean compression is not proof that particles have no shared
+    // density/viscosity support. Preserve the old independent-cohort
+    // 4.4-spacing separation gate here: the canonical ID sort in the
+    // existing merge must not reorder an actively interacting row.
     let p=vloodx.particle_fluid.checkpoint(w.water)
-    p.pressure_before==0.0&&p.pressure_after==0.0
+    let gap=nominal_edge(w)*4.4+0.000001
+    for i in 0..p.positions.len() {for j in 0..i {
+        let a=p.positions[i];let b=p.positions[j]
+        if std.f64.abs(a.x-b.x)<=gap && std.f64.abs(a.y-b.y)<=gap && std.f64.abs(a.z-b.z)<=gap {return false}
+    }}
+    true
 }
 pub struct RegionMergeFailure {pub first:World,pub second:World}
 pub fn consume_merge_region_partition(move a:World,move b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64)->Result<World,RegionMergeFailure> {

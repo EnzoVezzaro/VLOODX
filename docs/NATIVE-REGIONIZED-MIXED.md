@@ -60,15 +60,23 @@ Each tile's local mixed solver owns real native gravity, pressure and
 contacts. An internal tile face is only a spatial partition, not an
 artificial physics wall. Before an entire global tick, every tile must pass
 the ordinary swept native guard excluding potential solid/solid and
-solid/liquid contacts in this bounded first scope. Liquid pairs are stricter:
-at least one initial coordinate axis must separate them by more than
-`4.4 * spacing + 1 µm`. Native pressure support is 2 spacings, prediction
-at most 0.4 spacing/tick and four corrections at most 0.2 spacing each,
-so no neighbor can enter support at any substage. All native committed
-pressure diagnostics remain exact zero in this independent scope. Existing
-swept geometry extended by two spacings + 1 mm must stay strictly inside
-all **internal** XY faces. Real outer global domain walls remain native
-physical boundaries. There is no fabricated bounce/force/clipping at seams.
+solid/liquid contacts in this bounded first scope. Liquid parcels may
+interact **within one tile** using the unchanged native PBF solver and all
+four pressure iterations. Native pressure support is 2 spacings, prediction
+at most 0.4 spacing/tick and four corrections at most 0.2 spacing each.
+Collision radius is 0.35 spacing, so the conservative water box of radius
+1.55 spacing + 1 µm covers the complete physical motion during the tick.
+The owning regional guard additionally requires those swept boxes plus
+2 spacings + 1 mm to remain strictly inside every **internal** XY face.
+Consequently no particle can approach an artificial tile wall, and no
+neighbor in another tile can be within the actual pressure/viscosity
+kernel at any substage. Actual positive native per-tile mean compression
+diagnostics remain in the authoritative checkpoint. Real outer global
+domain walls remain native physical boundaries. No fabricated boundary
+force or cross-tile ghost fluid is added. This is the bounded independent
+support analogue of the interaction cutoff + displacement guard described
+in [LAMMPS neighbor lists](https://docs.lammps.org/stable/Developer_par_neigh.html);
+the local native equations remain [Position Based Fluids](https://blog.mmacklin.com/position-based-fluids/).
 
 `advance_regionized_mixed(world, elapsed_ns)` plans exact rational 120Hz
 ticks. A complete preflight is required before any staged native local solver
@@ -96,7 +104,15 @@ stable physical IDs, global SI positions and velocities, angular velocity,
 edges, density/inertia, enthalpy, native shared tick and additive native
 contact/energy/mass diagnostics. Records use canonical global ID order;
 independence admission guarantees no unsolved cross-contact at this
-transition. Internal former face ceases to exist. That allows actual
+transition. All participating native pressure-before/after diagnostics must
+still be zero for the existing exact diagnostic merge format. Zero means
+alone are insufficient: each merge's liquid cohort must also satisfy the
+old >4.4-spacing + 1 µm separation on at least one coordinate axis per
+pair. That rule excludes potentially interactive rows before canonical ID
+reordering. A merge of potentially interacting cohorts or nonzero pressure
+means is explicitly unavailable; no diagnostics reset, fake weighted
+averaging, or hidden continuation past a blocked seam.
+Internal former face ceases to exist. That allows actual
 previously-blocked ordinary motion to cross it under native physics without
 an invented boundary effect. Other regions remain actual disjoint owners.
 A stale token, wrong ID, oversized combined region, invalid translated
@@ -128,6 +144,23 @@ SI centers and explicit mass/energy edit.
 3. A 983,040-slot segmented ordinary source with 4,800 independent liquid
    parcels and 12 solids across 12 native regions, beyond the old 4,096
    aggregate liquid limit. Actual shared native tick preserves mass/IDs.
+
+4. Compressed interior clusters (54 actual liquid parcels and two ordinary
+   isolated solids) compared against the unchanged monolithic native solver
+   over six 120 Hz steps. Maximum measured SI difference: position
+   5.33e−15 m, velocity 1.60e−13 m/s, mean-pressure diagnostic 1.11e−16.
+   Actual first regional compression mean 0.7610112017525905 versus
+   monolithic 0.7610112017525904; no change to native pressure iterations.
+   Reported total mass and enthalpy residuals remained exactly zero, IDs
+   and per-record mass/enthalpy identical. Exact regional checkpoints
+   reloaded and continued byte-identically on every step; unsafe interacting
+   frontier retains committed physical digest and pending clock credit.
+   A separate two-neighbor exact-zero-pressure case advances normally but
+   rejects merge, since zero compression does not imply zero kernel support.
+   Native managed C/MCP additionally stepped 250 liquid IDs across two
+   independent interior tiles, with positive pressure-before 0.0021114360
+   each, exact cross-adapter restart and nonzero merge rejection. No FPS or
+   throughput comparison is implied by these correctness tests.
 
 The qualification fixtures are deliberately independent ordinary matter,
 not the authored coastal/river/sea scenes. Their success establishes a real
