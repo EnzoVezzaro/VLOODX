@@ -66,8 +66,8 @@ Do not make a GPU a prerequisite for running the SDK or MCP.
    discovery, buffer formats, sequence/generation and fence semantics must
    be explicit. A caller can drive the same world without a display. Render
    or presentation cadence cannot change the clock, material volume, IDs,
-   geometry, or checkpoint. On device loss, retire GPU lease and transparently
-   return to the qualified native fallback without changing committed state.
+   geometry, or checkpoint. On device loss, retire the presenter and report the failing stage.
+   CPU fallback requires explicit opt-in and disqualifies the measurement.
 4. **Matter Lab**: optional test client using exactly those interfaces.
    Expose backend and actual device, native time and stable physical size
    separately from zoom and presentation. No local renderer/physics substitute.

@@ -23,21 +23,25 @@ def main():
     args = parser.parse_args()
     sdk = args.sdk.resolve()
     source = ROOT / "examples/sdk/metal_present.m"
-    paths = (source, sdk / "libvloodx.dylib", sdk / "vloodx-sdk.h")
+    adapter = ROOT / "sdk/macos/VloodxPresenter.m"
+    paths = (source, source.with_name("metal_host.h"), adapter, adapter.with_suffix(".h"), sdk / "libvloodx.dylib", sdk / "vloodx-sdk.h")
     evidence = dict(macOS=platform.mac_ver()[0], arch=platform.machine(),
                     sha256={p.name: sha(p) for p in paths}, samples=[], qualified=False)
     with tempfile.TemporaryDirectory() as folder:
         binary = pathlib.Path(folder) / "metal-present"
         subprocess.run(["clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
-                        "-I", sdk, source, "-L", sdk, "-lvloodx", "-Wl,-rpath," + str(sdk),
+                        "-I", sdk, "-I", adapter.parent, source, adapter, "-L", sdk, "-lvloodx", "-Wl,-rpath," + str(sdk),
                         "-framework", "AppKit", "-framework", "Metal", "-framework",
                         "QuartzCore", "-o", binary], check=True)
         evidence["sha256"]["host"] = sha(binary)
-        modes = ["cpu"] if args.cpu_only else ["cpu", "probe", "test-loss", "verify", "verify"]
+        modes = ["cpu", "test-loss", "fallback"]
+        if not args.cpu_only:
+            modes.extend(["probe", "verify", "verify"])
         if args.present:
             modes.append("present")
         for mode in modes:
-            process = subprocess.run([binary, "--" + mode], stdout=subprocess.PIPE, timeout=15)
+            args_run = ["--test-loss", "--allow-cpu-fallback"] if mode == "fallback" else ["--" + mode]
+            process = subprocess.run([binary, *args_run], stdout=subprocess.PIPE, timeout=15)
             row = json.loads(process.stdout)
             row.pop("registry_id", None)
             row["exit"] = process.returncode
@@ -49,13 +53,16 @@ def main():
             else:
                 ok &= row["native_frame_intact"] and row["tick"] == 1 and row["owned_pixels"] > 0
                 ok &= all(row[k] == base[k] for k in ("packed_sha256", "checkpoint_sha256"))
-                ok &= bool(row["fallback"]) == (mode == "test-loss")
-                ok &= bool(row["device_queried"]) == (mode != "cpu")
+                ok &= bool(row["fallback"]) == (mode == "fallback")
+                if mode in ("test-loss", "fallback"):
+                    ok &= row.get("error_stage") == "device_or_queue"
+                    ok &= row["backend"] == ("failed" if mode == "test-loss" else "native-cpu")
+                ok &= bool(row["device_queried"]) == (mode in ("verify", "present"))
                 gpu = mode in ("verify", "present")
                 ok &= row["command_completed"] == gpu and row["presented"] == (mode == "present")
                 if gpu:
                     ok &= row.get("verified_pixels") == 322 * 240
-                    ok &= row["device"] == evidence["samples"][1]["device"]
+                    ok &= row["device"] == evidence["samples"][3]["device"]
                 if mode == "present":
                     ok &= row.get("presented_time_s", 0) > 0
             row["passed"] = ok
