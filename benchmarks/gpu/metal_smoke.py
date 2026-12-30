@@ -17,7 +17,9 @@ def sha(path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("sdk", type=pathlib.Path, help="directory containing generated header and dylib")
-    parser.add_argument("--present", action="store_true", help="open one native window")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--cpu-only", action="store_true")
+    group.add_argument("--present", action="store_true", help="open one native window")
     args = parser.parse_args()
     sdk = args.sdk.resolve()
     source = ROOT / "examples/sdk/metal_present.m"
@@ -31,7 +33,7 @@ def main():
                         "-framework", "AppKit", "-framework", "Metal", "-framework",
                         "QuartzCore", "-o", binary], check=True)
         evidence["sha256"]["host"] = sha(binary)
-        modes = ["cpu", "probe", "test-loss", "verify", "verify"]
+        modes = ["cpu"] if args.cpu_only else ["cpu", "probe", "test-loss", "verify", "verify"]
         if args.present:
             modes.append("present")
         for mode in modes:
