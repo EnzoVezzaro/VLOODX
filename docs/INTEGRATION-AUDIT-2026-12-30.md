@@ -397,3 +397,71 @@ No new performance claim is made by this backlog section. It records the
 historical PR reconciliation and defines the acceptance method for the next
 series; new improvements will be added only after measured candidate results
 and correctness/CI evidence exist.
+
+
+## Addendum — latest dense-pressure evidence and first profiling-series PR
+
+The historical reconciliation above is further refined by the integrated native
+qualification recorded in [PR #14](https://github.com/EnzoVezzaro/vloodx/pull/14)
+and the sustained-indexing work in
+[PR #15](https://github.com/EnzoVezzaro/vloodx/pull/15). In particular, the
+older #15 p95 comparison (23.529→23.290 ms) is not the latest short-run
+pressure result and must not be used as the sole current baseline.
+
+### Dense pressure: what is already implemented
+
+- The native pressure path already has bounded reusable Jacobi scratch and
+  compact ordered adjacency/neighbor storage. The current
+  `src/particle_fluid.blood` contains `NeighborGraph` with row offsets and
+  compact u16 parcel indices; its sorted rows preserve scalar summation order.
+  **Do not implement this proposal again.**
+- The exact pressure-neighbor buffer has already improved the measured
+  5,120-element, 60-tick workload. On M2, three matched pairs report median
+  p50 10.060→8.828 ms and median p95 14.532→13.329 ms, with identical
+  snapshot/checkpoint hashes, zero mass residual and energy residual
+  5.2333e-5 J. On the recorded Linux x86_64 run, median p95 fell
+  32.460→22.657 ms. This is a material improvement, but it does not meet the
+  8.33 ms 120 Hz model-step budget.
+- A separate experimental single-scenario PGO/LTO build reports M2 p95 values
+  12.056, 11.754 and 11.657 ms for the short 60-tick fixture, with exact
+  legacy state/checkpoint and conservation. The recorded profile covers only
+  249 live functions and leaves 26/94 units unprofiled; the portable default
+  remains unchanged. Treat this as an experiment, not a shipped default or
+  proof of sustained 120 Hz.
+
+### The real remaining pressure problem: sustained evolution
+
+The existing raw M2 600-tick trace
+[`m2-native-dense-600-tick-2026-12-29.json`](../benchmarks/results/m2-native-dense-600-tick-2026-12-29.json)
+contains three sequential 600-tick runs of the same evolving 5,120-element
+water/solid fixture on a MacBook Pro M2 16 GB, model clock 120 Hz, without
+rendering:
+
+| Run | p50 | p95 | p99 | Ticks ≤16.67 ms | Ticks ≤8.33 ms |
+|---|---:|---:|---:|---:|---:|
+| 1 | 21.691 ms | 23.095 ms | 24.298 ms | 77/600 | 21/600 |
+| 2 | 21.383 ms | 30.654 ms | 38.147 ms | 40/600 | 12/600 |
+| 3 | 21.083 ms | 23.498 ms | 24.446 ms | 84/600 | 28/600 |
+
+All three runs retained the same final state and complete checkpoint hashes,
+zero mass residual, energy residual 7.3314e-5 J, 10,726,705 fluid contacts and
+6,177,421 thermal contacts. The variability and worsening tails are precisely
+why a short 60-tick microbenchmark is insufficient. This sustained workload
+does not meet a 60 Hz per-tick budget, let alone 120 Hz.
+
+### First series step: instrument the sustained workload before changing physics
+
+[PR #59](https://github.com/EnzoVezzaro/vloodx/pull/59) adds a dedicated
+Blood 0.0.26 workflow and an explicit instrumented entrypoint for the existing
+600-tick exact-state fixture. It records per-tick phase timings, outer
+unattributed time, p50/p95/p99, 60/120 Hz budget counts, allocation/copy
+counters, and raw JSON. It fails closed on the pinned final state/checkpoint,
+contact counts and conservation values.
+
+This first PR is profiling infrastructure, **not an optimization**. The GitHub
+Ubuntu runner is for phase attribution and regression detection only; target
+M2 performance claims still require matched M2 runs. Once the workflow
+identifies the dominant current phase, the first implementation PR should
+change one bottleneck only, preserve the four Jacobi iterations and all
+participants, and pass the same 600-tick state/checkpoint/conservation gate
+before its before/after evidence is added here.
