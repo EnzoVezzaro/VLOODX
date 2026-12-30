@@ -36,7 +36,10 @@ def run():
     parser.add_argument("--abba", action="store_true", help="run FHD rain diagnostic after grid gate")
     parser.add_argument("--paired-display", action="store_true",
                         help="compare verified and direct display with identical native workloads")
+    parser.add_argument("--record-failures", action="store_true",
+                        help="collect independent failed launches, never retry or qualify them")
     args = parser.parse_args()
+    failures = []
     if args.paired_display and not args.abba:
         parser.error("--paired-display requires --abba")
     if args.abba and args.target != "display":
@@ -65,6 +68,10 @@ def run():
             rows = [json.loads(line) for line in result.stdout.splitlines()]
             print(json.dumps(dict(mode=mode, duration=duration, fixture=fixture, exit=result.returncode,
                                   process_ns=elapsed, frames=rows)), file=out, flush=True)
+            if args.record_failures and result.returncode and rows and rows[-1].get("error_stage") in (
+                    "presented_time", "occluded", "present_timeout"):
+                failures.append((mode, duration, fixture, len(rows)))
+                return None
             result.check_returncode()
             if len(rows) != {"short": 6, "cold": 1, "warm": 300, "restore": 1}[duration]:
                 raise ValueError("incomplete trace")
@@ -80,9 +87,13 @@ def run():
         expected = collect("cpu", "short", "grid")
         saved = checkpoint.read_bytes()
         for mode in dict.fromkeys(["cpu", args.target] + (["direct"] if args.paired_display else [])):
-            if mode != "cpu" and collect(mode, "short", "grid") != expected:
+            live = collect(mode, "short", "grid") if mode != "cpu" else expected
+            if live is None:
+                checkpoint.write_bytes(saved)
+            elif live != expected:
                 raise ValueError("live packed pixels, ID or state mismatch")
-            if checkpoint.read_bytes() != saved or collect(mode, "restore", "grid") != expected[1:2]:
+            restored = collect(mode, "restore", "grid")
+            if checkpoint.read_bytes() != saved or (restored is not None and restored != expected[1:2]):
                 raise ValueError("fresh restore mismatch")
         if args.abba:
             for duration, cycles in (("cold", 10), ("warm", 1)):
@@ -91,9 +102,13 @@ def run():
                     pair = ("display", "direct") if args.paired_display else ("cpu", "display")
                     for mode in (*pair, *reversed(pair)):
                         rows = collect(mode, duration, "rain")
+                        if rows is None:
+                            continue
                         if reference is not None and rows != reference:
                             raise ValueError("rain frame mismatch")
                         reference = rows
+        if failures:
+            raise SystemExit(f"Failed presentation runs: {failures}")
 
 
 if __name__ == "__main__":
