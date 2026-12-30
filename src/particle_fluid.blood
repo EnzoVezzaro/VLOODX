@@ -391,8 +391,11 @@ priv struct PressureNeighbors {
 priv fn empty_pressure()->PressureNeighbors {
     PressureNeighbors{reference:[],expanded:empty_graph(0),pitch:0.0,limit2:0.0}
 }
+// A narrower candidate shell reduces rejected pairs in all four projections.
+// Keep the same conservative displacement guard and exact support test.
+priv fn pressure_skin(h:f64)->f64 {h*0.09375}
 priv fn pressure_neighbors(f:Fluid)->PressureNeighbors {
-    let skin=f.h*0.25
+    let skin=pressure_skin(f.h)
     let margin=skin*0.499
     PressureNeighbors{reference:[],expanded:empty_graph(if f.positions.len()>=512 {f.positions.len()} else {0}),pitch:f.h+skin,limit2:margin*margin}
 }
@@ -416,6 +419,10 @@ priv fn prepare_pressure_candidates(mut f:Fluid,mut n:PressureNeighbors) {
 priv fn pressure_rebuild(mut f:Fluid,mut n:PressureNeighbors,mut g:NeighborGraph) {
     prepare_pressure_candidates(mut f,mut n)
     let mark=if f.profile_enabled {std.perf.now_ns()} else {0u64}
+    filter_pressure_rows(f,n,mut g)
+    if f.profile_enabled {f.profile_neighbor_ns+=std.perf.now_ns()-mark}
+}
+priv fn filter_pressure_rows(f:Fluid,n:PressureNeighbors,mut g:NeighborGraph) {
     g.offsets.clear();g.indices.clear();g.offsets.push(0)
     let h2=f.h*f.h
     for i in 0..f.positions.len() {
@@ -427,7 +434,6 @@ priv fn pressure_rebuild(mut f:Fluid,mut n:PressureNeighbors,mut g:NeighborGraph
         g.offsets.push(g.indices.len())
     }
     g.high_water=std.num.max(g.high_water,g.indices.len())
-    if f.profile_enabled {f.profile_neighbor_ns+=std.perf.now_ns()-mark}
 }
 priv fn density(f:Fluid)->Density { density_from(f,neighbors(f)) }
 
@@ -647,7 +653,7 @@ priv fn tick(mut f:Fluid) {
     f.neighbor_scratch=empty_graph(0)
     let buffered=move f.pressure_scratch
     f.pressure_scratch=empty_pressure()
-    let skin=f.h*0.25
+    let skin=pressure_skin(f.h)
     let margin=skin*0.499
     // The expanded superset is purely geometric: it stays valid across
     // ticks while every parcel remains within half the skin of the build
@@ -834,14 +840,14 @@ pub fn take_at(mut f:Fluid,i:u64)->Option<ParcelPose> {
 pub fn thermal_neighbors(mut f:Fluid)->NeighborGraph {
     // Reuse the retained pressure superset when it applies; otherwise the
     // original exact grid build. Both produce the same ascending r<h rows.
-    let skin=f.h*0.25
+    let skin=pressure_skin(f.h)
     let margin=skin*0.499
     if f.positions.len()<512 || f.pressure_scratch.pitch!=f.h+skin || f.pressure_scratch.limit2!=margin*margin {return neighbors(f)}
-    let buffered=move f.pressure_scratch
-    f.pressure_scratch=empty_pressure()
+    // A thermal query consumes one graph. If the shell expired, build just
+    // the exact rows and let the next prediction refresh its own candidates.
+    if !pressure_reuse(f,f.pressure_scratch) {return neighbors(f)}
     let g=empty_graph(f.positions.len())
-    pressure_rebuild(mut f,mut buffered,mut g)
-    f.pressure_scratch=move buffered
+    filter_pressure_rows(f,f.pressure_scratch,mut g)
     move g
 }
 
@@ -1184,14 +1190,14 @@ test "native pressure neighbor buffer refilters new exact neighbors and rebuilds
     let .Some(f)=new(vec(2.0,2.0,2.0),0.1) else {assert false;return}
     let zero=vec(0.0,0.0,0.0)
     assert add(mut f,vec(0.4,0.4,0.4),zero)
-    assert add(mut f,vec(0.61,0.4,0.4),zero)
+    assert add(mut f,vec(0.605,0.4,0.4),zero)
     assert add(mut f,vec(0.67,0.4,0.4),zero)
     let buffered=pressure_neighbors(f)
     let g=empty_graph(f.positions.len())
     pressure_rebuild(mut f,mut buffered,mut g)
     assert graph_row(g,0).len()==0
     let reference=buffered.reference.clone()
-    f.positions[1].x-=0.02
+    f.positions[1].x-=0.008
     assert pressure_reuse(f,buffered)
     pressure_rebuild(mut f,mut buffered,mut g)
     assert graph_row(g,0)==[1u64]
@@ -1206,6 +1212,23 @@ test "native pressure neighbor buffer refilters new exact neighbors and rebuilds
     assert graph_row(g,0)==[1u64,2u64]
     actual=neighbors(f)
     assert actual.offsets==g.offsets && actual.indices==g.indices
+}
+
+test "thermal query after pressure guard crossing leaves the reference for the next prediction" {
+    let .Some(f)=tank(8,8,8) else {assert false;return}
+    assert step(mut f,1)
+    let reference=f.pressure_scratch.reference[0]
+    f.positions[0].x=reference.x+f.h*0.1
+    assert !pressure_reuse(f,f.pressure_scratch)
+    let actual=thermal_neighbors(mut f)
+    let fresh=neighbors(f)
+    assert actual.offsets==fresh.offsets && actual.indices==fresh.indices
+    assert !pressure_reuse(f,f.pressure_scratch)
+    assert step(mut f,1)
+    assert pressure_reuse(f,f.pressure_scratch)
+    let reused=thermal_neighbors(mut f)
+    let after=neighbors(f)
+    assert reused.offsets==after.offsets && reused.indices==after.indices
 }
 
 test "native pressure buffer preserves exact dense ordered support rows through consecutive projections" {
@@ -1246,7 +1269,7 @@ test "retained pressure scratch rebuilds exact rows after native pose edits and 
     assert step(mut f,1)
     let actual=neighbors(f)
     assert f.neighbor_scratch.offsets==actual.offsets && f.neighbor_scratch.indices==actual.indices
-    assert f.pressure_scratch.pitch==f.h*1.25
+    assert f.pressure_scratch.pitch==f.h*1.09375
 }
 test "pathologically dense ordinary fluid graph scratch is discarded above bounded retention ceiling" {
     let .Some(f)=new(vec(2.0,2.0,2.0),0.1) else {assert false;return}
