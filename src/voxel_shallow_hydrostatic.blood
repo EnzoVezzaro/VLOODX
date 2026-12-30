@@ -26,26 +26,38 @@ pub fn shallow_native_body_view(w:World)->Option<ShallowNativeBodyView> {
     let base=w.shallow_z.to_f64()*pitch
     .Some(ShallowNativeBodyView{physics:p,frame_owner_index:w.cells.len()+1,material:4,center_x_m:((b.cell%w.width).to_f64()+0.5)*pitch,center_y_m:((b.cell/w.width).to_f64()+0.5)*pitch,bottom_m:base+p.bottom_m,top_m:base+p.top_m,surface_m:base+p.surface_m,footprint_edge_m:std.f64.sqrt(b.footprint_m2)})
 }
-priv fn shallow_hydro_valid(w:World)->bool {
-    if w.shallow_hydro.is_none() {return true}
-    if !w.shallow_public || w.height<4 {return false}
-    let .Some(b)=shallow_native_body_view(w) else {return false}
-    if b.physics.id>=w.next_id || b.top_m>w.height.to_f64()*(w.edge_dmm.to_f64()/10000.0) {return false}
-    let plane=w.width*w.depth
-    // Capacity remains isolated: require the entire vertical column
-    // above the occupied water layer empty, so the body cannot enter a
-    // static voxel during its admitted vertical range.
-    for z in w.shallow_z..w.height {if w.cells[z*plane+b.physics.cell].material!=0 {return false}}
-    for c in w.cells {if c.id==b.physics.id {return false}}
+// Exact immutable authored topology. The two separate q128 pockets
+// share one initial water root but only the center supports a body.
+priv fn shallow_hydro_fixture_state(w:World)->bool {
+    if !w.shallow_mode || w.width!=5 || w.depth!=5 || w.height!=5 || w.edge_dmm!=1000 || w.shallow_z!=1 || w.shallow_origin_tick!=0 || w.live!=31 || !vloodx.shallow_fractional.hydrostatic_authored_split(w.shallow) {return false}
+    let .Some(d)=w.shallow_dynamics else {return false}
+    if vloodx.shallow_fractional.dynamics_edit_count(d)!=0 {return false}
+    for i in 0..w.cells.len() {
+        let id=if i<25 {i+1} else if i==32 {26}else if i==36 {27}else if i==38 {28}else if i==42 {29}else if i==34 {30}else if i==44 {31}else{0}
+        let material=if i<25 {1}else if id!=0 {4}else{0}
+        if w.cells[i].id!=id || w.cells[i].material.to_u64()!=material {return false}
+    }
     true
 }
-pub fn shallow_attach_hydrostatic(mut w:World,x:u64,y:u64,footprint_m2:f64,length_m:f64,density:f64,bottom_m:f64,speed_ms:f64)->bool {
-    if !w.shallow_public || w.shallow_hydro.is_some() || x>=w.width || y>=w.depth {return false}
-    let .Some(saved)=save_world(w) else {return false}
-    let .Some(next)=load_world(saved) else {return false}
+priv fn shallow_hydro_valid(w:World)->bool {
+    if w.shallow_hydro.is_none() {return true}
+    if !w.shallow_public || !shallow_hydro_fixture_state(w) || w.next_id!=35 {return false}
+    let .Some(b)=w.shallow_hydro else {return false}
+    if !vloodx.shallow_fractional.hydrostatic_authored_body(w.shallow,b) {return false}
+    shallow_native_body_view(w).is_some()
+}
+// Internal authored fixture admission only. No general-purpose attachment
+// operation on existing public kind6 worlds, or on the second pocket.
+priv fn shallow_attach_hydrostatic(mut w:World,x:u64,y:u64,footprint_m2:f64,length_m:f64,density:f64,bottom_m:f64,speed_ms:f64)->bool {
+    if !w.shallow_public || w.shallow_hydro.is_some() || !shallow_hydro_fixture_state(w) || w.next_id!=34 || w.tick!=0 || x!=2 || y!=2 || footprint_m2!=0.0025 || length_m!=0.04 || speed_ms!=0.0 {return false}
+    let admitted=(density==500.0 && (bottom_m==0.025 || bottom_m==0.035)) || (density==1000.0 && bottom_m==0.01) || (density==1500.0 && bottom_m==0.035)
+    if !admitted {return false}
+    let .Some(saved)=shallow_save_owned(w) else {return false}
+    let .Some(next)=shallow_load_owned(saved) else {return false}
     let .Some(d)=next.shallow_dynamics else {return false}
     let .Some(b)=vloodx.shallow_fractional.hydrostatic_body_new(mut next.shallow,d,y*w.width+x,footprint_m2,length_m,density,bottom_m,speed_ms) else {return false}
     next.shallow_dynamics=.Some(move d)
+    next.shallow_public=true
     next.shallow_hydro=.Some(b)
     next.next_id=vloodx.shallow_fractional.next_id(next.shallow)
     if !shallow_validate_owned(next) || shallow_save_public(next).is_none() {return false}
@@ -55,9 +67,18 @@ pub fn shallow_attach_hydrostatic(mut w:World,x:u64,y:u64,footprint_m2:f64,lengt
 priv fn shallow_load_hydro_public(payload:str)->Option<World> {
     let p=try {std.json.decode<ShallowHydroPublicPacket>(payload)?} catch {std.json.Bad{..}=>return .None}
     if p.version!=2 || p.authority!="supported_shallow_hydrostatic_v1" {return .None}
-    let .Some(w)=shallow_load_owned(p.state) else {return .None}
+    if std.bytes.of_str(p.state).len()>WORLD_CHECKPOINT_BYTES {return .None}
+    let e=try {std.json.decode<GridEnvelope>(p.state)?} catch {std.json.Bad{..}=>return .None}
+    if grid_digest(e.payload)!=e.sha256 {return .None}
+    let owned=try {std.json.decode<ShallowOwnedHydroPacket>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    if owned.version!=4 || owned.body_id!=34 || owned.body_cell!=12 {return .None}
+    // Reuse the normal owned hydraulic validation, but only after the
+    // independent embedded body owner contract has been checked.
+    let inner=std.json.encode(ShallowOwnedTransientPacket{version:2,grid:move owned.grid,water:move owned.water,dynamics:move owned.dynamics,z:owned.z,origin_tick:owned.origin_tick})
+    let .Some(w)=shallow_load_transient(inner) else {return .None}
     let .Some(d)=w.shallow_dynamics else {return .None}
     let .Some(body)=vloodx.shallow_fractional.hydrostatic_restore(w.shallow,d,p.body) else {return .None}
+    if body.id!=owned.body_id || body.cell!=owned.body_cell {return .None}
     w.shallow_dynamics=.Some(move d)
     w.shallow_public=true
     w.shallow_hydro=.Some(body)

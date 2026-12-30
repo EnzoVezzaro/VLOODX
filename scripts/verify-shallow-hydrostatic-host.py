@@ -166,18 +166,37 @@ try:
         payload=json.loads(json.loads(saved12)['payload'])
         assert payload['version']==2 and payload['authority']=='supported_shallow_hydrostatic_v1'
         private=payload['state'];assert load(h2,*arg(private))==0 and ledger(h2)==(0,1,0,1048576)
-        forged=json.loads(saved12);modified=payload.copy();modified['version']=1
-        forged['payload']=json.dumps(modified,separators=(',',':'));forged['sha256']=sha(forged['payload'].encode())
-        invalid=json.dumps(forged,separators=(',',':'))
-        assert load(h2,*arg(invalid))==0 and ledger(h2)==(0,1,0,1048576)
+        def envelope(value):
+            data=json.dumps(value,separators=(',',':'))
+            return json.dumps(dict(payload=data,sha256=sha(data.encode())),separators=(',',':'))
+        owned=json.loads(json.loads(private)['payload'])
+        assert owned['version']==4 and owned['body_id']==identity and owned['body_cell']==12
+        # Entire reconstructed outer legacy wrapper, not just a changed version.
+        downgrade=envelope(dict(version=1,authority='supported_shallow_v1',state=private))
+        # Strip body binding from the inner state too, recompute every digest.
+        legacy=dict(owned);legacy.pop('body_id');legacy.pop('body_cell');legacy['version']=2
+        old_inner=envelope(legacy)
+        deep=envelope(dict(version=1,authority='supported_shallow_v1',state=old_inner))
+        old_draft=envelope(dict(payload, state=old_inner))
+        # Second isolated pocket has equal water mass. Its generic physical
+        # checkpoint remains self-consistent, but violates public body ownership.
+        body_packet=json.loads(json.loads(payload['body'])['payload']);body_packet['body']['cell']=14
+        relocated=envelope(body_packet)
+        wrong=envelope(dict(payload,body=relocated))
+        both=envelope(dict(payload,state=envelope(dict(owned,body_cell=14)),body=relocated))
+        invalids=[private,envelope(dict(payload,version=1)),downgrade,deep,old_draft,wrong,both]
+        for invalid in invalids:
+            assert load(h2,*arg(invalid))==0 and ledger(h2)==(0,1,0,1048576)
+            assert cli(dict(checkpoint=invalid,save_checkpoint=True),False)['error']=='invalid_initial_world'
         restored=load(h2,*arg(saved12));assert restored and get(checkpoint,restored)==saved12
         with MCP() as m:
-            m.w('restore_checkpoint',False,text=private);m.w('restore_checkpoint',False,text=invalid)
+            for invalid in invalids:m.w('restore_checkpoint',False,text=invalid)
             m.w('restore_checkpoint',text=saved12.decode())
             ticks(restored,28);m.ticks(28)
             assert get(checkpoint,restored)==saved40==m.w('checkpoint')['text'].encode()
             assert cli(dict(checkpoint=saved12.decode(),commands=[dict(op='step',steps=28)],save_checkpoint=True))['checkpoint'].encode()==saved40
-            m.w('restore_checkpoint',False,text=invalid);assert m.w('checkpoint')['text'].encode()==saved40
+            for invalid in invalids:
+                m.w('restore_checkpoint',False,text=invalid);assert m.w('checkpoint')['text'].encode()==saved40
         assert close(h2)==1;h2=0
         print(json.dumps(dict(case=case,id=identity,owner=owner,tick=240,volume_q=s['dynamics']['volume_q'],body_q=p['water_volume_q'],bottom_m=p['bottom_m'],pressure_residual=p['equal_opposite_pressure_residual_kg_ms'],energy_residual=p['energy_ledger_residual_j'],checkpoint12=sha(saved12),continued40=sha(saved40),checkpoint240=sha(saved240),frame_sha256=frames,exact_c_mcp_cli=True,forged_rejected=True),sort_keys=True))
     assert close(h)==1;h=0

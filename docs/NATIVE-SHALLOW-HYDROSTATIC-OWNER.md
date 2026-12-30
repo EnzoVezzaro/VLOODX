@@ -14,7 +14,7 @@ the transient clock begins, an authored initial split allocates two
 exact q128 shares in two isolated pockets, preserving root identity
 and native monotonic allocator. This is initial geometry authoring,
 not a claimed simulated transfer. The body is attached with
-shallow_attach_hydrostatic from the same owner allocator; actual test
+the internal authored attachment from the same owner allocator; actual test
 body ID 34, no duplicate hydraulic state. The owning World stores
 optional HydroBody beside its existing actual shallow World/Dynamics;
 normal step calls hydrostatic_advance **instead of**, not in addition
@@ -29,9 +29,17 @@ Explicit shallow_hydrostatic_authority and shallow_native_body_view;
 host kind7 exposes only bit21 fractional read, bit24 body view and common frame/checkpoint bits4/8. The host accepts the exact native validated public hydrostatic checkpoint schema; private research packets remain rejected.
 
 Public native checkpoint has authority supported_shallow_hydrostatic_v1,
-version2, existing nested owning hydraulic state plus exact validated
-body checkpoint bound to actual W/D hashes. No legacy schema conversion,
-no separate body clock. Normal shallow public v1 checkpoint unchanged.
+version2, a dedicated embedded owned packet version4 where reserved body
+ID34 and center cell12 are bound independently of the body payload, plus
+exact body checkpoint bound to actual W/D hashes. The draft earlier v2
+wrapper with the ordinary inner version2 is intentionally no longer accepted.
+Normal shallow public v1 checkpoint serialization stays unchanged; its
+zero-transport lineage must contain only full original live/retired roots,
+so a complete outer and inner downgrade cannot reclassify the authored
+initial split as ordinary editable water. Center body admission checks the
+fixed immutable fixture geometry and the exact four authored initial
+conditions. This is physical/schema validation, not cryptographic proof of
+provenance against a completely invented new world. No separate body clock.
 Fresh-process validation below uses only public native save/load.
 
 ## Native geometry/raster/pick

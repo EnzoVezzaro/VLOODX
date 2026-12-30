@@ -55,10 +55,12 @@ when opaque water covers an immersed body. No fake through-water selection.
 Existing native solid/fluid geometry and ordinary read-only frame are used.
 
 The owning checkpoint explicitly validates version2 and authority
-`supported_shallow_hydrostatic_v1`, with same native hydraulic and body
-checkpoint bound to exact solver state. Native host restore accepts this
-validated public schema, not the private research inner packet, forged
-legacy v1 authority, or corrupted bytes. Generic host clock accumulator
+`supported_shallow_hydrostatic_v1`, with dedicated embedded owned version4
+binding stable body ID34 and center cell12, and body checkpoint bound to
+exact solver state. Native host restore accepts this validated public schema,
+not the private inner packet, reconstructed legacy wrappers even when both
+checksums are recomputed, the previous unshipped draft inner version2, or a
+body reassigned to the second equal-volume pocket. Generic host clock accumulator
 follows existing restore semantics; physical tick and body identity remain
 exact. Caller owns storage and exclusive publication.
 
