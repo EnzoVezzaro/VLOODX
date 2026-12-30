@@ -1,5 +1,6 @@
 import json,zipfile,tempfile,pathlib,subprocess,os,sys,hashlib
 p=pathlib.Path(sys.argv[1]).resolve()
+assert hashlib.sha256(p.read_bytes()).hexdigest()=='c9d4293174a1e87fc84f1fddfa9f49bc3561f92e644850fb040f11552fbcc4c4', 'not the exact audited v0.8.0 bundle'
 with tempfile.TemporaryDirectory(prefix='vloodx mcpb smoke ') as d:
  root=pathlib.Path(d)
  with zipfile.ZipFile(p) as z:

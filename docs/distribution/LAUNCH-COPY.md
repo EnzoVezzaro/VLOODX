@@ -1,6 +1,6 @@
 # Vloodx launch kit — v0.8.0 pre-alpha
 
-**Status:** internal launch drafts, not submitted. v0.8.0 pre-alpha was published on 2026-12-30 at 13:33:02 UTC from exact source/tag `8eda1367db323e0be6e712a37ed5449eaab466a3`. Native assets/checksums, tag package CI on both supported architectures, independent Linux package smoke, Pages and presentation/evidence downloads were verified. [Release receipt](DISTRIBUTION.md#verified-v080-release-receipt). No external posts, listing publication, partner outreach, ads, paid placement or account changes are authorized by this planning PR. See [channel matrix](CHANNELS.md) and [platform asset specs](PLATFORM-ASSET-SPECS.md).
+**Status:** launch copy library; Product Hunt schedule confirmed by owner, other social posts/drafts not submitted. v0.8.0 pre-alpha was published on 2026-12-30 at 13:33:02 UTC from exact source/tag `8eda1367db323e0be6e712a37ed5449eaab466a3`. Native assets/checksums, tag package CI on both supported architectures, independent Linux package smoke, Pages and presentation/evidence downloads were verified. [Release receipt](DISTRIBUTION.md#verified-v080-release-receipt). Owner authorized distribution; no unsolicited partner outreach, ads, paid placement or unapproved social posts. See [execution receipts](EXECUTION.md). See [channel matrix](CHANNELS.md) and [platform asset specs](PLATFORM-ASSET-SPECS.md).
 
 ## Position and audience
 

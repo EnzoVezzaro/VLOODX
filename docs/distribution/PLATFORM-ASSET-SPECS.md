@@ -1,6 +1,6 @@
 # Platform-specific launch asset brief
 
-Status: preparation only. The current verified 22 s presentation was published with the owner's approval; a revised wave-and-music version is planned, not rendered or approved. Deliver original native captures rather than concept art represented as running software. No asset posting, account changes, paid campaign or third-party endorsement is implied.
+Status: approved Product Hunt gallery and thumbnail uploaded to scheduled launch; other derivatives planned. The current verified 22 s presentation was published with the owner's approval; a revised wave-and-music version is planned, not rendered or approved. Deliver original native captures rather than concept art represented as running software. No additional asset posting, paid campaign or third-party endorsement is implied.
 
 ## Approved masters
 
@@ -12,7 +12,7 @@ Status: preparation only. The current verified 22 s presentation was published w
 
 ## Output manifest
 
-All derivative exports below are **pending**, except the original master where noted. Preserve the approved logo, contain/reframe the native scene rather than cropping off geometry, give type approximately 10% safe margin, and maintain dark gutters if needed.
+Product Hunt 240×240 thumbnail and three 1270×760 native render cards are complete in [assets](assets/) and attached to the scheduled launch. Other derivative exports below are **pending**, except the original master where noted. Preserve the approved logo, contain/reframe the native scene rather than cropping off geometry, give type approximately 10% safe margin, and maintain dark gutters if needed.
 
 | Platform | Export target | Design and qualification |
 |---|---|---|
