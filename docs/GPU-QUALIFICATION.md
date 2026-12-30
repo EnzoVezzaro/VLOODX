@@ -175,4 +175,7 @@ validate the validator logic, not a GPU. The implementation includes no
 GPU kernel, rendering code or benchmarks. A producer should emit this schema
 from the exact native and authorized candidate host instrumentation.
 
-**Current status:** no hardware run and no qualified GPU speedup yet.
+**Current status:** an M2/Metal device-presence probe is recorded in
+[`GPU-HOST-DISCOVERY.md`](GPU-HOST-DISCOVERY.md). No Vloodx GPU workload,
+presentation-adapter run, GPU timing, or qualified GPU speedup has been
+measured. Device presence is not an adapter or acceleration result.
