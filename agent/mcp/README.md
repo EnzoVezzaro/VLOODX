@@ -271,3 +271,7 @@ lattice into up to 64 actual native mixed tile owners with stable global IDs,
 one exact clock, guarded adjacent merges and caller-owned checkpoint restart.
 It is not arbitrary active coupled-fluid streaming. See the [regional host
 contract](../../docs/NATIVE-REGIONIZED-HOST.md).
+
+## Native ordinary 3D perspective diagnostics
+
+Discover global ABI bit39 and the actual owning World operation bit25 before invoking `vloodx_world perspective_frame` or `perspective_pick`. Supply the nested metric `perspective` camera object (origin/forward/up, resolution, vertical FOV, near/far, optional shadows/material sampling), with `pixel:{x,y}` for picking. Native diagnostic frames are bounded to 128×96; depth bits and full stable IDs are decimal strings. No model tick or geometry edits occur; supported ordinary grid only, not mixed/shallow/rigid/oriented bodies. Use the native C ABI for larger caller-owned frame buffers, not repeated diagnostic JSON transport. See [exact native camera contract](../../docs/INTEGRATE.md#native-perspective-view-ordinary-3d-grid).

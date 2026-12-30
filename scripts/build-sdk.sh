@@ -17,3 +17,6 @@ build/sdk-constrained-consumer
 
 "${CC:-clang}" -std=c11 -Wall -Wextra -Werror -Ibuild examples/sdk/medium_contact_consumer.c -Lbuild -lvloodx "-Wl,-rpath,$rpath" -o build/sdk-medium-contact-consumer
 build/sdk-medium-contact-consumer
+
+"${CC:-clang}" -std=c11 -Wall -Wextra -Werror -Ibuild examples/sdk/perspective_consumer.c -Lbuild -lvloodx "-Wl,-rpath,$rpath" -o build/sdk-perspective-consumer
+build/sdk-perspective-consumer

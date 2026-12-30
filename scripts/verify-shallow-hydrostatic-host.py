@@ -85,7 +85,7 @@ def rayargs(p):
 assert enter()==0
 h=small=h2=0
 try:
-    assert cap()==(1<<39)-1
+    assert cap()==(1<<40)-1
     small=ctx(1,136000);assert small and pool(small,0)==0 and pool(small,4)==0
     assert ledger(small)==(0,1,0,136000)
     old=old_pool(small,0);assert old and body(old,None,0)==0

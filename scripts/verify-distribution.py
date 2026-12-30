@@ -121,7 +121,7 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     assert lib.blood_thread_enter()==0
     try:
         assert lib.vloodx_sdk_version()==manifest["abi_version"]
-        assert lib.vloodx_sdk_capabilities()==manifest["capabilities"]==(1<<39)-1
+        assert lib.vloodx_sdk_capabilities()==manifest["capabilities"]==(1<<40)-1
         header=(dest/"include/vloodx-sdk.h").read_text()
         for symbol in ("vloodx_regionized_prepare","vloodx_session_regionized_open","vloodx_regionized_snapshot","vloodx_regionized_pose","vloodx_regionized_advance","vloodx_regionized_merge_prepare","vloodx_regionized_merge_commit","vloodx_regionized_checkpoint","vloodx_session_regionized_retire","vloodx_session_regionized_load"):
             assert symbol+"(" in header and getattr(lib,symbol)
