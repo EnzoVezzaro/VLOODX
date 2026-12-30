@@ -100,12 +100,29 @@ try:
         with MCP() as m:
             tools=m.req('tools/list',{})['result']['tools'];schema=next(t['inputSchema'] for t in tools if t['name']=='vloodx_world')
             assert {'shallow_create_hydrostatic_pool','shallow_hydrostatic_body'}<=set(schema['properties']['op']['enum'])
-            assert schema['properties']['hydrostatic_case_id']['maximum']==3
+            assert len(tools)==16 and len(schema['properties']['op']['enum'])==91
+            assert schema['properties']['hydrostatic_case_id']['minimum']==0 and schema['properties']['hydrostatic_case_id']['maximum']==3
+            assert schema['properties']['grid_cells']['maxItems']==512
             assert 'kind7' in next(c['limit'] for c in m.call('vloodx_capabilities')['tools'] if c['tool']=='vloodx_world')
-            m.w('shallow_create_hydrostatic_pool',False)
-            m.w('shallow_create_hydrostatic_pool',False,hydrostatic_case_id=4)
+            empty=m.w('checkpoint')['text'];clock=m.w('clock_inspect')
+            for kw in ({},dict(hydrostatic_case_id=None),dict(hydrostatic_case_id=4)):
+                m.w('shallow_create_hydrostatic_pool',False,**kw)
+                assert m.w('checkpoint')['text']==empty and m.w('clock_inspect')==clock
+            wrongs=[dict(grid_cells=[dict(x=0,y=0,z=1,material=1)]),dict(expected_grid_tick='0'),
+                    dict(expected_grid_next_id='1'),dict(expected_grid_profile=dict(width=16,depth=16,height=16,edge_dmm=2500)),
+                    dict(grid_cells=None),dict(expected_grid_tick=None),dict(expected_grid_next_id=None),dict(expected_grid_profile=None),
+                    dict(obstacle=False),dict(obstacle=None)]
+            for kw in wrongs:
+                m.w('shallow_create_hydrostatic_pool',False,hydrostatic_case_id=case,**kw)
+                assert m.w('checkpoint')['text']==empty and m.w('clock_inspect')==clock
+            for val in (0,None):
+                m.w('shallow_create_pool',False,obstacle=False,hydrostatic_case_id=val)
+                assert m.w('checkpoint')['text']==empty and m.w('clock_inspect')==clock
             m.w('shallow_create_hydrostatic_pool',hydrostatic_case_id=case)
             assert m.w('shallow_hydrostatic_body')==start and m.w('world_contract')==cc
+            for val in (0,None):
+                m.w('shallow_hydrostatic_body',False,hydrostatic_case_id=val)
+                assert m.w('checkpoint')['text'].encode()==initial
             assert m.w('checkpoint')['text'].encode()==initial
             assert cli(dict(new_shallow_hydrostatic_pool=case,save_checkpoint=True))['checkpoint'].encode()==initial
             assert cli(dict(new_shallow_hydrostatic_pool=4),False)['error']=='invalid_initial_world'
@@ -193,7 +210,24 @@ try:
         flux_inner=envelope(dict(legacy,water=envelope(forged_water)))
         forged_flux=envelope(dict(version=1,authority='supported_shallow_v1',state=flux_inner))
         invalids=[private,envelope(dict(payload,version=1)),downgrade,deep,old_draft,wrong,both,forged_flux]
+        # Version3 edited dynamics with a fictitious tick-zero lift of
+        # the wall at cell13. Its topology only connects pockets before
+        # tick zero's edit; it cannot convey water during a native step.
+        for flux in (1,128):
+            water=json.loads(json.loads(legacy['water'])['payload']);water['flux_q']=flux
+            dynamic=json.loads(json.loads(legacy['dynamics'])['payload'])
+            assert dynamic['version']==1 and water['solids'][13]==28 and water['solids'][0]==0
+            events=[{'kind':2,'tick':0,'from':0,'to':13,'solid_id':28,'removed_q':0,'momentum_x':0.,'momentum_y':0.,
+                     'kinetic_j':0.,'potential_j':0.,'discarded_debt':0.}]
+            edits=dict(initial_q=256,initial_removed_q=0,removed_q=0,removed_x=0.,removed_y=0.,removed_kinetic=0.,
+                       removed_potential=0.,discarded_debt=0.,events=events,fragments=[])
+            forged_edit=envelope(dict(version=2,state=dynamic,edits=edits))
+            forged_inner=envelope(dict(legacy,version=3,initial_q=256,edit_count=1,water=envelope(water),dynamics=forged_edit))
+            invalids.append(envelope(dict(version=1,authority='supported_shallow_v1',state=forged_inner)))
         if case==2:
+            for change in (dict(bottom_m=.015),dict(impacts=2)):
+                neutral=json.loads(json.loads(payload['body'])['payload']);neutral['body'].update(change)
+                invalids.append(envelope(dict(payload,body=envelope(neutral))))
             genesis=json.loads(json.loads(initial)['payload'])
             for z,contact in ((.015,False),(0.,True)):
                 neutral=json.loads(json.loads(genesis['body'])['payload'])

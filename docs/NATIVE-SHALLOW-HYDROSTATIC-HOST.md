@@ -30,6 +30,13 @@ actual fractional water and native geometry. Kind7 flags are bit21
 fractional read, bit24 body view, bit4 checkpoint and bit8 native frame.
 No bit22 edit or bit23 migration. Water erase, static lift, generic grid
 edits, resize, weather, native attach and arbitrary relabel are rejected.
+The unified native MCP route performs one structural JSON key-presence
+check before dispatch: hydrostatic_case_id is exclusive to the explicit
+hydrostatic create operation, obstacle to ordinary shallow create, and
+all four batch fields to grid_put_batch. An irrelevant value or explicit
+null rejects before authority, checkpoint-transfer or ordinary mutation.
+The tool roster remains 16 and the union world operation enum has 91
+entries; ordinary batch semantics and schema bounds remain unchanged.
 
 Managed same-thread C:
 - `vloodx_session_shallow_hydrostatic_pool_create(context, case_id)`
@@ -61,9 +68,11 @@ exact solver state. Native host restore accepts this validated public schema,
 not the private inner packet, reconstructed legacy wrappers even when both
 checksums are recomputed (including the forged positive transport counter
 on the disconnected split), the previous unshipped draft inner version2,
-a body reassigned to the second equal-volume pocket, or an equal-energy
-non-authored neutral pose at tick zero. Normal legacy kind6 removal and
-static lift checkpoint continuation remain supported. Generic host clock accumulator
+a body reassigned to the second equal-volume pocket, an equal-energy
+non-authored neutral pose at tick zero or later, fictitious impacts in free
+flight, or a fabricated tick-zero lift that could not carry water in a
+positive interval. Normal legacy kind6 removal and static lift checkpoint
+continuation remain supported. Generic host clock accumulator
 follows existing restore semantics; physical tick and body identity remain
 exact. Caller owns storage and exclusive publication.
 

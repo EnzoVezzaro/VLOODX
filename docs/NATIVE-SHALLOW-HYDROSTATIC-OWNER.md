@@ -34,19 +34,31 @@ ID34 and center cell12 are bound independently of the body payload, plus
 exact body checkpoint bound to actual W/D hashes. The draft earlier v2
 wrapper with the ordinary inner version2 is intentionally no longer accepted.
 Normal shallow public v1 checkpoint serialization stays unchanged. Its
-zero-transport lineage must contain only full original live/retired roots;
-a positive cumulative flux value is not evidence of transport. Native
-admission bounds flux by initial volume times actual tick and requires all
-live and terminally removed fragments of each root to share one historical
-face-connected open component. Validated static lift endpoints are included
-in the historical-open union so actual later obstacle changes do not falsely
-invalidate earlier transport. The disconnected authored split fails even
-with a forged positive flux and fully rebuilt legacy wrapper/checksums.
-At tick zero, body admission requires one of the four exact authored
-density/bottom pairs, zero speed/contact/impact/impulses/loss and fresh
-native dynamics; equal-energy alternate neutral poses are not admitted.
-These are necessary physical/schema invariants, not cryptographic proof
-or complete replay of an arbitrarily fabricated history. No separate body clock.
+zero-transport lineage must contain only full original live/retired roots.
+A positive cumulative flux value is not evidence of transport. Admission
+bounds actual flux both above (initial volume times native tick) and below
+(sum of Q minus largest aggregate destination amount of each original
+root, including terminal removals). It reverses actual recorded static
+lifts through their exact stable IDs and occupancy to reconstruct genesis,
+then propagates possible origin cells through face-connected open regions
+only over positive simulated intervals in original event order. Same-tick
+lifts cannot create transport; terminal removals and dry lift endpoints
+clear possible origins. Each whole original root must have a nonempty
+origin intersection and a distinct feasible genesis cell. The bounded
+256-cell model uses four-word bitsets per cell, not per-tick replay.
+The authored disconnected split fails even with fabricated tick-zero lift
+history, forged flux1 or flux128 and all rebuilt checksums.
+At tick zero, body admission requires one of four exact authored
+density/bottom pairs, exact initial energy, zero speed/contact/impact/
+impulses/loss and fresh native dynamics. Neutral and analytic light rest
+poses remain their authored depth with speed within 1e-12 at every tick;
+equal-energy alternate neutral poses are not admitted. All free authored
+body trajectories have zero support/impacts/loss; the dense sealed case
+has exactly one impact, positive loss and positive support. Generic
+hydrostatic energy/impulse validation still applies.
+These are necessary bounded physical/schema invariants, not cryptographic
+proof or complete replay of an arbitrarily fabricated history. No separate
+body clock.
 Fresh-process validation below uses only public native save/load.
 
 ## Native geometry/raster/pick
