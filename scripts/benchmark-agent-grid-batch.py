@@ -112,6 +112,9 @@ def malformed(binary):
    batch(m,rows,status=s,ok=False,**extra);assert m.checkpoint()==before
   m.world('grid_put_batch',ok=False,grid_cells=c)
   assert m.checkpoint()==before
+  # Explicit JSON null is not a valid required batch value.
+  for name in ('grid_cells','expected_grid_tick','expected_grid_next_id','expected_grid_profile'):
+   batch(m,c,status=s,ok=False,**{name:None});assert m.checkpoint()==before
   r=batch(m,c,status=s);after=m.checkpoint()
   assert r['committed']==2 and r['next_id']=='3'
   batch(m,cells(3),status=s,ok=False);assert m.checkpoint()==after
@@ -133,6 +136,82 @@ def malformed(binary):
   batch(m,[dict(x=0,y=0,z=1,material=4)],status=old,ok=False)
   assert m.checkpoint()==unlike
  print('PASS actual MCP atomic malformed, duplicate, occupied, quota, stale tick/ID and missing receipt precondition checks',flush=True)
+def route_field_exclusivity(binary):
+ # Each invalid invocation has all ordinary arguments of the valid request.
+ # Paired fresh native sessions expose hidden transfer serial/offset changes
+ # as well as world mutation, ownership and exact clock state.
+ fields=[dict(grid_cells=[dict(x=0,y=0,z=1,material=1)]),
+         dict(expected_grid_tick='99'),dict(expected_grid_next_id='99'),
+         dict(expected_grid_profile=dict(width=24,depth=24,height=4,edge_dmm=2500)),
+         dict(grid_cells=None),dict(expected_grid_tick=None),
+         dict(expected_grid_next_id=None),dict(expected_grid_profile=None)]
+ def same(a,b,op,**kw):
+  for wrong in fields:b.world(op,ok=False,**kw,**wrong)
+  x=a.world(op,**kw);y=b.world(op,**kw)
+  assert x==y,(op,x,y)
+  return x
+ def export(a,b,p):
+  tid=p['transfer_id']
+  text=''.join(same(a,b,'checkpoint_export_chunk',transfer_id=tid,offset=o)['text']
+               for o in range(0,p['bytes'],p['chunk_bytes']))
+  assert sha(text.encode())==p['sha256']
+  same(a,b,'checkpoint_transfer_abort',transfer_id=tid)
+  return text
+ def upload(a,b,text):
+  p=same(a,b,'checkpoint_import_begin',bytes=len(text.encode()),sha256=sha(text.encode()))
+  tid=p['transfer_id']
+  for o in range(0,p['bytes'],p['chunk_bytes']):
+   same(a,b,'checkpoint_import_append',transfer_id=tid,offset=o,text=text[o:o+p['chunk_bytes']])
+  return tid
+ with MCP(binary) as source:
+  source.setup()
+  source.world('put',x=1,y=1,z=1,material=4,compact=True)
+  target=source.checkpoint()
+ with MCP(binary) as a,MCP(binary) as b:
+  a.setup();b.setup();before=a.checkpoint();assert b.checkpoint()==before and target!=before
+  assert export(a,b,same(a,b,'checkpoint_prepare'))==before
+  # Subsequent prepare must match monotonic serial, not just payload bytes.
+  assert export(a,b,same(a,b,'checkpoint_prepare'))==before
+  tid=upload(a,b,target)
+  assert normalized(a.world('snapshot'))==normalized(b.world('snapshot'))
+  same(a,b,'checkpoint_import_commit',transfer_id=tid)
+  assert a.checkpoint()==b.checkpoint()==target
+  tid=upload(a,b,before);same(a,b,'checkpoint_transfer_abort',transfer_id=tid)
+  assert a.checkpoint()==b.checkpoint()==target
+  assert export(a,b,same(a,b,'checkpoint_prepare'))==target
+  for wrong in fields:
+   b.world('grid_put_batch_status',ok=False,**wrong)
+   b.world('snapshot',ok=False,**wrong)
+  assert a.world('grid_put_batch_status')==b.world('grid_put_batch_status')
+  assert a.checkpoint()==b.checkpoint()==target
+ with MCP(binary) as a,MCP(binary) as b:
+  for m in (a,b):
+   m.world('create',width=8,depth=8,height=8)
+   m.world('configure_grid',edge_dmm=2000,gravity_mm=9810)
+   m.world('put',x=2,y=2,z=1,material=1)
+   m.world('put',x=5,y=5,z=2,material=3)
+   m.world('migrate_mixed',edge_dmm=1000)
+   m.world('clock_configure',max_steps=2);m.world('advance_time',elapsed_ns=50000001)
+  before=a.checkpoint();assert b.checkpoint()==before
+  assert not same(a,b,'suspension_status')['suspended']
+  p=same(a,b,'suspend_prepare');text=export(a,b,p);assert text==before
+  tid=upload(a,b,text)
+  assert same(a,b,'suspend_commit',transfer_id=tid,token=p['token'],text=p['receipt'])['suspended']
+  assert same(a,b,'suspension_status')['suspended']
+  tid=upload(a,b,text)
+  assert not same(a,b,'resume_commit',transfer_id=tid)['suspended']
+  assert a.checkpoint()==b.checkpoint()==before
+  assert a.world('clock_inspect')==b.world('clock_inspect')
+  a.world('advance_time',elapsed_ns=0);b.world('advance_time',elapsed_ns=0)
+  continued=a.checkpoint();assert b.checkpoint()==continued
+ with MCP(binary) as a,MCP(binary) as b:
+  assert same(a,b,'suspension_load',text=p['receipt'])['suspended']
+  assert same(a,b,'suspension_status')['suspended']
+  tid=upload(a,b,text);assert not same(a,b,'resume_commit',transfer_id=tid)['suspended']
+  assert a.checkpoint()==b.checkpoint()==before
+  a.world('advance_time',elapsed_ns=0);b.world('advance_time',elapsed_ns=0)
+  assert a.checkpoint()==b.checkpoint()==continued
+ print('PASS batch-only field exclusivity (values and explicit null) before transfer/residency dispatch; serial, offset, checkpoint, dormant receipt, exact clock and continuation match control',flush=True)
 def main():
  p=argparse.ArgumentParser(description=__doc__)
  p.add_argument('--binary',type=pathlib.Path,default=ROOT/'build/vloodx-mcp')
@@ -144,6 +223,7 @@ def main():
  args=p.parse_args();assert 1<=args.rounds<=100 and all(1<=n<=512 for n in args.sizes)
  base=(args.baseline or args.binary).resolve();candidate=args.binary.resolve()
  malformed(candidate)
+ route_field_exclusivity(candidate)
  if args.validate_only:
   for n in args.sizes:
    _,a=measure(base,n,'full');_,b=measure(base,n,'compact');_,c=measure(candidate,n,'batch')
