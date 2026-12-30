@@ -402,7 +402,7 @@ Returns 0 invalid/unavailable, 1 valid miss (no writes), 2 hit.
 Hit metadata `[owner ID64,material]`; output f64 `[axial depth,radial distance,
 hit xyz (m),normal xyz]`. All reads leave the existing world and clock intact.
 
-A clipped ray beginning inside a voxel reports that owner at the exact near plane with zero entry normal; it is never advanced by a traversal epsilon. Exact lattice-boundary direction determines the entered cell, while true near-but-distinct crossings retain thin intersected cells.
+A perspective ray keeps its original camera origin and one normalized direction; near and far axial planes are converted separately to a closed global radial interval. An exact far-plane face is included, and a clipped ray beginning inside a voxel reports that owner at the requested near plane with zero entry normal. Adjacent ordinary and linked fine cells share canonical lattice-plane coordinates, only exactly zero direction is parallel, and distinct representable crossings are never collapsed by an epsilon. The renderer carries the selected cell identity into live phase/moisture and SI material sampling without a shifted hit-point lookup.
 
 MCP tool discovery is descriptive; current authority bit25 and exact request validation still apply. A camera or pixel key on any other operation, including a transfer or residency command, is rejected before stateful dispatch even when explicitly null. A frame rejects a pixel key; a pick requires it.
 
@@ -420,4 +420,4 @@ reported separately from exact pixels. No new physical steps, no GPU
 or production frame-time claim. Native ordinary lattice water is
 occupied cube geometry, not arbitrary continuous water optics.
 
-See [native perspective geometry and indexed-render measurements](evidence/benchmarks/2026-12-29-native-perspective/README.md). The indexed renderer builds fresh material occupancy each admitted frame, preserves exact native hit samples, and does not retain stale rendered state. The [independent corrected qualification](evidence/benchmarks/2026-12-29-native-perspective/independent-qualification.md) is the current comparison; older measurements are historical. Neither is a Full-HD frame-time guarantee, presented FPS, or global engine throughput claim.
+See [native perspective geometry and indexed-render measurements](evidence/benchmarks/2026-12-29-native-perspective/README.md). The indexed renderer builds fresh material occupancy each admitted frame, preserves exact native hit samples, and does not retain stale rendered state. The [independent corrected qualification](evidence/benchmarks/2026-12-29-native-perspective/independent-qualification.md) records the preceding numeric contract; all earlier render performance measurements are historical until the current global-interval and canonical-lattice path is independently requalified. Neither is a Full-HD frame-time guarantee, presented FPS, or global engine throughput claim.

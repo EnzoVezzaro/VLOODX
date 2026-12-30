@@ -128,6 +128,54 @@ def cli(req,ok=True):
  p=subprocess.run([root/'build/vloodx','world'],input=json.dumps(req),text=True,capture_output=True,timeout=60)
  if ok:assert p.returncode==0,p.stderr;return json.loads(p.stdout)
  assert p.returncode==2 and not p.stdout,(p.returncode,p.stdout[:100],p.stderr)
+def numeric_matrix_host():
+ """Exact public original interval, canonical plane, tiny ray and live ice."""
+ cases=[]
+ def probe(m,v,xyz,material,radial=None,rgb=None):
+  cp=m.world('checkpoint')['text'];clock=m.world('clock_inspect')
+  raw=cp.encode();buf=(C.c_uint8*len(raw)).from_buffer_copy(raw);h=load(buf,len(raw));assert h
+  try:
+   words,_=native_frame(h,v);j=(16*33+16)*5
+   packet=m.world('perspective_frame',perspective=v)
+   assert frame_words(packet)==words
+   got=m.world('perspective_pick',perspective=v,pixel={'x':16,'y':16})['hit']
+   cm=(u64*2)(91,92);co=(f64*8)(*[99.]*8)
+   status=pick(h,33,33,camera(v),12,0,16,16,cm,2,co,8)
+   out=cli(dict(checkpoint=cp,perspective=v,perspective_pixel={'x':16,'y':16},save_checkpoint=True))
+   assert out['checkpoint']==cp and frame_words(out['perspective_frame'])==words and out['perspective_pick']['hit']==got
+   if xyz is None:
+    assert got is None and status==1 and list(cm)==[91,92] and list(co)==[99.]*8
+    assert words[j+1:j+5]==[0,0,bits(-1.),bits(-1.)]
+    cases.append(dict(miss=True))
+   else:
+    owner=identity(h,*xyz);assert owner and status==2 and list(cm)==[owner,material]
+    assert int(got['owner_id'])==owner and got['material']==material
+    assert words[j+1:j+3]==[owner,material] and words[j+3]==bits(got['depth_m']) and words[j+4]==bits(got['distance_m'])
+    if radial is not None:assert got['distance_m']==radial
+    if rgb is not None:assert words[j]==rgb and got['nx']==0.
+    cases.append(dict(owner=owner,material=material,radial=got['distance_m'],rgb=words[j],normal=[got['nx'],got['ny'],got['nz']]))
+   assert save(h)==cp.encode() and tick(h)==0
+   assert m.world('checkpoint')['text']==cp and m.world('clock_inspect')==clock
+  finally:assert destroy(h)==1
+ with MCP() as m:
+  m.world('create',width=12,depth=8,height=8);m.world('configure_grid',edge_dmm=2500,gravity_mm=9810)
+  m.world('put',x=2,y=3,z=3,material=3);m.world('temperature',x=2,y=3,z=3,mode=1)
+  v=dict(view(33,33),origin_x_m=.25,near_m=.1,far_m=.25)
+  probe(m,v,(2,3,3),3,.25)
+  probe(m,dict(v,far_m=.24999999999999997),None,0)
+  probe(m,dict(view(33,33),near_m=.749999999),(2,3,3),3,.749999999,0x7597a0)
+  m.world('create',width=12,depth=8,height=8);m.world('configure_grid',edge_dmm=1500,gravity_mm=9810);m.world('put',x=9,y=3,z=3,material=4)
+  v=dict(view(33,33),origin_x_m=2.,origin_y_m=.525,origin_z_m=.525,forward_x=-1.,near_m=.1,far_m=.5)
+  probe(m,v,(9,3,3),4,.5)
+  probe(m,dict(v,far_m=.49999999999999994),None,0)
+  direct=m.world('geometry_query',origin_x_m=2.,origin_y_m=.525,origin_z_m=.525,direction_x=-1.,direction_z=0.,limit_m=.5)['hit']
+  assert direct['distance_m']==.5 and direct['x_m']==1.5 and direct['nx']==1.
+  m.world('create',width=12,depth=8,height=8);m.world('configure_grid',edge_dmm=2500,gravity_mm=9810);m.world('put',x=2,y=3,z=3,material=1);m.world('put',x=2,y=2,z=3,material=4)
+  v=dict(view(33,33),origin_y_m=.7500000000001,forward_y=-5e-13,far_m=2.)
+  probe(m,v,(2,2,3),4)
+  tiny=m.world('geometry_query',origin_x_m=0.,origin_y_m=.7500000000001,origin_z_m=.875,direction_x=1.,direction_y=-5e-13,direction_z=0.,limit_m=2.)['hit']
+  assert tiny['material']==4 and tiny['y_m']<.75
+ return cases
 assert enter()==0
 h=0;control=0
 try:
@@ -230,11 +278,12 @@ try:
  cut_cli=cli(dict(req,perspective=clipped,perspective_pixel={'x':16,'y':16}))
  assert frame_words(cut_cli['perspective_frame'])==clipped_words and cut_cli['perspective_pick']['hit']==fixed_hit
  guard_rejections=paired_perspective_guard(v)
+ numeric_cases=numeric_matrix_host()
  cli(dict(req,perspective=dict(v,width=129)),False)
  cli(dict(new_shallow_pool=False,perspective=v),False)
  assert resize(h,1250)==1 and support(h)==0 and render(h,3,3,a,12,0,None,0,None,0)==0
  assert destroy(h)==1;assert support(h)==0 and render(h,3,3,a,12,0,None,0,None,0)==0;h=0
- print(json.dumps(dict(status='PASS',native='C/MCP/CLI exact pixel words, stable ID, axial/radial depth, true pick, atomic rejects, registered thread ownership, unchanged tick/checkpoint/isometric output',width=3,height=3,owner=near,depth=.5,frame_sha256=hashlib.sha256(struct.pack('<'+'Q'*len(pixels),*pixels)).hexdigest(),max_json_packet_bytes=max_packet,workers=meta[4],paired_structural_rejections=guard_rejections,clipped_owner=near,clipped_depth=clipped['near_m'])))
+ print(json.dumps(dict(status='PASS',native='C/MCP/CLI exact pixel words, stable ID, axial/radial depth, true pick, atomic rejects, registered thread ownership, unchanged tick/checkpoint/isometric output',width=3,height=3,owner=near,depth=.5,frame_sha256=hashlib.sha256(struct.pack('<'+'Q'*len(pixels),*pixels)).hexdigest(),max_json_packet_bytes=max_packet,workers=meta[4],paired_structural_rejections=guard_rejections,clipped_owner=near,clipped_depth=clipped['near_m'],numeric_cases=numeric_cases)))
 finally:
  if h:destroy(h)
  leave()
