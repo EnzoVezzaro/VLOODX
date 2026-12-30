@@ -112,6 +112,9 @@ def malformed(binary):
    batch(m,rows,status=s,ok=False,**extra);assert m.checkpoint()==before
   m.world('grid_put_batch',ok=False,grid_cells=c)
   assert m.checkpoint()==before
+  # Explicit JSON null is not a valid required batch value.
+  for name in ('grid_cells','expected_grid_tick','expected_grid_next_id','expected_grid_profile'):
+   batch(m,c,status=s,ok=False,**{name:None});assert m.checkpoint()==before
   r=batch(m,c,status=s);after=m.checkpoint()
   assert r['committed']==2 and r['next_id']=='3'
   batch(m,cells(3),status=s,ok=False);assert m.checkpoint()==after
@@ -139,7 +142,9 @@ def route_field_exclusivity(binary):
  # as well as world mutation, ownership and exact clock state.
  fields=[dict(grid_cells=[dict(x=0,y=0,z=1,material=1)]),
          dict(expected_grid_tick='99'),dict(expected_grid_next_id='99'),
-         dict(expected_grid_profile=dict(width=24,depth=24,height=4,edge_dmm=2500))]
+         dict(expected_grid_profile=dict(width=24,depth=24,height=4,edge_dmm=2500)),
+         dict(grid_cells=None),dict(expected_grid_tick=None),
+         dict(expected_grid_next_id=None),dict(expected_grid_profile=None)]
  def same(a,b,op,**kw):
   for wrong in fields:b.world(op,ok=False,**kw,**wrong)
   x=a.world(op,**kw);y=b.world(op,**kw)
@@ -206,7 +211,7 @@ def route_field_exclusivity(binary):
   assert a.checkpoint()==b.checkpoint()==before
   a.world('advance_time',elapsed_ns=0);b.world('advance_time',elapsed_ns=0)
   assert a.checkpoint()==b.checkpoint()==continued
- print('PASS batch-only field exclusivity before transfer/residency dispatch; serial, offset, checkpoint, dormant receipt, exact clock and continuation match control',flush=True)
+ print('PASS batch-only field exclusivity (values and explicit null) before transfer/residency dispatch; serial, offset, checkpoint, dormant receipt, exact clock and continuation match control',flush=True)
 def main():
  p=argparse.ArgumentParser(description=__doc__)
  p.add_argument('--binary',type=pathlib.Path,default=ROOT/'build/vloodx-mcp')
