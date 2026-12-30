@@ -47,6 +47,12 @@ pub struct Fluid {
     priv velocity_scratch:Vec<Vec3>
     priv neighbor_scratch:NeighborGraph
     priv pressure_scratch:PressureNeighbors
+    // Opt-in per-tick profiling; disabled in ordinary simulation.
+    priv profile_enabled:bool
+    priv profile_neighbor_ns:u64
+    priv profile_constraint_ns:u64
+    priv profile_correction_ns:u64
+    priv profile_finalize_ns:u64
 }
 
 @derive(std.Json)
@@ -113,7 +119,7 @@ pub fn new(bounds:Vec3,spacing:f64)->Option<Fluid> {
        bounds.x>80.0 || bounds.y>80.0 || bounds.z>80.0 { return .None }
     .Some(Fluid {
         bounds,spacing,h:spacing*2.0,radius:spacing*0.35,volume:spacing*spacing*spacing,
-        positions:[],velocities:[],seed_index:Map.new(),seed_valid:false,tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0,region_capture:false,region_before_terms:[],region_after_terms:[],jacobi_lambda:[],jacobi_delta:[],previous_scratch:[],velocity_scratch:[],neighbor_scratch:empty_graph(0),pressure_scratch:empty_pressure()
+        positions:[],velocities:[],seed_index:Map.new(),seed_valid:false,tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0,region_capture:false,region_before_terms:[],region_after_terms:[],jacobi_lambda:[],jacobi_delta:[],previous_scratch:[],velocity_scratch:[],neighbor_scratch:empty_graph(0),pressure_scratch:empty_pressure(),profile_enabled:false,profile_neighbor_ns:0,profile_constraint_ns:0,profile_correction_ns:0,profile_finalize_ns:0
     })
 }
 
@@ -215,6 +221,20 @@ pub struct NeighborGraph {
 pub fn neighbor_start(g:NeighborGraph,i:u64)->u64 {g.offsets[i]}
 pub fn neighbor_end(g:NeighborGraph,i:u64)->u64 {g.offsets[i+1]}
 pub fn neighbor_index(g:NeighborGraph,k:u64)->u64 {g.indices[k].to_u64()}
+
+@derive(Copy,std.Json)
+pub struct PressureProfile {
+    pub neighbor_prepare_ns:u64
+    pub constraint_ns:u64
+    pub correction_ns:u64
+    pub finalize_ns:u64
+}
+
+pub fn profile_enable(mut f:Fluid,enabled:bool) {f.profile_enabled=enabled}
+pub fn profile_metrics(f:Fluid)->PressureProfile {
+    PressureProfile{neighbor_prepare_ns:f.profile_neighbor_ns,constraint_ns:f.profile_constraint_ns,
+        correction_ns:f.profile_correction_ns,finalize_ns:f.profile_finalize_ns}
+}
 priv fn empty_graph(count:u64)->NeighborGraph {
     NeighborGraph{offsets:if count==0 {[]} else {Vec.with_capacity(count+1)},indices:Vec.with_capacity(count*16),high_water:0}
 }
@@ -383,16 +403,19 @@ priv fn pressure_reuse(f:Fluid,n:PressureNeighbors)->bool {
     }
     true
 }
-priv fn prepare_pressure_candidates(f:Fluid,mut n:PressureNeighbors) {
+priv fn prepare_pressure_candidates(mut f:Fluid,mut n:PressureNeighbors) {
+    let mark=if f.profile_enabled {std.perf.now_ns()} else {0u64}
     if !pressure_reuse(f,n) {
         n.reference.clear()
         for p in f.positions {n.reference.push(p)}
         rebuild_neighbors_radius(f,mut n.expanded,n.pitch)
     }
+    if f.profile_enabled {f.profile_neighbor_ns+=std.perf.now_ns()-mark}
 }
 
-priv fn pressure_rebuild(f:Fluid,mut n:PressureNeighbors,mut g:NeighborGraph) {
-    prepare_pressure_candidates(f,mut n)
+priv fn pressure_rebuild(mut f:Fluid,mut n:PressureNeighbors,mut g:NeighborGraph) {
+    prepare_pressure_candidates(mut f,mut n)
+    let mark=if f.profile_enabled {std.perf.now_ns()} else {0u64}
     g.offsets.clear();g.indices.clear();g.offsets.push(0)
     let h2=f.h*f.h
     for i in 0..f.positions.len() {
@@ -404,6 +427,7 @@ priv fn pressure_rebuild(f:Fluid,mut n:PressureNeighbors,mut g:NeighborGraph) {
         g.offsets.push(g.indices.len())
     }
     g.high_water=std.num.max(g.high_water,g.indices.len())
+    if f.profile_enabled {f.profile_neighbor_ns+=std.perf.now_ns()-mark}
 }
 priv fn density(f:Fluid)->Density { density_from(f,neighbors(f)) }
 
@@ -462,6 +486,7 @@ priv fn project_rows(mut f:Fluid,near:NeighborGraph,filter:bool,mut exact:Neighb
     if filter {
         exact.offsets.clear();exact.indices.clear();exact.offsets.push(0)
     }
+    let constraint_mark=if f.profile_enabled {std.perf.now_ns()} else {0u64}
     for i in 0..n {
         let p=f.positions[i]
         let rho=self_weight
@@ -489,10 +514,13 @@ priv fn project_rows(mut f:Fluid,near:NeighborGraph,filter:bool,mut exact:Neighb
         let denominator=sum_grad+length2(grad_i)+regular
         f.jacobi_lambda.push(-c/denominator)
     }
+    if f.profile_enabled {f.profile_constraint_ns+=std.perf.now_ns()-constraint_mark}
+    let correction_mark=if f.profile_enabled {std.perf.now_ns()} else {0u64}
     if filter {
         exact.high_water=std.num.max(exact.high_water,exact.indices.len())
         pressure_corrections(mut f,exact,h2,coeff)
     } else {pressure_corrections(mut f,near,h2,coeff)}
+    if f.profile_enabled {f.profile_correction_ns+=std.perf.now_ns()-correction_mark}
     if n==0 {0.0} else {compression/n.to_f64()}
 }
 
@@ -567,6 +595,7 @@ priv fn finish_velocity_rows(mut f:Fluid,near:NeighborGraph,record_final:bool)->
     // Share each Poly6 evaluation with the final compression diagnostic.
     // Keep rho separate: adding self after summing weights changes rounding.
     let n=f.positions.len()
+    let finalize_mark=if f.profile_enabled {std.perf.now_ns()} else {0u64}
     let speed_cap=f.spacing*48.0
     if record_final {f.region_after_terms.clear();f.region_after_terms.reserve(n)}
     let self_weight=kernel(f,0.0)
@@ -593,10 +622,12 @@ priv fn finish_velocity_rows(mut f:Fluid,near:NeighborGraph,record_final:bool)->
         if length2(v)>speed_cap*speed_cap { f.velocity_clamps+=1 }
         f.velocity_scratch.push(limit(v,speed_cap))
     }
+    if f.profile_enabled {f.profile_finalize_ns+=std.perf.now_ns()-finalize_mark}
     if n==0 {0.0}else{compression/n.to_f64()}
 }
 
 priv fn tick(mut f:Fluid) {
+    f.profile_neighbor_ns=0;f.profile_constraint_ns=0;f.profile_correction_ns=0;f.profile_finalize_ns=0
     invalidate_seed_index(mut f)
     let n=f.positions.len()
     f.previous_scratch.clear();f.previous_scratch.reserve(n)
