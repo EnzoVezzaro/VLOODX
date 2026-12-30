@@ -56,4 +56,4 @@ Raw logs contain all preflight CPU snapshots, idle/disk guards and exact per-fra
 
 ## Reproducible raw traces
 
-The exact moving-camera fixture is unchanged from [the M2 camera benchmark](M2-HIGH-ZOOM-CAMERA-BENCHMARK.md). Run it in isolated trees using main 4aa51f8 as baseline and the same source plus the exact material-sampling change as candidate. The lower-detail variant and parser are in benchmarks/fixtures/highzoom-camera; the four full-detail and four lower-detail traces are in benchmarks/results/m2-demand-*.jsonl.
+The exact moving-camera fixture is unchanged from [the M2 camera benchmark](M2-HIGH-ZOOM-CAMERA-BENCHMARK.md). Run it in isolated trees using main 4aa51f8 as baseline and the same source plus the exact material-sampling change as candidate. The lower-detail variant `voxel_lower_trace.blood.txt` and parser are in `benchmarks/fixtures/highzoom-camera`; use the same reproduction commands but copy the lower template instead of the moving template. the four full-detail and four lower-detail traces are in benchmarks/results/m2-demand-*.jsonl.
