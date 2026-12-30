@@ -27,3 +27,65 @@ pub fn change_region(mut f:Fluid,bounds:Vec3)->bool {
 // Read-only pressure means from the authoritative solver. No checkpoint
 // clone or neighbor rebuild, and never a new force/solver state.
 pub fn region_pressure_diagnostics(f:Fluid)->(f64,f64) {(f.pressure_before,f.pressure_after)}
+
+// Historical dimensionless density-compression terms, exactly those summed
+// by the actual native FIRST projection and final XSPH rows. Not pressure
+// in pascals, a force, or additional physical authority.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RegionPressureHistory {pub tick:u64,pub before:Vec<f64>,pub after:Vec<f64>}
+pub fn region_pressure_mean(values:Vec<f64>)->Option<f64> {
+    if values.len()>512 {return .None}
+    if values.len()==0 {return .Some(0.0)}
+    let total=0.0
+    for c in values {
+        if !std.f64.is_finite(c)||c<0.0||c>values.len().to_f64() {return .None}
+        total+=c
+    }
+    .Some(total/values.len().to_f64())
+}
+pub fn region_pressure_history_valid(f:Fluid,h:RegionPressureHistory)->bool {
+    if h.tick!=f.tick||h.before.len()!=f.positions.len()||h.after.len()!=f.positions.len() {return false}
+    region_pressure_mean(h.before)==.Some(f.pressure_before)&&region_pressure_mean(h.after)==.Some(f.pressure_after)
+}
+pub fn region_pressure_initial(f:Fluid)->Option<RegionPressureHistory> {
+    if f.tick!=0||f.pressure_before!=0.0||f.pressure_after!=0.0||f.positions.len()>512 {return .None}
+    .Some(RegionPressureHistory{tick:0,before:Vec.filled(f.positions.len(),0.0),after:Vec.filled(f.positions.len(),0.0)})
+}
+pub fn region_pressure_begin(mut f:Fluid)->bool {
+    if f.region_capture||f.positions.len()>512 {return false}
+    f.region_capture=true;f.region_before_terms.clear();f.region_after_terms.clear()
+    true
+}
+pub fn region_pressure_take(mut f:Fluid)->Option<RegionPressureHistory> {
+    if !f.region_capture {return .None}
+    f.region_capture=false
+    let before=move f.region_before_terms;let after=move f.region_after_terms
+    f.region_before_terms=[];f.region_after_terms=[]
+    let h=RegionPressureHistory{tick:f.tick,before:move before,after:move after}
+    if !region_pressure_history_valid(f,h) {return .None}
+    .Some(move h)
+}
+
+// Same actual direct and expanded native rows with capture disabled and
+// enabled. Recording historical diagnostics may not change a single
+// generic Fluid checkpoint byte or force a different pressure iteration.
+test "region pressure row history preserves exact ordinary native direct and expanded state" {
+    let cases=0u64
+    for edge in [5u64,8] {
+        let .Some(a)=new(Vec3{x:4.0,y:4.0,z:4.0},0.125) else {assert false;return}
+        for z in 0..edge {for y in 0..edge {for x in 0..edge {
+            let p=Vec3{x:1.0+x.to_f64()*0.0625,y:1.0+y.to_f64()*0.0625,z:1.0+z.to_f64()*0.0625}
+            assert add(mut a,p,Vec3{x:0.0,y:0.0,z:0.0})
+        }}}
+        let .Some(b)=restore_checkpoint(checkpoint(a)) else {assert false;return}
+        assert region_pressure_begin(mut b)&&step(mut a,1)&&step(mut b,1)
+        let .Some(h)=region_pressure_take(mut b) else {assert false;return}
+        assert region_pressure_history_valid(b,h)&&h.tick==1&&h.before.len()==edge*edge*edge&&h.after.len()==h.before.len()
+        assert b.pressure_before>0.0&&std.json.encode(checkpoint(a))==std.json.encode(checkpoint(b))
+        assert !a.region_capture&&a.region_before_terms.len()==0&&a.region_after_terms.len()==0
+        assert !b.region_capture&&b.region_before_terms.len()==0&&b.region_after_terms.len()==0
+        cases+=1
+    }
+    assert cases==2
+}

@@ -42,6 +42,13 @@ def clockstep(h,ns):
     b=(C.c_uint8*512)();n=advance(h,ns,1,b,512);assert 0<n<=512
     return json.loads(bytes(b[:n]))
 def sha(t):return hashlib.sha256(t.encode()).hexdigest()
+def rank_envelope(data):
+    payload=json.dumps(data,separators=(',',':'))
+    return json.dumps(dict(payload=payload,sha256=sha(payload)),separators=(',',':'))
+def sequential_mean(values):
+    total=0.0
+    for value in values:total+=value
+    return total/len(values) if values else 0.0
 cells=[(5,5,6,3),(25,5,6,8),(40,5,6,8),(60,5,6,3),(72,5,6,8)]
 def fixture(h):
     w=create(h,80,16,20);assert w and cfg(w,1250,9810)==1
@@ -189,22 +196,51 @@ try:
         first=get(checkpoint,r);assert first==m.download().encode()
         # Read genuine per-region native pressure diagnostics from checkpoint.
         # They are means, not separate forces or synthetic visual metadata.
-        packet=json.loads(json.loads(first)['payload']);assert packet['version']==2
-        locals_=packet['base']['tiles'];assert len(packet['source_order'])==250
+        packet=json.loads(json.loads(first)['payload']);assert packet['version']==3
+        locals_=packet['base']['tiles'];assert len(packet['source_order'])==250 and len(packet['pressure'])==2
         pressure=[json.loads(json.loads(t['checkpoint'])['payload'])['fluid']['pressure_before'] for t in locals_]
         assert len(pressure)==2 and min(pressure)>0.0,pressure
+        # Legacy v2 has rank but no actual historical terms. It must still
+        # reject nonzero union even when the entire wrapper is reconstructed.
+        legacy2=rank_envelope(dict(version=2,base=packet['base'],source_order=packet['source_order']))
+        assert retire(h,r,*arg(first))==1;assert not m.r('retire_commit',transfer_id=m.upload(first.decode()))['active']
+        r=load(h,*arg(legacy2));assert r and m.r('load_commit',transfer_id=m.upload(legacy2))['active']
+        old=get(checkpoint,r);assert old==m.download().encode() and json.loads(json.loads(old)['payload'])['version']==2
         assert merge_prepare(r,1,2,None,0)==0;m.r('merge_prepare',False,first=1,second=2)
-        assert get(checkpoint,r)==first==m.download().encode()
+        assert get(checkpoint,r)==old
+        assert retire(h,r,*arg(old))==1;assert not m.r('retire_commit',transfer_id=m.upload(old.decode()))['active']
+        # V3 native historical terms remain exactly bound. Reject malformed
+        # full envelopes with recomputed digests before publishing an owner.
+        for kind in range(4):
+            wrong=json.loads(json.dumps(packet))
+            if kind==0:wrong['pressure'][0]['history']['tick']+=1
+            elif kind==1:wrong['pressure'][0]['checkpoint_sha256']='0'*64
+            elif kind==2:wrong['pressure'][0]['water_ids'][0],wrong['pressure'][0]['water_ids'][1]=wrong['pressure'][0]['water_ids'][1],wrong['pressure'][0]['water_ids'][0]
+            else:wrong['pressure'][0]['history']['before'][0]+=1.0
+            invalid=rank_envelope(wrong)
+            assert load(h,*arg(invalid))==0 and ledger(h)==(0,1,0,1048576)
+            m.r('load_commit',False,transfer_id=m.upload(invalid));assert not m.r('status')['active']
+        r=load(h,*arg(first));assert r and m.r('load_commit',transfer_id=m.upload(first.decode()))['active']
+        by_id={i:(b,a) for row in packet['pressure'] for i,b,a in zip(row['water_ids'],row['history']['before'],row['history']['after'])}
+        order=packet['source_order'];assert set(order)==set(by_id)
+        expected_before=[by_id[i][0] for i in order];expected_after=[by_id[i][1] for i in order]
+        mp=m.r('merge_prepare',first=1,second=2);p=obj(merge_prepare,r,1,2);assert p==mp
+        assert merge_commit(r,1,2,*arg(p['token']))==1;m.r('merge_commit',first=1,second=2,token=mp['token'])
+        merged=get(checkpoint,r);assert merged==m.download().encode()
+        merged_packet=json.loads(json.loads(merged)['payload']);assert merged_packet['version']==3 and len(merged_packet['pressure'])==1
+        row=merged_packet['pressure'][0];assert row['water_ids']==order and row['history']['before']==expected_before and row['history']['after']==expected_after
+        actual=json.loads(json.loads(merged_packet['base']['tiles'][0]['checkpoint'])['payload'])['fluid']
+        assert actual['pressure_before']==sequential_mean(expected_before)>0.0 and actual['pressure_after']==sequential_mean(expected_after)
         for _ in range(5):
             a=clockstep(r,8333334);assert a==m.r('advance',elapsed_ns=8333334,auto_merge=True) and a['steps']==1 and not a['blocked']
         last=get(checkpoint,r);assert last==m.download().encode()
-        s=obj(snapshot,r);assert s==m.r('snapshot') and s['matter_count']==250 and s['tick']==6 and abs(s['mass_residual_kg'])<1e-7 and abs(s['energy_residual_j'])<1e-6
+        s=obj(snapshot,r);assert s==m.r('snapshot') and s['matter_count']==250 and s['tick']==6 and s['revision']==1 and len(s['tiles'])==1 and abs(s['mass_residual_kg'])<1e-7 and abs(s['energy_residual_j'])<1e-6
         assert retire(h,r,*arg(last))==1;assert not m.r('retire_commit',transfer_id=m.upload(last.decode()))['active']
         r=load(h,*arg(last));assert r and get(checkpoint,r)==last
         assert m.r('load_commit',transfer_id=m.upload(last.decode()))['active']
         for _ in range(2):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
         end=get(checkpoint,r);assert end==m.download().encode()
-        print('native two-owner interacting water C/MCP checkpoint/restart',len(dense),'stable IDs, pressure-before',pressure,'SHA256',hashlib.sha256(end).hexdigest())
+        print('native two-owner positive-pressure ordered union C/MCP checkpoint/restart',len(dense),'stable IDs, pressure-before',pressure,'canonical merged',actual['pressure_before'],'SHA256',hashlib.sha256(end).hexdigest())
     assert close(h)==1;h=0
     # Ranked zero-compression local neighbors: source IDs intentionally
     # authored in reverse tile/row order; actual global grid enumeration
@@ -217,9 +253,6 @@ try:
     cs=json.dumps(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0),separators=(',',':'))
     expected=[i+1 for i,c in sorted(enumerate(ranked_cells),key=lambda row:(row[1][2],row[1][1],row[1][0]))]
     assert expected!=sorted(expected)
-    def rank_envelope(data):
-        payload=json.dumps(data,separators=(',',':'))
-        return json.dumps(dict(payload=payload,sha256=sha(payload)),separators=(',',':'))
     with MCP() as m:
         m.r('source_create',width=64,depth=32,height=20);m.w('configure_grid',edge_dmm=1250,gravity_mm=9810)
         for x,y,z,matter in ranked_cells:m.w('put',x=x,y=y,z=z,material=matter)
@@ -228,7 +261,7 @@ try:
         r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
         assert m.r('open',span_cells=32,token=mp['token'])['active']
         before=get(checkpoint,r);assert before==m.download().encode()
-        packet=json.loads(json.loads(before)['payload']);assert packet['version']==2 and packet['source_order']==expected
+        packet=json.loads(json.loads(before)['payload']);assert packet['version']==3 and packet['source_order']==expected
         legacy=rank_envelope(packet['base'])
         invalids=[rank_envelope(dict(packet,source_order=expected[:-1])),rank_envelope(dict(packet,source_order=[expected[0]]+expected[:-1])),rank_envelope(dict(packet,source_order=[expected[1],expected[0]]+expected[2:])),rank_envelope(dict(packet,source_order=[len(expected)+1]+expected[1:]))]
         assert retire(h,r,*arg(before))==1;assert not m.r('retire_commit',transfer_id=m.upload(before.decode()))['active']

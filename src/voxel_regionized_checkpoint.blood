@@ -16,6 +16,14 @@ priv struct RegionalSave {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct RegionalOrderedSave {version:u64,base:RegionalSave,source_order:Vec<u64>}
+// V3 extends the owning regional document only. Histories are actual
+// prior solver diagnostics bound to the native tile checkpoint and row IDs.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RegionalPressureTile {id:u64,checkpoint_sha256:str,water_ids:Vec<u64>,history:vloodx.particle_fluid.RegionPressureHistory}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RegionalPressureSave {version:u64,base:RegionalSave,source_order:Vec<u64>,pressure:Vec<RegionalPressureTile>}
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct RegionalEnvelope {payload:str,sha256:str}
@@ -44,10 +52,35 @@ priv fn regional_encode_ordered(move p:RegionalSave,order:Vec<u64>)->Option<str>
     if out.len()>REGIONIZED_CHECKPOINT_LIMIT {return .None}
     .Some(move out)
 }
+priv fn regionized_pressure_capture(w:RegionizedMixedWorld,p:RegionalSave)->Option<Vec<RegionalPressureTile>> {
+    if !w.pressure_history||w.source_order.len()==0||p.tiles.len()!=w.tiles.len() {return .None}
+    let rows:Vec<RegionalPressureTile>=[]
+    for i in 0..w.tiles.len() {
+        let t=w.tiles[i];let .Some(h)=t.history else {return .None}
+        if t.id!=p.tiles[i].id||!vloodx.mixed_world.region_partition_history_valid(t.world,h) {return .None}
+        let (_,water)=vloodx.mixed_world.region_partition_ids(t.world)
+        rows.push(RegionalPressureTile{id:t.id,checkpoint_sha256:grid_digest(p.tiles[i].checkpoint),water_ids:move water,history:h.clone()})
+    }
+    .Some(move rows)
+}
+priv fn regional_encode_pressure(move p:RegionalSave,order:Vec<u64>,move pressure:Vec<RegionalPressureTile>)->Option<str> {
+    let s=std.json.encode(RegionalPressureSave{version:3,base:move p,source_order:order.clone(),pressure:move pressure})
+    let out=std.json.encode(RegionalEnvelope{sha256:grid_digest(s),payload:move s})
+    if out.len()>REGIONIZED_CHECKPOINT_LIMIT {return .None}
+    .Some(move out)
+}
 pub fn save_regionized_mixed(w:RegionizedMixedWorld)->Option<str> {
     let .Some(p)=regionized_capture(w) else {return .None}
-    if w.source_order.len()==0 {return regional_encode(p)}
+    // Diagnostic authority must never be silently downgraded on save.
+    if w.source_order.len()==0 {
+        if w.pressure_history {return .None}
+        return regional_encode(p)
+    }
     if !regionized_order_valid(w,w.source_order) {return .None}
+    if w.pressure_history {
+        let .Some(history)=regionized_pressure_capture(w,p) else {return .None}
+        return regional_encode_pressure(move p,w.source_order,move history)
+    }
     regional_encode_ordered(move p,w.source_order)
 }
 priv fn region_bounds_overlap(a:MixedTileBounds,b:MixedTileBounds)->bool {
@@ -77,20 +110,38 @@ priv fn restore_regionized(p:RegionalSave)->Option<RegionizedMixedWorld> {
         for c in s.solids {if c.id==0||c.id>=p.next_id||ids.contains(c.id)||c.edge_m!=pitch {return .None};ids.insert(c.id,true)}
         for q in s.water {if q.id==0||q.id>=p.next_id||ids.contains(q.id)||q.nominal_edge_m!=pitch {return .None};ids.insert(q.id,true)}
         mass+=s.solid_mass_kg+s.water_mass_kg;energy+=s.stored_energy_j
-        tiles.push(MixedTile{id:t.id,bounds:b,world:move local})
+        tiles.push(MixedTile{id:t.id,bounds:b,world:move local,history:.None})
     }
     if area!=p.width*p.depth||ids.len()==0||std.f64.abs(mass-p.original_mass_kg)>0.00000001*std.num.max(1.0,mass)||std.f64.abs(energy-p.original_energy_j)>0.00000001*std.num.max(1.0,energy) {return .None}
     let out=RegionizedMixedWorld{width:p.width,depth:p.depth,height:p.height,pitch_dmm:p.pitch_dmm,tick:p.tick,origin_tick:p.origin_tick,origin_hz:p.origin_hz,next_id:p.next_id,
-        source_removed:p.source_removed,source_released:p.source_released,source_contacts:p.source_contacts,tiles:move tiles,source_order:[],clock,revision:p.revision,original_mass_kg:p.original_mass_kg,original_energy_j:p.original_energy_j}
+        source_removed:p.source_removed,source_released:p.source_released,source_contacts:p.source_contacts,tiles:move tiles,source_order:[],pressure_history:false,clock,revision:p.revision,original_mass_kg:p.original_mass_kg,original_energy_j:p.original_energy_j}
     for t in out.tiles {if !tile_boxes_safe(out,t.bounds,vloodx.mixed_world.stream_boxes(t.world)) {return .None}}
     .Some(move out)
+}
+priv fn restore_regionized_pressure(p:RegionalPressureSave)->Option<RegionizedMixedWorld> {
+    if p.version!=3||p.pressure.len()!=p.base.tiles.len() {return .None}
+    let .Some(w)=restore_regionized(p.base) else {return .None}
+    if !regionized_order_valid(w,p.source_order) {return .None}
+    for i in 0..w.tiles.len() {
+        // Exact ordered tile and parcel association, no missing or duplicate
+        // history, no stale tick, and no arbitrary mean-only replacement.
+        let row=p.pressure[i];let t=w.tiles[i]
+        let (_,water)=vloodx.mixed_world.region_partition_ids(t.world)
+        if row.id!=t.id||row.id!=p.base.tiles[i].id||row.checkpoint_sha256!=grid_digest(p.base.tiles[i].checkpoint)||row.water_ids!=water||!vloodx.mixed_world.region_partition_history_valid(t.world,row.history) {return .None}
+        w.tiles[i].history=.Some(row.history.clone())
+    }
+    w.source_order=p.source_order.clone();w.pressure_history=true
+    .Some(move w)
 }
 pub fn load_regionized_mixed(text:str)->Option<RegionizedMixedWorld> {
     if text.len()>REGIONIZED_CHECKPOINT_LIMIT {return .None}
     let e=try {std.json.decode<RegionalEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
     if grid_digest(e.payload)!=e.sha256 {return .None}
     let p=try {std.json.decode<RegionalSave>(e.payload)?} catch {std.json.Bad{..}=>{
-        let ranked=try {std.json.decode<RegionalOrderedSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+        let ranked=try {std.json.decode<RegionalOrderedSave>(e.payload)?} catch {std.json.Bad{..}=>{
+            let history=try {std.json.decode<RegionalPressureSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+            return restore_regionized_pressure(history)
+        }}
         if ranked.version!=2 {return .None}
         let .Some(w)=restore_regionized(ranked.base) else {return .None}
         if !regionized_order_valid(w,ranked.source_order) {return .None}

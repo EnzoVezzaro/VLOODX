@@ -123,10 +123,42 @@ staged native tick; current boxes and support must still satisfy the
 no-cross-face proof before removing the former seam. The exact rank is
 bound to the merge token and checkpoint, with membership/subsequence
 validation. A legacy document cannot regenerate the original ordinal.
-Nonzero pressure diagnostic merge is still unavailable, because a last
-mean is not enough to reconstruct the original per-particle summation.
-No diagnostics reset, fake weighted averaging, ghost solver, or hidden
-continuation past a blocked seam.
+Legacy v1/v2 still reject nonzero pressure diagnostic merges: a last
+mean is not enough to reconstruct the exact native per-row summation.
+Newly authored v3 owners instead capture the actual per-particle terms
+`max(0,rho/rho0-1)` already produced by the native first Jacobi pass and
+final XSPH row. These are dimensionless historical compression diagnostics,
+not pressure in pascals or additional physical forces. The existing
+ordinary solver passes literal non-recording paths, retains no history
+arrays, and keeps the generic Fluid/Mixed checkpoint format unchanged.
+V3 stores two f64 terms per liquid parcel (64 × 512 × 2 × 8 = 524,288 bytes
+maximum persistent raw terms, plus durable IDs/metadata; isolated staging
+may transiently hold another candidate). No duplicate physical poses,
+velocities, mass or solver exist. Ordinary capture-disabled short Cloud
+allocation/latency evidence is reported below; sustained regional and M2
+performance remain unqualified.
+
+Each historical row is bound to exact tile native checkpoint SHA, native
+tick and actual ordered water IDs. Admission checks bounded finite
+nonnegative terms, exact count/order, and native left-to-right sum/N
+exactly equal to existing scalar diagnostics. The history capture must
+come from one real native tick; a contact-density refresh, phase or owner
+identity change rejects instead of producing a stale after-term vector.
+The v3 union interleaves those actual terms in preserved original water
+ordinal and reduces them with the same native addition order; no reduction
+of scalar means, no diagnostic reset. This enables positive local
+compression before a pre-contact union under the same independent
+swept-support proof. Prior separate coordinate origins can introduce
+floating roundoff versus uninterrupted global coordinates; the history
+represents actual local observations, not invented global history.
+Historical before terms cannot be rederived from final geometry, and no
+cryptographic proof of provenance is claimed. Exact post-union state
+continuation and canonical diagnostic sum are the admission target.
+No ghost solver or hidden continuation past a blocked seam. See the
+original [PBF paper](https://matthias-research.github.io/pages/publications/pbf_sig_preprint.pdf)
+and [ReproBLAS](https://bebop.cs.berkeley.edu/reproblas/) for why local
+constraint terms and floating summation order must remain explicit; no
+external solver or alternative summation algorithm is imported.
 Internal former face ceases to exist. That allows actual
 previously-blocked ordinary motion to cross it under native physics without
 an invented boundary effect. Other regions remain actual disjoint owners.
@@ -194,7 +226,30 @@ SI centers and explicit mass/energy edit.
    restart was byte-exact after every tick. Malformed rank membership and
    local-order swaps reject. Managed C/MCP actual 16 source-ordered ID merge,
    strict legacy v1 fallback, malformed restore and exact restart passed.
-   No arbitrary active halo, nonzero initial pressure merge or timing claim.
+   No arbitrary active halo or timing claim; this prior v2 qualification
+   admitted only zero compression at union.
+6. V3 native qualification: actual positive local first-pass terms in
+   two compressed 27-parcel interiors, exact source-order aggregate and
+   binary-coordinate first-pass terms against unwrapped native reference.
+   Final terms agree within documented floating-origin roundoff bounds;
+   the actual captured historic arrays are retained exactly at union.
+   Six subsequent native steps matched an independent control initialized
+   from the identical actual merged checkpoint byte-for-byte, including
+   pressure terms, mass/enthalpy and exact regional restart. Eight
+   reconstructed malformed history documents rejected; genuine legacy
+   v1/v2 restored byte-exact and nonzero merge remained unavailable.
+   Managed C/MCP stepped and merged 250 particles whose two measured local
+   first-pass means were 0.0021114360492520187; canonical merged mean was
+   exactly that value, with actual stored terms, invalid restore rejection
+   and exact cross-adapter continuation. Optional native recording also
+   preserved every generic checkpoint byte at 125 direct and 512 expanded
+   particles. In a short same-Cloud Release ABBA of the unchanged ordinary
+   1024-solid/4096-liquid 60-tick workload (capture disabled), all four
+   hashes, ledgers, 1732 allocations / 100944244 allocated bytes and zero
+   buffer copies matched exactly. Baseline p50 11.327/11.972 ms, candidate
+   11.556/10.567 ms; p95 baseline 16.244/23.574, candidate 15.962/13.447 ms.
+   No observed regression in this short sample, not a sustained/M2 speedup
+   qualification. No arbitrary coupled halos or pressure-in-pascals claim.
 
 The qualification fixtures are deliberately independent ordinary matter,
 not the authored coastal/river/sea scenes. Their success establishes a real
@@ -215,7 +270,11 @@ base and `source_order` (unique live IDs in original grid order). Admission
 checks complete set equality, bounds and actual per-tile solid/water
 subsequences; unknown, absent, duplicate and reordered local ranks reject.
 A genuinely restored v1 remains v1 byte-exact and strict old merge-only.
-Hash detects corruption, not malicious authorship: reconstructing an
+A restored v2 likewise retains exact v2 bytes and zero-compression ranked
+merge only; no history is inferred or auto-upgraded. Newly authored v3
+also includes the actual per-tile before/after vectors, checkpoint digest,
+ordered water IDs and exact native tick; invalid/missing/reordered/stale
+history or inconsistent scalar mean rejects at load. Hash detects corruption, not malicious authorship: reconstructing an
 entire world or cross-region relative rank is not authenticated provenance.
 Caller owns durable storage, readback and the exclusive world lease; it must
 retire its prior live world before publishing the restored owner. No implied

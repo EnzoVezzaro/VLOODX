@@ -11,6 +11,25 @@ pub fn region_partition_swept(w:World)->Option<Vec<StreamBox>> {
     .Some(move boxes)
 }
 pub fn region_partition_pressure(w:World)->(f64,f64) {vloodx.particle_fluid.region_pressure_diagnostics(w.water)}
+pub fn region_partition_initial_history(w:World)->Option<vloodx.particle_fluid.RegionPressureHistory> {
+    if !region_partition_committed(w) {return .None}
+    vloodx.particle_fluid.region_pressure_initial(w.water)
+}
+pub fn region_partition_history_valid(w:World,h:vloodx.particle_fluid.RegionPressureHistory)->bool {
+    region_partition_committed(w)&&vloodx.particle_fluid.region_pressure_history_valid(w.water,h)
+}
+// Caller stages this actual World before publication. Capture one ordinary
+// native tick only; any contact refresh or phase/identity change invalidates
+// the history instead of fabricating a diagnostic at a different geometry.
+pub fn region_partition_step_recorded(mut w:World)->Option<vloodx.particle_fluid.RegionPressureHistory> {
+    if !region_partition_committed(w)||!vloodx.particle_fluid.region_pressure_begin(mut w.water) {return .None}
+    let before_contacts=w.fluid_contacts;let before_count=w.water_ids.len()
+    if !step(mut w,1)||!region_partition_committed(w)||w.fluid_contacts!=before_contacts||w.water_ids.len()!=before_count {return .None}
+    let .Some(h)=vloodx.particle_fluid.region_pressure_take(mut w.water) else {return .None}
+    if !region_partition_history_valid(w,h) {return .None}
+    .Some(move h)
+}
+
 // Native array order is part of deterministic neighbor accumulation.
 // Accessors do not clone poses or construct a shadow solver.
 pub fn region_partition_ids(w:World)->(Vec<u64>,Vec<u64>) {
@@ -48,13 +67,14 @@ priv struct RegionLiquidRecord {id:u64,position:vloodx.particle_fluid.Vec3,veloc
 // same native tick/spacing. Actual solids, water IDs, poses, velocities,
 // inertia, energy and additive native diagnostic ledgers are transferred.
 // No active live source survives a successful owning wrapper transition.
-priv fn build_merge_region_partition(a:World,b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64,order:Vec<u64>)->Option<World> {
+priv fn build_merge_region_partition(a:World,b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64,order:Vec<u64>,history:Option<vloodx.particle_fluid.RegionPressureHistory>)->Option<World> {
     let ranked=order.len()>0
-    if ranked {if !region_partition_ordered_merge_ready(a)||!region_partition_ordered_merge_ready(b) {return .None}}
+    if history.is_some() {if (!ranked && entity_count(a)+entity_count(b)!=0)||!region_partition_committed(a)||!region_partition_committed(b) {return .None}}
+    else if ranked {if !region_partition_ordered_merge_ready(a)||!region_partition_ordered_merge_ready(b) {return .None}}
     else if !region_partition_merge_ready(a)||!region_partition_merge_ready(b) {return .None}
     if a.ticks!=b.ticks||nominal_edge(a)!=nominal_edge(b)||a.solids.len()+b.solids.len()>64||a.water_ids.len()+b.water_ids.len()>512 {return .None}
     let p=capture(a);let q=capture(b)
-    if p.fluid.pressure_before!=0.0||p.fluid.pressure_after!=0.0||q.fluid.pressure_before!=0.0||q.fluid.pressure_after!=0.0 {return .None}
+    if history.is_none() && (p.fluid.pressure_before!=0.0||p.fluid.pressure_after!=0.0||q.fluid.pressure_before!=0.0||q.fluid.pressure_after!=0.0) {return .None}
     // Both original regions retain only cold independent material; combine
     // exact additive counters with bounds before native checkpoint validation.
     if p.fluid.contacts>1000000000000000000-q.fluid.contacts||p.fluid.velocity_clamps>1000000000000000000-q.fluid.velocity_clamps||
@@ -100,7 +120,15 @@ priv fn build_merge_region_partition(a:World,b:World,bounds:vloodx.contact3d.Vec
     p.fluid.contacts+=q.fluid.contacts;p.fluid.velocity_clamps+=q.fluid.velocity_clamps
     p.initial_mass_kg+=q.initial_mass_kg;p.placed_energy_j+=q.placed_energy_j;p.edit_mass_kg+=q.edit_mass_kg;p.external_heat_j+=q.external_heat_j;p.resize_energy_j+=q.resize_energy_j
     p.solid_contacts+=q.solid_contacts;p.fluid_contacts+=q.fluid_contacts;p.thermal_contacts+=q.thermal_contacts
-    restore(p)
+    if history is .Some(h) {
+        if h.tick!=p.ticks||h.before.len()!=p.water_ids.len()||h.after.len()!=p.water_ids.len() {return .None}
+        let .Some(before)=vloodx.particle_fluid.region_pressure_mean(h.before) else {return .None}
+        let .Some(after)=vloodx.particle_fluid.region_pressure_mean(h.after) else {return .None}
+        p.fluid.pressure_before=before;p.fluid.pressure_after=after
+    }
+    let .Some(out)=restore(p) else {return .None}
+    if history is .Some(h) {if !region_partition_history_valid(out,h) {return .None}}
+    .Some(move out)
 }
 
 pub fn region_partition_committed(w:World)->bool {
@@ -130,7 +158,7 @@ pub fn region_partition_merge_ready(w:World)->bool {
 }
 pub struct RegionMergeFailure {pub first:World,pub second:World}
 pub fn consume_merge_region_partition(move a:World,move b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64)->Result<World,RegionMergeFailure> {
-    let .Some(out)=build_merge_region_partition(a,b,bounds,ax,ay,bx,by,nx,ny,[]) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
+    let .Some(out)=build_merge_region_partition(a,b,bounds,ax,ay,bx,by,nx,ny,[],.None) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
     .Ok(move out)
 }
 
@@ -138,6 +166,32 @@ pub fn consume_merge_region_partition(move a:World,move b:World,bounds:vloodx.co
 // No unowned live source survives the consuming commit.
 pub fn consume_merge_region_partition_ordered(move a:World,move b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64,order:Vec<u64>)->Result<World,RegionMergeFailure> {
     if order.len()==0 {return .Err(RegionMergeFailure{first:move a,second:move b})}
-    let .Some(out)=build_merge_region_partition(a,b,bounds,ax,ay,bx,by,nx,ny,order) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
+    let .Some(out)=build_merge_region_partition(a,b,bounds,ax,ay,bx,by,nx,ny,order,.None) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
     .Ok(move out)
+}
+
+// Historical terms are interleaved by the same original water row order,
+// not averaged from scalar means. Keep exact accumulation semantics.
+priv fn merged_region_history(a:World,b:World,ah:vloodx.particle_fluid.RegionPressureHistory,bh:vloodx.particle_fluid.RegionPressureHistory,order:Vec<u64>)->Option<vloodx.particle_fluid.RegionPressureHistory> {
+    if !region_partition_history_valid(a,ah)||!region_partition_history_valid(b,bh)||ah.tick!=bh.tick||a.water_ids.len()+b.water_ids.len()>512 {return .None}
+    let terms:Map<u64,(f64,f64)>=Map.new()
+    for i in 0..a.water_ids.len() {let id=a.water_ids[i];if terms.contains(id) {return .None};terms.insert(id,(ah.before[i],ah.after[i]))}
+    for i in 0..b.water_ids.len() {let id=b.water_ids[i];if terms.contains(id) {return .None};terms.insert(id,(bh.before[i],bh.after[i]))}
+    let seen:Map<u64,bool>=Map.new();let before:Vec<f64>=[];let after:Vec<f64>=[]
+    for id in order {
+        if seen.contains(id) {return .None};seen.insert(id,true)
+        if terms.contains(id) {
+            let value=try {terms.get(id)?} catch {std.NotFound{..}=>return .None}
+            let (first,last)=value;before.push(first);after.push(last)
+        }
+    }
+    if before.len()!=terms.len() {return .None}
+    .Some(vloodx.particle_fluid.RegionPressureHistory{tick:ah.tick,before:move before,after:move after})
+}
+pub struct RegionHistoryUnion {pub world:World,pub history:vloodx.particle_fluid.RegionPressureHistory}
+pub fn consume_merge_region_partition_history(move a:World,move b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64,order:Vec<u64>,ah:vloodx.particle_fluid.RegionPressureHistory,bh:vloodx.particle_fluid.RegionPressureHistory)->Result<RegionHistoryUnion,RegionMergeFailure> {
+    if order.len()==0 && entity_count(a)+entity_count(b)!=0 {return .Err(RegionMergeFailure{first:move a,second:move b})}
+    let .Some(h)=merged_region_history(a,b,ah,bh,order) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
+    let .Some(out)=build_merge_region_partition(a,b,bounds,ax,ay,bx,by,nx,ny,order,.Some(h.clone())) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
+    .Ok(RegionHistoryUnion{world:move out,history:move h})
 }
