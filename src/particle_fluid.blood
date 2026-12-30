@@ -33,6 +33,12 @@ pub struct Fluid {
     priv velocity_clamps:u64
     priv pressure_before:f64
     priv pressure_after:f64
+    // Optional diagnostic-only capture for ranked regional ownership.
+    // Empty/no heap allocations in ordinary native worlds; not physics
+    // inputs and not part of generic Fluid checkpoint schema.
+    priv region_capture:bool
+    priv region_before_terms:Vec<f64>
+    priv region_after_terms:Vec<f64>
     // Bounded native Jacobi scratch: no physical authority or serialized
     // state. Retain capacity, recompute every entry every projection.
     priv jacobi_lambda:Vec<f64>
@@ -107,7 +113,7 @@ pub fn new(bounds:Vec3,spacing:f64)->Option<Fluid> {
        bounds.x>80.0 || bounds.y>80.0 || bounds.z>80.0 { return .None }
     .Some(Fluid {
         bounds,spacing,h:spacing*2.0,radius:spacing*0.35,volume:spacing*spacing*spacing,
-        positions:[],velocities:[],seed_index:Map.new(),seed_valid:false,tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0,jacobi_lambda:[],jacobi_delta:[],previous_scratch:[],velocity_scratch:[],neighbor_scratch:empty_graph(0),pressure_scratch:empty_pressure()
+        positions:[],velocities:[],seed_index:Map.new(),seed_valid:false,tick:0,contacts:0,velocity_clamps:0,pressure_before:0.0,pressure_after:0.0,region_capture:false,region_before_terms:[],region_after_terms:[],jacobi_lambda:[],jacobi_delta:[],previous_scratch:[],velocity_scratch:[],neighbor_scratch:empty_graph(0),pressure_scratch:empty_pressure()
     })
 }
 
@@ -445,7 +451,7 @@ priv fn project(mut f:Fluid) {
 // support test before division, including for distances rounding to h².
 // The two callers pass literal flags so direct rows need no second graph.
 @inline(always)
-priv fn project_rows(mut f:Fluid,near:NeighborGraph,filter:bool,mut exact:NeighborGraph)->f64 {
+priv fn project_rows(mut f:Fluid,near:NeighborGraph,filter:bool,mut exact:NeighborGraph,record_first:bool)->f64 {
     let n=f.positions.len()
     f.jacobi_lambda.clear();f.jacobi_lambda.reserve(n)
     let h2=f.h*f.h
@@ -479,6 +485,7 @@ priv fn project_rows(mut f:Fluid,near:NeighborGraph,filter:bool,mut exact:Neighb
         if filter {exact.offsets.push(exact.indices.len())}
         let c=std.num.max(0.0,rho-1.0)
         compression+=c
+        if record_first {f.region_before_terms.push(c)}
         let denominator=sum_grad+length2(grad_i)+regular
         f.jacobi_lambda.push(-c/denominator)
     }
@@ -515,7 +522,7 @@ priv fn pressure_corrections(mut f:Fluid,near:NeighborGraph,h2:f64,coeff:f64) {
 
 priv fn project_from(mut f:Fluid,near:NeighborGraph)->f64 {
     let unused=NeighborGraph{offsets:[],indices:[],high_water:0}
-    project_rows(mut f,near,false,mut unused)
+    project_rows(mut f,near,false,mut unused,false)
 }
 
 priv fn project_pass(mut f:Fluid,mut buffered:PressureNeighbors,mut near:NeighborGraph,use_buffer:bool)->f64 {
@@ -524,7 +531,20 @@ priv fn project_pass(mut f:Fluid,mut buffered:PressureNeighbors,mut near:Neighbo
         return project_from(mut f,near)
     }
     prepare_pressure_candidates(f,mut buffered)
-    project_rows(mut f,buffered.expanded,true,mut near)
+    project_rows(mut f,buffered.expanded,true,mut near,false)
+}
+
+// Capture uses the same first projection and literal true row path.
+// All existing normal direct/expanded call sites above pass literal false.
+priv fn project_recorded_first(mut f:Fluid,mut buffered:PressureNeighbors,mut near:NeighborGraph,use_buffer:bool)->f64 {
+    f.region_before_terms.clear();f.region_before_terms.reserve(f.positions.len())
+    if !use_buffer {
+        rebuild_neighbors(f,mut near)
+        let unused=NeighborGraph{offsets:[],indices:[],high_water:0}
+        return project_rows(mut f,near,false,mut unused,true)
+    }
+    prepare_pressure_candidates(f,mut buffered)
+    project_rows(mut f,buffered.expanded,true,mut near,true)
 }
 
 priv fn damp_walls(f:Fluid,p:Vec3,v:Vec3)->Vec3 {
@@ -536,6 +556,44 @@ priv fn damp_walls(f:Fluid,p:Vec3,v:Vec3)->Vec3 {
     if (p.y<=r && v.y<0.0) || (p.y>=f.bounds.y-r && v.y>0.0) { y=0.0 }
     if (p.z<=r && v.z<0.0) || (p.z>=f.bounds.z-r && v.z>0.0) { z=0.0 }
     vec(x,y,z)
+}
+
+@inline(always)
+priv fn finish_velocity_rows(mut f:Fluid,near:NeighborGraph,record_final:bool)->f64 {
+    // XSPH-style velocity differences from a fixed state, with a bounded
+    // smoothing gain. This is a numerical viscosity approximation, not
+    // a calibrated molecular viscosity coefficient.
+    // Positions and ordered rows are unchanged since the last rebuild.
+    // Share each Poly6 evaluation with the final compression diagnostic.
+    // Keep rho separate: adding self after summing weights changes rounding.
+    let n=f.positions.len()
+    let speed_cap=f.spacing*48.0
+    if record_final {f.region_after_terms.clear();f.region_after_terms.reserve(n)}
+    let self_weight=kernel(f,0.0)
+    let compression=0.0
+    f.velocity_scratch.clear();f.velocity_scratch.reserve(n)
+    for i in 0..n {
+        let sum=vec(0.0,0.0,0.0)
+        let rho=self_weight
+        let weights=0.0
+        for k in near.offsets[i]..near.offsets[i+1] {
+            let j=near.indices[k].to_u64()
+            let weight=kernel(f,length2(minus(f.positions[i],f.positions[j])))
+            rho+=weight
+            if weight>0.0 {
+                sum=plus(sum,scaled(minus(f.velocities[j],f.velocities[i]),weight))
+                weights+=weight
+            }
+        }
+        let c=std.num.max(0.0,rho-1.0)
+        compression+=c
+        if record_final {f.region_after_terms.push(c)}
+        let smoothed=plus(f.velocities[i],scaled(sum,0.04/std.num.max(weights,1.0)))
+        let v=damp_walls(f,f.positions[i],smoothed)
+        if length2(v)>speed_cap*speed_cap { f.velocity_clamps+=1 }
+        f.velocity_scratch.push(limit(v,speed_cap))
+    }
+    if n==0 {0.0}else{compression/n.to_f64()}
 }
 
 priv fn tick(mut f:Fluid) {
@@ -568,7 +626,7 @@ priv fn tick(mut f:Fluid) {
     buffered.pitch=f.h+skin
     buffered.limit2=margin*margin
     let use_buffer=n>=512
-    let initial=project_pass(mut f,mut buffered,mut near,use_buffer)
+    let initial=if f.region_capture {project_recorded_first(mut f,mut buffered,mut near,use_buffer)}else{project_pass(mut f,mut buffered,mut near,use_buffer)}
     f.pressure_before=initial
     for _ in 0..3 {let _=project_pass(mut f,mut buffered,mut near,use_buffer)}
     if use_buffer {pressure_rebuild(f,mut buffered,mut near)} else {rebuild_neighbors(f,mut near)}
@@ -576,35 +634,9 @@ priv fn tick(mut f:Fluid) {
         let v=scaled(minus(f.positions[i],f.previous_scratch[i]),1.0/dt)
         f.velocities[i]=damp_walls(f,f.positions[i],v)
     }
-    // XSPH-style velocity differences from a fixed state, with a bounded
-    // smoothing gain. This is a numerical viscosity approximation, not
-    // a calibrated molecular viscosity coefficient.
-    // Positions and ordered rows are unchanged since the last rebuild.
-    // Share each Poly6 evaluation with the final compression diagnostic.
-    // Keep rho separate: adding self after summing weights changes rounding.
-    let self_weight=kernel(f,0.0)
-    let compression=0.0
-    f.velocity_scratch.clear();f.velocity_scratch.reserve(n)
-    for i in 0..n {
-        let sum=vec(0.0,0.0,0.0)
-        let rho=self_weight
-        let weights=0.0
-        for k in near.offsets[i]..near.offsets[i+1] {
-            let j=near.indices[k].to_u64()
-            let weight=kernel(f,length2(minus(f.positions[i],f.positions[j])))
-            rho+=weight
-            if weight>0.0 {
-                sum=plus(sum,scaled(minus(f.velocities[j],f.velocities[i]),weight))
-                weights+=weight
-            }
-        }
-        compression+=std.num.max(0.0,rho-1.0)
-        let smoothed=plus(f.velocities[i],scaled(sum,0.04/std.num.max(weights,1.0)))
-        let v=damp_walls(f,f.positions[i],smoothed)
-        if length2(v)>speed_cap*speed_cap { f.velocity_clamps+=1 }
-        f.velocity_scratch.push(limit(v,speed_cap))
-    }
-    f.pressure_after=if n==0 {0.0} else {compression/n.to_f64()}
+    // Use literal capture flags so ordinary XSPH rows do not allocate a
+    // diagnostic vector. The native reduction order and velocities match.
+    f.pressure_after=if f.region_capture {finish_velocity_rows(mut f,near,true)}else{finish_velocity_rows(mut f,near,false)}
     let old_velocity=move f.velocities
     f.velocities=move f.velocity_scratch
     f.velocity_scratch=move old_velocity
@@ -656,8 +688,8 @@ pub fn step_with_cubes_deferred_cached(mut f:Fluid,mut cubes:Vec<vloodx.contact3
     couple_cubes_deferred_cached(mut f,mut cubes,mut index)
 }
 
-pub fn refresh_contact_density(mut f:Fluid) {f.pressure_after=density(f).mean_compression}
-pub fn refresh_contact_density_from(mut f:Fluid,near:NeighborGraph) {f.pressure_after=density_from(f,near).mean_compression}
+pub fn refresh_contact_density(mut f:Fluid) {f.region_capture=false;f.pressure_after=density(f).mean_compression}
+pub fn refresh_contact_density_from(mut f:Fluid,near:NeighborGraph) {f.region_capture=false;f.pressure_after=density_from(f,near).mean_compression}
 
 // Additional shared contact projection without a second gravity/density tick.
 // A mixed scheduler may interleave this with solid support constraints.

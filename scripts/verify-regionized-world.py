@@ -42,6 +42,13 @@ def clockstep(h,ns,auto=True):
     b=(C.c_uint8*512)();n=advance(h,ns,1 if auto else 0,b,512);assert 0<n<=512
     return json.loads(bytes(b[:n]))
 def sha(t):return hashlib.sha256(t.encode()).hexdigest()
+def rank_envelope(data):
+    payload=json.dumps(data,separators=(',',':'))
+    return json.dumps(dict(payload=payload,sha256=sha(payload)),separators=(',',':'))
+def sequential_mean(values):
+    total=0.0
+    for value in values:total+=value
+    return total/len(values) if values else 0.0
 cells=[(5,5,6,3),(25,5,6,8),(40,5,6,8),(60,5,6,3),(72,5,6,8)]
 def fixture(h):
     w=create(h,80,16,20);assert w and cfg(w,1250,9810)==1
@@ -87,8 +94,16 @@ def regional_envelope(payload):
 def regional_rewrite(cp,tile_id,mutate):
     wrapper=json.loads(json.loads(cp)['payload']);base=wrapper.get('base',wrapper)
     tile=next(t for t in base['tiles'] if t['id']==tile_id)
-    local=json.loads(json.loads(tile['checkpoint'])['payload']);mutate(local)
-    tile['checkpoint']=regional_envelope(local)
+    local=json.loads(json.loads(tile['checkpoint'])['payload']);prior=dict(local['fluid']);mutate(local)
+    if wrapper['version']==3:
+        row=next(x for x in wrapper['pressure'] if x['id']==tile_id)
+        for name in ('before','after'):
+            field='pressure_'+name
+            if local['fluid'][field]!=prior[field]:
+                vals=[local['fluid'][field]]*len(row['water_ids']);row['history'][name]=vals
+                local['fluid'][field]=sequential_mean(vals)
+        tile['checkpoint']=regional_envelope(local);row['checkpoint_sha256']=sha(tile['checkpoint'])
+    else:tile['checkpoint']=regional_envelope(local)
     return regional_envelope(wrapper)
 def regional_cold_fixture(h):
     w=create(h,64,32,24);assert w and cfg(w,1250,9810)==1
@@ -312,6 +327,151 @@ def check_regional_coupled_kinematic_admission():
                 assert not m.r('retire_commit',transfer_id=m.upload(end.decode()))['active']
     finally:assert close(h)==1
 
+
+# Build ordinary cold native cluster genesis through the actual C host, then
+# author only valid seed geometry within constructor limits (the public grid
+# API has no Q8 offset editor). C and MCP both step the admitted native
+# checkpoint, producing actual histories. No client pressure calculation.
+def regional_history_fixture(h,edge,isolate=False,factor=0.5,only_first=False,axial=False):
+    w=create(h,64,32,24);assert w and cfg(w,1250,9810)==1
+    if isolate:assert put(w,6,6,6,3)==1
+    if axial:
+        for x,y,z in ((8,8,6),(5,8,6),(11,8,6),(8,5,6),(8,11,6),(8,8,9)):assert put(w,x,y,z,3)==1
+    for tile in range(1 if only_first else 2):
+        for z in range(10,10+edge):
+            for y in range(14,14+edge):
+                for x in range(14,14+edge):assert put(w,tile*32+x,y,z,3)==1
+    cs=regional_encode(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0));p=obj(prepare,w,32,*arg(cs));r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
+    cp=get(checkpoint,r);assert retire(h,r,*arg(cp))==1
+    for tile_id in ((1,) if only_first else (1,2)):
+        def compress(local):
+            ps=local['fluid']['positions'];i=(6 if axial else 1 if isolate else 0) if tile_id==1 else 0;c=ps[i]
+            for q in ps[i+1:]:
+                for k in ('x','y','z'):q[k]=c[k]+factor*(q[k]-c[k])
+        cp=regional_rewrite(cp,tile_id,compress)
+    r=load(h,*arg(cp));assert r
+    with MCP() as m:
+        assert m.r('load_commit',transfer_id=m.upload(cp))['active']
+        assert clockstep(r,8333334,False)==m.r('advance',elapsed_ns=8333334,auto_merge=False)
+        cp=get(checkpoint,r);assert cp==m.download().encode()
+    assert retire(h,r,*arg(cp))==1
+    return cp
+
+def check_regional_history_admission():
+    h=ctx(1,1048576);assert h
+    try:
+        for edge,isolate,factor in ((3,False,0.65),(5,True,0.5)):
+            cp=regional_history_fixture(h,edge,isolate,factor);wrap=json.loads(json.loads(cp)['payload']);row=wrap['pressure'][0]['history'];forged=[]
+            if not isolate:
+                old=row['before'];total=0.0
+                for v in old:total+=v
+                assert 5.0<total<=27.0 and len(old)==27
+                vals=[total]+[0.0]*26;assert sequential_mean(vals)==sequential_mean(old)
+                wrong=json.loads(json.dumps(wrap));wrong['pressure'][0]['history']['before']=vals
+                forged.append(('27-row same-mean impossible peak',regional_envelope(wrong)))
+                print('actual 27-water pressure-before mean',sequential_mean(old),'forged single-row total',total)
+            else:
+                for field in ('before','after'):
+                    old=row[field];assert old[0]==0.0;vals=None
+                    for j,v in enumerate(old[1:],1):
+                        if v>0.0:
+                            candidate=old.copy();candidate[0],candidate[j]=candidate[j],candidate[0]
+                            if sequential_mean(candidate)==sequential_mean(old):vals=candidate;break
+                    assert vals is not None
+                    wrong=json.loads(json.dumps(wrap));wrong['pressure'][0]['history'][field]=vals
+                    forged.append(('isolated parcel same-mean '+field,regional_envelope(wrong)))
+                    print('actual 126-water isolated row',field,'forged contribution',vals[0],'same mean',sequential_mean(old))
+                wrong=json.loads(json.dumps(wrap));vals=wrong['pressure'][0]['history']['before']
+                assert vals[0]==0.0
+                mean=sequential_mean(vals);vals[0]=2.0**-60
+                assert sequential_mean(vals)==mean
+                forged.append(('nonrepresentable tiny rho-minus-one history',regional_envelope(wrong)))
+            with MCP() as m:
+                for name,text in forged:
+                    assert load(h,*arg(text))==0 and ledger(h)==(0,1,0,1048576)
+                    m.r('load_commit',False,transfer_id=m.upload(text));assert not m.r('status')['active']
+                    print(name,'rejected by actual C/MCP, fresh owner unchanged')
+                r=load(h,*arg(cp));assert r and get(checkpoint,r)==cp
+                assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active'] and m.download().encode()==cp
+                assert retire(h,r,*arg(cp))==1
+                assert not m.r('retire_commit',transfer_id=m.upload(cp.decode()))['active']
+    finally:assert close(h)==1
+
+
+
+def regional_two_component_fixture(h):
+    w=create(h,64,32,24);assert w and cfg(w,1250,9810)==1
+    for start in (5,20):
+        for z in range(10,15):
+            for y in range(14,19):
+                for x in range(start,start+5):assert put(w,x,y,z,3)==1
+    cs=regional_encode(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0));p=obj(prepare,w,32,*arg(cs));r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
+    cp=get(checkpoint,r);assert retire(h,r,*arg(cp))==1
+    def compress(local):
+        ps=local['fluid']['positions'];ids=local['water_ids']
+        for group in (range(1,126),range(126,251)):
+            ix=[i for i,id in enumerate(ids) if id in group];assert len(ix)==125
+            c=ps[ix[0]].copy()
+            for i in ix:
+                for k in ('x','y','z'):ps[i][k]=c[k]+0.5*(ps[i][k]-c[k])
+    r=load(h,*arg(regional_rewrite(cp,1,compress)));assert r
+    assert clockstep(r,8333334,False)['steps']==1
+    cp=get(checkpoint,r);assert retire(h,r,*arg(cp))==1
+    return cp
+
+def regional_history_before_rewrite(cp,replace):
+    packet=json.loads(json.loads(cp)['payload']);row=packet['pressure'][0]
+    vals=row['history']['before'];replace(row,vals)
+    tile=packet['base']['tiles'][0];local=json.loads(json.loads(tile['checkpoint'])['payload'])
+    local['fluid']['pressure_before']=sequential_mean(vals)
+    tile['checkpoint']=regional_envelope(local);row['checkpoint_sha256']=sha(tile['checkpoint'])
+    return regional_envelope(packet)
+
+def check_regional_component_history_admission():
+    h=ctx(1,1048576);assert h
+    try:
+        axial=regional_history_fixture(h,5,False,0.5,True,True)
+        pair=regional_two_component_fixture(h)
+        def replace_axial(row,vals):
+            i=row['water_ids'].index(1);assert vals[i]==0.0
+            vals[i]=0.015625
+        def replace_component(row,vals):
+            first=[i for i,id in enumerate(row['water_ids']) if id<=125]
+            assert len(first)==125 and max(row['history']['after'][i] for i in first)>0.0
+            for i in first:vals[i]=0.0
+        with MCP() as m:
+            for name,cp,replace in (('distance-aware axial three-spacing row',axial,replace_axial),('zero-before positive-final disconnected component',pair,replace_component)):
+                bad=regional_history_before_rewrite(cp,replace)
+                assert load(h,*arg(bad))==0 and ledger(h)==(0,1,0,1048576)
+                m.r('load_commit',False,transfer_id=m.upload(bad));assert not m.r('status')['active']
+                r=load(h,*arg(cp));assert r and get(checkpoint,r)==cp
+                assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active'] and m.download().encode()==cp
+                assert retire(h,r,*arg(cp))==1 and not m.r('retire_commit',transfer_id=m.upload(cp.decode()))['active']
+                print(name,'rejected by actual C/MCP, genuine source restart unchanged')
+    finally:assert close(h)==1
+
+def check_regional_exact_positive_final_union():
+    h=ctx(1,1048576);assert h
+    try:
+        # Tile one keeps the same local origin; tile two is empty. Actual
+        # positive final native rows are unchanged under the admitted union.
+        cp=regional_history_fixture(h,5,False,0.5,True)
+        packet=json.loads(json.loads(cp)['payload'])
+        actual=packet['pressure'][0]['history'];assert max(actual['before'])>0.0 and max(actual['after'])>0.0
+        with MCP() as m:
+            r=load(h,*arg(cp));assert r and m.r('load_commit',transfer_id=m.upload(cp.decode()))['active']
+            p=obj(merge_prepare,r,1,2);assert p==m.r('merge_prepare',first=1,second=2)
+            assert merge_commit(r,1,2,*arg(p['token']))==1
+            m.r('merge_commit',first=1,second=2,token=p['token'])
+            merged=get(checkpoint,r);assert merged==m.download().encode()
+            after=json.loads(json.loads(merged)['payload']);assert after['pressure'][0]['history']==actual
+            assert retire(h,r,*arg(merged))==1 and not m.r('retire_commit',transfer_id=m.upload(merged.decode()))['active']
+            r=load(h,*arg(merged));assert r and m.r('load_commit',transfer_id=m.upload(merged.decode()))['active']
+            assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+            assert get(checkpoint,r)==m.download().encode()
+            print('native C/MCP exact-current positive-final historical union, unchanged origin and empty second tile')
+    finally:assert close(h)==1
+
 assert enter()==0
 h=small=h2=0
 try:
@@ -321,6 +481,9 @@ try:
     check_regional_geometry_admission()
     check_regional_kinematic_admission()
     check_regional_coupled_kinematic_admission()
+    check_regional_history_admission()
+    check_regional_component_history_admission()
+    check_regional_exact_positive_final_union()
     small=ctx(1,25600);assert small;w=fixture(small)
     cs=json.dumps(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0),separators=(',',':'))
     plan=obj(prepare,w,16,*arg(cs))
@@ -438,32 +601,74 @@ try:
         first=get(checkpoint,r);assert first==m.download().encode()
         # Read genuine per-region native pressure diagnostics from checkpoint.
         # They are means, not separate forces or synthetic visual metadata.
-        packet=json.loads(json.loads(first)['payload']);assert packet['version']==2
-        locals_=packet['base']['tiles'];assert len(packet['source_order'])==250
+        packet=json.loads(json.loads(first)['payload']);assert packet['version']==3
+        locals_=packet['base']['tiles'];assert len(packet['source_order'])==250 and len(packet['pressure'])==2
         pressure=[json.loads(json.loads(t['checkpoint'])['payload'])['fluid']['pressure_before'] for t in locals_]
         assert len(pressure)==2 and min(pressure)>0.0,pressure
+        # Legacy v2 has rank but no actual historical terms. It must still
+        # reject nonzero union even when the entire wrapper is reconstructed.
+        legacy2=rank_envelope(dict(version=2,base=packet['base'],source_order=packet['source_order']))
+        assert retire(h,r,*arg(first))==1;assert not m.r('retire_commit',transfer_id=m.upload(first.decode()))['active']
+        r=load(h,*arg(legacy2));assert r and m.r('load_commit',transfer_id=m.upload(legacy2))['active']
+        old=get(checkpoint,r);assert old==m.download().encode() and json.loads(json.loads(old)['payload'])['version']==2
         assert merge_prepare(r,1,2,None,0)==0;m.r('merge_prepare',False,first=1,second=2)
-        assert get(checkpoint,r)==first==m.download().encode()
-        # Preserve genuine positive historical pressure, not merely a later
-        # diluted zero-compression checkpoint.
-        assert retire(h,r,*arg(first))==1 and not m.r('retire_commit',transfer_id=m.upload(first.decode()))['active']
+        assert get(checkpoint,r)==old
+        assert retire(h,r,*arg(old))==1;assert not m.r('retire_commit',transfer_id=m.upload(old.decode()))['active']
+        # Inherited cold admission forgeries rebind both local envelope and
+        # actual v3 row sidecar before the native admission attempt.
         forged=[('dense impossible upper pressure bound',regional_rewrite(first,2,regional_bad_pressure_field('pressure_before',1000.0))),('dense compressed geometry forged zero final pressure',regional_rewrite(first,2,regional_bad_compressed_after_zero)),('dense incompatible positive final pressure',regional_rewrite(first,2,regional_bad_pressure_field('pressure_after',0.001))),('ranked both dense posttick histories forged zero',regional_rewrite(regional_rewrite(first,1,regional_bad_all_current_compressed),2,regional_bad_all_current_compressed))]
         for name,text in forged:
             assert load(h,*arg(text))==0 and ledger(h)==(0,1,0,1048576)
             m.r('load_commit',False,transfer_id=m.upload(text));assert not m.r('status')['active']
             print('recomputed nested regional',name,'rejected by actual C/MCP, fresh owner unchanged')
-        r=load(h,*arg(first));assert r and get(checkpoint,r)==first
-        assert m.r('load_commit',transfer_id=m.upload(first.decode()))['active'] and m.download().encode()==first
+        # V3 native historical terms remain exactly bound. Reject malformed
+        # full envelopes with recomputed digests before publishing an owner.
+        for kind in range(4):
+            wrong=json.loads(json.dumps(packet))
+            if kind==0:wrong['pressure'][0]['history']['tick']+=1
+            elif kind==1:wrong['pressure'][0]['checkpoint_sha256']='0'*64
+            elif kind==2:wrong['pressure'][0]['water_ids'][0],wrong['pressure'][0]['water_ids'][1]=wrong['pressure'][0]['water_ids'][1],wrong['pressure'][0]['water_ids'][0]
+            else:wrong['pressure'][0]['history']['before'][0]+=1.0
+            invalid=rank_envelope(wrong)
+            assert load(h,*arg(invalid))==0 and ledger(h)==(0,1,0,1048576)
+            m.r('load_commit',False,transfer_id=m.upload(invalid));assert not m.r('status')['active']
+        r=load(h,*arg(first));assert r and m.r('load_commit',transfer_id=m.upload(first.decode()))['active']
+        by_id={i:(b,a) for row in packet['pressure'] for i,b,a in zip(row['water_ids'],row['history']['before'],row['history']['after'])}
+        order=packet['source_order'];assert set(order)==set(by_id)
+        expected_before=[by_id[i][0] for i in order];expected_after=[by_id[i][1] for i in order]
+        mp=m.r('merge_prepare',first=1,second=2);p=obj(merge_prepare,r,1,2);assert p==mp
+        assert merge_commit(r,1,2,*arg(p['token']))==1;m.r('merge_commit',first=1,second=2,token=mp['token'])
+        merged=get(checkpoint,r);assert merged==m.download().encode()
+        merged_packet=json.loads(json.loads(merged)['payload']);assert merged_packet['version']==3 and len(merged_packet['pressure'])==1
+        row=merged_packet['pressure'][0];assert row['water_ids']==order and row['history']['before']==expected_before and row['history']['after']==expected_after
+        actual=json.loads(json.loads(merged_packet['base']['tiles'][0]['checkpoint'])['payload'])['fluid']
+        assert actual['pressure_before']==sequential_mean(expected_before)>0.0 and actual['pressure_after']==sequential_mean(expected_after)
+        # A revision-changing union does not relax after-row admission.
+        # Rebind nested local digest and the sidecar to a forged positive
+        # native-representable value in a genuine zero-final row.
+        assert max(expected_after)==0.0
+        wrong=json.loads(json.dumps(merged_packet))
+        row=wrong['pressure'][0];row['history']['after'][0]=2.0**-30
+        tile=wrong['base']['tiles'][0]
+        local=json.loads(json.loads(tile['checkpoint'])['payload'])
+        local['fluid']['pressure_after']=sequential_mean(row['history']['after'])
+        tile['checkpoint']=regional_envelope(local);row['checkpoint_sha256']=sha(tile['checkpoint'])
+        forged=regional_envelope(wrong)
+        assert retire(h,r,*arg(merged))==1 and not m.r('retire_commit',transfer_id=m.upload(merged.decode()))['active']
+        assert load(h,*arg(forged))==0 and ledger(h)==(0,1,0,1048576)
+        m.r('load_commit',False,transfer_id=m.upload(forged));assert not m.r('status')['active']
+        r=load(h,*arg(merged));assert r and m.r('load_commit',transfer_id=m.upload(merged.decode()))['active']
+        assert get(checkpoint,r)==merged==m.download().encode()
         for _ in range(5):
             a=clockstep(r,8333334);assert a==m.r('advance',elapsed_ns=8333334,auto_merge=True) and a['steps']==1 and not a['blocked']
         last=get(checkpoint,r);assert last==m.download().encode()
-        s=obj(snapshot,r);assert s==m.r('snapshot') and s['matter_count']==250 and s['tick']==6 and abs(s['mass_residual_kg'])<1e-7 and abs(s['energy_residual_j'])<1e-6
+        s=obj(snapshot,r);assert s==m.r('snapshot') and s['matter_count']==250 and s['tick']==6 and s['revision']==1 and len(s['tiles'])==1 and abs(s['mass_residual_kg'])<1e-7 and abs(s['energy_residual_j'])<1e-6
         assert retire(h,r,*arg(last))==1;assert not m.r('retire_commit',transfer_id=m.upload(last.decode()))['active']
         r=load(h,*arg(last));assert r and get(checkpoint,r)==last
         assert m.r('load_commit',transfer_id=m.upload(last.decode()))['active']
         for _ in range(2):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
         end=get(checkpoint,r);assert end==m.download().encode()
-        print('native two-owner interacting water C/MCP checkpoint/restart',len(dense),'stable IDs, pressure-before',pressure,'SHA256',hashlib.sha256(end).hexdigest())
+        print('native two-owner positive-pressure ordered union C/MCP checkpoint/restart',len(dense),'stable IDs, pressure-before',pressure,'canonical merged',actual['pressure_before'],'SHA256',hashlib.sha256(end).hexdigest())
     assert close(h)==1;h=0
     # Ranked zero-compression local neighbors: source IDs intentionally
     # authored in reverse tile/row order; actual global grid enumeration
@@ -489,7 +694,7 @@ try:
             r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
             assert m.r('open',span_cells=32,token=mp['token'])['active']
             before=get(checkpoint,r);assert before==m.download().encode()
-            packet=json.loads(json.loads(before)['payload']);assert packet['version']==2 and packet['source_order']==expected
+            packet=json.loads(json.loads(before)['payload']);assert packet['version']==3 and packet['source_order']==expected
             legacy=rank_envelope(packet['base'])
             invalids=[rank_envelope(dict(packet,source_order=expected[:-1])),rank_envelope(dict(packet,source_order=[expected[0]]+expected[:-1])),rank_envelope(dict(packet,source_order=[expected[1],expected[0]]+expected[2:])),rank_envelope(dict(packet,source_order=[len(expected)+1]+expected[1:]))]
             assert retire(h,r,*arg(before))==1;assert not m.r('retire_commit',transfer_id=m.upload(before.decode()))['active']
