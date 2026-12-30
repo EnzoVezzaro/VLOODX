@@ -20,4 +20,11 @@ typedef NS_OPTIONS(NSUInteger, VloodxPresentationOptions) {
 // NO rejects invalid requests. No submission may advance the world clock.
 - (BOOL)submit:(const uint64_t *)pixels count:(size_t)count serial:(uint64_t)serial
         verify:(BOOL)verify report:(NSMutableDictionary *)report;
+// Strict asynchronous stream. Use a dedicated presenter on the main thread.
+// A full queue returns NO with error_stage=busy. Keep packed data immutable
+// through completion. No callback for rejected submissions. The callback
+// receives the same packed frame for exact picking. Pump the main run loop.
+- (BOOL)enqueue:(NSData *)packed serial:(uint64_t)serial
+         verify:(BOOL)verify report:(NSMutableDictionary *)report
+     completion:(void (^)(NSDictionary *receipt, NSData *frame))completion;
 @end

@@ -114,3 +114,55 @@ neither throughput nor physical display rate.
   [`pkg/ui window shell`](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/window/shell.blood).
 - Apple's device discovery API: [`MTLCreateSystemDefaultDevice`](https://developer.apple.com/documentation/metal/mtlcreatesystemdefaultdevice()),
   [`MTLDevice.supportsFamily`](https://developer.apple.com/documentation/metal/mtldevice/supportsfamily(_:)).
+
+## Asynchronous SDK stream (experimental)
+
+[metal_stream.m](../examples/sdk/metal_stream.m) is an independent SDK host.
+See the [M2 audit](GPU-M2-120-AUDIT.md) for the synchronous reference.
+The Blood ABI stays at version 1. The additive macOS enqueue method requires
+a dedicated VloodxMetalStrict instance, a running main loop and an immutable
+packed snapshot. Keep the presenter alive until completion. NO rejects the
+request with no callback. Busy permits a retry. GPU errors retire the stream.
+Keep the callback frame with its serial for picking until superseded.
+
+A registered thread owns one world in live mode. The model rate comes from
+vloodx_world_model_hz. Integer deadlines count elapsed ticks from an epoch.
+Batches of at most four carry all debt forward. More than one second of
+outstanding debt after a batch aborts this diagnostic. Rendering still
+occupies the owner thread, so a slow raster can delay physics. Camera requests
+run at 120 Hz with a scripted horizontal pan. A missed request increments
+missed_camera. It never causes a physical tick to be discarded. An accepted
+render holds one of two credits until receipt. The main thread packs BGRA,
+acquires a drawable and commits a single blit with optional readback and
+presentation. Acquisition can block. There is no synchronous GPU wait in
+enqueue. Receipts retire in order after command completion and, for display,
+a positive increasing presentation timestamp and a visible window. A one
+second watchdog on the main queue rejects missing callbacks. With FHD allow
+two 15.82 MiB packed inputs, one retained display snapshot, two 7.91 MiB
+uploads, plus optional readbacks, textures, driver and native world storage.
+
+Run with a verified SDK artifact and fresh output names.
+
+```sh
+python3 benchmarks/gpu/run_stream.py build grid.jsonl
+python3 benchmarks/gpu/run_stream.py build pond.jsonl --fixture pond --target verify --path required --frames 2
+python3 benchmarks/gpu/run_stream.py build checked.jsonl --fixture wet --target checked --path required --frames 2
+python3 benchmarks/gpu/run_stream.py build live.jsonl --fixture rain --target display --path parallel --frames 300 --live
+```
+
+Default parity mode advances an independent scalar reference on the same ticks
+and compares every packed RGB/owner word. Grid and pond also require exact
+post-render checkpoint bytes and floor ID. The first grid render refreshes
+the serialized water stale flag in both paths. FHD wet and rain omit checkpoint
+comparison. No public depth plane is available. Live omits the reference and
+hashing. Use scalar for matched controls. Parallel requests the Blood pool
+and records SDK-reported raster width, which may be one. Required rejects
+width below two. Width is not a trace of OS thread utilization.
+
+Verify exercises the two-slot contract and offscreen readback. Checked also
+requires display. Display skips readback. Only actual presented_time_s deltas
+measure display cadence. sample_to_present_ns starts at camera sampling,
+excluding earlier model work. Queue duration and receipt use monotonic raw
+nanoseconds. Presentation and callback seconds use the Core Animation time
+base. Keep parity, live, camera misses and tick debt separate. Neither a
+successful run nor a requested frequency establishes 120 FPS.

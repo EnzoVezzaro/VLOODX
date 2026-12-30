@@ -9,7 +9,22 @@ static BOOL reject(NSMutableDictionary *report, NSString *stage) {
     return NO;
 }
 
+@interface VXFlight : NSObject
+@property(strong) id<MTLBuffer> staging;
+@property(strong) id<MTLBuffer> check;
+@property(strong) NSData *packed;
+@property(copy) void (^done)(NSDictionary *, NSData *);
+@property(strong) NSMutableDictionary *info;
+@property BOOL completed, shown;
+@property uint64_t serial;
+@end
+@implementation VXFlight
+@end
+
 @implementation VloodxPresenter {
+    VXFlight *slots[2];
+    BOOL asyncStream;
+    double lastStamp;
     NSView *target;
     CAMetalLayer *layer;
     id<MTLCommandQueue> queue;
@@ -143,7 +158,7 @@ static BOOL reject(NSMutableDictionary *report, NSString *stage) {
         verify:(BOOL)verify report:(NSMutableDictionary *)report {
     [report removeAllObjects];
     if (failed) return reject(report,@"retired");
-    if (![NSThread isMainThread] || busy || !pixels || !report || count!=w*h || serial<=last)
+    if (![NSThread isMainThread] || asyncStream || busy || !pixels || !report || count!=w*h || serial<=last)
         return reject(report,@"input_or_serial");
     if (target) {
         NSSize size=[target convertSizeToBacking:target.bounds.size];
@@ -189,6 +204,145 @@ static BOOL reject(NSMutableDictionary *report, NSString *stage) {
     [report addEntriesFromDictionary:info];
     last=serial;
     busy=NO;
+    return YES;
+}
+// All state transitions run on main. GPU and display callbacks may arrive
+// in either order. Retire only the oldest fully acknowledged serial.
+- (void)drainFlights:(NSString *)failure {
+    if (failure) failed=YES;
+    for (;;) {
+        VXFlight *f=slots[0].done ? slots[0] : slots[1];
+        if (slots[1].done && slots[1].serial<f.serial) f=slots[1];
+        if (!f.done || (!failed && !(f.completed && f.shown))) return;
+        if (!failed && target) {
+            BOOL visible=(target.window.occlusionState & NSWindowOcclusionStateVisible)!=0;
+            f.info[@"visible"]=@(visible);
+            if (!visible) { failure=@"occluded"; failed=YES; }
+            double stamp=[f.info[@"presented_time_s"] doubleValue];
+            if (!(stamp>lastStamp)) { failure=@"presentation_order"; failed=YES; }
+            else lastStamp=stamp;
+        }
+        if (!failed && [f.info[@"verify"] boolValue]) {
+            const uint64_t *src=f.packed.bytes;
+            for (unsigned y=0;y<h && !failed;y++) {
+                const uint32_t *row=(const uint32_t *)((const uint8_t *)f.check.contents+y*pitch);
+                for (unsigned x=0;x<w;x++) if (row[x]!=(0xff000000u|(src[y*w+x]&0xffffffu))) {
+                    failure=@"pixel_parity"; failed=YES; break;
+                }
+            }
+            if (!failed) f.info[@"verified_pixels"]=@(w*h);
+        }
+        if (failed) reject(f.info,failure ?: @"retired");
+        else f.info[@"presented"]=@(target!=nil);
+        void (^callback)(NSDictionary *, NSData *)=f.done;
+        NSData *packed=f.packed;
+        NSDictionary *receipt=[f.info copy];
+        f.done=nil;
+        f.packed=nil;
+        f.info=nil;
+        callback(receipt,packed);
+    }
+}
+
+- (BOOL)enqueue:(NSData *)packed serial:(uint64_t)serial
+         verify:(BOOL)verify report:(NSMutableDictionary *)report
+     completion:(void (^)(NSDictionary *, NSData *))completion {
+    [report removeAllObjects];
+    if (![NSThread isMainThread] || !report || !completion || !serial ||
+        packed.length!=(size_t)w*h*sizeof(uint64_t) || serial<=last ||
+        !requested || fallbackAllowed || busy || (last && !asyncStream))
+        return reject(report,@"input_or_stream");
+    if (failed) return reject(report,@"retired");
+    if (!queue || !upload) { [self drainFlights:@"retired"]; return reject(report,@"device_or_queue"); }
+    if (target) {
+        NSSize size=[target convertSizeToBacking:target.bounds.size];
+        if (!target.window || size.width!=w || size.height!=h) return reject(report,@"view_size");
+    } else if (!verify) return reject(report,@"offscreen_requires_verification");
+    unsigned index=slots[0].done ? 1 : 0;
+    if (slots[index].done) return reject(report,@"busy");
+    if (!slots[index]) slots[index]=[VXFlight new];
+    VXFlight *f=slots[index];
+    if (!f.staging) f.staging=index ? [queue.device newBufferWithLength:bytes
+        options:MTLResourceStorageModeShared] : upload;
+    if (verify && !f.check) f.check=[queue.device newBufferWithLength:bytes
+        options:MTLResourceStorageModeShared];
+    if (!f.staging || (verify && !f.check)) { [self drainFlights:@"retired"]; return reject(report,@"buffers"); }
+    double start=CACurrentMediaTime();
+    NSData *snapshot=[packed copy];
+    const uint64_t *src=snapshot.bytes;
+    for (unsigned y=0;y<h;y++) {
+        uint32_t *row=(uint32_t *)((uint8_t *)f.staging.contents+y*pitch);
+        for (unsigned x=0;x<w;x++) row[x]=0xff000000u|(src[y*w+x]&0xffffffu);
+    }
+    double copied=CACurrentMediaTime();
+    id<CAMetalDrawable> drawable=[layer nextDrawable];
+    double acquired=CACurrentMediaTime();
+    id<MTLTexture> texture=target ? drawable.texture : offscreen;
+    if (!texture || texture.width!=w || texture.height!=h) {
+        [self drainFlights:@"retired"]; return reject(report,@"texture");
+    }
+    id<MTLCommandBuffer> cmd=[queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];
+    if (!blit) { [self drainFlights:@"retired"]; return reject(report,@"blit_encoder"); }
+    MTLSize size=MTLSizeMake(w,h,1);
+    MTLOrigin origin=MTLOriginMake(0,0,0);
+    [blit copyFromBuffer:f.staging sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:bytes
+        sourceSize:size toTexture:texture destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+    if (verify) [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:origin
+        sourceSize:size toBuffer:f.check destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:bytes];
+    [blit endEncoding];
+    f.packed=snapshot;
+    f.serial=serial;
+    f.done=completion;
+    f.completed=NO;
+    f.shown=!target;
+    f.info=[@{@"serial":@(serial),@"verify":@(verify),@"fallback":@NO,
+        @"backend":target ? @"metal-display" : @"metal-offscreen",
+        @"device":queue.device.name,@"row_pitch":@(pitch),
+        @"pack_ns":@((copied-start)*1e9),@"acquire_ns":@((acquired-copied)*1e9),
+        @"upload_bytes":@(w*h*4),@"readback_bytes":@(verify ? w*h*4 : 0)} mutableCopy];
+    asyncStream=YES;
+    last=serial;
+    [cmd addScheduledHandler:^(id<MTLCommandBuffer> scheduled) {
+        (void)scheduled;
+        double stamp=CACurrentMediaTime();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (f.done && f.serial==serial) f.info[@"scheduled_callback_s"]=@(stamp);
+        });
+    }];
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> result) {
+        double callback=CACurrentMediaTime();
+        BOOL ok=result.status==MTLCommandBufferStatusCompleted;
+        double gpu=result.GPUEndTime-result.GPUStartTime;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!f.done || f.serial!=serial) return;
+            f.info[@"completed_callback_s"]=@(callback);
+            f.completed=ok;
+            f.info[@"command_completed"]=@(ok);
+            f.info[@"gpu_command_ns"]=@(gpu*1e9);
+            [self drainFlights:ok ? nil : @"command_completion"];
+        });
+    }];
+    if (drawable) {
+        [drawable addPresentedHandler:^(id<MTLDrawable> item) {
+            double stamp=item.presentedTime;
+            double callback=CACurrentMediaTime();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!f.done || f.serial!=serial) return;
+                f.info[@"presented_callback_s"]=@(callback);
+                f.info[@"presented_time_s"]=@(stamp);
+                f.shown=stamp>0;
+                [self drainFlights:f.shown ? nil : @"presented_time"];
+            });
+        }];
+        [cmd presentDrawable:drawable];
+    }
+    [cmd commit];
+    f.info[@"submit_ns"]=@((CACurrentMediaTime()-start)*1e9);
+    __weak VloodxPresenter *weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(), ^{
+        if (f.done && f.serial==serial) [weakSelf drainFlights:@"completion_timeout"];
+    });
     return YES;
 }
 @end
