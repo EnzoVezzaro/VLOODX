@@ -106,6 +106,17 @@ def regional_bad_counter(local):
     assert local['ticks']>0 and len(local['water_ids'])==1
     local['fluid']['velocity_clamps']=10**18
     local['fluid']['velocities'][0]={'x':0.0,'y':0.0,'z':-6.0}
+def regional_bad_pressure_field(field,value):
+    def mutate(local):local['fluid'][field]=value
+    return mutate
+def regional_bad_seed_overlap(local):
+    assert local['ticks']==0 and len(local['water_ids'])==2
+    local['fluid']['positions'][1]=local['fluid']['positions'][0]
+def regional_bad_compressed_after_zero(local):
+    assert local['ticks']>0;f=local['fluid'];p=f['positions'];c=p[0]
+    for q in p[1:]:
+        for k in ('x','y','z'):q[k]=c[k]+0.5*(q[k]-c[k])
+    f['pressure_after']=0.0
 def check_regional_cold_admission():
     h=ctx(1,1048576);assert h
     try:
@@ -113,7 +124,7 @@ def check_regional_cold_admission():
         assert merge_prepare(r,1,2,None,0)>0
         assert clockstep(r,8333334)['steps']==1
         after=get(checkpoint,r);assert retire(h,r,*arg(after))==1
-        forged=[('genesis pressure',regional_rewrite(genesis,1,regional_bad_pressure)),('cold-row enthalpy',regional_rewrite(genesis,2,regional_bad_energy)),('impossible clamp provenance',regional_rewrite(after,1,regional_bad_counter))]
+        forged=[('genesis pressure',regional_rewrite(genesis,1,regional_bad_pressure)),('cold-row enthalpy',regional_rewrite(genesis,2,regional_bad_energy)),('impossible clamp provenance',regional_rewrite(after,1,regional_bad_counter)),('posttick two-liquid pressure-before',regional_rewrite(after,2,regional_bad_pressure_field('pressure_before',1.0))),('posttick two-liquid pressure-after',regional_rewrite(after,2,regional_bad_pressure_field('pressure_after',1.0))),('coincident genesis seeds',regional_rewrite(genesis,2,regional_bad_seed_overlap))]
         with MCP() as m:
             for name,text in forged:
                 assert load(h,*arg(text))==0 and ledger(h)==(0,1,0,1048576)
@@ -239,6 +250,11 @@ try:
         p=obj(prepare,w,32,*arg(cs));mp=m.r('prepare',span_cells=32);assert p==mp
         r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
         assert m.r('open',span_cells=32,token=mp['token'])['active']
+        genesis=get(checkpoint,r);assert genesis==m.download().encode()
+        assert retire(h,r,*arg(genesis))==1 and not m.r('retire_commit',transfer_id=m.upload(genesis.decode()))['active']
+        r=load(h,*arg(genesis));assert r and get(checkpoint,r)==genesis
+        assert m.r('load_commit',transfer_id=m.upload(genesis.decode()))['active'] and m.download().encode()==genesis
+        print('dense genuine initialized cold checkpoint exact C/MCP SHA256',hashlib.sha256(genesis).hexdigest())
         assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
         first=get(checkpoint,r);assert first==m.download().encode()
         # Read genuine per-region native pressure diagnostics from checkpoint.
@@ -251,6 +267,11 @@ try:
         # Preserve genuine positive historical pressure, not merely a later
         # diluted zero-compression checkpoint.
         assert retire(h,r,*arg(first))==1 and not m.r('retire_commit',transfer_id=m.upload(first.decode()))['active']
+        forged=[('dense impossible upper pressure bound',regional_rewrite(first,2,regional_bad_pressure_field('pressure_before',1000.0))),('dense compressed geometry forged zero final pressure',regional_rewrite(first,2,regional_bad_compressed_after_zero)),('dense incompatible positive final pressure',regional_rewrite(first,2,regional_bad_pressure_field('pressure_after',0.001)))]
+        for name,text in forged:
+            assert load(h,*arg(text))==0 and ledger(h)==(0,1,0,1048576)
+            m.r('load_commit',False,transfer_id=m.upload(text));assert not m.r('status')['active']
+            print('recomputed nested regional',name,'rejected by actual C/MCP, fresh owner unchanged')
         r=load(h,*arg(first));assert r and get(checkpoint,r)==first
         assert m.r('load_commit',transfer_id=m.upload(first.decode()))['active'] and m.download().encode()==first
         for _ in range(5):
