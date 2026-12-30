@@ -144,6 +144,14 @@ pub fn region_partition_checkpoint_valid(w:World)->bool {
 // candidate remains zero. Genesis is different: initialized history is
 // zero even when its true geometric density is positive. Never overwrite
 // either diagnostic, and never infer the earlier `before` from final poses.
+// For an isolated ordinary cube, the final uncorrected center is
+// fl(previous + fl(v * dt)). Bound its forward arithmetic using every
+// admissible prior center; horizontal coordinate union roundoff is covered
+// only for a translated frame. A real wall clamp can zero the component.
+priv fn region_solid_displacement(pos:f64,vel:f64,lo:f64,hi:f64,guard:f64)->bool {
+    let delta=vel*(1.0/120.0)
+    pos>=lo+delta-guard&&pos<=hi+delta+guard
+}
 pub fn region_partition_restore_valid(w:World)->bool {region_partition_restore_valid_in_frame(w,false)}
 pub fn region_partition_restore_valid_in_frame(w:World,unshifted:bool)->bool {
     if !region_partition_checkpoint_valid(w) {return false}
@@ -155,6 +163,17 @@ pub fn region_partition_restore_valid_in_frame(w:World,unshifted:bool)->bool {
     let boxes=stream_boxes(w)
     for i in 0..w.solids.len() {
         for j in i+1..boxes.len() {if stream_overlap(boxes[i],boxes[j]) {return false}}
+        let c=w.solids[i];let p=c.body.position;let v=c.body.velocity;let r=c.body.radius
+        let guard=if unshifted {0.0} else {0.000004}
+        if !region_solid_displacement(p.x,v.x,r,w.bounds.x-r,guard)||
+           !region_solid_displacement(p.y,v.y,r,w.bounds.y-r,guard) {return false}
+        // Ground projection can alter z and cancel velocity, but only
+        // within binary64 arithmetic error of its actual floor. Native
+        // accepted penetration <=100m and centered zero-restitution
+        // normal leave the proven tiny velocity cancellation residual;
+        // the metric guard comfortably encloses geometric roundoff.
+        let floor=std.f64.abs(p.z-r)<=0.000004&&std.f64.abs(v.z)<=16.0*2.220446049250313e-16*1000001.0
+        if !floor&&!region_solid_displacement(p.z,v.z,r,w.bounds.z-r,0.0) {return false}
         // Ensure this isolated solid has a numerically admissible native
         // ground step. A huge imported vertical speed may otherwise make
         // the native contact solver permanently reject penetration. This
@@ -410,4 +429,45 @@ test "native regional wall kinematics distinguish isolated displacement and actu
     let .Some(cp)=region_partition_stage_checkpoint(w) else {assert false;return}
     let .Some(restored)=load_checkpoint(cp) else {assert false;return}
     assert region_partition_restore_valid_in_frame(restored,true)&&region_partition_stage_checkpoint(restored)==.Some(cp)
+}
+
+test "native regional supported wall rows have exact zero attainable normal on all six faces" {
+    let r=0.125*0.35;let hi=4.0-r
+    let centers=[vloodx.contact3d.v(r,2.0,2.0),vloodx.contact3d.v(hi,2.0,2.0),vloodx.contact3d.v(2.0,r,2.0),vloodx.contact3d.v(2.0,hi,2.0),vloodx.contact3d.v(2.0,2.0,r),vloodx.contact3d.v(2.0,2.0,hi)]
+    let outward=[vloodx.contact3d.v(-1.0,0.0,0.0),vloodx.contact3d.v(1.0,0.0,0.0),vloodx.contact3d.v(0.0,-1.0,0.0),vloodx.contact3d.v(0.0,1.0,0.0),vloodx.contact3d.v(0.0,0.0,-1.0),vloodx.contact3d.v(0.0,0.0,1.0)]
+    let side=[vloodx.contact3d.v(0.0,0.125,0.0),vloodx.contact3d.v(0.0,0.125,0.0),vloodx.contact3d.v(0.125,0.0,0.0),vloodx.contact3d.v(0.125,0.0,0.0),vloodx.contact3d.v(0.125,0.0,0.0),vloodx.contact3d.v(0.125,0.0,0.0)]
+    let done=0u64
+    for i in 0..6 {
+        let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+        assert add_water(mut w,1,centers[i],outward[i])&&add_water(mut w,2,vloodx.contact3d.add(centers[i],side[i]),outward[i])
+        assert step(mut w,1)&&region_partition_restore_valid_in_frame(w,true)&&region_partition_restore_valid(w)
+        let p=capture(w);assert p.fluid.contacts==2
+        p.fluid.velocities[0]=pvec(vloodx.contact3d.mul(outward[i],-6.0))
+        let .Some(bad)=restore(p) else {assert false;return}
+        assert !region_partition_restore_valid_in_frame(bad,true)&&!region_partition_restore_valid(bad)
+        done+=1
+    }
+    assert done==6
+}
+
+test "native regional solid forward displacement rejects impossible interior and wall histories" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    assert add_solid(mut w,1,8,vloodx.contact3d.v(2.0,2.0,1.3125),vloodx.contact3d.v(0.0,0.0,0.0),0.125,vloodx.materials.admitted_bulk_density(8))
+    assert step(mut w,1)&&region_partition_restore_valid_in_frame(w,true)
+    let p=capture(w);p.solids[0].velocity.z=-400.0
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_restore_valid_in_frame(bad,true)
+    let centers=[vloodx.contact3d.v(0.0625,2.0,2.0),vloodx.contact3d.v(3.9375,2.0,2.0),vloodx.contact3d.v(2.0,0.0625,2.0),vloodx.contact3d.v(2.0,3.9375,2.0),vloodx.contact3d.v(2.0,2.0,0.0625),vloodx.contact3d.v(2.0,2.0,3.9375)]
+    let inward=[vloodx.contact3d.v(1.0,0.0,0.0),vloodx.contact3d.v(-1.0,0.0,0.0),vloodx.contact3d.v(0.0,1.0,0.0),vloodx.contact3d.v(0.0,-1.0,0.0),vloodx.contact3d.v(0.0,0.0,1.0),vloodx.contact3d.v(0.0,0.0,-1.0)]
+    let done=0u64
+    for i in 0..6 {
+        let p=capture(w);p.solids[0].position=pvec(centers[i]);p.solids[0].velocity=pvec(inward[i])
+        let .Some(bad)=restore(p) else {assert false;return}
+        assert !region_partition_restore_valid_in_frame(bad,true)&&!region_partition_restore_valid(bad)
+        let .Some(valid)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+        assert add_solid(mut valid,1,8,centers[i],vloodx.contact3d.mul(inward[i],-1.0),0.125,vloodx.materials.admitted_bulk_density(8))
+        assert step(mut valid,1)&&region_partition_restore_valid_in_frame(valid,true)
+        done+=1
+    }
+    assert done==6
 }

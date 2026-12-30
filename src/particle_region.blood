@@ -132,17 +132,50 @@ pub fn region_evolved_motion_valid(f:Fluid)->bool {
 // distance and translation roundoff in <=80m domains. Monotone Poly6,
 // positive ordered row/compression sums then bound the actual diagnostic.
 // This is an admissibility interval, not reconstruction of past history.
-// In the absence of any last-pass XSPH support, the native final
-// velocity is the wall-damped displacement from the previous bounded
-// center, followed by a nonnegative scale <=1. Subtraction/multiplication
-// are monotone in the previous center; include zero because damping and
-// speed limiting may reduce magnitude. The unchanged z coordinate needs
-// no translation allowance, nor x/y in an unshifted source frame.
-priv fn region_displacement_component(pos:f64,vel:f64,lo:f64,hi:f64,guard:f64)->bool {
+// Enclose the actual binary64 XSPH operations with interval endpoints.
+// Arithmetic is monotone in each operand (signed products use all four
+// endpoints). No independent velocity estimate or smoothing pass.
+@derive(Copy)
+priv struct RegionInterval {lo:f64,hi:f64}
+@derive(Copy)
+priv struct RegionVelocityInterval {x:RegionInterval,y:RegionInterval,z:RegionInterval}
+priv fn region_iv(lo:f64,hi:f64)->RegionInterval {RegionInterval{lo,hi}}
+priv fn region_iv_add(a:RegionInterval,b:RegionInterval)->RegionInterval {region_iv(a.lo+b.lo,a.hi+b.hi)}
+priv fn region_iv_sub(a:RegionInterval,b:RegionInterval)->RegionInterval {region_iv(a.lo-b.hi,a.hi-b.lo)}
+priv fn region_iv_mul(a:RegionInterval,b:RegionInterval)->RegionInterval {
+    let x=a.lo*b.lo;let y=a.lo*b.hi;let z=a.hi*b.lo;let w=a.hi*b.hi
+    region_iv(std.num.min(std.num.min(x,y),std.num.min(z,w)),std.num.max(std.num.max(x,y),std.num.max(z,w)))
+}
+priv fn region_viv_zero()->RegionVelocityInterval {
+    let z=region_iv(0.0,0.0);RegionVelocityInterval{x:z,y:z,z:z}
+}
+// Prediction contributes <=.4s and four corrections <=.8s total. The
+// coordinate guard covers bounded binary64 pose arithmetic. Intersect
+// this bound with exact monotone displacement from any previous bounded
+// center; translated horizontal source bounds form a subset of the union
+// bounds, with the established coordinate guard. Native wall damping
+// makes an exact unshifted wall normal zero (z is never translated).
+priv fn region_pre_component(pos:f64,lo:f64,hi:f64,guard:f64,spacing:f64)->RegionInterval {
+    if guard==0.0&&(pos==lo||pos==hi) {return region_iv(0.0,0.0)}
     let invdt=1.0/(1.0/120.0)
-    let low=std.num.min(0.0,(pos-hi-guard)*invdt)
-    let high=std.num.max(0.0,(pos-lo+guard)*invdt)
-    vel>=low&&vel<=high
+    let maxv=(1.2*spacing+0.000004)*invdt
+    region_iv(std.num.max(-maxv,std.num.min(0.0,(pos-hi-guard)*invdt)),
+              std.num.min(maxv,std.num.max(0.0,(pos-lo+guard)*invdt)))
+}
+priv fn region_viv_before(f:Fluid,p:Vec3,guard:f64)->RegionVelocityInterval {
+    let r=f.radius
+    RegionVelocityInterval{x:region_pre_component(p.x,r,f.bounds.x-r,guard,f.spacing),
+        y:region_pre_component(p.y,r,f.bounds.y-r,guard,f.spacing),z:region_pre_component(p.z,r,f.bounds.z-r,0.0,f.spacing)}
+}
+priv fn region_viv_accumulate(a:RegionVelocityInterval,i:RegionVelocityInterval,j:RegionVelocityInterval,w:RegionInterval)->RegionVelocityInterval {
+    RegionVelocityInterval{x:region_iv_add(a.x,region_iv_mul(region_iv_sub(j.x,i.x),w)),
+        y:region_iv_add(a.y,region_iv_mul(region_iv_sub(j.y,i.y),w)),z:region_iv_add(a.z,region_iv_mul(region_iv_sub(j.z,i.z),w))}
+}
+priv fn region_component_admitted(v:f64,i:RegionInterval,delta:RegionInterval,alpha:RegionInterval)->bool {
+    let q=region_iv_add(i,region_iv_mul(delta,alpha))
+    // Last wall damping and positive scalar limit can only reduce absolute
+    // magnitude; including zero is conservative. Exact zero remains exact.
+    v>=std.num.min(0.0,q.lo)&&v<=std.num.max(0.0,q.hi)
 }
 pub fn region_before_geometry_bounds_and_motion(f:Fluid,unshifted:bool)->(f64,f64,bool) {
     let n=f.positions.len()
@@ -152,26 +185,34 @@ pub fn region_before_geometry_bounds_and_motion(f:Fluid,unshifted:bool)->(f64,f6
     let low=0.0;let high=0.0;let self_weight=kernel(f,0.0)
     let valid=true
     let xy_guard=if unshifted {0.0} else {0.000004}
+    let pre:Vec<RegionVelocityInterval>=Vec.with_capacity(n)
+    for p in f.positions {pre.push(region_viv_before(f,p,xy_guard))}
     for i in 0..n {
         let a=self_weight;let b=self_weight
-        let support=false
+        let delta=region_viv_zero();let weights=region_iv(0.0,0.0)
         for k in near.offsets[i]..near.offsets[i+1] {
             let j=near.indices[k].to_u64()
             let r2=length2(minus(f.positions[i],f.positions[j]))
             let d=r2.sqrt()
             let dlo=std.num.max(0.0,d-motion);let dhi=d+motion
             a+=kernel(f,dhi*dhi);b+=kernel(f,dlo*dlo)
-            // Original merged frames may have differed by coordinate
-            // roundoff. Only declare no XSPH when actual last-pass
-            // support is excluded in the corresponding source frame.
-            if (unshifted&&kernel(f,r2)>0.0)||(!unshifted&&d<f.h+0.000004) {support=true}
+            // Exact native weights in this solver frame; after union
+            // include all possible original weights within coordinate
+            // roundoff. A zero weight contributes no displacement or sum.
+            let w=if unshifted {
+                let exact=kernel(f,r2);region_iv(exact,exact)
+            } else {
+                let dmin=std.num.max(0.0,d-0.000004);let dmax=d+0.000004
+                region_iv(kernel(f,dmax*dmax),kernel(f,dmin*dmin))
+            }
+            if w.hi>0.0 {
+                delta=region_viv_accumulate(delta,pre[i],pre[j],w)
+                weights=region_iv_add(weights,w)
+            }
         }
-        if !support {
-            let p=f.positions[i];let v=f.velocities[i];let r=f.radius
-            if !region_displacement_component(p.x,v.x,r,f.bounds.x-r,xy_guard)||
-               !region_displacement_component(p.y,v.y,r,f.bounds.y-r,xy_guard)||
-               !region_displacement_component(p.z,v.z,r,f.bounds.z-r,0.0) {valid=false}
-        }
+        let alpha=region_iv(0.04/std.num.max(weights.hi,1.0),0.04/std.num.max(weights.lo,1.0))
+        let v=f.velocities[i];let p=pre[i]
+        if !region_component_admitted(v.x,p.x,delta.x,alpha)||!region_component_admitted(v.y,p.y,delta.y,alpha)||!region_component_admitted(v.z,p.z,delta.z,alpha) {valid=false}
         low+=std.num.max(0.0,a-1.0);high+=std.num.max(0.0,b-1.0)
     }
     (low/n.to_f64(),high/n.to_f64(),valid)

@@ -265,6 +265,51 @@ def check_regional_kinematic_admission():
             end=get(checkpoint,r);assert end==m.download().encode()
     finally:assert close(h)==1
 
+
+def regional_bad_solid_down(l):l['solids'][0]['velocity']['z']=-300.
+def regional_bad_shared_floor(l):
+    f=l['fluid'];assert len(f['positions'])==2 and f['contacts']==2
+    assert all(p['z']==f['spacing']*.35 for p in f['positions'])
+    assert all(v['z']==0. for v in f['velocities'])
+    f['velocities'][0]['z']=6.
+def regional_bad_solid_wall(axis,upper=False):
+    def mutate(l):
+        c=l['solids'][0];r=l['fluid']['spacing']*.5
+        c['position'][axis]=l['fluid']['bounds'][axis]-r if upper else r
+        c['velocity']={'x':0.,'y':0.,'z':0.};c['velocity'][axis]=-1. if upper else 1.
+    return mutate
+def regional_shared_floor_fixture(h):
+    w=create(h,64,32,24);assert w and cfg(w,1250,9810)==1
+    for x in (8,9):assert put(w,x,8,0,3)==1
+    cs=regional_encode(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0));p=obj(prepare,w,32,*arg(cs));r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
+    for _ in range(20):
+        assert clockstep(r,8333334)['steps']==1
+        t=get(checkpoint,r)
+        local=json.loads(json.loads(json.loads(json.loads(t)['payload'])['tiles'][0]['checkpoint'])['payload']);f=local['fluid']
+        if f['contacts']==2 and all(p['z']==f['spacing']*.35 for p in f['positions']):break
+    assert f['contacts']==2 and all(p['z']==f['spacing']*.35 for p in f['positions'])
+    assert retire(h,r,*arg(t))==1;return t
+def check_regional_coupled_kinematic_admission():
+    h=ctx(1,1048576);assert h
+    try:
+        solo=regional_geometry_fixture(h,[(8,8,10,3),(18,8,10,8)])
+        pair=regional_shared_floor_fixture(h)
+        cases=[('solid interior down300',solo,regional_bad_solid_down),('two supported floor normals',pair,regional_bad_shared_floor),('solid impossible x lower',solo,regional_bad_solid_wall('x')),('solid impossible y lower',solo,regional_bad_solid_wall('y')),('solid impossible y upper',solo,regional_bad_solid_wall('y',True)),('solid impossible floor rising',solo,regional_bad_solid_wall('z'))]
+        with MCP() as m:
+            for name,cp,mut in cases:
+                t=regional_rewrite(cp,1,mut)
+                assert load(h,*arg(t))==0 and ledger(h)==(0,1,0,1048576)
+                m.r('load_commit',False,transfer_id=m.upload(t));assert not m.r('status')['active']
+                print('recomputed native regional',name,'rejected by actual C/MCP, fresh owner unchanged')
+            for cp in (solo,pair):
+                r=load(h,*arg(cp));assert r and get(checkpoint,r)==cp
+                assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active'] and m.download().encode()==cp
+                for _ in range(3):assert clockstep(r,8333334)==m.r('advance',elapsed_ns=8333334,auto_merge=True)
+                end=get(checkpoint,r);assert end==m.download().encode()
+                assert retire(h,r,*arg(end))==1
+                assert not m.r('retire_commit',transfer_id=m.upload(end.decode()))['active']
+    finally:assert close(h)==1
+
 assert enter()==0
 h=small=h2=0
 try:
@@ -273,6 +318,7 @@ try:
     check_regional_evolved_admission()
     check_regional_geometry_admission()
     check_regional_kinematic_admission()
+    check_regional_coupled_kinematic_admission()
     small=ctx(1,25600);assert small;w=fixture(small)
     cs=json.dumps(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0),separators=(',',':'))
     plan=obj(prepare,w,16,*arg(cs))
