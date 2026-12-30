@@ -445,28 +445,89 @@ pub fn playback_snapshot(w:World,mut prior:Vec<u8>,delta:bool)->PlaybackSnapshot
         prior=if w.oriented_mode || w.cube_mode || w.mixed_mode { [] } else { Vec.filled(w.cells.len(),0) }
     }
     let patch:Vec<u64>=[]
-    let state=pack_snapshot_core(w,true,true,true,mut prior,mut patch,incremental)
+    let state=pack_snapshot_core(w,true,true,true,mut prior,mut patch,incremental,false)
     // Dense edits use the existing full RLE, never an unbounded delta.
     let use_delta=incremental && patch.len()<=262144
     if incremental && !use_delta {
         patch=[]
-        let runs:Vec<u64>=[]
-        let material=prior[0]
-        let count:u64=0
-        for m in prior {
-            if m==material {count+=1} else {runs.push(count);runs.push(material.to_u64());material=m;count=1}
-        }
-        runs.push(count);runs.push(material.to_u64())
-        state.runs=move runs
+        state.runs=playback_material_runs(prior)
     }
     PlaybackSnapshot {state:move state,material_patch:move patch,material_delta:use_delta}
 }
+// Canonical global RLE, including adjacent equal runs across x-row
+// boundaries. Dense fallback scans the authoritative material bytes, not
+// concatenated row-local encodings, so the wire stream is unchanged.
+priv fn playback_material_runs(prior:[u8])->Vec<u64> {
+    let runs:Vec<u64>=[]
+    if prior.len()==0 {return move runs}
+    let material=prior[0]
+    let count:u64=0
+    for m in prior {
+        if m==material {count+=1}
+        else {runs.push(count);runs.push(material.to_u64());material=m;count=1}
+    }
+    runs.push(count);runs.push(material.to_u64())
+    move runs
+}
+
+// The Lab supplies delta only when the presented client material serial
+// exactly matches the previous issued serial. The cache and stamps live
+// in the authoritative World: replacing/restoring it cannot inherit a
+// stale baseline, even at identical dimensions. The arbitrary-prior
+// playback_snapshot API above remains the dense exact reference.
+pub fn playback_snapshot_cached(mut w:World,delta:bool)->PlaybackSnapshot {
+    let grid=!w.shallow_mode && !w.oriented_mode && !w.cube_mode && !w.mixed_mode
+    let rows=w.depth*w.height
+    let incremental=delta && grid && w.mesh.playback_prior.len()==w.cells.len() &&
+        w.mesh.playback_rows.len()==rows && w.mesh.playback_revision<std.u64.MAX
+    let prior=move w.mesh.playback_prior
+    w.mesh.playback_prior=[]
+    if !incremental {
+        // Refuse a delta without an established baseline, or after a
+        // representation/reset change. Saturation takes the exact dense
+        // compare before rebasing stamps, with no wraparound alias.
+        let packet=playback_snapshot(w,mut prior,delta && grid)
+        if grid {
+            w.mesh.playback_rows=Vec.filled(rows,0)
+            w.mesh.playback_revision=0
+            w.mesh.playback_seen=0
+            w.mesh.playback_prior=move prior
+        } else {
+            w.mesh.playback_rows=[]
+            w.mesh.playback_revision=0
+            w.mesh.playback_seen=0
+        }
+        return move packet
+    }
+    let patch:Vec<u64>=[]
+    for row in 0..rows {
+        if w.mesh.playback_rows[row]<=w.mesh.playback_seen {continue}
+        let end=(row+1)*w.width
+        for i in row*w.width..end {
+            let m=w.cells[i].material
+            if prior[i]!=m && patch.len()<=262144 {patch.push(i);patch.push(m.to_u64())}
+            prior[i]=m
+        }
+    }
+    // The exact previous packet's material layer is now current. A huge
+    // edit uses the same canonical dense fallback as before, even when
+    // the change list crossed the bound partway through a row.
+    let unused_prior:Vec<u8>=[]
+    let unused_patch:Vec<u64>=[]
+    let state=pack_snapshot_core(w,true,true,true,mut unused_prior,mut unused_patch,true,true)
+    let use_delta=patch.len()<=262144
+    if !use_delta {patch=[];state.runs=playback_material_runs(prior)}
+    w.mesh.playback_seen=w.mesh.playback_revision
+    w.mesh.playback_prior=move prior
+    PlaybackSnapshot{state:move state,material_patch:move patch,material_delta:use_delta}
+}
+
 priv fn pack_snapshot(w:World,cached:bool,compact:bool)->Snapshot {
     let prior:Vec<u8>=[]
     let patch:Vec<u64>=[]
-    pack_snapshot_core(w,cached,compact,false,mut prior,mut patch,false)
+    pack_snapshot_core(w,cached,compact,false,mut prior,mut patch,false,false)
 }
-priv fn pack_snapshot_core(w:World,cached:bool,compact:bool,playback:bool,mut prior:Vec<u8>,mut patch:Vec<u64>,delta:bool)->Snapshot {
+priv fn pack_snapshot_core(w:World,cached:bool,compact:bool,playback:bool,mut prior:Vec<u8>,mut patch:Vec<u64>,delta:bool,sparse_playback:bool)->Snapshot {
     let runs: Vec<u64> = []
     let material:u8=if w.oriented_mode || w.mixed_mode || w.cube_mode {0} else if w.shallow_public {shallow_material_index(w,0)} else {w.cells[0].material}
     let n: u64 = 0
@@ -490,6 +551,17 @@ priv fn pack_snapshot_core(w:World,cached:bool,compact:bool,playback:bool,mut pr
         marks=w.mesh.marks.clone()
         loose_cells=w.mesh.loose
         airborne_loose=w.mesh.airborne
+    } else if sparse_playback {
+        // Every mode2 loose cell is nonstructural and is in dynamic_ix;
+        // put/release/transfer/swap/erase maintain that inventory and
+        // checkpoint validation rejects any missing or duplicate index.
+        // Read its actual current support, never cached geometry.
+        for i in w.dynamic_ix {
+            if w.cells[i].mode==2 {
+                loose_cells+=1
+                if i>=plane && w.cells[i-plane].material==0 {airborne_loose+=1}
+            }
+        }
     } else {
         for i in 0..w.cells.len() {
             let c=w.cells[i]
@@ -639,4 +711,150 @@ pub fn resize_fine(mut w:World,n:u64)->bool {
     if !vloodx.microcells.regrid(mut w.fine,n) { return false }
     invalidate_packet(mut w)
     true
+}
+
+// Compare full wire bytes, not just a decoded material array. Both paths
+// read the same World, so timing fields and dynamic diagnostics also agree.
+priv fn assert_playback_wire(mut w:World,mut dense_prior:Vec<u8>,delta:bool)->PlaybackSnapshot {
+    let oracle=playback_snapshot(w,mut dense_prior,delta)
+    let actual=playback_snapshot_cached(mut w,delta)
+    assert std.json.encode(actual)==std.json.encode(oracle)
+    assert w.mesh.playback_prior==dense_prior
+    move actual
+}
+
+test "native playback dirty rows match exact wire across edits undo stale base and renderer rebuild" {
+    let .Some(w)=new(17,9,10) else {assert false;return}
+    floor(mut w,1)
+    let prior:Vec<u8>=[]
+    let first=assert_playback_wire(mut w,mut prior,false)
+    assert !first.material_delta && first.state.runs==[153u64,1,1377,0]
+    assert w.mesh.playback_rows.len()==90 && w.mesh.playback_prior.len()==1530
+    let same=assert_playback_wire(mut w,mut prior,true)
+    assert same.material_delta && same.material_patch.len()==0
+    assert put(mut w,16,2,1,4)
+    assert put(mut w,0,3,1,4)
+    assert put(mut w,8,8,7,3)
+    let _=rebuild(mut w)
+    assert w.mesh.count==0 && w.mesh.playback_revision>w.mesh.playback_seen
+    let changed=assert_playback_wire(mut w,mut prior,true)
+    assert changed.material_patch==[203u64,4,204,4,1215,3]
+    assert w.mesh.playback_revision==w.mesh.playback_seen
+    // Repeated edits returning the original material produce no wire
+    // change although the native row was legitimately invalidated.
+    assert erase(mut w,16,2,1)
+    assert put(mut w,16,2,1,4)
+    assert assert_playback_wire(mut w,mut prior,true).material_patch.len()==0
+    assert erase(mut w,0,3,1)
+    // A client basing a request on a stale/nonmatching serial asks for
+    // the complete canonical stream. It still establishes a new base.
+    let full=assert_playback_wire(mut w,mut prior,false)
+    assert !full.material_delta && full.state.runs==raster_snapshot(w).runs
+    assert assert_playback_wire(mut w,mut prior,true).material_patch.len()==0
+}
+
+test "native playback dirty rows preserve actual moving water and dynamic phase loose metadata" {
+    let .Some(w)=scenario(17) else {assert false;return}
+    let prior:Vec<u8>=[]
+    let _=assert_playback_wire(mut w,mut prior,false)
+    let moves:u64=0
+    let changed:u64=0
+    for _ in 0..36 {
+        step(mut w,true)
+        moves+=w.last_moves
+        let _=rebuild(mut w)
+        let packet=assert_playback_wire(mut w,mut prior,true)
+        changed+=packet.material_patch.len()/2
+        assert packet.state.water_balance_q==0
+    }
+    assert moves>0 && changed>0
+    let .Some(p)=new(12,12,8) else {assert false;return}
+    floor(mut p,1)
+    assert put(mut p,1,1,1,3)
+    assert put(mut p,2,2,4,4)
+    let bytes:Vec<u8>=[]
+    let _=assert_playback_wire(mut p,mut bytes,false)
+    let rev=p.mesh.playback_revision
+    assert climate_brush(mut p,1,1,1,1)
+    release_cell(mut p,ix(p,2,2,4),0,0,0)
+    // Phase and loose-mode changes do not alter material occupancy.
+    // Still read the actual metadata, including newly airborne material.
+    let metadata=assert_playback_wire(mut p,mut bytes,true)
+    assert p.mesh.playback_revision==rev && metadata.material_patch.len()==0
+    assert metadata.state.loose_cells==1 && metadata.state.airborne_loose==1
+    assert snapshot(p).phase_marks==[157u64,3]
+    assert put(mut p,2,2,3,1)
+    let grounded=assert_playback_wire(mut p,mut bytes,true)
+    assert grounded.state.loose_cells==1 && grounded.state.airborne_loose==0
+}
+
+test "native playback dirty rows rebase on fresh checkpoint and revision saturation" {
+    let .Some(w)=new(13,7,9) else {assert false;return}
+    floor(mut w,1)
+    let prior:Vec<u8>=[]
+    let _=assert_playback_wire(mut w,mut prior,false)
+    assert put(mut w,5,5,1,3)
+    let _=assert_playback_wire(mut w,mut prior,true)
+    // No revision may wrap and masquerade as an old accepted baseline.
+    w.mesh.playback_revision=std.u64.MAX-1
+    assert erase(mut w,5,5,1)
+    assert w.mesh.playback_revision==std.u64.MAX
+    let full_compare=assert_playback_wire(mut w,mut prior,true)
+    assert full_compare.material_patch==[161u64,0] && w.mesh.playback_revision==0
+    let .Some(saved)=save_world(w) else {assert false;return}
+    assert load_world("malformed checkpoint").is_none()
+    let .Some(restored)=load_world(saved) else {assert false;return}
+    assert restored.mesh.playback_prior.len()==0 && restored.mesh.playback_rows.len()==0
+    let fresh:Vec<u8>=[]
+    let reset=assert_playback_wire(mut restored,mut fresh,true)
+    assert !reset.material_delta && reset.state.runs==raster_snapshot(restored).runs
+    // The arbitrary-prior API remains correct with malformed dimensions.
+    let invalid:Vec<u8>=[255]
+    let dense=playback_snapshot(restored,mut invalid,true)
+    assert !dense.material_delta && dense.state.runs==reset.state.runs
+}
+
+test "native playback dirty rows dense edit keeps canonical bounded global RLE" {
+    let .Some(w)=new(192,128,6) else {assert false;return}
+    let prior:Vec<u8>=[]
+    let _=assert_playback_wire(mut w,mut prior,false)
+    box_fill(mut w,0,0,0,192,128,6,2)
+    let heavy=assert_playback_wire(mut w,mut prior,true)
+    assert !heavy.material_delta && heavy.material_patch.len()==0
+    assert heavy.state.runs==[147456u64,2]
+    let same=assert_playback_wire(mut w,mut prior,true)
+    assert same.material_delta && same.material_patch.len()==0
+}
+
+test "native playback dirty rows falls back for independent authority" {
+    let .Some(w)=new(4,4,4) else {assert false;return}
+    floor(mut w,1)
+    let prior:Vec<u8>=[]
+    let _=assert_playback_wire(mut w,mut prior,false)
+    assert resize_blocks(mut w,1250) && w.cube_mode
+    let packet=assert_playback_wire(mut w,mut prior,true)
+    assert !packet.material_delta && packet.state.runs.len()==0
+    assert w.mesh.playback_rows.len()==0 && w.mesh.playback_prior.len()==0
+}
+
+test "native playback dirty rows never caches shallow fractional occupancy or old grid authority" {
+    for obstacle in [false,true] {
+        let .Some(w)=shallow_supported_pool(obstacle) else {assert false;return}
+        for _ in 0..24 {step(mut w,true)}
+        if obstacle {
+            let .Some(block)=shallow_cell(w,2,2,1) else {assert false;return}
+            assert shallow_lift_static(mut w,2,2,5,2,block.solid_id)
+        } else {assert shallow_remove_water(mut w,2,2,1)}
+        let prior:Vec<u8>=[]
+        for _ in 0..8 {
+            step(mut w,true)
+            let .Some(before)=save_world(w) else {assert false;return}
+            let reference=playback_snapshot(w,mut prior,true)
+            let packet=playback_snapshot_cached(mut w,true)
+            assert std.json.encode(packet)==std.json.encode(reference)
+            assert !packet.material_delta && packet.state.runs==raster_snapshot(w).runs
+            assert w.mesh.playback_prior.len()==0 && w.mesh.playback_rows.len()==0
+            assert save_world(w)==.Some(before)
+        }
+    }
 }

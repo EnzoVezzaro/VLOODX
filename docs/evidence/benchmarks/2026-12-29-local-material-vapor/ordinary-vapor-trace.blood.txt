@@ -1,0 +1,107 @@
+namespace vloodx.mixed_world
+
+// Actual ordinary water-vapor fixture, not an artificial segment microbenchmark.
+// One full scheduler step creates vapor from explicitly heated liquid; then
+// the same full native mixed-world clock runs and keeps actual solid contacts.
+priv fn ordinary_vapor_trace_fixture()->Option<World> {
+    let .Some(w)=new(vloodx.contact3d.v(12.0,12.0,4.0),0.1) else {return .None}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let moving=vloodx.contact3d.v(-2.4,0.0,0.0)
+    for y in 0..32 {for x in 0..32 {
+        let edge=if (x+y)%2==0 {0.2} else {0.08}
+        let center=vloodx.contact3d.v(0.3+x.to_f64()*0.3,0.3+y.to_f64()*0.3,edge*0.5)
+        if !add_solid(mut w,1+x+32*y,4,center,zero,edge,1800.0) {return .None}
+    }}
+    for y in 0..16 {for x in 0..16 {
+        // Select alternating neighbors so gas seeds have separation, with
+        // equal numbers approaching solid faces and traveling in free air.
+        let cx=0.3+(x*2+(y%2)).to_f64()*0.3
+        let cy=0.3+(y*2).to_f64()*0.3
+        let edge=if y%2==0 {0.2} else {0.08}
+        let px=cx+edge*0.5+0.04
+        let id=2001+x+16*y
+        if !add_water(mut w,id,vloodx.contact3d.v(px,cy,edge*0.5),moving) ||
+           !add_water(mut w,id+1000,vloodx.contact3d.v(px,cy,1.4),moving) {return .None}
+    }}
+    for id in 2001..2257 {
+        let .Some(a)=identity_slot(w,id) else {return .None}
+        let .Some(b)=identity_slot(w,id+1000) else {return .None}
+        let first=water_sample(w,a.index)
+        let second=water_sample(w,b.index)
+        if !apply_heat(mut w,id,3050000.0*first.mass-first.energy) ||
+           !apply_heat(mut w,id+1000,3050000.0*second.mass-second.energy) {return .None}
+    }
+    if !step(mut w,1) || w.vapor.len()!=512 || w.solids.len()!=1024 || w.water_ids.len()!=0 {return .None}
+    .Some(move w)
+}
+
+@derive(std.Json)
+priv struct OrdinaryVaporTrace {
+    model_hz:u64
+    measured_ticks:u64
+    model_ticks:u64
+    samples_ns:Vec<u64>
+    phases:Vec<TickPhases>
+    state_checkpoint_sha256:Vec<str>
+    final_snapshot_sha256:str
+    final_vapor_sha256:str
+    final_checkpoint_sha256:str
+    solids:u64
+    vapor:u64
+    liquid:u64
+    thermal_contacts:u64
+    solid_contacts:u64
+    water_contacts:u64
+    total_thread_allocs:u64
+    total_thread_bytes:u64
+    total_thread_copies:u64
+    gas_position_change:bool
+    mass_residual_kg:f64
+    energy_residual_j:f64
+}
+
+pub fn ordinary_vapor_trace_run()->u8 needs {std.sys.Stdio} {
+    let .Some(w)=ordinary_vapor_trace_fixture() else {return 1}
+    let .Some(initial)=save_checkpoint(w) else {return 2}
+    let state_hashes:Vec<str>=[]
+    state_hashes.push(digest(initial))
+    let gas_start=w.vapor[0].position
+    let times:Vec<u64>=Vec.with_capacity(240)
+    let phases:Vec<TickPhases>=Vec.with_capacity(240)
+    let allocs:u64=0
+    let bytes:u64=0
+    let copies:u64=0
+    for k in 0..240 {
+        let a=std.perf.heap_allocs()
+        let b=std.perf.heap_bytes()
+        let c=std.perf.buffer_copies()
+        let t=std.perf.now_ns()
+        let .Some(row)=profile_tick(mut w) else {return 3}
+        let ns=std.perf.now_ns()-t
+        allocs+=std.perf.heap_allocs()-a
+        bytes+=std.perf.heap_bytes()-b
+        copies+=std.perf.buffer_copies()-c
+        let measured=row.gravity_support_ns+row.liquid_step_ns+row.coupling_ns+row.vapor_moisture_ns+row.conduction_phase_ns+row.diagnostics_ns
+        if measured>ns {return 4}
+        times.push(ns);phases.push(row)
+        // Outside timed step/allocated-byte accounting. Verify multiple
+        // authoritative continuation points, not final digest alone.
+        if (k+1)%60==0 {
+            let .Some(saved)=save_checkpoint(w) else {return 5}
+            state_hashes.push(digest(saved))
+        }
+    }
+    let s=snapshot(w)
+    let .Some(saved)=save_checkpoint(w) else {return 6}
+    let gas=vapor_snapshot(w)
+    let moved=w.vapor.len()>0 && (w.vapor[0].position.x!=gas_start.x || w.vapor[0].position.y!=gas_start.y || w.vapor[0].position.z!=gas_start.z)
+    if w.ticks!=241 || w.vapor.len()!=512 || w.solids.len()!=1024 || w.water_ids.len()!=0 || !moved ||
+       s.thermal_contacts==0 || std.f64.abs(s.mass_residual_kg)>0.000001 || std.f64.abs(s.energy_residual_j)>0.01 {return 7}
+    let result=OrdinaryVaporTrace{model_hz:120,measured_ticks:240,model_ticks:w.ticks,samples_ns:move times,phases:move phases,
+        state_checkpoint_sha256:move state_hashes,final_snapshot_sha256:digest(std.json.encode(s)),final_vapor_sha256:digest(std.json.encode(gas)),final_checkpoint_sha256:digest(saved),
+        solids:s.solids.len(),vapor:gas.parcels.len(),liquid:s.water.len(),thermal_contacts:s.thermal_contacts,solid_contacts:s.solid_contacts,water_contacts:s.fluid_contacts,
+        total_thread_allocs:allocs,total_thread_bytes:bytes,total_thread_copies:copies,gas_position_change:moved,mass_residual_kg:s.mass_residual_kg,energy_residual_j:s.energy_residual_j}
+    let report=std.json.encode(result)
+    std.sys.Stdio.write_out("$report\n") ?? ()
+    0
+}
