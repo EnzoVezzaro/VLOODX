@@ -36,7 +36,21 @@ pub fn region_pressure_diagnostics(f:Fluid)->(f64,f64) {(f.pressure_before,f.pre
 pub fn region_cold_counters_valid(f:Fluid)->bool {
     let n=f.positions.len()
     if n>512||f.tick>1000000000 {return false}
-    f.contacts<=5*n*f.tick&&f.velocity_clamps<=2*n*f.tick
+    if f.tick==0 {return f.contacts==0&&f.velocity_clamps==0}
+    if f.velocity_clamps>2*n*f.tick {return false}
+    // No pressure corrections occur when every applicable compression
+    // multiplier is zero. Any last-tick prediction clamp then leaves its
+    // parcel on an actual wall; four zero corrections cannot add contacts.
+    // For <=5 rows even coincident support cannot compress in any tick.
+    let prior=if n<=5 {n} else {5*n}
+    if n<=5||f.pressure_before==0.0 {
+        let wall=0u64
+        for p in f.positions {
+            if p.x==f.radius||p.y==f.radius||p.z==f.radius||p.x==f.bounds.x-f.radius||p.y==f.bounds.y-f.radius||p.z==f.bounds.z-f.radius {wall+=1}
+        }
+        return f.contacts<=prior*(f.tick-1)+wall
+    }
+    f.contacts<=prior*f.tick
 }
 
 // Bound actual native Poly6 compression without an approximate real-number
@@ -47,6 +61,12 @@ pub fn region_pressure_range_valid(f:Fluid)->bool {
     let n=f.positions.len()
     if n>512||!std.f64.is_finite(f.pressure_before)||!std.f64.is_finite(f.pressure_after)||f.pressure_before<0.0||f.pressure_after<0.0 {return false}
     if n==0||f.tick==0 {return f.pressure_before==0.0&&f.pressure_after==0.0}
+    // Positive native row compression is at least binary64 spacing at 1,
+    // and its mean over <=512 rows cannot underflow. Thus before==0 means
+    // all first-pass multipliers are zero; no correction changes geometry,
+    // subsequent passes also have zero compression, and XSPH moves only
+    // velocity. Initialized diagnostics at tick zero are separate.
+    if f.pressure_before==0.0&&f.pressure_after!=0.0 {return false}
     let self_weight=kernel(f,0.0);let rho=0.0
     for _ in 0..n {rho+=self_weight}
     let max_row=std.num.max(0.0,rho-1.0);let sum=0.0
@@ -102,24 +122,34 @@ pub fn region_evolved_motion_valid(f:Fluid)->bool {
     true
 }
 
-// Conservative upper bound on the actual historical first-projection mean
-// from the final geometry. Four capped 0.2-spacing corrections move each
-// center by <=0.8 spacing. Relative motion <=1.6 spacing plus native support
-// radius 2 spacing means final distance >3.6 spacing rules out prior
-// support. Real wall projection is nonexpansive. Use the existing 1µm
-// metric coordinate guard with a 4µm Euclidean expansion for all axes;
-// it conservatively dominates binary64 distance/translation rounding in
-// the bounded <=80m domain. Count actual candidate neighbors, then repeat
-// exact self-kernel addition and compression sum in canonical row order.
-// This bounds history without reconstructing it or adding a solver pass.
-pub fn region_before_geometry_bound(f:Fluid)->f64 {
+// Conservative interval on the historical first-projection mean from
+// final geometry. Each of four capped 0.2-spacing corrections moves a
+// center <=0.8 spacing in total (wall projection is nonexpansive).
+// Relative first-to-final displacement <=1.6 spacing. Query one native CSR
+// with expanded support; each actual first-pass squared distance lies
+// between the squared outward bounds below. Existing 1µm coordinate
+// guard expanded to 4µm Euclidean conservatively dominates binary64
+// distance and translation roundoff in <=80m domains. Monotone Poly6,
+// positive ordered row/compression sums then bound the actual diagnostic.
+// This is an admissibility interval, not reconstruction of past history.
+pub fn region_before_geometry_bounds(f:Fluid)->(f64,f64) {
     let n=f.positions.len()
-    if n==0||f.tick==0 {return 0.0}
+    if n==0||f.tick==0 {return (0.0,0.0)}
+    let motion=f.spacing*1.6+0.000004
     let near=empty_graph(n);rebuild_neighbors_radius(f,mut near,f.spacing*3.6+0.000004)
-    let upper:Vec<f64>=Vec.with_capacity(n+1);upper.push(0.0)
-    let rho=0.0;let self_weight=kernel(f,0.0)
-    for _ in 0..n {rho+=self_weight;upper.push(std.num.max(0.0,rho-1.0))}
-    let sum=0.0
-    for i in 0..n {sum+=upper[near.offsets[i+1]-near.offsets[i]+1]}
-    sum/n.to_f64()
+    let low=0.0;let high=0.0;let self_weight=kernel(f,0.0)
+    for i in 0..n {
+        let a=self_weight;let b=self_weight
+        for k in near.offsets[i]..near.offsets[i+1] {
+            let j=near.indices[k].to_u64()
+            let d=length2(minus(f.positions[i],f.positions[j])).sqrt()
+            let dlo=std.num.max(0.0,d-motion);let dhi=d+motion
+            a+=kernel(f,dhi*dhi);b+=kernel(f,dlo*dlo)
+        }
+        low+=std.num.max(0.0,a-1.0);high+=std.num.max(0.0,b-1.0)
+    }
+    (low/n.to_f64(),high/n.to_f64())
+}
+pub fn region_before_geometry_bound(f:Fluid)->f64 {
+    let (_,high)=region_before_geometry_bounds(f);high
 }

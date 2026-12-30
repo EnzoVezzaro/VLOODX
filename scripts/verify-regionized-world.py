@@ -182,12 +182,68 @@ def check_regional_evolved_admission():
             end=get(checkpoint,r);assert end==m.download().encode();print('native evolved six-water/solid legitimate exact continuation',hashlib.sha256(end).hexdigest())
     finally:assert close(h)==1
 
+
+def regional_geometry_fixture(h,rows,compress=False):
+    w=create(h,64,32,24);assert w and cfg(w,1250,9810)==1
+    for x,y,z,m in rows:assert put(w,x,y,z,m)==1
+    cs=regional_encode(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0));p=obj(prepare,w,32,*arg(cs));r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
+    if compress:
+        cp=get(checkpoint,r);assert retire(h,r,*arg(cp))==1
+        def compress_genesis(l):
+            p=l['fluid']['positions'];c=p[0].copy()
+            for q in p:
+                for k in ('x','y','z'):q[k]=c[k]+.4*(q[k]-c[k])
+        t=regional_rewrite(cp,1,compress_genesis);r=load(h,*arg(t));assert r
+    assert clockstep(r,8333334)['steps']==1
+    cp=get(checkpoint,r);assert retire(h,r,*arg(cp))==1
+    return cp
+def regional_overlap(l):l['fluid']['positions'][0]=l['solids'][0]['position'].copy()
+def regional_contact(l):l['fluid']['contacts']=1
+def regional_huge(l):l['solids'][0]['velocity']['z']=-100000.0
+def regional_mass(l):l['initial_mass_kg']+=l['initial_mass_kg']*1e-10
+def regional_energy(l):l['placed_energy_j']+=l['placed_energy_j']*1e-10
+
+def check_regional_geometry_admission():
+    h=ctx(1,1048576);assert h
+    try:
+        solo=regional_geometry_fixture(h,[(8,8,10,3),(18,8,10,8)])
+        sparse=regional_geometry_fixture(h,[(12,12,12,3),(9,12,12,3),(15,12,12,3),(12,9,12,3),(12,15,12,3),(12,12,15,3)])
+        # Native grid has no fractional genesis placement API. Rehash
+        # admissible source-coordinate seeds at .4 spacing, then actually
+        # load and advance native C; no forged evolved diagnostic is used.
+        dense=regional_geometry_fixture(h,[(14+x,14+y,10+z,3) for x in range(5) for y in range(5) for z in range(5)],True)
+        rows=json.loads(json.loads(dense)['payload'])['tiles']
+        d=json.loads(json.loads(rows[0]['checkpoint'])['payload'])
+        assert d['fluid']['pressure_before']>0.0 and d['fluid']['pressure_after']>0.0
+        print('actual native compressed source fixture first/final',d['fluid']['pressure_before'],d['fluid']['pressure_after'])
+        cases=[('committed overlap',solo,regional_overlap),('axial3s historical pressure',sparse,regional_bad_pressure_field('pressure_before',.01)),('zero-before real nonzero-after geometry',dense,regional_bad_pressure_field('pressure_before',0.0)),('interior wall count',solo,regional_contact),('unsteppable solid',solo,regional_huge),('cold mass ledger',solo,regional_mass),('cold energy ledger',solo,regional_energy)]
+        with MCP() as m:
+            for name,cp,mut in cases:
+                t=regional_rewrite(cp,1,mut)
+                assert load(h,*arg(t))==0 and ledger(h)==(0,1,0,1048576)
+                m.r('load_commit',False,transfer_id=m.upload(t))
+                assert not m.r('status')['active']
+                print('recomputed nested regional',name,'rejected by actual C/MCP, fresh owner unchanged')
+            for field in ('original_mass_kg','original_energy_j'):
+                base=json.loads(json.loads(solo)['payload']);base[field]+=base[field]*1e-10
+                t=regional_envelope(base)
+                assert load(h,*arg(t))==0 and ledger(h)==(0,1,0,1048576)
+                m.r('load_commit',False,transfer_id=m.upload(t));assert not m.r('status')['active']
+                print('recomputed outer regional',field,'rejected by actual C/MCP, fresh owner unchanged')
+            for cp in (solo,sparse,dense):
+                r=load(h,*arg(cp));assert r and get(checkpoint,r)==cp
+                assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active'] and m.download().encode()==cp
+                assert retire(h,r,*arg(cp))==1
+                assert not m.r('retire_commit',transfer_id=m.upload(cp.decode()))['active']
+    finally:assert close(h)==1
+
 assert enter()==0
 h=small=h2=0
 try:
     assert cap()&(1<<36)
     check_regional_cold_admission()
     check_regional_evolved_admission()
+    check_regional_geometry_admission()
     small=ctx(1,25600);assert small;w=fixture(small)
     cs=json.dumps(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0),separators=(',',':'))
     plan=obj(prepare,w,16,*arg(cs))
