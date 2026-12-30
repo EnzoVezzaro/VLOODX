@@ -131,17 +131,17 @@ def cli(req,ok=True):
 def numeric_matrix_host():
  """Exact public original interval, canonical plane, tiny ray and live ice."""
  cases=[]
- def probe(m,v,xyz,material,radial=None,rgb=None):
+ def probe(m,v,xyz,material,radial=None,rgb=None,xy=(16,16),axial=None):
   cp=m.world('checkpoint')['text'];clock=m.world('clock_inspect')
   raw=cp.encode();buf=(C.c_uint8*len(raw)).from_buffer_copy(raw);h=load(buf,len(raw));assert h
   try:
-   words,_=native_frame(h,v);j=(16*33+16)*5
+   words,_=native_frame(h,v);px,py=xy;j=(py*33+px)*5
    packet=m.world('perspective_frame',perspective=v)
    assert frame_words(packet)==words
-   got=m.world('perspective_pick',perspective=v,pixel={'x':16,'y':16})['hit']
+   got=m.world('perspective_pick',perspective=v,pixel={'x':px,'y':py})['hit']
    cm=(u64*2)(91,92);co=(f64*8)(*[99.]*8)
-   status=pick(h,33,33,camera(v),12,0,16,16,cm,2,co,8)
-   out=cli(dict(checkpoint=cp,perspective=v,perspective_pixel={'x':16,'y':16},save_checkpoint=True))
+   status=pick(h,33,33,camera(v),12,0,px,py,cm,2,co,8)
+   out=cli(dict(checkpoint=cp,perspective=v,perspective_pixel={'x':px,'y':py},save_checkpoint=True))
    assert out['checkpoint']==cp and frame_words(out['perspective_frame'])==words and out['perspective_pick']['hit']==got
    if xyz is None:
     assert got is None and status==1 and list(cm)==[91,92] and list(co)==[99.]*8
@@ -151,6 +151,8 @@ def numeric_matrix_host():
     owner=identity(h,*xyz);assert owner and status==2 and list(cm)==[owner,material]
     assert int(got['owner_id'])==owner and got['material']==material
     assert words[j+1:j+3]==[owner,material] and words[j+3]==bits(got['depth_m']) and words[j+4]==bits(got['distance_m'])
+    assert list(co)==[got[k] for k in ('depth_m','distance_m','x_m','y_m','z_m','nx','ny','nz')]
+    if axial is not None:assert got['depth_m']==axial
     if radial is not None:assert got['distance_m']==radial
     if rgb is not None:assert words[j]==rgb and got['nx']==0.
     cases.append(dict(owner=owner,material=material,radial=got['distance_m'],rgb=words[j],normal=[got['nx'],got['ny'],got['nz']]))
@@ -175,6 +177,22 @@ def numeric_matrix_host():
   probe(m,v,(2,2,3),4)
   tiny=m.world('geometry_query',origin_x_m=0.,origin_y_m=.7500000000001,origin_z_m=.875,direction_x=1.,direction_y=-5e-13,direction_z=0.,limit_m=2.)['hit']
   assert tiny['material']==4 and tiny['y_m']<.75
+  m.world('create',width=8,depth=8,height=8);m.world('configure_grid',edge_dmm=2500,gravity_mm=9810)
+  m.world('put',x=2,y=3,z=3,material=4)
+  v=dict(view(33,33),origin_x_m=.25,origin_y_m=.25,forward_x=3.,forward_y=4.,far_m=.625)
+  probe(m,v,(2,3,3),4,.625,axial=.625)
+  probe(m,dict(v,forward_x=9.,forward_y=12.,up_z=3.),(2,3,3),4,.625,axial=.625)
+  probe(m,dict(v,far_m=math.nextafter(.625,0.)),None,0)
+  m.world('put',x=2,y=2,z=3,material=1)
+  v=dict(v,near_m=.625,far_m=2.)
+  probe(m,v,(2,3,3),4,.625,axial=.625)
+  t=math.nextafter(.625,0.);probe(m,dict(v,near_m=t),(2,2,3),1,t,axial=t)
+  t=math.nextafter(.625,math.inf);probe(m,dict(v,near_m=t),(2,3,3),4,t,axial=t)
+  m.world('create',width=8,depth=8,height=8);m.world('configure_grid',edge_dmm=2500,gravity_mm=9810);m.world('put',x=2,y=3,z=3,material=4)
+  v=dict(view(33,33),far_m=.5)
+  probe(m,v,(2,3,3),4,xy=(20,16),axial=.5)
+  probe(m,dict(v,far_m=math.nextafter(.5,0.)),None,0,xy=(20,16))
+  probe(m,dict(v,far_m=math.nextafter(.5,math.inf)),(2,3,3),4,xy=(20,16),axial=.5)
  return cases
 assert enter()==0
 h=0;control=0
