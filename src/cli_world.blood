@@ -37,16 +37,25 @@ pub struct Command {
     pub y_mm:f64= -1.0
     pub z_mm:f64= -1.0
     pub delta_j:Option<f64>=.None
+    pub origin_x_m:f64=0.0
+    pub origin_y_m:f64=0.0
+    pub origin_z_m:f64=0.0
+    pub direction_x:f64=0.0
+    pub direction_y:f64=0.0
+    pub direction_z:f64=1.0
+    pub limit_m:f64=10.0
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Request {
     pub schema_version:u64=1
     pub new_world:Option<NewGrid>=.None
+    pub new_shallow_pool:Option<bool>=.None
     pub checkpoint:Option<str>=.None
     pub commands:Vec<Command>=[]
     pub include_grid:bool=true
     pub save_checkpoint:bool=false
+    pub include_shallow_frame:bool=false
 }
 @derive(std.Json)
 pub struct MaterialView {
@@ -64,6 +73,9 @@ pub struct Observation {
     pub cell:Option<vloodx.voxel.Voxel>
     pub cube:Option<vloodx.voxel.CubeSelection>
     pub material:Option<MaterialView>
+    pub shallow_cell:Option<vloodx.voxel.ShallowOwnedCell>
+    pub shallow_query:Option<vloodx.voxel.ShallowQuery>
+    pub shallow_report:Option<vloodx.shallow_fractional.TransientReport>
 }
 @derive(std.Json)
 pub struct Output {
@@ -77,6 +89,8 @@ pub struct Output {
     pub moisture:Option<vloodx.mixed_world.MoistureSnapshot>
     pub vapor:Option<vloodx.mixed_world.VaporSnapshot>
     pub checkpoint:Option<str>
+    pub shallow:Option<vloodx.voxel.ShallowSnapshot>
+    pub shallow_frame:Option<vloodx.voxel.Frame>
 }
 @derive(std.Json)
 pub struct Error {pub error:str,pub command_index:Option<u64>}
@@ -86,10 +100,12 @@ priv fn reject(reason:str,index:Option<u64>)->u8 needs {std.sys.Stdio} {
 }
 priv fn bounded(w:vloodx.voxel.World)->bool {
     let c=vloodx.voxel.host_world_contract(w)
-    (c.kind==1 || c.kind==2 || c.kind==3) && c.grid_cells<=MATTER_LIMIT && c.matter_count<=MATTER_LIMIT
+    (c.kind==1 || c.kind==2 || c.kind==3 || c.kind==6) && c.grid_cells<=MATTER_LIMIT && c.matter_count<=MATTER_LIMIT
 }
 priv fn initial(r:Request)->Option<vloodx.voxel.World> {
-    if r.new_world.is_some()==r.checkpoint.is_some() {return .None}
+    let sources=(if r.new_world.is_some() {1u64}else{0u64})+(if r.checkpoint.is_some() {1u64}else{0u64})+(if r.new_shallow_pool.is_some() {1u64}else{0u64})
+    if sources!=1 {return .None}
+    if r.new_shallow_pool is .Some(obstacle) {return vloodx.voxel.shallow_supported_pool(obstacle)}
     if r.new_world is .Some(n) {
         if n.width<1 || n.depth<1 || n.height<1 || n.width>64 || n.depth>64 || n.height>64 ||
             n.width*n.depth*n.height>MATTER_LIMIT {return .None}
@@ -99,7 +115,7 @@ priv fn initial(r:Request)->Option<vloodx.voxel.World> {
     }
     let .Some(text)=r.checkpoint else {return .None}
     if std.bytes.of_str(text).len()>vloodx.voxel.WORLD_CHECKPOINT_BYTES {return .None}
-    vloodx.voxel.load_world(text)
+    vloodx.voxel.load_host_world(text)
 }
 // Report the engine's material lattice directly in its x-fastest native order.
 priv fn runs(w:vloodx.voxel.World)->Vec<u64> {
@@ -120,7 +136,7 @@ priv fn runs(w:vloodx.voxel.World)->Vec<u64> {
     move out
 }
 priv fn execute(mut w:vloodx.voxel.World,a:Command,i:u64,mut observations:Vec<Observation>)->bool {
-    let row=Observation{command_index:i,op:a.op.clone(),id:.None,cell:.None,cube:.None,material:.None}
+    let row=Observation{command_index:i,op:a.op.clone(),id:.None,cell:.None,cube:.None,material:.None,shallow_cell:.None,shallow_query:.None,shallow_report:.None}
     match a.op {
         "put" => {return vloodx.voxel.host_grid_active(w) && vloodx.voxel.put(mut w,a.x,a.y,a.z,a.material)},
         "erase" => {return vloodx.voxel.host_grid_active(w) && vloodx.voxel.erase(mut w,a.x,a.y,a.z)},
@@ -134,6 +150,22 @@ priv fn execute(mut w:vloodx.voxel.World,a:Command,i:u64,mut observations:Vec<Ob
             return true
         },
         "resize_blocks" => {return vloodx.voxel.resize_blocks(mut w,a.edge_dmm)},
+        "migrate_shallow_supported" => {return vloodx.voxel.migrate_shallow_supported(mut w)},
+        "shallow_cell" => {
+            if a.x<0||a.y<0||a.z<0 {return false}
+            let .Some(c)=vloodx.voxel.shallow_cell(w,a.x.to_u64(),a.y.to_u64(),a.z.to_u64()) else {return false}
+            row.shallow_cell=.Some(move c)
+        },
+        "shallow_pick" => {
+            let .Some(q)=vloodx.voxel.shallow_query_host(w,vloodx.contact3d.v(a.origin_x_m,a.origin_y_m,a.origin_z_m),vloodx.contact3d.v(a.direction_x,a.direction_y,a.direction_z),a.limit_m) else {return false}
+            row.shallow_query=.Some(move q)
+        },
+        "shallow_report" => {
+            let .Some(p)=vloodx.voxel.shallow_report(w) else {return false}
+            row.shallow_report=.Some(p)
+        },
+        "shallow_remove_water" => {return a.x>=0&&a.y>=0&&a.z>=0&&vloodx.voxel.shallow_remove_water(mut w,a.x.to_u64(),a.y.to_u64(),a.z.to_u64())},
+        "shallow_lift_static" => {return a.x>=0&&a.y>=0&&a.tx>=0&&a.ty>=0&&a.id!=0&&vloodx.voxel.shallow_lift_static(mut w,a.x.to_u64(),a.y.to_u64(),a.tx.to_u64(),a.ty.to_u64(),a.id)},
         "migrate_mixed" => {return vloodx.voxel.host_grid_active(w) && vloodx.voxel.migrate_mixed(mut w,a.edge_dmm)},
         "mixed_heat" => {
             let .Some(j)=a.delta_j else {return false}
@@ -211,9 +243,17 @@ pub fn run() -> u8 needs {std.sys.Stdio} {
         saved=.Some(move text)
     }
     let material_runs:Option<Vec<u64>>=if r.include_grid && vloodx.voxel.host_grid_active(w) {.Some(runs(w))} else {.None}
+    let film:Option<vloodx.voxel.Frame>=.None
+    if r.include_shallow_frame {
+        if !vloodx.voxel.shallow_authority(w) {return reject("shallow_frame_requires_shallow_authority",.None)}
+        let v=vloodx.voxel.View{width:320,height:240,turn:0,detail:1,zoom:1000,pan_x:0,pan_y:0,shadows:true,grid:false}
+        let history=vloodx.voxel.empty_history()
+        let .Some(f)=vloodx.voxel.next_frame(mut w,v,mut history,0) else {return reject("shallow_frame_unavailable",.None)}
+        film=.Some(move f)
+    }
     let out=Output{schema_version:1,contract:vloodx.voxel.host_world_contract(w),commands_committed:r.commands.len(),ticks_committed:ticks,
         observations:move observations,grid_runs:move material_runs,mixed:vloodx.voxel.mixed_snapshot(w),moisture:vloodx.voxel.mixed_moisture_snapshot(w),
-        vapor:vloodx.voxel.mixed_vapor_snapshot(w),checkpoint:move saved}
+        vapor:vloodx.voxel.mixed_vapor_snapshot(w),checkpoint:move saved,shallow:vloodx.voxel.shallow_snapshot(w),shallow_frame:move film}
     let json=std.json.encode(out)
     try {std.sys.Stdio.write_out_no_sigpipe("$json\n")?;0u8} catch {std.sys.IoError{..}=>3u8}
 }

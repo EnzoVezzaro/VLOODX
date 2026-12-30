@@ -1,0 +1,117 @@
+namespace vloodx.shallow_fractional
+
+test "native dimensioned shallow transient lake at rest exact 120Hz pressure balance" {
+    let .Some(w)=new(4,4,1000) else {assert false;return}
+    for i in 0..16 {assert put_water(mut w,i,i+1)}
+    let .Some(d)=dynamics_new(w) else {assert false;return}
+    let before=std.json.encode(w.fragments)
+    for _ in 0..120 {assert advance_transient(mut w,mut d)}
+    let r=transient_report(w,d)
+    assert r.tick==120 && r.hz==120 && r.volume_q==4096 && std.f64.abs(r.mass_kg-16.0)<0.000000000001
+    assert std.json.encode(w.fragments)==before && w.flux_q==0
+    assert std.f64.abs(r.momentum_x)<0.000000000001 && std.f64.abs(r.momentum_y)<0.000000000001 && r.kinetic_j<0.000000000001
+    assert std.f64.abs(r.wall_x)<0.000000000001 && std.f64.abs(r.wall_y)<0.000000000001 && r.max_cfl<0.45
+}
+test "native dimensioned shallow transient wetting front conserves root mass wall impulse and exact continuation" {
+    let .Some(w)=new(8,4,1000) else {assert false;return}
+    let id:u64=1
+    for y in 0..4 {
+        assert put_solid(mut w,y*8+6,id);id+=1
+        for x in 0..3 {assert put_water(mut w,y*8+x,id);id+=1}
+    }
+    let .Some(d)=dynamics_new(w) else {assert false;return}
+    let first=transient_report(w,d)
+    assert advance_transient(mut w,mut d)
+    assert volume_q(w,3)>0 && transient_report(w,d).kinetic_j>0.0
+    for _ in 1..120 {
+        assert advance_transient(mut w,mut d)
+        let r=transient_report(w,d)
+        assert r.volume_q==3072 && std.f64.abs(r.residual_x)<0.00000001 && std.f64.abs(r.residual_y)<0.00000001
+        assert r.max_cfl<=0.45
+        for root in w.roots {assert root_mass_q(w,root.id)==256}
+        for y in 0..4 {assert volume_q(w,y*8+7)==0}
+    }
+    let after=transient_report(w,d)
+    assert after.tick==120 && after.kinetic_j>0.0 && volume_q(w,5)>0
+    assert after.kinetic_j+after.potential_j<first.kinetic_j+first.potential_j
+    let .Some(a)=checkpoint(w) else {assert false;return}
+    let .Some(b)=dynamics_checkpoint(w,d) else {assert false;return}
+    let .Some(restored)=restore(a) else {assert false;return}
+    let .Some(rd)=dynamics_restore(restored,b) else {assert false;return}
+    for _ in 0..16 {assert advance_transient(mut w,mut d) && advance_transient(mut restored,mut rd)}
+    assert checkpoint(w)==checkpoint(restored) && dynamics_checkpoint(w,d)==dynamics_checkpoint(restored,rd)
+}
+test "native dimensioned shallow transient rejects mismatched clock or invalid dry momentum atomically" {
+    let .Some(w)=new(4,4,1000) else {assert false;return}
+    assert put_water(mut w,0,1)
+    let .Some(d)=dynamics_new(w) else {assert false;return}
+    d.tick=1
+    let before=std.json.encode(w);let bad=std.json.encode(d)
+    assert !advance_transient(mut w,mut d)
+    assert std.json.encode(w)==before && std.json.encode(d)==bad
+    d.tick=0;d.px[1]=1.0
+    let payload=std.json.encode(d)
+    let sha=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload)))
+    assert dynamics_restore(w,std.json.encode(DynamicEnvelope{payload:payload.clone(),sha256:sha})).is_none()
+    assert !advance_transient(mut w,mut d) && std.json.encode(w)==before && std.json.encode(d)==payload
+}
+
+test "native dimensioned shallow transient valid state rejects slow CFL request and actual split allocation rollback" {
+    let .Some(w)=new(6,3,200) else {assert false;return}
+    let id:u64=1
+    for y in 0..3 {for x in 0..2 {assert put_water(mut w,y*6+x,id);id+=1}}
+    let .Some(d)=dynamics_new(w) else {assert false;return}
+    let r=transient_report(w,d)
+    assert r.max_cfl<=0.45 && r.max_cfl*4.0>0.45
+    let .Some(before)=checkpoint(w) else {assert false;return}
+    let .Some(clock)=dynamics_checkpoint(w,d) else {assert false;return}
+    assert !advance_transient_rate(mut w,mut d,30)
+    assert checkpoint(w)==.Some(before) && dynamics_checkpoint(w,d)==.Some(clock)
+    // Valid physical state with exhausted identity allocator: actual
+    // wetting-front face split is required but cannot allocate. The entire
+    // candidate (mass, momentum, debt, wall ledger and clock) must rollback.
+    assert reserve_ids(mut w,MAX_ID)
+    let .Some(exhausted)=checkpoint(w) else {assert false;return}
+    let .Some(exhausted_clock)=dynamics_checkpoint(w,d) else {assert false;return}
+    assert !advance_transient(mut w,mut d)
+    assert checkpoint(w)==.Some(exhausted) && dynamics_checkpoint(w,d)==.Some(exhausted_clock)
+}
+
+test "native dimensioned shallow running water edit removes actual mass momentum and hydrostatic energy" {
+    let .Some(w)=new(8,4,1000) else {assert false;return}
+    let id:u64=1
+    for y in 0..4 {for x in 0..3 {assert put_water(mut w,y*8+x,id);id+=1}}
+    let .Some(d)=dynamics_new(w) else {assert false;return}
+    for _ in 0..8 {assert advance_transient(mut w,mut d)}
+    let cell=3
+    let q=volume_q(w,cell)
+    assert q>0
+    let before=transient_report(w,d)
+    let px=d.px[cell];let py=d.py[cell]
+    assert std.f64.abs(px)>0.000000001
+    assert transient_erase_water(mut w,mut d,cell)
+    let after=transient_report(w,d)
+    assert after.tick==before.tick && after.edit_count==1 && after.removed_volume_q==q && after.volume_q+q==before.volume_q
+    assert after.removed_momentum_x==px && after.removed_momentum_y==py && after.removed_kinetic_j>0.0 && after.removed_potential_j>0.0
+    assert std.f64.abs((before.kinetic_j-after.kinetic_j)-after.removed_kinetic_j)<0.000000001
+    assert std.f64.abs((before.potential_j-after.potential_j)-after.removed_potential_j)<0.000000001
+    assert std.f64.abs(after.residual_x)<0.00000001 && std.f64.abs(after.residual_y)<0.00000001
+    assert volume_q(w,cell)==0 && d.px[cell]==0.0 && d.py[cell]==0.0
+    let .Some(before_volume)=checkpoint(w) else {assert false;return}
+    let .Some(before_momentum)=dynamics_checkpoint(w,d) else {assert false;return}
+    assert !transient_erase_water(mut w,mut d,cell)
+    assert checkpoint(w)==.Some(before_volume.clone()) && dynamics_checkpoint(w,d)==.Some(before_momentum.clone())
+    let .Some(restored)=restore(before_volume) else {assert false;return}
+    let .Some(rd)=dynamics_restore(restored,before_momentum) else {assert false;return}
+    for _ in 0..120 {assert advance_transient(mut w,mut d) && advance_transient(mut restored,mut rd)}
+    assert volume_q(w,cell)>0 && total_q(w)+q==before.volume_q
+    assert checkpoint(w)==checkpoint(restored) && dynamics_checkpoint(w,d)==dynamics_checkpoint(restored,rd)
+    // Actual former fragments are recorded, with exact retire/remove roots.
+    let .Some(cp)=dynamics_checkpoint(w,d) else {assert false;return}
+    let envelope=try {std.json.decode<DynamicEnvelope>(cp)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let p=try {std.json.decode<EditedDynamics>(envelope.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    p.edits.fragments[0].q+=1
+    let forged=std.json.encode(p)
+    let sha=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(forged)))
+    assert dynamics_restore(w,std.json.encode(DynamicEnvelope{payload:move forged,sha256:sha})).is_none()
+}
