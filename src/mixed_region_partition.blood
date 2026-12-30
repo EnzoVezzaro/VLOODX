@@ -67,14 +67,49 @@ priv fn build_merge_region_partition(a:World,b:World,bounds:vloodx.contact3d.Vec
 pub fn region_partition_committed(w:World)->bool {
     if !sleeping_scope(w) {return false}
     let (before,after)=region_partition_pressure(w)
-    std.f64.is_finite(before)&&std.f64.is_finite(after)&&before>=0.0&&after>=0.0
+    if !std.f64.is_finite(before)||!std.f64.is_finite(after)||before<0.0||after<0.0 {return false}
+    // At genesis these are initialized historical diagnostics, not the
+    // geometric density. A zero/one-parcel ordinary native fluid cannot
+    // compress (Poly6 self density is below one), even after advancing.
+    if (w.ticks==0||w.water_ids.len()<=1)&&(before!=0.0||after!=0.0) {return false}
+    // No regional tick permits a solid/liquid impulse; merges add actual
+    // counters and preserve local tick and parcel count.
+    w.fluid_contacts==0&&vloodx.particle_fluid.region_cold_counters_valid(w.water)
+}
+
+// Validate regional-only source invariants without modifying generic mixed
+// checkpoint restore or inventing earlier history from current geometry.
+// Source grid seeds all matter at the defined cold enthalpy, and admitted
+// steps never perform thermal/phase/soil exchange. Do not accept a forged
+// redistribution of fixed matter energy even if the aggregate ledger agrees.
+pub fn region_partition_checkpoint_valid(w:World)->bool {
+    if !region_partition_committed(w) {return false}
+    let energy=vloodx.particle_fluid.parcel_mass(w.water)*417680.0
+    for e in w.water_energy {if e!=energy {return false}}
+    for i in 0..w.solids.len() {
+        let c=w.solids[i];let mass=dry_solid_mass(w,i);let cp=solid_cp(w,c.material)
+        if c.material==3||!vloodx.materials.grid_supported(c.material.to_u32()) {return false}
+        let seeded=(cp*20.0)*mass;let added=mass*cp*20.0
+        if w.solid_energy[i]!=seeded&&w.solid_energy[i]!=added {return false}
+    }
+    true
+}
+
+// Every candidate must remain fully natively serializable before publish.
+// This reuses the actual generic capture/restore validation plus the exact
+// regional encoded-size cap; no shadow physics, no weaker hand validator.
+pub fn region_partition_stage_checkpoint(w:World)->Option<str> {
+    if !region_partition_checkpoint_valid(w) {return .None}
+    let .Some(cp)=save_checkpoint(w) else {return .None}
+    if cp.len()>524288 {return .None}
+    .Some(move cp)
 }
 // Retain the original exact diagnostic merge contract. Nonzero per-tile
 // pressure means are native diagnostics, not authority, but cannot yet be
 // combined by the existing exact zero-pressure merge format. Reject a
 // merge (including automatic frontier merge) rather than reset them.
 pub fn region_partition_merge_ready(w:World)->bool {
-    if !region_partition_committed(w) {return false}
+    if !region_partition_checkpoint_valid(w) {return false}
     let (before,after)=region_partition_pressure(w)
     if before!=0.0 || after!=0.0 {return false}
     // Zero mean compression is not proof that particles have no shared
@@ -93,4 +128,34 @@ pub struct RegionMergeFailure {pub first:World,pub second:World}
 pub fn consume_merge_region_partition(move a:World,move b:World,bounds:vloodx.contact3d.Vec3,ax:f64,ay:f64,bx:f64,by:f64,nx:f64,ny:f64)->Result<World,RegionMergeFailure> {
     let .Some(out)=build_merge_region_partition(a,b,bounds,ax,ay,bx,by,nx,ny) else {return .Err(RegionMergeFailure{first:move a,second:move b})}
     .Ok(move out)
+}
+
+test "native regional cold checkpoint rejects impossible pressure and per-row enthalpy without tightening generic mixed restore" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    assert add_water(mut w,1,vloodx.contact3d.v(1.0,1.0,1.0),vloodx.contact3d.v(0.0,0.0,0.0))
+    let p=capture(w)
+    p.fluid.pressure_before=1.0
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_checkpoint_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
+    assert add_water(mut w,2,vloodx.contact3d.v(2.0,2.0,2.0),vloodx.contact3d.v(0.0,0.0,0.0))
+    let p=capture(w)
+    assert p.water_energy[0]==815781.25&&p.water_energy[1]==815781.25
+    p.water_energy[0]=0.0;p.water_energy[1]=1631562.5
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert !region_partition_checkpoint_valid(bad)&&region_partition_stage_checkpoint(bad).is_none()
+    let .Some(cp)=region_partition_stage_checkpoint(w) else {assert false;return}
+    let .Some(valid)=load_checkpoint(cp) else {assert false;return}
+    assert region_partition_checkpoint_valid(valid)&&region_partition_stage_checkpoint(valid)==.Some(cp)
+}
+
+test "native regional staged checkpoint rejects a nonserializable increment even if generic prestate admitted" {
+    let .Some(w)=new(vloodx.contact3d.v(4.0,4.0,4.0),0.125) else {assert false;return}
+    assert add_water(mut w,1,vloodx.contact3d.v(1.0,1.0,1.5),vloodx.contact3d.v(0.0,0.0,0.0))&&step(mut w,1)
+    let p=capture(w)
+    p.fluid.velocity_clamps=1000000000000000000;p.fluid.velocities[0]=vloodx.particle_fluid.Vec3{x:0.0,y:0.0,z:-6.0}
+    let .Some(bad)=restore(p) else {assert false;return}
+    assert save_checkpoint(bad).is_some()&&!region_partition_checkpoint_valid(bad)
+    // Whitebox exercise native generic overflow if a corrupt candidate
+    // ever reached the post-step stage despite the public admission gate.
+    assert step(mut bad,1)&&save_checkpoint(bad).is_none()&&region_partition_stage_checkpoint(bad).is_none()
 }

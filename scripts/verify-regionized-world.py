@@ -77,10 +77,64 @@ class MCP:
         for x,y,z,m in cells:self.w('put',x=x,y=y,z=z,material=m)
         self.w('clock_configure',max_steps=2)
 
+
+# Recompute both nested semantic checkpoint integrity digests. A hash is
+# not admission authority: cold rows and genesis diagnostics are native
+# invariants independent of the aggregate ledger or checksum.
+def regional_encode(o):return json.dumps(o,separators=(',',':'),allow_nan=False)
+def regional_envelope(payload):
+    text=regional_encode(payload);return regional_encode(dict(sha256=sha(text),payload=text))
+def regional_rewrite(cp,tile_id,mutate):
+    base=json.loads(json.loads(cp)['payload'])
+    tile=next(t for t in base['tiles'] if t['id']==tile_id)
+    local=json.loads(json.loads(tile['checkpoint'])['payload']);mutate(local)
+    tile['checkpoint']=regional_envelope(local)
+    return regional_envelope(base)
+def regional_cold_fixture(h):
+    w=create(h,64,32,24);assert w and cfg(w,1250,9810)==1
+    for x in (10,42,48):assert put(w,x,10,10,3)==1
+    cs=regional_encode(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0))
+    p=obj(prepare,w,32,*arg(cs));r=open_region(h,w,32,*arg(cs),*arg(p['token']));assert r
+    return r
+def regional_bad_pressure(local):
+    assert local['ticks']==0 and len(local['water_ids'])==1
+    local['fluid']['pressure_before']=1.0
+def regional_bad_energy(local):
+    a=local['water_energy'];assert a==[815781.25,815781.25]
+    local['water_energy']=[0.0,sum(a)]
+def regional_bad_counter(local):
+    assert local['ticks']>0 and len(local['water_ids'])==1
+    local['fluid']['velocity_clamps']=10**18
+    local['fluid']['velocities'][0]={'x':0.0,'y':0.0,'z':-6.0}
+def check_regional_cold_admission():
+    h=ctx(1,1048576);assert h
+    try:
+        r=regional_cold_fixture(h);genesis=get(checkpoint,r)
+        assert merge_prepare(r,1,2,None,0)>0
+        assert clockstep(r,8333334)['steps']==1
+        after=get(checkpoint,r);assert retire(h,r,*arg(after))==1
+        forged=[('genesis pressure',regional_rewrite(genesis,1,regional_bad_pressure)),('cold-row enthalpy',regional_rewrite(genesis,2,regional_bad_energy)),('impossible clamp provenance',regional_rewrite(after,1,regional_bad_counter))]
+        with MCP() as m:
+            for name,text in forged:
+                assert load(h,*arg(text))==0 and ledger(h)==(0,1,0,1048576)
+                m.r('load_commit',False,transfer_id=m.upload(text))
+                assert not m.r('status')['active']
+                print('recomputed nested regional',name,'rejected by actual C/MCP, fresh owner unchanged')
+            # Valid initial and posttick state remains exactly roundtrippable
+            # after every rejected transaction, with legitimate merge gate.
+            for cp in (genesis,after):
+                r=load(h,*arg(cp));assert r and get(checkpoint,r)==cp
+                assert m.r('load_commit',transfer_id=m.upload(cp.decode()))['active'] and m.download().encode()==cp
+                assert merge_prepare(r,1,2,None,0)>0
+                assert retire(h,r,*arg(cp))==1
+                assert not m.r('retire_commit',transfer_id=m.upload(cp.decode()))['active']
+    finally:assert close(h)==1
+
 assert enter()==0
 h=small=h2=0
 try:
     assert cap()&(1<<36)
+    check_regional_cold_admission()
     small=ctx(1,25600);assert small;w=fixture(small)
     cs=json.dumps(dict(hz=hz(w),max_steps=2,credit_units=0,committed_ticks=0),separators=(',',':'))
     plan=obj(prepare,w,16,*arg(cs))
@@ -194,6 +248,11 @@ try:
         assert len(pressure)==2 and min(pressure)>0.0,pressure
         assert merge_prepare(r,1,2,None,0)==0;m.r('merge_prepare',False,first=1,second=2)
         assert get(checkpoint,r)==first==m.download().encode()
+        # Preserve genuine positive historical pressure, not merely a later
+        # diluted zero-compression checkpoint.
+        assert retire(h,r,*arg(first))==1 and not m.r('retire_commit',transfer_id=m.upload(first.decode()))['active']
+        r=load(h,*arg(first));assert r and get(checkpoint,r)==first
+        assert m.r('load_commit',transfer_id=m.upload(first.decode()))['active'] and m.download().encode()==first
         for _ in range(5):
             a=clockstep(r,8333334);assert a==m.r('advance',elapsed_ns=8333334,auto_merge=True) and a['steps']==1 and not a['blocked']
         last=get(checkpoint,r);assert last==m.download().encode()

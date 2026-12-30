@@ -82,7 +82,7 @@ the local native equations remain [Position Based Fluids](https://blog.mmacklin.
 ticks. A complete preflight is required before any staged native local solver
 advances. Then each actual native solver advances one tick; final geometry,
 clock and independent material checks must all pass before committing all
-regions together. If any is unsafe, none commit that global tick and every
+regions together. Every staged native candidate must also pass actual native checkpoint save/restore validation and the 524,288-byte per-tile document cap before publication. If any is unsafe, none commit that global tick and every
 unexecuted planned tick returns to exact pending credit. Original local
 solver state is preserved. This staged exact-checkpoint transaction is
 intentionally expensive correctness-first validation, not a hot path or FPS
@@ -191,3 +191,9 @@ frontiers retain exact pending clock credit. It does not handle arbitrary
 coupled fluid crossings, thermal halos, partition splitting or active
 occupied paging. The bounded public C/MCP ownership and resource contract is documented in
 [NATIVE-REGIONIZED-HOST.md](NATIVE-REGIONIZED-HOST.md).
+
+## Regional-only checkpoint admission
+
+The checksums provide content integrity, not authentication or proof that a caller actually ran the solver. Regional native Fluid clocks start at zero when converting the authoritative source grid. A genesis checkpoint must retain its initialized zero historical compression diagnostics, and a zero/one-liquid cold region cannot have positive compression. This is distinct from current geometric density, which can be positive in the initialized dense fixture and is not overwritten. Genuine post-tick multi-parcel compression remains supported. Each cold water row must carry exactly `native parcel mass × 417680 J/kg`; each admitted ordinary solid carries the native material-specific cold enthalpy (the exact ordinary add or migration seed arithmetic). An equal aggregate energy ledger cannot excuse redistribution between fixed cold rows. Generic mixed checkpoint rules are unchanged.
+
+The admitted ordinary regional native Fluid has fixed parcel count and no solid/liquid contacts; each 120 Hz tick can perform at most five wall projections and two velocity-clamp increments per parcel. Joint owners preserve these cumulative integer bounds through merges. A rehashed imported state exceeding those physical bounds is refused before it becomes a live regional owner. The independent staged native checkpoint validation still fails closed even if a generic invalid candidate were introduced internally. The extra validation is correctness-first; no performance improvement is claimed. Native regional and regionized focused tests (3 + 7) and host C/MCP integration verify legitimate genesis and actual positive-pressure checkpoint continuation, 250 liquid IDs and 2352 aggregate IDs across 48 owners. Three nested rehashed impossible cases are refused before ownership, after actual baseline native binaries demonstrated their former acceptance.
