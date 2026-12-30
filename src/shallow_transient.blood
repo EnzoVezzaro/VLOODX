@@ -1,0 +1,449 @@
+namespace vloodx.shallow_fractional
+
+// Bounded dimensioned flat-bed depth-averaged finite-volume research law.
+// Actual fluid mass/lineage remains World.fragments. This state stores only
+// SI horizontal momentum, quantization debt, exact rational clock and wall
+// impulses. No second water volume or simulation authority.
+priv const TRANSIENT_HZ:u64=120
+priv const RHO:f64=1000.0
+priv const G:f64=9.81
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EditEvent {
+    kind:u64
+    tick:u64
+    from:u64
+    to:u64
+    solid_id:u64
+    removed_q:u64
+    momentum_x:f64
+    momentum_y:f64
+    kinetic_j:f64
+    potential_j:f64
+    discarded_debt:f64
+}
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RemovedFragment {event:u64,id:u64,root:u64,q:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EditLedger {
+    initial_q:u64
+    initial_removed_q:u64
+    removed_q:u64
+    removed_x:f64
+    removed_y:f64
+    removed_kinetic:f64
+    removed_potential:f64
+    discarded_debt:f64
+    events:Vec<EditEvent>
+    fragments:Vec<RemovedFragment>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Dynamics {
+    priv version:u64
+    priv width:u64
+    priv depth:u64
+    priv pitch_dmm:u64
+    priv tick:u64
+    priv px:Vec<f64>
+    priv py:Vec<f64>
+    priv residual_x:Vec<f64>
+    priv residual_y:Vec<f64>
+    priv wall_x:f64
+    priv wall_y:f64
+    priv dry_projection:u64
+    priv quantized_faces:u64
+    priv limited_faces:u64
+    priv edits:EditLedger
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LegacyDynamics {
+    priv version:u64
+    priv width:u64
+    priv depth:u64
+    priv pitch_dmm:u64
+    priv tick:u64
+    priv px:Vec<f64>
+    priv py:Vec<f64>
+    priv residual_x:Vec<f64>
+    priv residual_y:Vec<f64>
+    priv wall_x:f64
+    priv wall_y:f64
+    priv dry_projection:u64
+    priv quantized_faces:u64
+    priv limited_faces:u64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EditedDynamics {version:u64,state:LegacyDynamics,edits:EditLedger}
+@derive(std.Json)
+pub struct TransientReport {
+    pub tick:u64
+    pub hz:u64
+    pub mass_kg:f64
+    pub volume_q:u64
+    pub momentum_x:f64
+    pub momentum_y:f64
+    pub wall_x:f64
+    pub wall_y:f64
+    pub residual_x:f64
+    pub residual_y:f64
+    pub kinetic_j:f64
+    pub potential_j:f64
+    pub max_cfl:f64
+    pub dry_projection:u64
+    pub quantized_faces:u64
+    pub limited_faces:u64
+    pub initial_volume_q:u64
+    pub removed_volume_q:u64
+    pub removed_mass_kg:f64
+    pub removed_momentum_x:f64
+    pub removed_momentum_y:f64
+    pub removed_kinetic_j:f64
+    pub removed_potential_j:f64
+    pub edit_count:u64
+    pub discarded_debt_q:f64
+}
+@derive(Copy)
+priv struct FacePlan {a:u64,b:u64,q:i64,ix:f64,iy:f64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DynamicEnvelope {payload:str,sha256:str}
+
+priv fn removed_roots(w:World)->u64 {
+    let removed:u64=0
+    for r in w.roots {removed+=r.removed_q}
+    removed
+}
+priv fn new_ledger(w:World)->EditLedger {
+    EditLedger{initial_q:total_q(w),initial_removed_q:removed_roots(w),removed_q:0,removed_x:0.0,removed_y:0.0,
+        removed_kinetic:0.0,removed_potential:0.0,discarded_debt:0.0,events:[],fragments:[]}
+}
+priv fn clone_ledger(e:EditLedger)->EditLedger {
+    EditLedger{initial_q:e.initial_q,initial_removed_q:e.initial_removed_q,removed_q:e.removed_q,removed_x:e.removed_x,removed_y:e.removed_y,
+        removed_kinetic:e.removed_kinetic,removed_potential:e.removed_potential,discarded_debt:e.discarded_debt,events:e.events.clone(),fragments:e.fragments.clone()}
+}
+priv fn legacy_state(d:Dynamics)->LegacyDynamics {
+    LegacyDynamics{version:d.version,width:d.width,depth:d.depth,pitch_dmm:d.pitch_dmm,tick:d.tick,px:d.px.clone(),py:d.py.clone(),
+        residual_x:d.residual_x.clone(),residual_y:d.residual_y.clone(),wall_x:d.wall_x,wall_y:d.wall_y,
+        dry_projection:d.dry_projection,quantized_faces:d.quantized_faces,limited_faces:d.limited_faces}
+}
+priv fn restore_legacy_state(move v:LegacyDynamics,move edits:EditLedger)->Dynamics {
+    Dynamics{version:v.version,width:v.width,depth:v.depth,pitch_dmm:v.pitch_dmm,tick:v.tick,px:move v.px,py:move v.py,
+        residual_x:move v.residual_x,residual_y:move v.residual_y,wall_x:v.wall_x,wall_y:v.wall_y,
+        dry_projection:v.dry_projection,quantized_faces:v.quantized_faces,limited_faces:v.limited_faces,edits:move edits}
+}
+pub fn dynamics_new(w:World)->Option<Dynamics> {
+    if w.tick!=0 || w.pitch_dmm<200 || w.pitch_dmm>4000 || !valid(w) {return .None}
+    let n=w.width*w.depth
+    .Some(Dynamics{version:1,width:w.width,depth:w.depth,pitch_dmm:w.pitch_dmm,tick:0,
+        px:Vec.filled(n,0.0),py:Vec.filled(n,0.0),residual_x:Vec.filled(n,0.0),residual_y:Vec.filled(n,0.0),
+        wall_x:0.0,wall_y:0.0,dry_projection:0,quantized_faces:0,limited_faces:0,edits:new_ledger(w)})
+}
+pub fn copy_dynamics(d:Dynamics)->Dynamics {clone_dynamics(d)}
+priv fn clone_dynamics(d:Dynamics)->Dynamics {
+    Dynamics{version:d.version,width:d.width,depth:d.depth,pitch_dmm:d.pitch_dmm,tick:d.tick,px:d.px.clone(),py:d.py.clone(),
+        residual_x:d.residual_x.clone(),residual_y:d.residual_y.clone(),wall_x:d.wall_x,wall_y:d.wall_y,
+        dry_projection:d.dry_projection,quantized_faces:d.quantized_faces,limited_faces:d.limited_faces,edits:clone_ledger(d.edits)}
+}
+priv fn dx_m(w:World)->f64 {w.pitch_dmm.to_f64()/10000.0}
+priv fn kg_per_q(w:World)->f64 {let dx=dx_m(w);RHO*dx*dx*dx/Q.to_f64()}
+priv fn velocity(p:f64,q:u64,unit:f64)->f64 {if q==0 {0.0}else{p/(q.to_f64()*unit)}}
+priv fn finite_s(v:f64)->bool {std.f64.is_finite(v)}
+pub fn dynamics_tick(d:Dynamics)->u64 {d.tick}
+pub fn dynamics_hz(d:Dynamics)->u64 {TRANSIENT_HZ}
+pub fn dynamics_edit_count(d:Dynamics)->u64 {d.edits.events.len()}
+pub fn dynamics_initial_q(d:Dynamics)->u64 {d.edits.initial_q}
+pub fn transient_report(w:World,d:Dynamics)->TransientReport {
+    let dx=dx_m(w)
+    let unit=kg_per_q(w)
+    let mx=0.0;let my=0.0;let kinetic=0.0;let potential=0.0;let cfl=0.0
+    for i in 0..d.px.len() {
+        let q=volume_q(w,i)
+        let h=dx*q.to_f64()/Q.to_f64()
+        let u=velocity(d.px[i],q,unit)
+        let v=velocity(d.py[i],q,unit)
+        mx+=d.px[i];my+=d.py[i]
+        kinetic+=0.5*q.to_f64()*unit*(u*u+v*v)
+        potential+=0.5*q.to_f64()*unit*G*h
+        if q>0 {
+            cfl=std.num.max(cfl,(std.f64.abs(u)+std.f64.abs(v)+2.0*(G*h).sqrt())/(dx*TRANSIENT_HZ.to_f64()))
+        }
+    }
+    TransientReport{tick:d.tick,hz:TRANSIENT_HZ,mass_kg:total_q(w).to_f64()*unit,volume_q:total_q(w),
+        momentum_x:mx,momentum_y:my,wall_x:d.wall_x,wall_y:d.wall_y,residual_x:mx+d.edits.removed_x-d.wall_x,residual_y:my+d.edits.removed_y-d.wall_y,
+        kinetic_j:kinetic,potential_j:potential,max_cfl:cfl,dry_projection:d.dry_projection,quantized_faces:d.quantized_faces,limited_faces:d.limited_faces,
+        initial_volume_q:d.edits.initial_q,removed_volume_q:d.edits.removed_q,removed_mass_kg:d.edits.removed_q.to_f64()*unit,
+        removed_momentum_x:d.edits.removed_x,removed_momentum_y:d.edits.removed_y,removed_kinetic_j:d.edits.removed_kinetic,
+        removed_potential_j:d.edits.removed_potential,edit_count:d.edits.events.len(),discarded_debt_q:d.edits.discarded_debt}
+}
+// Validate conservation against independently recorded root removals and
+// retired physical fragments, not just a user-supplied cumulative number.
+priv fn valid_edits(w:World,d:Dynamics)->bool {
+    let e=d.edits
+    if e.events.len()>4096 || e.fragments.len()>MAX_RETIRED || e.initial_q>MAX_ROOTS*Q || e.initial_removed_q>MAX_ROOTS*Q ||
+        e.removed_q>e.initial_q || e.initial_q+e.initial_removed_q!=w.roots.len()*Q ||
+        total_q(w)+e.removed_q!=e.initial_q || removed_roots(w)!=e.initial_removed_q+e.removed_q {return false}
+    let q:u64=0
+    let px=0.0;let py=0.0;let ke=0.0;let pe=0.0;let debt=0.0;let tick:u64=0
+    for index in 0..e.events.len() {
+        let event=e.events[index]
+        if event.tick<tick || event.tick>d.tick || event.from>=w.solids.len() || !finite_s(event.momentum_x) || !finite_s(event.momentum_y) ||
+            !finite_s(event.kinetic_j) || !finite_s(event.potential_j) || !finite_s(event.discarded_debt) ||
+            event.kinetic_j<0.0 || event.potential_j<0.0 || event.discarded_debt<0.0 || event.discarded_debt>8.0 {return false}
+        tick=event.tick
+        if event.kind==1 {
+            if event.removed_q==0 || event.removed_q>Q || event.solid_id!=0 || event.to!=event.from {return false}
+            let mass=event.removed_q.to_f64()*kg_per_q(w)
+            let h=event.removed_q.to_f64()*dx_m(w)/Q.to_f64()
+            if std.f64.abs(event.kinetic_j-(event.momentum_x*event.momentum_x+event.momentum_y*event.momentum_y)/(2.0*mass))>0.000000001 ||
+                std.f64.abs(event.potential_j-0.5*mass*G*h)>0.000000001 {return false}
+        } else if event.kind==2 {
+            if event.solid_id==0 || event.to>=w.solids.len() || event.from==event.to || event.removed_q!=0 ||
+                event.momentum_x!=0.0 || event.momentum_y!=0.0 || event.kinetic_j!=0.0 || event.potential_j!=0.0 {return false}
+            // A solid's actual lift chain and final capacity identity must
+            // agree with the saved physics state, not only scalar sums.
+            let later=false
+            for j in index+1..e.events.len() {
+                let next=e.events[j]
+                if next.kind==2 && next.solid_id==event.solid_id {
+                    if next.from!=event.to {return false}
+                    later=true;break
+                }
+            }
+            if !later && w.solids[event.to]!=event.solid_id {return false}
+        } else {return false}
+        q+=event.removed_q;px+=event.momentum_x;py+=event.momentum_y;ke+=event.kinetic_j;pe+=event.potential_j;debt+=event.discarded_debt
+    }
+    let amounts=Vec.filled(e.events.len(),0u64)
+    let seen:Map<u64,bool>=Map.new()
+    for f in e.fragments {
+        if f.event>=e.events.len() || e.events[f.event].kind!=1 || f.q==0 || f.q>Q || seen.contains(f.id) {return false}
+        let found=false
+        for retired in w.retired {if retired.id==f.id && retired.root==f.root && retired.q==f.q && retired.successor==0 {found=true;break}}
+        if !found {return false}
+        seen.insert(f.id,true)
+        amounts[f.event]+=f.q
+        if amounts[f.event]>Q {return false}
+    }
+    for i in 0..e.events.len() {if amounts[i]!=e.events[i].removed_q {return false}}
+    q==e.removed_q && px==e.removed_x && py==e.removed_y && ke==e.removed_kinetic && pe==e.removed_potential && debt==e.discarded_debt
+}
+priv fn valid_dynamics(w:World,d:Dynamics)->bool {
+    let n=w.width*w.depth
+    if !valid(w) || d.version!=1 || d.width!=w.width || d.depth!=w.depth || d.pitch_dmm!=w.pitch_dmm ||
+        d.tick!=w.tick || d.px.len()!=n || d.py.len()!=n || d.residual_x.len()!=n || d.residual_y.len()!=n ||
+        d.tick>1000000 || d.pitch_dmm<200 || d.pitch_dmm>4000 || !finite_s(d.wall_x) || !finite_s(d.wall_y) ||
+        std.f64.abs(d.wall_x)>1000000000.0 || std.f64.abs(d.wall_y)>1000000000.0 ||
+        d.dry_projection>d.tick*n || d.quantized_faces>d.tick*n*2 || d.limited_faces>d.tick*n*2 {return false}
+    for i in 0..n {
+        let q=volume_q(w,i)
+        if !finite_s(d.px[i]) || !finite_s(d.py[i]) || !finite_s(d.residual_x[i]) || !finite_s(d.residual_y[i]) ||
+            std.f64.abs(d.residual_x[i])>=1.0 || std.f64.abs(d.residual_y[i])>=1.0 ||
+            (q==0 && (d.px[i]!=0.0 || d.py[i]!=0.0)) {return false}
+        if (i%w.width+1>=w.width || w.solids[i]!=0 || w.solids[i+1]!=0) && d.residual_x[i]!=0.0 {return false}
+        if (i+w.width>=n || w.solids[i]!=0 || w.solids[i+w.width]!=0) && d.residual_y[i]!=0.0 {return false}
+    }
+    if !valid_edits(w,d) {return false}
+    let r=transient_report(w,d)
+    finite_s(r.max_cfl) && r.max_cfl<=0.45 && std.f64.abs(r.residual_x)<0.00000001 && std.f64.abs(r.residual_y)<0.00000001 &&
+        finite_s(r.kinetic_j) && finite_s(r.potential_j)
+}
+pub fn validate_dynamics_state(w:World,d:Dynamics)->bool {valid_dynamics(w,d)}
+pub fn dynamics_checkpoint(w:World,d:Dynamics)->Option<str> {
+    if !valid_dynamics(w,d) {return .None}
+    let payload=if d.edits.events.len()==0 {std.json.encode(legacy_state(d))}else{std.json.encode(EditedDynamics{version:2,state:legacy_state(d),edits:clone_ledger(d.edits)})}
+    let sha256=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload)))
+    .Some(std.json.encode(DynamicEnvelope{payload:move payload,sha256}))
+}
+pub fn dynamics_restore(w:World,text:str)->Option<Dynamics> {
+    if std.bytes.of_str(text).len()>1048576 {return .None}
+    let e=try {std.json.decode<DynamicEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(e.payload)))!=e.sha256 {return .None}
+    let legacy=try {std.json.decode<LegacyDynamics>(e.payload)?} catch {std.json.Bad{..}=>{
+        let p=try {std.json.decode<EditedDynamics>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+        if p.version!=2 || p.edits.events.len()==0 {return .None}
+        let d=restore_legacy_state(move p.state,move p.edits)
+        if !valid_dynamics(w,d) {return .None}
+        return .Some(move d)
+    }}
+    let d=restore_legacy_state(move legacy,new_ledger(w))
+    if !valid_dynamics(w,d) {return .None}
+    .Some(move d)
+}
+// Rusanov flux on the depth-averaged conservation equations. Exact integer
+// water transfer uses a bounded residual accumulator and simultaneous donor/
+// receiver budgets; the momentum flux is corrected for the actual mass
+// flux at an open wet/dry front rather than impart momentum to empty space.
+priv fn plan_face(w:World,d:Dynamics,mut next:Dynamics,mut out:Vec<u64>,mut room:Vec<u64>,a:u64,b:u64,north:bool)->FacePlan {
+    let dx=dx_m(w);let dt=1.0/TRANSIENT_HZ.to_f64();let unit=kg_per_q(w)
+    let qa=volume_q(w,a);let qb=volume_q(w,b)
+    let ha=qa.to_f64()*dx/Q.to_f64();let hb=qb.to_f64()*dx/Q.to_f64()
+    let ax=velocity(d.px[a],qa,unit);let ay=velocity(d.py[a],qa,unit)
+    let bx=velocity(d.px[b],qb,unit);let by=velocity(d.py[b],qb,unit)
+    let na=if north {ay}else{ax};let nb=if north {by}else{bx}
+    let speed=std.num.max(std.f64.abs(na)+(G*ha).sqrt(),std.f64.abs(nb)+(G*hb).sqrt())
+    let fh=0.5*(ha*na+hb*nb)-0.5*speed*(hb-ha)
+    let pressure=0.25*G*(ha*ha+hb*hb)
+    let fx=0.5*(ha*na*ax+hb*nb*bx)-0.5*speed*(hb*bx-ha*ax)+(if north {0.0}else{pressure})
+    let fy=0.5*(ha*na*ay+hb*nb*by)-0.5*speed*(hb*by-ha*ay)+(if north {pressure}else{0.0})
+    let raw=fh*dt*Q.to_f64()/(dx*dx)
+    let debt=raw+(if north {d.residual_y[a]}else{d.residual_x[a]})
+    let requested=debt.to_i64()
+    let donor=if requested>=0 {a}else{b}
+    let receiver=if requested>=0 {b}else{a}
+    let magnitude=if requested>=0 {requested.to_u64()}else{(-requested).to_u64()}
+    let q=std.num.min(magnitude,std.num.min(out[donor],room[receiver]))
+    let signed=if requested>=0 {q.to_i64()}else{-q.to_i64()}
+    out[donor]-=q;room[receiver]-=q
+    let rem=if signed==requested {debt-requested.to_f64()}else{0.0}
+    if north {next.residual_y[a]=rem}else{next.residual_x[a]=rem}
+    if rem!=0.0 {next.quantized_faces+=1}
+    if signed!=requested {next.limited_faces+=1}
+    let impulse_x=fx*RHO*dx*dt
+    let impulse_y=fy*RHO*dx*dt
+    if qa==0 || qb==0 {
+        // Rusanov front momentum/volume ratio stays finite. A rounded zero
+        // wetting flux has zero momentum transfer into the dry neighbor.
+        let factor=if std.f64.abs(raw)>0.000000001 && signed.to_f64()*raw>0.0 {signed.to_f64()/raw}else{0.0}
+        impulse_x*=factor;impulse_y*=factor
+    } else {
+        // Replace continuous advective mass by the actual signed transport.
+        // Pressure and conservative momentum diffusion remain independent.
+        let difference=(signed.to_f64()-raw)*unit
+        impulse_x+=difference*(if raw>=0.0 {ax}else{bx})
+        impulse_y+=difference*(if raw>=0.0 {ay}else{by})
+    }
+    FacePlan{a,b,q:signed,ix:impulse_x,iy:impulse_y}
+}
+priv fn wall_force(w:World,d:Dynamics,i:u64,axis:u64,sign:f64)->f64 {
+    let q=volume_q(w,i)
+    if q==0 {return 0.0}
+    let dx=dx_m(w)
+    let h=q.to_f64()*dx/Q.to_f64()
+    let unit=kg_per_q(w)
+    let u=velocity(if axis==0 {d.px[i]}else{d.py[i]},q,unit)
+    let toward=std.num.max(0.0,u*sign)
+    // Reflecting wall: hydrostatic normal pressure plus nonnegative
+    // Rusanov normal shock damping on incident flow, no tangential force.
+    let force=(0.5*G*h*h+h*toward*toward+h*(toward+(G*h).sqrt())*toward)*RHO*dx
+    -sign*force/TRANSIENT_HZ.to_f64()
+}
+pub fn advance_transient(mut w:World,mut d:Dynamics)->bool {
+    advance_transient_rate(mut w,mut d,TRANSIENT_HZ)
+}
+// An explicit requested rational rate is admitted only at the qualified
+// 120Hz step. Reject a valid state requested at an unsafe slower CFL rate
+// before any clock or matter mutation (no hidden substep or variable dt).
+pub fn advance_transient_rate(mut w:World,mut d:Dynamics,hz:u64)->bool {
+    if !valid_dynamics(w,d) || w.tick>=1000000 || hz==0 {return false}
+    if transient_report(w,d).max_cfl*TRANSIENT_HZ.to_f64()/hz.to_f64()>0.45 || hz!=TRANSIENT_HZ {return false}
+    let next=clone_world(w)
+    let dyn=clone_dynamics(d)
+    let out:Vec<u64>=[];let room:Vec<u64>=[]
+    for i in 0..w.solids.len() {
+        let q=volume_q(w,i)
+        out.push(q);room.push(if w.solids[i]==0 {Q-q}else{0})
+    }
+    let plans:Vec<FacePlan>=[]
+    for a in 0..w.solids.len() {
+        if w.solids[a]!=0 {continue}
+        if a%w.width+1<w.width && w.solids[a+1]==0 {plans.push(plan_face(w,d,mut dyn,mut out,mut room,a,a+1,false))}
+        if a+w.width<w.solids.len() && w.solids[a+w.width]==0 {plans.push(plan_face(w,d,mut dyn,mut out,mut room,a,a+w.width,true))}
+        // Normal impulse from closed solid/domain faces. No mass flux.
+        for dir in 0..4 {
+            let wall=if dir==0 {a%w.width==0 || w.solids[a-1]!=0}
+                else if dir==1 {a%w.width+1>=w.width || w.solids[a+1]!=0}
+                else if dir==2 {a<w.width || w.solids[a-w.width]!=0}
+                else {a+w.width>=w.solids.len() || w.solids[a+w.width]!=0}
+            if wall {
+                let axis:u64=if dir<2 {0}else{1}
+                let sign:f64=if dir%2==0 {-1.0}else{1.0}
+                let impulse=wall_force(w,d,a,axis,sign)
+                if axis==0 {dyn.px[a]+=impulse;dyn.wall_x+=impulse}else{dyn.py[a]+=impulse;dyn.wall_y+=impulse}
+            }
+        }
+    }
+    for f in plans {
+        if f.q>0 && !move_face(mut next,f.a,f.b,f.q.to_u64()) {return false}
+        if f.q<0 && !move_face(mut next,f.b,f.a,(-f.q).to_u64()) {return false}
+        dyn.px[f.a]-=f.ix;dyn.px[f.b]+=f.ix
+        dyn.py[f.a]-=f.iy;dyn.py[f.b]+=f.iy
+    }
+    // A newly dry cell cannot retain momentum. Project its conservative
+    // residual only to an actual receiving wet neighbor of its mass flux.
+    for i in 0..next.solids.len() {
+        if volume_q(next,i)!=0 || (dyn.px[i]==0.0 && dyn.py[i]==0.0) {continue}
+        let to=next.solids.len()
+        for f in plans {
+            if f.a==i && f.q>0 && volume_q(next,f.b)>0 {to=f.b;break}
+            if f.b==i && f.q<0 && volume_q(next,f.a)>0 {to=f.a;break}
+        }
+        if to==next.solids.len() {return false}
+        dyn.px[to]+=dyn.px[i];dyn.py[to]+=dyn.py[i]
+        dyn.px[i]=0.0;dyn.py[i]=0.0;dyn.dry_projection+=1
+    }
+    next.tick+=1;dyn.tick+=1
+    if !valid_dynamics(next,dyn) || total_q(next)!=total_q(w) {return false}
+    w=move next;d=move dyn
+    true
+}
+
+// Quantization debt is unexecuted numerical flux, not actual volume.
+// Clearing the incident debt after a topology change introduces no water.
+// Report the amount discarded instead of silently carrying a pre-edit force.
+priv fn clear_edit_debt(w:World,mut d:Dynamics,cell:u64)->f64 {
+    let amount=std.f64.abs(d.residual_x[cell])+std.f64.abs(d.residual_y[cell])
+    d.residual_x[cell]=0.0;d.residual_y[cell]=0.0
+    if cell%w.width>0 {amount+=std.f64.abs(d.residual_x[cell-1]);d.residual_x[cell-1]=0.0}
+    if cell>=w.width {amount+=std.f64.abs(d.residual_y[cell-w.width]);d.residual_y[cell-w.width]=0.0}
+    amount
+}
+priv fn record_edit(mut d:Dynamics,e:EditEvent) {
+    d.edits.removed_q+=e.removed_q
+    d.edits.removed_x+=e.momentum_x;d.edits.removed_y+=e.momentum_y
+    d.edits.removed_kinetic+=e.kinetic_j;d.edits.removed_potential+=e.potential_j
+    d.edits.discarded_debt+=e.discarded_debt
+    d.edits.events.push(e)
+}
+pub fn transient_erase_water(mut w:World,mut d:Dynamics,cell:u64)->bool {
+    if !valid_dynamics(w,d) || cell>=w.solids.len() || d.edits.events.len()>=4096 {return false}
+    let q=volume_q(w,cell)
+    if q==0 {return false}
+    let next=clone_world(w);let dyn=clone_dynamics(d)
+    let event=dyn.edits.events.len()
+    for f in w.fragments {
+        if f.cell==cell {
+            if dyn.edits.fragments.len()>=MAX_RETIRED {return false}
+            dyn.edits.fragments.push(RemovedFragment{event,id:f.id,root:f.root,q:f.q})
+        }
+    }
+    let mass=q.to_f64()*kg_per_q(w)
+    let h=q.to_f64()*dx_m(w)/Q.to_f64()
+    let px=d.px[cell];let py=d.py[cell]
+    let kinetic=(px*px+py*py)/(2.0*mass)
+    let potential=0.5*mass*G*h
+    let debt=clear_edit_debt(w,mut dyn,cell)
+    if !erase_water(mut next,cell) {return false}
+    dyn.px[cell]=0.0;dyn.py[cell]=0.0
+    record_edit(mut dyn,EditEvent{kind:1,tick:d.tick,from:cell,to:cell,solid_id:0,removed_q:q,momentum_x:px,momentum_y:py,kinetic_j:kinetic,potential_j:potential,discarded_debt:debt})
+    if !valid_dynamics(next,dyn) {return false}
+    w=move next;d=move dyn
+    true
+}
+pub fn transient_lift_solid(mut w:World,mut d:Dynamics,from:u64,to:u64,id:u64)->bool {
+    if !valid_dynamics(w,d) || from>=w.solids.len() || to>=w.solids.len() || d.edits.events.len()>=4096 {return false}
+    let next=clone_world(w);let dyn=clone_dynamics(d)
+    // Same supported elevation, dry destination, static authored obstacle.
+    // No moving body through water or arbitrary wet solid displacement.
+    if !lift_solid(mut next,from,to,id) {return false}
+    let debt=clear_edit_debt(w,mut dyn,from)+clear_edit_debt(w,mut dyn,to)
+    record_edit(mut dyn,EditEvent{kind:2,tick:d.tick,from,to,solid_id:id,removed_q:0,momentum_x:0.0,momentum_y:0.0,kinetic_j:0.0,potential_j:0.0,discarded_debt:debt})
+    if !valid_dynamics(next,dyn) {return false}
+    w=move next;d=move dyn
+    true
+}

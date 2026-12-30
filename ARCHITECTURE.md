@@ -107,7 +107,7 @@ Metal, Vulkan, WebGPU, or other backends are candidates only after validating th
 
 ## Public SDK and interoperability
 
-The development engine exposes experimental ABI 1 opaque handles and explicit lifecycle operations; a stable production C ABI remains a gate. Current source capability bitmap bits 0–36, 16 scoped native MCP tools and generated headers document actual admission. Internal structs, allocator layouts, and scheduler details must not leak across the ABI. Define ownership, error reporting, thread-safety, callback lifetime, version negotiation, and ABI compatibility rules before shipping bindings.
+The development engine exposes experimental ABI 1 opaque handles and explicit lifecycle operations; a stable production C ABI remains a gate. Current source capability bitmap bits 0–37, 16 scoped native MCP tools and generated headers document actual admission. Internal structs, allocator layouts, and scheduler details must not leak across the ABI. Define ownership, error reporting, thread-safety, callback lifetime, version negotiation, and ABI compatibility rules before shipping bindings.
 
 Bindings for other languages can be generated or maintained on top of the C ABI. The host application must not need to be written in Blood.
 
