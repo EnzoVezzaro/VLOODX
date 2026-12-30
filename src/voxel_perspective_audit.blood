@@ -1,0 +1,263 @@
+namespace vloodx.voxel
+
+// Explicit diagnostic, never part of the timed render, and never a second
+// world authority. Status: 0 unsupported, 1 fail, 2 incomplete, 3 pass.
+// PASS requires complete shape/coherence, exhaustive independent live
+// geometry/color comparison and a supplied exact repeat buffer. Repeat
+// comparison does not authenticate that the caller rendered it separately.
+pub const PERSPECTIVE_AUDIT_WORDS:u64=18
+@derive(Copy)
+pub struct PerspectiveAudit {
+    pub status:u64
+    pub errors:u64
+    pub width:u64
+    pub height:u64
+    pub tick:u64
+    pub total:u64
+    pub scanned:u64
+    pub visible:u64
+    pub unowned:u64
+    pub geometry_budget:u64
+    pub geometry_checked:u64
+    pub geometry_mismatches:u64
+    pub repeat_checked:u64
+    pub repeat_mismatches:u64
+    pub pick_checked:u64
+    pub pick_mismatches:u64
+    pub first_bad:u64
+}
+priv fn perspective_audit_fail(mut a:PerspectiveAudit,code:u64,pixel:u64) {
+    a.errors=a.errors|code
+    a.first_bad=std.num.min(a.first_bad,pixel)
+}
+// Nonnegative finite f64 words are numerically ordered by magnitude bits.
+// Accept signed zero as zero; exact reference comparison still retains
+// the original sign bit. Reject all other negative, NaN or infinity words.
+priv fn audit_nonnegative(bits:u64)->bool {
+    let abs=bits&0x7fffffffffffffff
+    abs<0x7ff0000000000000 && (bits>>63==0 || abs==0)
+}
+priv fn audit_words_equal(words:[u64],i:u64,p:PerspectiveSample)->bool {
+    words[5*i]==p.rgb && words[5*i+1]==p.owner_id && words[5*i+2]==p.material.to_u64() &&
+        words[5*i+3]==std.f64.to_bits(p.depth_m) && words[5*i+4]==std.f64.to_bits(p.distance_m)
+}
+priv fn audit_contains(indices:Vec<u64>,i:u64)->bool {
+    for j in indices {if j==i {return true}}
+    false
+}
+priv fn audit_anchors(v:PerspectiveView)->Vec<u64> {
+    let ids:Vec<u64>=[]
+    for i in [(v.height/2)*v.width+v.width/2,0u64,v.width-1,(v.height-1)*v.width,v.width*v.height-1] {
+        if !audit_contains(ids,i) {ids.push(i)}
+    }
+    move ids
+}
+// Deliberately no compact occupancy mask or reusable output path: the
+// unindexed native selector supplies exact owner, material, camera depth
+// and live selected-cell phase/moisture pigment, including native shadows.
+priv fn audit_geometry(w:World,v:PerspectiveView,b:PerspectiveBasis,words:[u64],i:u64,mut a:PerspectiveAudit) {
+    let p=perspective_sample(w,[],v,b,i%v.width,i/v.width)
+    a.geometry_checked+=1
+    if !audit_words_equal(words,i,p) {
+        a.geometry_mismatches+=1
+        perspective_audit_fail(mut a,512,i)
+    }
+}
+// Separate public native picking path for deterministic frame anchors.
+// The exact unindexed geometry oracle already checks all selected words;
+// this receipt states only the actual number of public pick probes.
+priv fn audit_pick(w:World,v:PerspectiveView,words:[u64],i:u64,mut a:PerspectiveAudit) {
+    a.pick_checked+=1
+    let valid=true
+    if perspective_pick_with_depth(w,v,i%v.width,i/v.width) is .Some(p) {
+        let h=p.hit
+        valid=words[5*i+1]==h.id && words[5*i+2]==h.material.to_u64() &&
+            words[5*i+3]==std.f64.to_bits(p.depth_m) && words[5*i+4]==std.f64.to_bits(h.distance_m)
+    } else {
+        valid=words[5*i+1]==0 && words[5*i+2]==0 && words[5*i+3]==std.f64.to_bits(-1.0) && words[5*i+4]==std.f64.to_bits(-1.0)
+    }
+    if !valid {
+        a.pick_mismatches+=1
+        perspective_audit_fail(mut a,1024,i)
+    }
+}
+// Read-only borrowed buffers. Geometry budget is a maximum (0..N);
+// partial audits sample up to that budget, never claim exhaustive PASS.
+// At most five distinct anchors are prioritized, then uniform interior
+// indices without duplication. No second full frame or pick allocation.
+pub fn perspective_audit_words(w:World,v:PerspectiveView,words:[u64],receipt:PerspectiveReceipt,repeat:[u64],budget:u64)->PerspectiveAudit {
+    let a=PerspectiveAudit{status:1,errors:0,width:v.width,height:v.height,tick:w.tick,total:0,scanned:0,visible:0,unowned:0,
+        geometry_budget:budget,geometry_checked:0,geometry_mismatches:0,repeat_checked:0,repeat_mismatches:0,pick_checked:0,pick_mismatches:0,first_bad:std.u64.MAX}
+    if !perspective_supported(w) {a.status=0;a.errors=1;return a}
+    let .Some(b)=perspective_basis(v) else {a.errors=2;return a}
+    let n=v.width*v.height
+    a.total=n
+    if words.len()!=n*5 || (repeat.len()!=0 && repeat.len()!=n*5) || budget>n {a.errors=4;return a}
+    if receipt.width!=v.width || receipt.height!=v.height || receipt.tick!=w.tick || receipt.visible_pixels>n ||
+        receipt.raster_workers==0 || receipt.raster_workers>v.height {a.errors=8;return a}
+    let checked_repeat=repeat.len()!=0
+    let near=std.f64.to_bits(v.near_m)&0x7fffffffffffffff
+    let far=std.f64.to_bits(v.far_m)
+    let maximum=std.f64.to_bits(1000.0)
+    for i in 0..n {
+        a.scanned+=1
+        let rgb=words[5*i];let owner=words[5*i+1];let material=words[5*i+2]
+        let depth=words[5*i+3];let radial=words[5*i+4]
+        if rgb>0xffffff {perspective_audit_fail(mut a,16,i)}
+        if material==0 {
+            if owner!=0 || depth!=std.f64.to_bits(-1.0) || radial!=std.f64.to_bits(-1.0) {perspective_audit_fail(mut a,32,i)}
+        } else {
+            a.visible+=1
+            if owner==0 {a.unowned+=1}
+            if material>255 || !vloodx.materials.grid_supported(material.to_u32()) || (!w.linked && owner==0) {
+                perspective_audit_fail(mut a,64,i)
+            }
+            if !audit_nonnegative(depth) || !audit_nonnegative(radial) ||
+                (depth&0x7fffffffffffffff)<near || (depth&0x7fffffffffffffff)>far ||
+                (radial&0x7fffffffffffffff)>maximum {perspective_audit_fail(mut a,128,i)}
+        }
+        if checked_repeat {
+            a.repeat_checked+=1
+            let equal=true
+            for k in 0..5 {if words[5*i+k]!=repeat[5*i+k] {equal=false}}
+            if !equal {a.repeat_mismatches+=1;perspective_audit_fail(mut a,256,i)}
+        }
+    }
+    if a.visible!=receipt.visible_pixels {perspective_audit_fail(mut a,2048,std.u64.MAX)}
+    let anchors=audit_anchors(v)
+    let anchor_count=std.num.min(budget,anchors.len())
+    if budget==n {
+        for i in 0..n {audit_geometry(w,v,b,words,i,mut a)}
+    } else {
+        for k in 0..anchor_count {audit_geometry(w,v,b,words,anchors[k],mut a)}
+        let regular=budget-anchor_count
+        for k in 0..regular {
+            let i=(k+1)*n/(regular+1)
+            if !audit_contains(anchors,i) {audit_geometry(w,v,b,words,i,mut a)}
+        }
+    }
+    for k in 0..anchor_count {audit_pick(w,v,words,anchors[k],mut a)}
+    a.status=if a.errors!=0 {1u64}else if a.geometry_checked==n && a.repeat_checked==n {3u64}else{2u64}
+    a
+}
+
+test "native perspective audit exhaustive actual direct repeat and allocating oracle with live ice phase" {
+    provide {std.tasks.PoolTasks} {
+        let .Some(w)=new(12,8,8) else {assert false;return}
+        assert configure_edge(mut w,2500,9810)
+        assert put(mut w,2,3,3,3)
+        let key=ix(w,2,3,3);assert climate_brush(mut w,2,3,3,1)&&w.cells[key].mode==3
+        let v=perspective_test_view(vloodx.contact3d.v(0.0,0.875,0.875),vloodx.contact3d.v(1.0,0.0,0.0))
+        v.width=33;v.height=33;v.near_m=0.749999999;v.far_m=2.0
+        let n=v.width*v.height
+        let words=Vec.filled(n*5,std.u64.MAX);let repeat=Vec.filled(n*5,std.u64.MAX)
+        let .Some(cp)=save_world(w) else {assert false;return}
+        let .Some(r)=perspective_render_words_into_parallel(w,v,mut words) else {assert false;return}
+        let .Some(s)=perspective_render_words_into(w,v,mut repeat) else {assert false;return}
+        let .Some(old)=perspective_render_parallel(w,v) else {assert false;return}
+        for i in 0..n {assert audit_words_equal(words,i,old.samples[i])}
+        assert r.visible_pixels==s.visible_pixels
+        let a=perspective_audit_words(w,v,words,r,repeat,n)
+        assert a.status==3&&a.errors==0&&a.scanned==n&&a.geometry_checked==n&&a.repeat_checked==n&&a.pick_checked==5&&a.visible>0
+        let j=(16*33+16)*5
+        assert words[j]==tint(pigment(w.cells[key]),164)
+        let p=perspective_audit_words(w,v,words,r,[],9)
+        assert p.status==2&&p.geometry_checked<=9&&p.geometry_checked>=5&&p.repeat_checked==0
+        let rgb=words[j];words[j]=rgb^1
+        let wrong=perspective_audit_words(w,v,words,r,repeat,n)
+        assert wrong.status==1&&wrong.geometry_mismatches==1&&wrong.repeat_mismatches==1&&wrong.first_bad==16*33+16
+        words[j]=rgb
+        words[j+3]=0x7ff8000000000000
+        let nan=perspective_audit_words(w,v,words,r,repeat,n)
+        assert nan.status==1&&(nan.errors&128)!=0&&nan.geometry_mismatches==1
+        words[j+3]=repeat[j+3];words[j+1]=std.u64.MAX
+        let owner=perspective_audit_words(w,v,words,r,repeat,n)
+        assert owner.status==1&&owner.geometry_mismatches==1&&owner.pick_mismatches==1
+        words[j+1]=repeat[j+1]
+        let fake=PerspectiveReceipt{width:r.width,height:r.height,tick:r.tick,raster_workers:r.raster_workers,visible_pixels:0}
+        let count=perspective_audit_words(w,v,words,fake,repeat,n)
+        assert count.status==1&&(count.errors&2048)!=0
+        let incomplete=perspective_audit_words(w,v,words,r,[],n)
+        assert incomplete.status==2&&incomplete.geometry_checked==n&&incomplete.repeat_checked==0
+        assert save_world(w)==.Some(cp)&&w.tick==0
+    }
+}
+
+test "native perspective audit malformed receipt shape and unsupported authority do not read input" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    let v=perspective_test_view(vloodx.contact3d.v(0.0,0.875,0.875),vloodx.contact3d.v(1.0,0.0,0.0))
+    let r=PerspectiveReceipt{width:1,height:1,tick:0,raster_workers:1,visible_pixels:0}
+    let a=perspective_audit_words(w,v,[0],r,[],1)
+    assert a.status==1&&a.errors==4&&a.scanned==0
+    let b=perspective_audit_words(w,v,[0,0,0,0,0],r,[],2)
+    assert b.status==1&&b.errors==4&&b.scanned==0
+    let bad=PerspectiveReceipt{width:1,height:1,tick:1,raster_workers:1,visible_pixels:0}
+    let c=perspective_audit_words(w,v,[0,0,0,0,0],bad,[],1)
+    assert c.status==1&&c.errors==8&&c.scanned==0
+    v.forward=vloodx.contact3d.v(0.0,0.0,0.0)
+    let d=perspective_audit_words(w,v,[],r,[],1)
+    assert d.status==1&&d.errors==2&&d.scanned==0
+    let .Some(pool)=shallow_supported_pool(false) else {assert false;return}
+    let e=perspective_audit_words(pool,v,[],r,[],1)
+    assert e.status==0&&e.errors==1&&e.scanned==0
+    assert w.tick==0
+}
+
+priv fn audit_test_fine_words(w:World)->Vec<u64> {
+    let s=vloodx.microcells.stats(w.fine)
+    let words:Vec<u64>=Vec.with_capacity(s.logical_capacity*2)
+    for z in 0..s.height {for y in 0..s.depth {for x in 0..s.width {
+        words.push((vloodx.microcells.material_at(w.fine,x,y,z) ?? 0).to_u64())
+        words.push(vloodx.microcells.grain_id(w.fine,x,y,z))
+    }}}
+    move words
+}
+priv fn audit_test_grid_words(w:World)->Vec<u64> {
+    let words:Vec<u64>=Vec.with_capacity(w.cells.len()*2)
+    for c in w.cells {
+        words.push(c.id)
+        words.push(c.material.to_u64()*256+c.mode.to_u64())
+    }
+    move words
+}
+
+test "native perspective audit linked fine unowned paint and true gap" {
+    let .Some(w)=new(4,4,4) else {assert false;return}
+    assert configure_edge(mut w,2500,9810)&&put(mut w,1,1,1,4)&&refine_at(mut w,8)
+    let v=perspective_test_view(vloodx.contact3d.v(0.0,0.296875,0.296875),vloodx.contact3d.v(1.0,0.0,0.0))
+    for x in 8..16 {assert vloodx.microcells.set_cell(mut w.fine,x,9,9,0)}
+    let words=Vec.filled(5,std.u64.MAX);let repeat=Vec.filled(5,std.u64.MAX)
+    for mode in 0..2 {
+        if mode==1 {assert vloodx.microcells.set_cell(mut w.fine,18,9,9,6)}
+        // Linked authority has no owning checkpoint. Compare actual
+        // bounded fine occupancy/identity and solver stats, not None==None.
+        assert save_world(w).is_none()
+        let stats=std.json.encode(vloodx.microcells.stats(w.fine))
+        let fine_before=audit_test_fine_words(w)
+        let .Some(r)=perspective_render_words_into(w,v,mut words) else {assert false;return}
+        let .Some(s)=perspective_render_words_into(w,v,mut repeat) else {assert false;return}
+        let a=perspective_audit_words(w,v,words,r,repeat,1)
+        assert a.status==3&&a.errors==0&&a.visible==mode&&a.pick_checked==1
+        if mode==1 {assert words[1]==0&&a.unowned==1&&words[2]==6}
+        assert s.visible_pixels==a.visible&&audit_test_fine_words(w)==fine_before&&std.json.encode(vloodx.microcells.stats(w.fine))==stats&&w.tick==0
+    }
+}
+
+test "native perspective audit actual ordinary wet and coast scene words" {
+    provide {std.tasks.PoolTasks} {
+        for scene in [12u64,17] {
+            let .Some(w)=scenario(scene) else {assert false;return}
+            let v=if scene==17 {perspective_test_view(vloodx.contact3d.v(8.15,3.9,3.4),vloodx.contact3d.v(-2.1,0.1,-0.9))}
+                else {perspective_test_view(vloodx.contact3d.v(17.175,14.525,2.6),vloodx.contact3d.v(0.6,-0.425,-0.06))}
+            v.width=65;v.height=33;v.far_m=70.0;v.surface_materials=true;v.shadows=true
+            if scene==17 {step(mut w,true)}
+            let tick=w.tick;let cp=save_world(w);let state=audit_test_grid_words(w)
+            let words=Vec.filled(v.width*v.height*5,std.u64.MAX);let repeat=Vec.filled(v.width*v.height*5,std.u64.MAX)
+            let .Some(r)=perspective_render_words_into_parallel(w,v,mut words) else {assert false;return}
+            let .Some(s)=perspective_render_words_into(w,v,mut repeat) else {assert false;return}
+            let a=perspective_audit_words(w,v,words,r,repeat,v.width*v.height)
+            assert a.status==3&&a.errors==0&&a.geometry_checked==v.width*v.height&&a.visible>0&&a.visible==s.visible_pixels
+            assert w.tick==tick&&save_world(w)==cp&&audit_test_grid_words(w)==state
+        }
+    }
+}
