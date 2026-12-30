@@ -41,6 +41,8 @@ static BOOL reject(NSMutableDictionary *report, NSString *stage) {
     upload=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (!queue || !upload) return self;
     if (target) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         layer=[CAMetalLayer layer];
         layer.device=device;
         layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
@@ -49,7 +51,9 @@ static BOOL reject(NSMutableDictionary *report, NSString *stage) {
         layer.contentsScale=target.window.backingScaleFactor;
         layer.drawableSize=CGSizeMake(w,h);
         [target.layer addSublayer:layer];
+        [CATransaction commit];
         [CATransaction flush];
+
     } else {
         MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
             MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
@@ -120,9 +124,9 @@ static BOOL reject(NSMutableDictionary *report, NSString *stage) {
         [show commit];
         [CATransaction flush];
         double end=CACurrentMediaTime()+1;
-        while (dispatch_semaphore_wait(signal,DISPATCH_TIME_NOW)!=0) {
+        while (dispatch_semaphore_wait(signal,dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC))!=0) {
             if (CACurrentMediaTime()>=end) return reject(info,@"present_timeout");
-            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:NSDate.date];
         }
         info[@"presented_time_s"]=@(timestamp);
 

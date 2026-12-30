@@ -36,12 +36,15 @@ static inline NSWindow *openWindow(unsigned w, unsigned h) {
         NSScreen *screen = NSScreen.mainScreen;
         if (!screen) return nil;
         CGFloat scale = screen.backingScaleFactor;
-        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(40,40,w/scale,h/scale)
-            styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO screen:screen];
+        NSWindow *window = [[NSPanel alloc] initWithContentRect:NSMakeRect(40,40,w/scale,h/scale)
+            styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO screen:screen];
         window.title=@"Vloodx SDK • Metal";
-        window.collectionBehavior=NSWindowCollectionBehaviorMoveToActiveSpace |
+        window.animationBehavior=NSWindowAnimationBehaviorNone;
+        window.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces |
             NSWindowCollectionBehaviorFullScreenAuxiliary;
         [window center];
+        window.level=NSFloatingWindowLevel;
+        window.hidesOnDeactivate=NO;
         [window orderFrontRegardless];
         [window displayIfNeeded];
         [CATransaction flush];

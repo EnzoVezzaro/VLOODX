@@ -33,8 +33,8 @@ static int sequence(NSString *mode, NSString *length, NSString *fixture, NSStrin
     if (!world) return 1;
     NSWindow *window=display ? openWindow(w,h) : nil;
     id<MTLDevice> device=cpu ? nil : MTLCreateSystemDefaultDevice();
-    VloodxPresenter *host=[[VloodxPresenter alloc] initWithView:window.contentView device:device width:w height:h options:cpu ? VloodxCPUOnly : VloodxMetalStrict];
-    BOOL ok=host && (!display || window);
+    VloodxPresenter *host=nil;
+    BOOL ok=!display || window;
     if (!ok) report(@{@"accepted":@NO, @"error_stage":@"window_or_host"});
     unsigned frames=warm ? 300 : [length isEqual:@"short"] ? 6 : 1;
     double previous=0;
@@ -48,6 +48,8 @@ static int sequence(NSString *mode, NSString *length, NSString *fixture, NSStrin
         }
         double t2=CACurrentMediaTime();
         NSMutableDictionary *r=[NSMutableDictionary dictionary];
+        if (!host) host=[[VloodxPresenter alloc] initWithView:window.contentView device:device
+            width:w height:h options:cpu ? VloodxCPUOnly : VloodxMetalStrict];
         ok=[host submit:pixels count:n serial:i+1 verify:!cpu report:r];
         double t3=CACurrentMediaTime();
         r[@"tick"]=@(vloodx_world_tick(world));
