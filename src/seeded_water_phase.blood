@@ -274,13 +274,14 @@ pub struct SeededWaterPhaseReceipt {
     pub volume_m3:f64
     pub temperature_mc:i64
     pub energy_mj:i64
+    pub latent_solid_permille:u32
 }
 pub fn seeded_water_phase(s:SeededSession,id:u64)->Option<SeededWaterPhaseReceipt> {
     let .Some(p)=s.liquid else {return .None}
     let .Some(t)=seeded_liquid_temperature(s,id) else {return .None}
     let frozen=ice_index(p,id).is_some()
     .Some(SeededWaterPhaseReceipt{id:t.id,phase:if frozen {13u8}else{3u8},mass_kg:t.mass_kg,
-        volume_m3:if frozen {t.mass_kg/917.0}else{t.mass_kg/1000.0},temperature_mc:t.temperature_mc,energy_mj:t.energy_mj})
+        volume_m3:if frozen {t.mass_kg/917.0}else{t.mass_kg/1000.0},temperature_mc:t.temperature_mc,energy_mj:t.energy_mj,latent_solid_permille:(std.num.max(0i64,std.num.min(ICE_LATENT_MJ,WATER_ENERGY_MIN-t.energy_mj))*1000/ICE_LATENT_MJ).to_u32()})
 }
 pub fn seeded_water_phase_target(mut s:SeededSession,id:u64,freeze:bool)->bool {
     let .Some(t)=seeded_water_phase(s,id) else {return false}
@@ -371,7 +372,7 @@ priv fn phase_pair_transfer(mut t:SeededLiquidThermalState,a:u64,b:u64,a_ice:boo
     let hot=if ta>tb {a}else{b};let cold=if ta>tb {b}else{a}
     let hot_ice=if ta>tb {a_ice}else{b_ice};let cold_ice=if ta>tb {b_ice}else{a_ice}
     let eh=t.energy_mj[hot];let ec=t.energy_mj[cold]
-    let lo=if hot_ice {ICE_MIN_MJ}else{WATER_ENERGY_MIN}
+    let lo=if hot_ice {ICE_MIN_MJ}else{ICE_ZERO_MJ}
     let hi=if cold_ice {WATER_ENERGY_MIN}else{WATER_ENERGY_MAX}
     let wanted=(k*edge*std.f64.abs(ta-tb)*dt_ms.to_f64()).floor().to_i64()
     let amount=std.num.min(wanted,std.num.min(eh-lo,hi-ec))
@@ -495,4 +496,122 @@ test "dormant V9 ice refuses malformed identity overlap and logical edge" {
     v9.ice[0].x=a.x;v9.ice[0].y=a.y;v9.ice[0].z=a.z
     let overlap=std.json.encode(v9)
     assert seeded_session_load(std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(overlap),payload:move overlap})).is_none()
+}
+
+
+// The phase requires V9 even while all geometry remains liquid. V8
+// is canonical only for the original sensible range.
+priv fn thermal_has_latent(t:SeededLiquidThermalState)->bool {
+    for e in t.energy_mj {if e<WATER_ENERGY_MIN {return true}}
+    false
+}
+priv fn phase_complete_freezes(s:SeededSession,mut p:SeededLiquidPatch,t:SeededLiquidThermalState) {
+    if !thermal_has_latent(t) {return}
+    let i=0u64
+    while i<p.active.len() {
+        let a=p.active[i].id-SEEDED_WATER_BASE-1
+        if t.energy_mj[a]==ICE_ZERO_MJ {
+            if ice_prepare_freeze(s,p,i) is .Some(f) {
+                if ice_insert(mut p,i,f) {continue}
+            }
+        }
+        i+=1
+    }
+}
+
+test "native latent cooling is stored before actual ice geometry migration" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3) && seeded_liquid_patch_open(mut s,b)
+    let id=SEEDED_WATER_BASE+1
+    let .Some(original)=seeded_liquid_voxel(s,0) else {assert false;return}
+    let partial=WATER_ENERGY_MIN-ICE_LATENT_MJ/2
+    assert seeded_liquid_apply_heat(mut s,id,partial)
+    let .Some(state)=seeded_water_phase(s,id) else {assert false;return}
+    assert state.phase==3 && state.temperature_mc==0 && state.latent_solid_permille==500
+    assert seeded_ice_count(s)==0 && seeded_liquid_count(s)==8
+    let .Some(after)=seeded_liquid_voxel(s,0) else {assert false;return}
+    assert original.lo.x==after.lo.x && original.lo.y==after.lo.y && original.lo.z==after.lo.z && original.id==after.id
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(saved.clone())
+    let .Ok(env)=try std.json.decode<CheckpointEnvelope>(saved) else {assert false;return}
+    let .Ok(v9)=try std.json.decode<SeededSessionSaveV9>(env.payload) else {assert false;return}
+    assert v9.version==9 && v9.ice.len()==0
+    let invalid=std.json.encode(SeededSessionSaveV8{version:8,recipe:v9.recipe,visited:move v9.visited,world:move v9.world,
+        fragments:move v9.fragments,ecology:move v9.ecology,gravity_m_s2:v9.gravity_m_s2,liquid:move v9.liquid,injected_roots:v9.injected_roots,active:move v9.active,retained:move v9.retained,credits:move v9.credits,wet_tick:v9.wet_tick,reframes:v9.reframes,thermal:move v9.thermal})
+    assert seeded_session_load(std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(invalid),payload:move invalid})).is_none()
+    assert seeded_liquid_apply_heat(mut copy,id,-ICE_LATENT_MJ/2)
+    let .Some(frozen)=seeded_water_phase(copy,id) else {assert false;return}
+    assert frozen.phase==13 && frozen.latent_solid_permille==1000 && frozen.mass_kg==15.625
+    let .Some(ledger)=seeded_liquid_thermal_stats(copy) else {assert false;return}
+    assert ledger.residual_mj==0 && ledger.total_energy_mj==ICE_ZERO_MJ
+}
+
+test "native cold contact accumulates remaining latent heat before admissible freeze" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3) && seeded_liquid_patch_open(mut s,b)
+    let iceid=SEEDED_WATER_BASE+1;let waterid=SEEDED_WATER_BASE+2
+    assert seeded_liquid_apply_heat(mut s,iceid,ICE_ZERO_MJ-ICE_CP_MJ_K*20)
+    assert seeded_liquid_apply_heat(mut s,waterid,ICE_ZERO_MJ+1)
+    let .Some(p)=move s.liquid else {assert false;return}
+    s.liquid=.None
+    let .Some(t)=move p.thermal else {assert false;return};p.thermal=.None
+    // Arrange an exact actual sphere/ice contact in the initial fixture.
+    // Test the native contact law and migration guard, not a visual proxy.
+    let q=p.ice[0];let radius=seeded_ice_edge()*0.5
+    let cp=vloodx.particle_fluid.checkpoint(p.fluid)
+    let wi=0u64
+    for i in 0..p.active.len() {if p.active[i].id==waterid {wi=i;break}}
+    cp.positions[wi]=liquid_vec(q.x+radius+0.0875,q.y,q.z)
+    let .Some(f)=vloodx.particle_fluid.restore_checkpoint(cp) else {assert false;return};p.fluid=move f
+    let total=t.external_mj
+    assert ice_thermal_contacts(mut p,mut t,100)>0 && t.energy_mj[waterid-SEEDED_WATER_BASE-1]==ICE_ZERO_MJ
+    phase_complete_freezes(s,mut p,t)
+    assert p.ice.len()==1 && p.active.len()==7
+    // The exact latent endpoint waits as liquid while the expanded box
+    // would intersect ice. Supply a clear native position in the fixture
+    // (not a migration teleport); the next admission can now succeed.
+    let cp=vloodx.particle_fluid.checkpoint(p.fluid);cp.positions[wi]=liquid_vec(q.x+1.0,q.y,q.z)
+    let .Some(f)=vloodx.particle_fluid.restore_checkpoint(cp) else {assert false;return};p.fluid=move f
+    phase_complete_freezes(s,mut p,t)
+    assert p.ice.len()==2 && p.active.len()==6
+    p.thermal=.Some(move t);s.liquid=.Some(move p)
+    let .Some(ledger)=seeded_liquid_thermal_stats(s) else {assert false;return}
+    assert ledger.residual_mj==0 && ledger.total_energy_mj==total
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(saved)
+}
+
+test "native falling cold ice exchanges latent heat with live water through physical contact" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    for y in 5..11 {for x in 5..11 {assert seeded_session_put(mut s,x,y,4,1)}}
+    assert seeded_session_put(mut s,7,7,7,3) && seeded_liquid_patch_open(mut s,b)
+    let iceid=SEEDED_WATER_BASE+1
+    assert seeded_liquid_apply_heat(mut s,iceid,ICE_ZERO_MJ-ICE_CP_MJ_K*20)
+    for i in 1..8 {assert seeded_liquid_apply_heat(mut s,SEEDED_WATER_BASE+i+1,ICE_ZERO_MJ+1)}
+    let .Some(before)=seeded_liquid_thermal_stats(s) else {assert false;return}
+    let found=false
+    for k in 0..240 {
+        assert seeded_liquid_patch_step(mut s)
+        if (k+1)%12==0 {
+            let .Some(n)=seeded_liquid_thermal_step(mut s,100) else {assert false;return}
+            if n>0 {
+                for i in 1..8 {
+                    let .Some(q)=seeded_water_phase(s,SEEDED_WATER_BASE+i+1) else {assert false;return}
+                    if q.energy_mj==ICE_ZERO_MJ {assert q.latent_solid_permille==1000;found=true}
+                }
+            }
+        }
+        if found {break}
+    }
+    assert found
+    let .Some(after)=seeded_liquid_thermal_stats(s) else {assert false;return}
+    assert after.total_energy_mj==before.total_energy_mj && after.residual_mj==0
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(saved)
 }

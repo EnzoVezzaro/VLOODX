@@ -781,9 +781,12 @@ def verify_water_phase(server,sdk):
         assert c.tool("liquid_open",bounds=b)["mass_kg"]==125
         pid=13835058055282163713;freeze=-6526250000;latent=5218750000
         original=export(c,"checkpoint_prepare")
-        c.tool("liquid_heat",id=str(pid),delta_mj=-2000000000,fail=True)
-        assert export(c,"checkpoint_prepare")==original
-        c.tool("liquid_heat",id=str(pid),delta_mj=freeze)
+        c.tool("liquid_heat",id=str(pid),delta_mj=-2000000000)
+        partial=c.tool("liquid_phase",id=str(pid))
+        assert partial["phase"]==3 and partial["temperature_mc"]==0 and 0<partial["latent_solid_permille"]<1000
+        partial_cp=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(partial_cp)["payload"])["version"]==9
+        c.tool("liquid_heat",id=str(pid),delta_mj=freeze+2000000000)
         frozen=c.tool("liquid_phase",id=str(pid))
         assert frozen["phase"]==13 and frozen["mass_kg"]==15.625 and frozen["temperature_mc"]==0
         assert abs(frozen["volume_m3"]*917-15.625)<1e-9
@@ -823,8 +826,9 @@ def verify_water_phase(server,sdk):
                     length=fn(h,*a,None,0);buf=(C.c_uint8*length)()
                     assert length and fn(h,*a,buf,length)==length
                     return bytes(buf).decode("ascii")
-                assert heat(h,pid,-2000000000)==0 and read(save)==original
-                assert heat(h,pid,freeze)==1 and read(save)==frozen_cp
+                assert heat(h,pid,-2000000000)==1 and read(save)==partial_cp
+                assert json.loads(read(phase,pid))==partial
+                assert heat(h,pid,freeze+2000000000)==1 and read(save)==frozen_cp
                 assert json.loads(read(phase,pid))==frozen and heat(h,pid,latent-1)==1
                 n=(U*1)()
                 for k in range(1,nsteps+1):
