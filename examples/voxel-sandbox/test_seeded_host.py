@@ -16,7 +16,7 @@ C = (2, 0, 0, 2, 0, 0)
 def main():
     with TemporaryDirectory(prefix="tidefall-seeded-") as tmp:
         root = Path(tmp)
-        with SeededWorld(root, seed=7, bounds=A, quota=2) as w:
+        with SeededWorld(root, seed=7, bounds=A, quota=2, recipe_version=1) as w:
             try:
                 with SeededWorld(root):
                     raise AssertionError("second writer acquired world")
@@ -52,7 +52,7 @@ def main():
             else:
                 raise AssertionError("unpublished state must require reopen")
         with SeededWorld(root) as w:
-            assert w.bounds == B and w.checkpoint() == checkpoint
+            assert w.bounds == B and w.checkpoint() == checkpoint and w.recipe_version==1
             assert w.inspect((16, 0, 0)) == future
             w.travel(A)
             assert w.inspect((0, 0, 0)) == (0, 0, 0)
@@ -65,7 +65,7 @@ def main():
 
     with TemporaryDirectory(prefix="tidefall-seeded-view-") as tmp:
         bounds = (0, 0, 0, 1, 1, 2)
-        with SeededWorld(tmp, seed=849, size=(48, 32, 33), bounds=bounds, quota=12) as w:
+        with SeededWorld(tmp, seed=849, size=(48, 32, 33), bounds=bounds, quota=12, recipe_version=1) as w:
             camera=(4.25,4.25,16.25,0,0,-1,0,1,0,60,0,16.25)
             before=w.checkpoint()
             pixels, meta=w.frame(5,3,camera)
@@ -97,7 +97,7 @@ class NativeSeededHost(unittest.TestCase):
             assert shot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
             with SeededWorld(root/"world") as w:
                 assert w.stats()[6]==8796093022208
-                assert w.stats()[3]<=16
+                assert w.stats()[3]<=16 and w.recipe_version==2
 
 if __name__=="__main__":
     unittest.main()

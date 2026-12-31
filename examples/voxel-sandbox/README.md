@@ -149,8 +149,11 @@ The new native seeded-world SDK supports a 65.536 km square logical world
 with a bounded resident volume. This separate survey mode has free-flight
 camera controls, ordinary voxel edits, durable travel and restart. It does
 not replace Coral Reach or claim player-body physics, quests, mixed fluids
-or seamless distant rendering. An unloaded frontier remains visibly gray;
-that space is not interpreted as empty or selectable.
+or fully qualified distant rendering. The survey shows a native optical
+preview of never-visited genesis terrain; previously visited unavailable
+regions remain visibly unresolved. Neither is editable until loaded.
+New saves select genesis recipe 2 (gentler land, soil/rock and actual
+native wood/leaves); version-1 saves retain their original terrain.
 
 Build the current branch's SDK (the pinned release does not have these
 exports):

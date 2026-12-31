@@ -91,6 +91,10 @@ int main(void) {
     assert(blood_thread_enter()==0);
     const uint64_t ctx=vloodx_session_create(2,524288);
     assert(ctx);
+    assert(vloodx_seeded_genesis_height_versioned(1,7,131072,131072,512,16,0)==vloodx_seeded_genesis_height(7,131072,131072,512,16,0));
+    assert(vloodx_seeded_genesis_height_versioned(2,7,131072,131072,512,16,0));
+    assert(!vloodx_seeded_genesis_height_versioned(3,7,131072,131072,512,16,0));
+    assert(!vloodx_session_seeded_create_versioned(ctx,3,7,131072,131072,512,2,0,0,0,0,0,0));
     const uint64_t a=vloodx_session_seeded_create(ctx,7,131072,131072,512,2,0,0,0,0,0,0);
     assert(a);
     uint64_t stats[12],cell[3],other[3];

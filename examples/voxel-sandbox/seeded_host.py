@@ -69,7 +69,7 @@ def window_at(size, cell):
 
 
 class SeededWorld:
-    def __init__(self, folder, seed=849, size=WORLD, bounds=None, quota=16):
+    def __init__(self, folder, seed=849, size=WORLD, bounds=None, quota=16, recipe_version=2):
         if os.environ.get("TIDE_LOCAL_BUILD") != "1":
             raise RuntimeError("Seeded Tidefall requires the current local Vloodx SDK, not the older pinned release.")
         root = Path(os.environ["TIDE_SDK"]).resolve()
@@ -81,6 +81,7 @@ class SeededWorld:
         self.pages.mkdir(exist_ok=True)
         self.manifest = self.folder / "world.json"
         self.seed, self.size, self.bounds, self.quota = seed, size, bounds, quota
+        self.recipe_version = recipe_version
         self.handle = self.context = 0
         self.page_index = {}
         self._words = (H * 0)()
@@ -96,10 +97,10 @@ class SeededWorld:
 
         self.enter = bind("blood_thread_enter", c.c_int32)
         self.leave = bind("blood_thread_leave", None)
-        self.genesis_height = bind("vloodx_seeded_genesis_height", H, *([H] * 6))
+        self.genesis_height_native = bind("vloodx_seeded_genesis_height_versioned", H, *([H] * 7))
         self.context_create = bind("vloodx_session_create", H, U, H)
         self.context_destroy = bind("vloodx_session_destroy", U, H)
-        self.create = bind("vloodx_session_seeded_create", H, *([H] * 12))
+        self.create = bind("vloodx_session_seeded_create_versioned", H, *([H] * 13))
         self.load = bind("vloodx_session_seeded_load", H, H, c.c_char_p, N)
         self.save_native = bind("vloodx_seeded_checkpoint", H, H, P(B), N)
         self.inspect_native = bind("vloodx_seeded_inspect", U, H, H, H, H, P(H), N)
@@ -113,6 +114,9 @@ class SeededWorld:
         self.render_quality = bind("vloodx_seeded_perspective_render_quality_v2", H, H, U, U, P(D), N, U, P(H), N, P(H), N)
         self.render_native = bind("vloodx_seeded_perspective_render", H, H, U, U, P(D), N, P(H), N, P(H), N)
         self.pick_native = bind("vloodx_seeded_perspective_pick", U, H, U, U, P(D), N, U, U, P(H), N, P(D), N)
+
+    def genesis_height(self, seed, width, depth, height, x, y):
+        return self.genesis_height_native(self.recipe_version,seed,width,depth,height,x,y)
 
     def _ensure_live(self):
         if self._poisoned or not self.handle:
@@ -215,6 +219,7 @@ class SeededWorld:
                 recipe, b = self._validate_pages(cp, data["pages"], verify_contents=True)
                 self.handle = self.load(self.context, cp, len(cp))
                 self.seed = recipe["seed"]
+                self.recipe_version = recipe["version"]
                 self.size = tuple(recipe[k] for k in ("width", "depth", "height"))
                 self.bounds = tuple(b[k] for k in ("x0", "y0", "z0", "x1", "y1", "z1"))
                 self.page_index = data["pages"]
@@ -225,7 +230,7 @@ class SeededWorld:
                     if not top:
                         raise ValueError("Invalid genesis recipe")
                     self.bounds = window_at(self.size, (x, y, min(top + 6, self.size[2] - 1)))
-                self.handle = self.create(self.context, self.seed, *self.size, self.quota, *self.bounds)
+                self.handle = self.create(self.context, self.recipe_version, self.seed, *self.size, self.quota, *self.bounds)
                 if self.handle:
                     self._commit_manifest({})
             if not self.handle:
