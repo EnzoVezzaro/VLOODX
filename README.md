@@ -29,13 +29,29 @@ Vloodx is an **agent-first engine SDK**, with native CLI, MCP and verified skill
 
 Download the versioned [v0.8.1 pre-alpha distribution](https://github.com/EnzoVezzaro/vloodx/releases/tag/v0.8.1) for Linux x64 or [v0.8.0 for macOS ARM64](https://github.com/EnzoVezzaro/vloodx/releases/tag/v0.8.0), or see [all releases](https://github.com/EnzoVezzaro/vloodx/releases). Packages contain the native SDK, CLI and MCP; query capabilities rather than assuming an older binary has current source features.
 
+**Linux x64 (v0.8.1):**
+
 ```sh
 curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.1/install.sh
 VLOODX_VERSION=v0.8.1 bash install.sh
+```
+
+**Apple Silicon macOS (v0.8.0):**
+
+```sh
+curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.0/install.sh
+VLOODX_VERSION=v0.8.0 bash install.sh
+```
+
+Then, on either platform:
+
+```sh
 export PATH="$HOME/.local/bin:$PATH"
 vloodx doctor
 vloodx simulate 48 32 120
 ```
+
+For clients that support MCP bundles, the [v0.8.0 native MCPB](https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.0/vloodx-v0.8.0-native.mcpb) is available with its [SHA-256 checksum](https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.0/SHA256SUMS.mcpb.txt).
 
 ### Agent-first
 
@@ -105,7 +121,7 @@ These are different workloads, not a global engine speedup, delivered game FPS, 
 
 [![Vloodx Faultline — watch the 22-second Bloodshot presentation](docs/media/vloodx-faultline-poster.png)](https://enzovezzaro.github.io/vloodx/media/vloodx-presentation.mp4)
 
-Original 22-second presentation, rendered in Bloodshot (commit `c6153d6`), 1920×1080 at 60 FPS. Real native engine captures from earlier source and clearly labeled conceptual sections illustrate the engine's direction; this film is not a v0.8.0 performance benchmark or a gameplay claim. [Film verification](docs/evidence/VLOODX-FAULTLINE-VERIFICATION.json). [Download the MP4 from the v0.8.0 release](https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.0/vloodx-presentation.mp4) when available.
+Original 22-second presentation, rendered in Bloodshot (commit `c6153d6`), 1920×1080 at 60 FPS. Real native engine captures from earlier source and clearly labeled conceptual sections illustrate the engine's direction; this film is not a v0.8.0 performance benchmark or a gameplay claim. [Film verification](docs/evidence/VLOODX-FAULTLINE-VERIFICATION.json). [Download the MP4 from the v0.8.0 release](https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.0/vloodx-presentation.mp4).
 
 ## Physics
 
