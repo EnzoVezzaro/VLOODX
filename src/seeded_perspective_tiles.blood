@@ -118,12 +118,15 @@ priv fn seeded_tile_index(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,b:
     let stats=vloodx.chunks.seeded_session_stats(s)
     if !near_rectangle_air(s,v,b,stats) {return .None}
     let .Some(surface)=vloodx.chunks.seeded_surface_entire_domain(mut s) else {return .None}
+    seeded_tile_index_from_surface(surface,v,b,false)
+}
+priv fn seeded_tile_index_from_surface(surface:vloodx.chunks.SeededSurface,v:PerspectiveView,b:PerspectiveBasis,allow_unresolved:bool)->Option<SeededTileIndex> {
     let tw=(v.width+VIEW_TILE-1)/VIEW_TILE;let th=(v.height+VIEW_TILE-1)/VIEW_TILE
     let bins:Vec<Vec<u64>>=[];let cells:Vec<ProjectedSeededCell>=[]
     for _ in 0..tw*th {bins.push([])}
     let refs=0u64
     for c in surface.cells {
-        if c.unresolved!=0 {return .None}
+        if c.unresolved!=0 && !allow_unresolved {return .None}
         if project_seeded_cell(c,v,b) is .Some(p) {
             let i=cells.len()
             for y in p.min_y/VIEW_TILE..p.max_y/VIEW_TILE+1 {for x in p.min_x/VIEW_TILE..p.max_x/VIEW_TILE+1 {
@@ -158,6 +161,196 @@ priv fn seeded_tile_hit(index:SeededTileIndex,stats:vloodx.chunks.Stats,v:Perspe
         }
     }
     best
+}
+// Near rectangle strictly inside the known resident rectangle. This
+// excludes rays starting in unknown regions and guarantees that a first
+// hit is either a visible resident cell or the rectangular frontier.
+priv fn near_rectangle_in_window(v:PerspectiveView,b:PerspectiveBasis,w:vloodx.chunks.SeededResidentBounds)->bool {
+    let lo=lattice_point(w.x0.to_i64(),w.y0.to_i64(),w.z0.to_i64(),0.5,1)
+    let hi=lattice_point(w.x1.to_i64(),w.y1.to_i64(),w.z1.to_i64(),0.5,1)
+    for sx in [-1.0f64,1.0] {for sy in [-1.0f64,1.0] {
+        let q=vloodx.contact3d.add(b.forward,vloodx.contact3d.add(vloodx.contact3d.mul(b.right,sx*b.half_x),vloodx.contact3d.mul(b.up,sy*b.half_y)))
+        let p=vloodx.contact3d.add(v.origin_m,vloodx.contact3d.mul(q,v.near_m))
+        for axis in 0..3 {
+            if component(p,axis)<=component(lo,axis)+0.000001 || component(p,axis)>=component(hi,axis)-0.000001 {return false}
+        }
+    }}
+    true
+}
+priv fn seeded_window_frontier(stats:vloodx.chunks.Stats,v:PerspectiveView,ray:PerspectiveRay,w:vloodx.chunks.SeededResidentBounds)->Option<SeededViewHit> {
+    let q=ray.q;let origin=v.origin_m
+    let lo=lattice_point(w.x0.to_i64(),w.y0.to_i64(),w.z0.to_i64(),0.5,1)
+    let hi=lattice_point(w.x1.to_i64(),w.y1.to_i64(),w.z1.to_i64(),0.5,1)
+    let .Some(interval)=ray_box_interval(origin,q,lo,hi,v.near_m,v.far_m) else {return .None}
+    let t=interval.leave
+    let x=dda_entry_cell(origin.x,q.x,t,0.5,1,0,stats.width.to_i64()-1)
+    let y=dda_entry_cell(origin.y,q.y,t,0.5,1,0,stats.depth.to_i64()-1)
+    let z=dda_entry_cell(origin.z,q.z,t,0.5,1,0,stats.height.to_i64()-1)
+    // If the clipped far point is still resident there is no frontier.
+    // Crossing the finite world's boundary is also ordinary sky.
+    if x<0 || y<0 || z<0 || x>=stats.width.to_i64() || y>=stats.depth.to_i64() || z>=stats.height.to_i64() {return .Some(seeded_view_miss())}
+    if x>=w.x0.to_i64() && x<w.x1.to_i64() && y>=w.y0.to_i64() && y<w.y1.to_i64() && z>=w.z0.to_i64() && z<w.z1.to_i64() {
+        if t==v.far_m {return .Some(seeded_view_miss())}
+        // An ambiguous boundary may never silently turn into air.
+        return .None
+    }
+    let cell_lo=lattice_point(x,y,z,0.5,1)
+    let cell_hi=lattice_point(x+1,y+1,z+1,0.5,1)
+    let .Some(hit)=ray_box_interval(origin,q,cell_lo,cell_hi,v.near_m,v.far_m) else {return .None}
+    if hit.enter!=t {return .None}
+    .Some(SeededViewHit{kind:2,x:x.to_u64(),y:y.to_u64(),z:z.to_u64(),id:0,material:0,depth_m:hit.enter,distance_m:hit.enter*ray.scale,nx:hit.normal.x,ny:hit.normal.y,nz:hit.normal.z})
+}
+// Experimental non-preview actual window. Default full-world DDA stays
+// unchanged; unsupported near-plane/current-window geometry refuses.
+pub fn seeded_perspective_words_window_tiles(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    if v.shadows || v.near_m<0.01 || output.len()!=v.width*v.height*6 ||
+        std.f64.abs(v.origin_m.x)>1000000.0 || std.f64.abs(v.origin_m.y)>1000000.0 || std.f64.abs(v.origin_m.z)>1000000.0 {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    let stats=vloodx.chunks.seeded_session_stats(s)
+    let .Some(w)=vloodx.chunks.seeded_resident_bounds(s) else {return .None}
+    if !near_rectangle_in_window(v,b,w) || !near_rectangle_air(s,v,b,stats) {return .None}
+    let .Some(snapshot)=vloodx.chunks.seeded_surface_resident_window(mut s) else {return .None}
+    let .Some(index)=seeded_tile_index_from_surface(snapshot.surface,v,b,true) else {return .None}
+    let workers=std.num.min(v.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(v.height,workers*4))
+    let rows=(v.height+target-1)/target
+    let count=(v.height+rows-1)/rows
+    let visible:Vec<std.sync.Atomic<u64>>=[];let unknown:Vec<std.sync.Atomic<u64>>=[]
+    for _ in 0..count {visible.push(std.sync.Atomic.new(0u64));unknown.push(std.sync.Atomic.new(0u64))}
+    std.tasks.par_for_chunks_mut(mut output,v.width*rows*6,|i,mut strip|{
+        let vc=0u64;let uc=0u64
+        for k in 0..strip.len()/6 {
+            let x=k%v.width;let y=i*rows+k/v.width
+            let ray=perspective_ray(v,b,x,y)
+            let hit=seeded_tile_hit(index,stats,v,ray,x,y)
+            if hit.kind==0 {
+                if seeded_window_frontier(stats,v,ray,w) is .Some(frontier) {hit=frontier}
+                else {hit=seeded_view_trace(s,stats,.None,.None,0,v,ray)}
+            }
+            let p=seeded_hit_pixel(v,ray,hit)
+            let j=k*6
+            strip[j]=p.rgb;strip[j+1]=p.kind.to_u64();strip[j+2]=p.owner_id;strip[j+3]=p.material.to_u64()
+            strip[j+4]=std.f64.to_bits(p.depth_m);strip[j+5]=std.f64.to_bits(p.distance_m)
+            if p.kind==1 {vc+=1}
+            if p.kind==2 {uc+=1}
+        }
+        visible[i].store(vc,std.sync.Ordering.Relaxed);unknown[i].store(uc,std.sync.Ordering.Relaxed)
+    })
+    let vc=0u64;let uc=0u64
+    for i in 0..count {vc+=visible[i].load(std.sync.Ordering.Relaxed);uc+=unknown[i].load(std.sync.Ordering.Relaxed)}
+    .Some(SeededViewReceipt{width:v.width,height:v.height,tick:stats.tick,visible:vc,unresolved:uc,preview:0})
+}
+
+// For a ray with no resident candidate hit, the rectangular resident
+// window is known empty along this ray until its geometric exit. Resume
+// the ordinary virgin/unavailable DDA there with the original ray itself.
+priv fn seeded_window_continue(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stats,index:Option<vloodx.chunks.SeededViewIndex>,preview:Option<vloodx.chunks.SeededPreviewIndex>,v:PerspectiveView,ray:PerspectiveRay,w:vloodx.chunks.SeededResidentBounds)->SeededViewHit {
+    let q=ray.q;let origin=v.origin_m
+    let lo=lattice_point(w.x0.to_i64(),w.y0.to_i64(),w.z0.to_i64(),0.5,1)
+    let hi=lattice_point(w.x1.to_i64(),w.y1.to_i64(),w.z1.to_i64(),0.5,1)
+    let .Some(interval)=ray_box_interval(origin,q,lo,hi,v.near_m,v.far_m) else {
+        return seeded_view_trace(s,stats,index,preview,64,v,ray)
+    }
+    let t=interval.leave
+    let x=dda_entry_cell(origin.x,q.x,t,0.5,1,0,stats.width.to_i64()-1)
+    let y=dda_entry_cell(origin.y,q.y,t,0.5,1,0,stats.depth.to_i64()-1)
+    let z=dda_entry_cell(origin.z,q.z,t,0.5,1,0,stats.height.to_i64()-1)
+    if x<0 || y<0 || z<0 || x>=stats.width.to_i64() || y>=stats.depth.to_i64() || z>=stats.height.to_i64() {return seeded_view_miss()}
+    if x>=w.x0.to_i64() && x<w.x1.to_i64() && y>=w.y0.to_i64() && y<w.y1.to_i64() && z>=w.z0.to_i64() && z<w.z1.to_i64() {
+        if t==v.far_m {return seeded_view_miss()}
+        return seeded_view_trace(s,stats,index,preview,64,v,ray)
+    }
+    let cell_lo=lattice_point(x,y,z,0.5,1)
+    let cell_hi=lattice_point(x+1,y+1,z+1,0.5,1)
+    let .Some(hit)=ray_box_interval(origin,q,cell_lo,cell_hi,v.near_m,v.far_m) else {return seeded_view_trace(s,stats,index,preview,64,v,ray)}
+    if hit.enter!=t {return seeded_view_trace(s,stats,index,preview,64,v,ray)}
+    seeded_view_trace_from(s,stats,index,preview,64,v,ray,t)
+}
+
+priv struct SeededWindowPreviewIndex {
+    tiles:SeededTileIndex
+    index:Option<vloodx.chunks.SeededViewIndex>
+    preview:Option<vloodx.chunks.SeededPreviewIndex>
+    bounds:vloodx.chunks.SeededResidentBounds
+}
+priv fn seeded_window_preview_index(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,b:PerspectiveBasis,stats:vloodx.chunks.Stats)->Option<SeededWindowPreviewIndex> {
+    let .Some(w)=vloodx.chunks.seeded_resident_bounds(s) else {return .None}
+    if !near_rectangle_in_window(v,b,w) || !near_rectangle_air(s,v,b,stats) {return .None}
+    let .Some(snapshot)=vloodx.chunks.seeded_surface_resident_window(mut s) else {return .None}
+    let .Some(tiles)=seeded_tile_index_from_surface(snapshot.surface,v,b,true) else {return .None}
+    let radius=(v.far_m*(1.0+b.half_x*b.half_x+b.half_y*b.half_y).sqrt()*2.0).ceil().to_u64()+2
+    if radius>192 {return .None}
+    let .Some(p)=vloodx.chunks.seeded_preview_index_cached(mut s,(v.origin_m.x*2.0).floor().to_i64(),(v.origin_m.y*2.0).floor().to_i64(),(v.origin_m.z*2.0).floor().to_i64(),radius) else {return .None}
+    let .Some(idx)=vloodx.chunks.seeded_view_index_with_hierarchy(s,true,true) else {return .None}
+    .Some(SeededWindowPreviewIndex{tiles:move tiles,index:.Some(move idx),preview:.Some(move p),bounds:w})
+}
+priv fn seeded_hybrid_pixel(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stats,data:SeededWindowPreviewIndex,v:PerspectiveView,b:PerspectiveBasis,x:u64,y:u64)->SeededViewPixel {
+    let ray=perspective_ray(v,b,x,y)
+    let hit=seeded_tile_hit(data.tiles,stats,v,ray,x,y)
+    if hit.kind==0 {hit=seeded_window_continue(s,stats,data.index,data.preview,v,ray,data.bounds)}
+    seeded_hit_pixel(v,ray,hit)
+}
+
+// Native hybrid: actual exposed-cell tiles within the admitted resident
+// rectangle; unchanged DDA only after the first certified exit into
+// optical preview or unknown space. All preview flags remain truthful.
+pub fn seeded_perspective_preview_words_window_tiles(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    if v.shadows || v.near_m<0.01 || output.len()!=v.width*v.height*6 ||
+        std.f64.abs(v.origin_m.x)>1000000.0 || std.f64.abs(v.origin_m.y)>1000000.0 || std.f64.abs(v.origin_m.z)>1000000.0 {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    let stats=vloodx.chunks.seeded_session_stats(s)
+    let .Some(data)=seeded_window_preview_index(mut s,v,b,stats) else {return .None}
+    let workers=std.num.min(v.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(v.height,workers*4))
+    let rows=(v.height+target-1)/target
+    let count=(v.height+rows-1)/rows
+    let visible:Vec<std.sync.Atomic<u64>>=[];let unknown:Vec<std.sync.Atomic<u64>>=[];let provisional:Vec<std.sync.Atomic<u64>>=[]
+    for _ in 0..count {visible.push(std.sync.Atomic.new(0u64));unknown.push(std.sync.Atomic.new(0u64));provisional.push(std.sync.Atomic.new(0u64))}
+    std.tasks.par_for_chunks_mut(mut output,v.width*rows*6,|i,mut strip|{
+        let vc=0u64;let uc=0u64;let pc=0u64
+        for k in 0..strip.len()/6 {
+            let p=seeded_hybrid_pixel(s,stats,data,v,b,k%v.width,i*rows+k/v.width)
+            let j=k*6
+            strip[j]=p.rgb;strip[j+1]=p.kind.to_u64();strip[j+2]=p.owner_id;strip[j+3]=p.material.to_u64()
+            strip[j+4]=std.f64.to_bits(p.depth_m);strip[j+5]=std.f64.to_bits(p.distance_m)
+            if p.kind==1 {vc+=1}
+            if p.kind==2 {uc+=1}
+            if p.kind==3 || p.kind==4 {pc+=1}
+        }
+        visible[i].store(vc,std.sync.Ordering.Relaxed);unknown[i].store(uc,std.sync.Ordering.Relaxed);provisional[i].store(pc,std.sync.Ordering.Relaxed)
+    })
+    let vc=0u64;let uc=0u64;let pc=0u64
+    for i in 0..count {vc+=visible[i].load(std.sync.Ordering.Relaxed);uc+=unknown[i].load(std.sync.Ordering.Relaxed);pc+=provisional[i].load(std.sync.Ordering.Relaxed)}
+    .Some(SeededViewReceipt{width:v.width,height:v.height,tick:stats.tick,visible:vc,unresolved:uc,preview:pc})
+}
+// Direct RGB transport of the same hybrid ray selections.
+pub fn seeded_perspective_preview_rgb_window_tiles(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,mut output:[u8])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    if v.shadows || v.near_m<0.01 || output.len()!=v.width*v.height*3 ||
+        std.f64.abs(v.origin_m.x)>1000000.0 || std.f64.abs(v.origin_m.y)>1000000.0 || std.f64.abs(v.origin_m.z)>1000000.0 {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    let stats=vloodx.chunks.seeded_session_stats(s)
+    let .Some(data)=seeded_window_preview_index(mut s,v,b,stats) else {return .None}
+    let workers=std.num.min(v.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(v.height,workers*4))
+    let rows=(v.height+target-1)/target
+    let count=(v.height+rows-1)/rows
+    let visible:Vec<std.sync.Atomic<u64>>=[];let unknown:Vec<std.sync.Atomic<u64>>=[];let provisional:Vec<std.sync.Atomic<u64>>=[]
+    for _ in 0..count {visible.push(std.sync.Atomic.new(0u64));unknown.push(std.sync.Atomic.new(0u64));provisional.push(std.sync.Atomic.new(0u64))}
+    std.tasks.par_for_chunks_mut(mut output,v.width*rows*3,|i,mut strip|{
+        let vc=0u64;let uc=0u64;let pc=0u64
+        for k in 0..strip.len()/3 {
+            let p=seeded_hybrid_pixel(s,stats,data,v,b,k%v.width,i*rows+k/v.width)
+            let j=k*3
+            strip[j]=(p.rgb>>16&255).to_u8();strip[j+1]=(p.rgb>>8&255).to_u8();strip[j+2]=(p.rgb&255).to_u8()
+            if p.kind==1 {vc+=1}
+            if p.kind==2 {uc+=1}
+            if p.kind==3 || p.kind==4 {pc+=1}
+        }
+        visible[i].store(vc,std.sync.Ordering.Relaxed);unknown[i].store(uc,std.sync.Ordering.Relaxed);provisional[i].store(pc,std.sync.Ordering.Relaxed)
+    })
+    let vc=0u64;let uc=0u64;let pc=0u64
+    for i in 0..count {vc+=visible[i].load(std.sync.Ordering.Relaxed);uc+=unknown[i].load(std.sync.Ordering.Relaxed);pc+=provisional[i].load(std.sync.Ordering.Relaxed)}
+    .Some(SeededViewReceipt{width:v.width,height:v.height,tick:stats.tick,visible:vc,unresolved:uc,preview:pc})
 }
 pub fn seeded_perspective_words_tiles(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
     if v.shadows || v.near_m<0.01 || output.len()!=v.width*v.height*6 ||
@@ -247,5 +440,103 @@ test "native seeded visibility tiles preserve owner and depth across camera plan
         assert seeded_perspective_words_into_parallel(s,v,mut a).is_some()
         assert seeded_perspective_words_tiles(mut s,v,mut c).is_some()
         assert a==c && vloodx.chunks.seeded_session_save(s)==.Some(cp)
+    }
+}
+
+
+test "native seeded window visibility preserves resident and unknown frontier words" {
+    provide {std.tasks.PoolTasks} {
+        let r=vloodx.chunks.TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+        let .Some(top)=vloodx.chunks.terrain_height(r,65536,65536) else {assert false;return}
+        let cz=(top+6)/16
+        let z0=std.num.max(2,cz)-2
+        let b=vloodx.chunks.RegionBounds{x0:4095,y0:4095,z0,x1:4096,y1:4096,z1:z0+3}
+        let .Some(s)=vloodx.chunks.seeded_session_new(r,b,16) else {assert false;return}
+        let .Some(cp)=vloodx.chunks.seeded_session_save(s) else {assert false;return}
+        let a=Vec.filled(97*61*6,0u64);let c=Vec.filled(97*61*6,0u64)
+        let v=PerspectiveView{width:97,height:61,origin_m:vloodx.contact3d.v(32768.0,32768.0,top.to_f64()*0.5+3.0),forward:vloodx.contact3d.v(0.764,-0.55,-0.140),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:65.0,near_m:0.05,far_m:45.0,surface_materials:true,shadows:false}
+        for i in 0..6 {
+            v.origin_m.x=32768.0+i.to_f64()*0.25
+            v.forward=vloodx.contact3d.v(0.764,-0.55,-0.14-i.to_f64()*0.02)
+            let .Some(ref)=seeded_perspective_words_into_parallel(s,v,mut a) else {assert false;return}
+            let .Some(out)=seeded_perspective_words_window_tiles(mut s,v,mut c) else {assert false;return}
+            assert a==c && ref.visible==out.visible && ref.unresolved==out.unresolved && ref.unresolved>0
+        }
+        assert vloodx.chunks.seeded_session_save(s)==.Some(cp)
+        // A physical edit invalidates the surface; the native audit and
+        // the tile view must observe the same new cavity.
+        assert vloodx.chunks.seeded_session_erase(mut s,65536,65536,top-1)
+        let .Some(edited)=vloodx.chunks.seeded_session_save(s) else {assert false;return}
+        assert seeded_perspective_words_into_parallel(s,v,mut a).is_some()
+        assert seeded_perspective_words_window_tiles(mut s,v,mut c).is_some()
+        assert a==c && vloodx.chunks.seeded_session_save(s)==.Some(edited.clone())
+        let .Some(restored)=vloodx.chunks.seeded_session_load(edited) else {assert false;return}
+        assert seeded_perspective_words_window_tiles(mut restored,v,mut c).is_some() && a==c
+        v.origin_m.x=32785.0
+        assert seeded_perspective_words_window_tiles(mut restored,v,mut c).is_none()
+    }
+}
+
+
+test "native seeded window preview continuation preserves all actual and provisional words" {
+    provide {std.tasks.PoolTasks} {
+        let r=vloodx.chunks.TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+        let .Some(top)=vloodx.chunks.terrain_height(r,65536,65536) else {assert false;return}
+        let cz=(top+6)/16
+        let z0=std.num.max(2,cz)-2
+        let b=vloodx.chunks.RegionBounds{x0:4095,y0:4095,z0,x1:4096,y1:4096,z1:z0+3}
+        let .Some(s)=vloodx.chunks.seeded_session_new(r,b,16) else {assert false;return}
+        let .Some(cp)=vloodx.chunks.seeded_session_save(s) else {assert false;return}
+        let a=Vec.filled(97*61*6,0u64);let c=Vec.filled(97*61*6,0u64)
+        let v=PerspectiveView{width:97,height:61,origin_m:vloodx.contact3d.v(32768.0,32768.0,top.to_f64()*0.5+3.0),forward:vloodx.contact3d.v(0.764,-0.55,-0.140),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:65.0,near_m:0.05,far_m:45.0,surface_materials:true,shadows:false}
+        for i in 0..6 {
+            v.origin_m.x=32768.0+i.to_f64()*0.25
+            v.forward=vloodx.contact3d.v(0.764,-0.55,-0.14-i.to_f64()*0.02)
+            let .Some(ref)=seeded_perspective_preview_words_macro(mut s,v,mut a) else {assert false;return}
+            let .Some(out)=seeded_perspective_preview_words_window_tiles(mut s,v,mut c) else {assert false;return}
+            assert a==c && ref.visible==out.visible && ref.preview==out.preview && ref.unresolved==out.unresolved && ref.preview>0
+        }
+        assert vloodx.chunks.seeded_session_save(s)==.Some(cp)
+        // Travel one column east. The old western column is now cold,
+        // whether edited or not, and must not be regenerated as preview.
+        let next=vloodx.chunks.RegionBounds{x0:4096,y0:4095,z0,x1:4097,y1:4096,z1:z0+3}
+        let .Some(plan)=vloodx.chunks.seeded_session_prepare(s,next) else {assert false;return}
+        assert vloodx.chunks.seeded_session_switch(mut s,next,plan.world_version,plan.tick,plan.token,[]).is_some()
+        v.origin_m.x=32772.0;v.origin_m.y=32768.0
+        v.forward=vloodx.contact3d.v(-1.0,0.1,0.05)
+        let .Some(moved)=vloodx.chunks.seeded_session_save(s) else {assert false;return}
+        let .Some(ref)=seeded_perspective_preview_words_macro(mut s,v,mut a) else {assert false;return}
+        let .Some(out)=seeded_perspective_preview_words_window_tiles(mut s,v,mut c) else {assert false;return}
+        assert a==c && ref.unresolved==out.unresolved && ref.unresolved>0 && vloodx.chunks.seeded_session_save(s)==.Some(moved.clone())
+        let rgb=Vec.filled(v.width*v.height*3,0u8)
+        let .Some(packed)=seeded_perspective_preview_rgb_window_tiles(mut s,v,mut rgb) else {assert false;return}
+        assert packed.visible==ref.visible && packed.unresolved==ref.unresolved && packed.preview==ref.preview
+        for k in 0..v.width*v.height {
+            assert a[k*6]==(rgb[k*3].to_u64()<<16|rgb[k*3+1].to_u64()<<8|rgb[k*3+2].to_u64())
+        }
+        assert vloodx.chunks.seeded_session_save(s)==.Some(moved)
+    }
+}
+
+
+test "native seeded window visibility preserves closed far frontier and finite domain exit" {
+    provide {std.tasks.PoolTasks} {
+        let r=vloodx.chunks.TerrainRecipe{version:1,seed:7,width:48,depth:32,height:32}
+        let b=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:1,z1:1}
+        let .Some(s)=vloodx.chunks.seeded_session_new(r,b,8) else {assert false;return}
+        for x in 0..32 {
+            let .Some(c)=vloodx.chunks.seeded_session_get(s,x,16,31) else {assert false;return}
+            if c.material!=0 {assert vloodx.chunks.seeded_session_erase(mut s,x,16,31)}
+        }
+        let v=PerspectiveView{width:1,height:1,origin_m:vloodx.contact3d.v(4.25,8.25,15.75),forward:vloodx.contact3d.v(1.0,0.0,0.0),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:60.0,near_m:0.05,far_m:11.75,surface_materials:true,shadows:false}
+        let a=Vec.filled(6,0u64);let c=Vec.filled(6,0u64)
+        let .Some(ref)=seeded_perspective_words_into_parallel(s,v,mut a) else {assert false;return}
+        let .Some(out)=seeded_perspective_words_window_tiles(mut s,v,mut c) else {assert false;return}
+        assert a==c && ref.unresolved==1 && out.unresolved==1
+        v.forward=vloodx.contact3d.v(-1.0,0.0,0.0)
+        v.far_m=4.25
+        let .Some(sky)=seeded_perspective_words_into_parallel(s,v,mut a) else {assert false;return}
+        let .Some(actual)=seeded_perspective_words_window_tiles(mut s,v,mut c) else {assert false;return}
+        assert a==c && sky.unresolved==0 && actual.unresolved==0 && a[1]==0
     }
 }

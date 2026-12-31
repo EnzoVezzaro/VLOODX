@@ -448,3 +448,6 @@ API for audit/depth/identity frames or the native pick call for selection.
 
 
 The experimental `vloodx_seeded_perspective_tiles_v1` C entry writes the same six-word geometry receipt and six aggregate metadata words as the ordinary audited frame (flags 0 or 2 only). It requires exact-sized output and a fully resident finite seeded world with certified empty near plane; it returns zero without output writes on unsupported geometry. A short buffer reports the required word count. The existing DDA and packed RGB routes remain the default and are the fallback for partial or preview worlds.
+
+
+`vloodx_seeded_perspective_window_tiles_v1` exposes the native streamed-window path with flags 0/2 (actual frontier) or 4/6 (virgin preview). Same six-word audited frame and metadata; requires a fully available rectangular resident window with actual-air near rectangle and exact-sized output. A refused state returns zero without writes. The existing full-HD preview audit and RGB24 entrypoints automatically select the guarded hybrid when admissible, otherwise retain ordinary DDA. Unknown and historic cold storage retain their original meaning; this changes no world state.

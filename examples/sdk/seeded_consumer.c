@@ -240,6 +240,26 @@ int main(void) {
     assert(finite_before_n==finite_after_n && memcmp(finite_before,finite_after,finite_before_n)==0);
     free(tile);free(tile_ref);free(finite_before);free(finite_after);
     assert(vloodx_session_release(ctx,finite));
+    const uint64_t top=vloodx_seeded_genesis_height_versioned(2,849,131072,131072,512,65536,65536);
+    const uint64_t cz=(top+6)/16,z0=(cz>2?cz:2)-2;
+    const uint64_t streamed=vloodx_session_seeded_create_versioned(ctx,2,849,131072,131072,512,16,4095,4095,z0,4096,4096,z0+3);
+    assert(streamed);
+    double streamcam[12]={32768,32768,top*.5+3,.764,-.55,-.14,0,0,1,65,.05,45};
+    const size_t stream_n=97*61*6;
+    uint64_t *stream_words=malloc(stream_n*sizeof *stream_words),*stream_ref=malloc(stream_n*sizeof *stream_ref);
+    uint64_t stream_meta[6],stream_ref_meta[6];
+    assert(stream_words && stream_ref);
+    uint64_t scp_n,scp_after_n;
+    char *scp=checkpoint(streamed,&scp_n);
+    for(uint32_t flags=2;flags<=6;flags+=4){
+        assert(vloodx_seeded_perspective_window_tiles_v1(streamed,97,61,streamcam,12,flags,stream_words,stream_n,stream_meta,6)==stream_n);
+        assert(vloodx_seeded_perspective_render_quality_v2(streamed,97,61,streamcam,12,flags,stream_ref,stream_n,stream_ref_meta,6)==stream_n);
+        assert(memcmp(stream_words,stream_ref,stream_n*sizeof *stream_words)==0 && memcmp(stream_meta,stream_ref_meta,sizeof stream_meta)==0);
+    }
+    char *scp_after=checkpoint(streamed,&scp_after_n);
+    assert(scp_n==scp_after_n && memcmp(scp,scp_after,scp_n)==0);
+    free(scp);free(scp_after);free(stream_words);free(stream_ref);
+    assert(vloodx_session_release(ctx,streamed));
     const uint64_t walker=vloodx_session_seeded_create(ctx,7,32,16,16,2,0,0,0,0,0,0);
     assert(walker);
     for (uint64_t z=1;z<16;z++) for(uint64_t y=0;y<16;y++) for(uint64_t x=0;x<16;x++) {
