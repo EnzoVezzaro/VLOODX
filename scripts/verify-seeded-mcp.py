@@ -385,6 +385,20 @@ def verify_living_matter(server, sdk):
         c.tool("gravity_set",fail=True)
         c.tool("gravity_set",fail=True,gravity_m_s2=-1)
         assert c.tool("gravity_set",gravity_m_s2=0)["gravity_m_s2"] == 0
+        for i in range(8):
+            pos=dict(x=4+i%2,y=4+(i//2)%2,z=4+i//4)
+            cell=c.tool("inspect",**pos)
+            if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+            c.tool("put",**pos,material=8 if i==4 else 11 if i==7 else 1)
+        atom_xyz=dict(x=4,y=4,z=4,atom_level=1)
+        start=export(c,"checkpoint_prepare")
+        atom=c.tool("atom_region",**atom_xyz)
+        assert atom["summary"]["atom_count"]==4096 and atom["summary"]["volume_m3"]==1.0
+        assert len(atom["spans"])==8 and [a["material"] for a in atom["spans"]]==[1,1,1,1,8,1,1,11]
+        c.tool("atom_region",x=4,y=4,z=4,fail=True)
+        c.tool("atom_region",x=5,y=4,z=4,atom_level=1,fail=True)
+        c.tool("atom_region",**atom_xyz,id="1",fail=True)
+        assert export(c,"checkpoint_prepare")==start
         xyz=dict(x=7,y=7,z=12)
         old=c.tool("inspect",**xyz)
         if old["material"]: c.tool("erase",**xyz,id=old["id"])
@@ -420,6 +434,7 @@ def verify_living_matter(server, sdk):
             step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
             liquid_step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
             liquid_stats=bind("vloodx_seeded_liquid_stats",U,U,C.POINTER(U),N)
+            atom_region=bind("vloodx_seeded_atom_region",U,U,U,U,U,U,P,N)
             liquid_inject=bind("vloodx_seeded_liquid_inject",C.c_uint32,U,U,U,U)
             liquid_sources=bind("vloodx_seeded_liquid_injected_roots",C.c_uint32,U,C.POINTER(U),N)
             destroy=bind("vloodx_session_destroy",C.c_uint32,U)
@@ -429,6 +444,15 @@ def verify_living_matter(server, sdk):
                 raw=packet.encode("ascii")
                 h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw))
                 assert h
+                length=atom_region(h,4,4,4,1,None,0)
+                assert length>0
+                short=(C.c_uint8*4)(9,9,9,9)
+                assert atom_region(h,4,4,4,1,short,4)==length and bytes(short)==b"\x09"*4
+                data=(C.c_uint8*length)()
+                assert atom_region(h,4,4,4,1,data,length)==length
+                assert json.loads(bytes(data))==atom
+                assert atom_region(h,7,7,12,0,None,0)==0
+                c.tool("atom_region",x=7,y=7,z=12,atom_level=0,fail=True)
                 out=(C.c_double*1)()
                 assert grav(h,out,1)==1 and out[0]==0
                 assert setgrav(h,-1)==0
@@ -458,6 +482,7 @@ def verify_living_matter(server, sdk):
                 data=(C.c_uint8*n)()
                 assert save(h,data,n)==n
                 assert bytes(data).decode("ascii")==export(c,"checkpoint_prepare")
+                print("PASS native atom region C/MCP exact mixed material spans, 4096 atoms, 1 m³, atomic short output and dynamic-matter rejection; V5 source continuation exact")
             finally:
                 assert destroy(ctx)==1
     finally:

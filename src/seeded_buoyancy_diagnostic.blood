@@ -1,0 +1,77 @@
+namespace vloodx.seeded_buoyancy_diagnostic
+
+// An isolated ordinary native tank, not a claim about the seeded game.
+// Identical water mass, bead pitch and dimensions for both initial drafts.
+// Catalogue wood density is 600 kg/m³; target static draft is 0.30 m.
+priv fn fluid_fixture(center:f64,spacing:f64,edge:f64,height:f64)->Option<vloodx.particle_fluid.Fluid> {
+    let .Some(f)=vloodx.particle_fluid.new(vloodx.particle_fluid.Vec3{x:1.2,y:1.2,z:height},spacing) else {return .None}
+    let n=(1.2/spacing).round().to_u64();let nz=(height/spacing).round().to_u64()
+    let wanted=n*n*(0.6/spacing).round().to_u64()
+    let count=0u64
+    let clear=edge*0.5+spacing*0.35
+    for z in 0..nz {for y in 0..n {for x in 0..n {
+        if count>=wanted {continue}
+        let px=(x.to_f64()+0.5)*spacing;let py=(y.to_f64()+0.5)*spacing;let pz=(z.to_f64()+0.5)*spacing
+        if std.f64.abs(px-0.6)<clear && std.f64.abs(py-0.6)<clear && std.f64.abs(pz-center)<clear {continue}
+        if !vloodx.particle_fluid.add(mut f,vloodx.particle_fluid.Vec3{x:px,y:py,z:pz},vloodx.particle_fluid.Vec3{x:0.0,y:0.0,z:0.0}) {return .None}
+        count+=1
+    }}}
+    if count!=wanted {return .None}
+    .Some(move f)
+}
+priv fn free_surface(f:vloodx.particle_fluid.Fluid,c:vloodx.contact3d.CubeBody,spacing:f64,edge:f64)->(f64,u64) {
+    let nside=(1.2/spacing).round().to_u64()
+    let top:Vec<f64>=Vec.filled(nside*nside,-1.0)
+    let p=c.body.position
+    for i in 0..vloodx.particle_fluid.count(f) {
+        let .Some(q)=vloodx.particle_fluid.position_at(f,i) else {continue}
+        // Avoid wall boundary layer and the box's wake/partial cells.
+        if q.x<1.2*spacing || q.x>=1.2-1.2*spacing || q.y<1.2*spacing || q.y>=1.2-1.2*spacing ||
+           (std.f64.abs(q.x-p.x)<edge*0.5+0.8*spacing && std.f64.abs(q.y-p.y)<edge*0.5+0.8*spacing) {continue}
+        let x=(q.x/spacing).floor().to_u64();let y=(q.y/spacing).floor().to_u64()
+        if x<nside && y<nside {let k=y*nside+x;top[k]=std.num.max(top[k],q.z+spacing*0.5)}
+    }
+    let sum=0.0;let n=0u64
+    for a in top {if a>=0.0 {sum+=a;n+=1}}
+    (if n>0 {sum/n.to_f64()}else{ -1.0},n)
+}
+priv fn trial(initial:f64,density:f64,boundary:bool,spacing:f64,edge:f64,height:f64)->bool needs {std.sys.Stdio} {
+    let .Some(f)=fluid_fixture(initial,spacing,edge,height) else {return false}
+    let .Some(c)=vloodx.contact3d.cube_body(1,12,vloodx.contact3d.v(0.6,0.6,initial),vloodx.contact3d.v(0.0,0.0,0.0),edge,density) else {return false}
+    let cubes:Vec<vloodx.contact3d.CubeBody>=[move c]
+    let total=0.0;let elevation=0.0;let speed=0.0;let count=0u64
+    for i in 0..720 {
+        let .Some(next)=vloodx.contact3d.cube_ground_step(cubes[0],1.0/120.0,0.0,0.0) else {return false}
+        cubes[0]=move next
+        if boundary {if !vloodx.particle_fluid.step_boundary_pressure_trial(mut f,mut cubes,4) {return false}}
+        else if vloodx.particle_fluid.step_with_cubes(mut f,mut cubes).is_none() {return false}
+        let b=cubes[0].body
+        if b.position.x<edge*0.5 || b.position.x>1.2-edge*0.5 || b.position.y<edge*0.5 || b.position.y>1.2-edge*0.5 {return false}
+        if i>=600 && i%10==0 {
+            let (surface,n)=free_surface(f,cubes[0],spacing,edge)
+            if n<10 {return false}
+            let draft=surface-(b.position.z-edge*0.5)
+            total+=draft;elevation+=surface;speed+=std.f64.abs(b.velocity.z);count+=1
+            std.sys.Stdio.write_out("sample density=$density initial=$initial tick=${i+1} surface=$surface samples=$n draft=$draft z=${b.position.z} vz=${b.velocity.z}\n") ?? ()
+        }
+    }
+    let stats=vloodx.particle_fluid.stats(f)
+    let expected=edge*density/1000.0
+    std.sys.Stdio.write_out("result boundary=$boundary density=$density initial=$initial particles=${stats.particles} mass_kg=${stats.mass_kg} spacing=$spacing edge=$edge expected_draft=$expected mean_draft=${total/count.to_f64()} surface=${elevation/count.to_f64()} mean_abs_vz=${speed/count.to_f64()} mean_density=${stats.mean_estimated_density_kg_m3} max_compression=${stats.max_compression_error} mean_compression=${stats.mean_compression_error} min_z=${stats.min_z_m} max_z=${stats.max_z_m}\n") ?? ()
+    std.f64.abs(stats.mass_kg-864.0)<0.000001 && count==12
+}
+pub fn main()->u8 needs {std.sys.Stdio} {
+    let catalog=vloodx.materials.defaults()
+    let .Some(wood)=catalog.get(12) else {return 1}
+    let density=wood.density_g_m3.to_f64()/1000.0
+    for boundary in [false,true] {if !trial(0.95,density,boundary,0.1,0.5,1.6) || !trial(0.45,density,boundary,0.1,0.5,1.6) || !trial(0.65,990.0,boundary,0.1,0.5,1.6) {return 2}}
+    resolution_main()
+}
+
+
+priv fn resolution_main()->u8 needs {std.sys.Stdio} {
+    for spacing in [0.1f64,0.075] {for boundary in [false,true] {
+        if !trial(0.95,600.0,boundary,spacing,0.6,1.5) || !trial(0.45,600.0,boundary,spacing,0.6,1.5) {return 2}
+    }}
+    0
+}
