@@ -42,26 +42,30 @@ priv fn local_surface_neighbor(w:World,cells:Vec<Cell>,i:u64,x:u64,y:u64,z:u64,f
     if face==5 && i/256<15 && z+1<w.height {return if cells[i+256].material==0 {1} else {0}}
     surface_neighbor(w,x,y,z,face)
 }
+priv fn append_surface_chunk(mut cells:Vec<SeededSurfaceCell>,w:World,key:u64,direct:bool)->bool {
+    let .Some(chunk)=w.chunks.get_view(key) else {return false}
+    for i in 0..CHUNK_CELLS {
+        let c=chunk.cells[i]
+        if c.material==0 {continue}
+        let (x,y,z)=local_coordinates(w,key,i)
+        let exposed=0u64;let unresolved=0u64;let boundary=0u64
+        for face in 0..6 {
+            let n=if direct {local_surface_neighbor(w,chunk.cells,i,x,y,z,face)} else {surface_neighbor(w,x,y,z,face)}
+            if n==1 {exposed|=1u64<<face}
+            if n==2 {unresolved|=1u64<<face}
+            if n==3 {boundary|=1u64<<face}
+        }
+        if exposed!=0 || unresolved!=0 || boundary!=0 {
+            cells.push(SeededSurfaceCell{x,y,z,id:c.id,material:c.material,exposed,unresolved,boundary})
+        }
+    }
+    true
+}
 priv fn seeded_surface_impl(s:SeededSession,direct:bool)->Option<SeededSurface> {
     let keys=s.world.chunks.keys();keys.sort()
     let cells:Vec<SeededSurfaceCell>=[]
     for key in keys {
-        let .Some(chunk)=s.world.chunks.get_view(key) else {return .None}
-        for i in 0..CHUNK_CELLS {
-            let c=chunk.cells[i]
-            if c.material==0 {continue}
-            let (x,y,z)=local_coordinates(s.world,key,i)
-            let exposed=0u64;let unresolved=0u64;let boundary=0u64
-            for face in 0..6 {
-                let n=if direct {local_surface_neighbor(s.world,chunk.cells,i,x,y,z,face)} else {surface_neighbor(s.world,x,y,z,face)}
-                if n==1 {exposed|=1u64<<face}
-                if n==2 {unresolved|=1u64<<face}
-                if n==3 {boundary|=1u64<<face}
-            }
-            if exposed!=0 || unresolved!=0 || boundary!=0 {
-                cells.push(SeededSurfaceCell{x,y,z,id:c.id,material:c.material,exposed,unresolved,boundary})
-            }
-        }
+        if !append_surface_chunk(mut cells,s.world,key,direct) {return .None}
     }
     .Some(SeededSurface{tick:s.world.tick,version:s.world.dirty_version,cells:move cells})
 }
@@ -69,6 +73,62 @@ pub fn seeded_surface(s:SeededSession)->Option<SeededSurface> {seeded_surface_im
 // Slow exact reference is used by the benchmark and parity tests, not the
 // normal client call.
 pub fn seeded_surface_reference(s:SeededSession)->Option<SeededSurface> {seeded_surface_impl(s,false)}
+
+// Cache is owned by the session and is never serialized or imported. A
+// chunk packet depends only on its own cells and the six face-neighbors.
+// Reclaimed/restored chunks receive a fresh dirty version. Unavailable,
+// loaded empty and domain edge have separate sentinels.
+priv struct SurfaceCacheEntry {
+    signature:[u64;7]
+    cells:Vec<SeededSurfaceCell>
+}
+@derive(std.Json)
+pub struct CachedSeededSurface {
+    pub surface:SeededSurface
+    pub reused_chunks:u64
+    pub rebuilt_chunks:u64
+}
+priv fn surface_chunk_stamp(w:World,cx:u64,cy:u64,cz:u64)->u64 {
+    let key=(cz*w.chunks_y+cy)*w.chunks_x+cx
+    if !inside_current_region(w,key) || w.paged.contains(key) {return 0}
+    if w.chunks.get_view(key) is .Some(c) {return c.dirty_version+3}
+    1
+}
+priv fn surface_signature(w:World,key:u64)->[u64;7] {
+    let c=coordinate_for_key(w,key)
+    [surface_chunk_stamp(w,c.x,c.y,c.z),
+     if c.x==0 {2} else {surface_chunk_stamp(w,c.x-1,c.y,c.z)},
+     if c.x+1==w.chunks_x {2} else {surface_chunk_stamp(w,c.x+1,c.y,c.z)},
+     if c.y==0 {2} else {surface_chunk_stamp(w,c.x,c.y-1,c.z)},
+     if c.y+1==w.chunks_y {2} else {surface_chunk_stamp(w,c.x,c.y+1,c.z)},
+     if c.z==0 {2} else {surface_chunk_stamp(w,c.x,c.y,c.z-1)},
+     if c.z+1==w.chunks_z {2} else {surface_chunk_stamp(w,c.x,c.y,c.z+1)}]
+}
+pub fn seeded_surface_cached(mut s:SeededSession)->Option<CachedSeededSurface> {
+    let keys=s.world.chunks.keys();keys.sort()
+    for key in s.surface_cache.keys() {
+        if !s.world.chunks.contains(key) {let _=s.surface_cache.remove(key)}
+    }
+    let cells:Vec<SeededSurfaceCell>=[]
+    let reused=0u64;let rebuilt=0u64
+    for key in keys {
+        let signature=surface_signature(s.world,key)
+        let hit=false
+        if s.surface_cache.get_view(key) is .Some(entry) {
+            if entry.signature==signature {
+                for c in entry.cells {cells.push(c)}
+                reused+=1;hit=true
+            }
+        }
+        if hit {continue}
+        let part:Vec<SeededSurfaceCell>=[]
+        if !append_surface_chunk(mut part,s.world,key,true) {return .None}
+        for c in part {cells.push(c)}
+        s.surface_cache.insert(key,SurfaceCacheEntry{signature,cells:move part})
+        rebuilt+=1
+    }
+    .Some(CachedSeededSurface{surface:SeededSurface{tick:s.world.tick,version:s.world.dirty_version,cells:move cells},reused_chunks:reused,rebuilt_chunks:rebuilt})
+}
 
 test "seeded surface distinguishes actual cavities from unloaded edges" {
     let r=TerrainRecipe{version:1,seed:7,width:33,depth:17,height:33}
@@ -97,4 +157,64 @@ test "seeded surface distinguishes actual cavities from unloaded edges" {
         if c.x==32 && c.y==1 && c.z==0 {partial=c.boundary&2!=0 && c.exposed&2==0 && c.unresolved&2==0}
     }
     assert partial
+}
+
+test "seeded surface cache invalidates edited neighbors and changing availability" {
+    let r=TerrainRecipe{version:1,seed:7,width:80,depth:17,height:33}
+    let a=RegionBounds{x0:0,y0:0,z0:0,x1:2,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,a,3) else {assert false;return}
+    let .Some(cold)=seeded_surface_cached(mut s) else {assert false;return}
+    assert cold.rebuilt_chunks==3 && cold.reused_chunks==0
+    let .Some(warm)=seeded_surface_cached(mut s) else {assert false;return}
+    assert warm.rebuilt_chunks==0 && warm.reused_chunks==3 && std.json.encode(warm.surface)==std.json.encode(cold.surface)
+    assert seeded_session_erase(mut s,15,1,0)
+    let .Some(edited)=seeded_surface_cached(mut s) else {assert false;return}
+    let .Some(exact)=seeded_surface(s) else {assert false;return}
+    assert edited.rebuilt_chunks==2 && edited.reused_chunks==1 && std.json.encode(edited.surface)==std.json.encode(exact)
+    let b=RegionBounds{x0:1,y0:0,z0:0,x1:3,y1:0,z1:0}
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    assert seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]).is_some()
+    let .Some(moved)=seeded_surface_cached(mut s) else {assert false;return}
+    let .Some(reference)=seeded_surface(s) else {assert false;return}
+    assert std.json.encode(moved.surface)==std.json.encode(reference)
+    assert moved.rebuilt_chunks==3 && s.surface_cache.len()==3
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved.clone()) else {assert false;return}
+    let .Some(restored)=seeded_surface_cached(mut copy) else {assert false;return}
+    assert restored.rebuilt_chunks==3 && std.json.encode(restored.surface)==std.json.encode(reference)
+    assert seeded_session_save(copy)==.Some(saved)
+}
+
+test "seeded surface cache follows moving grains and reclaimed chunks" {
+    let r=TerrainRecipe{version:1,seed:42,width:32,depth:16,height:16}
+    let a=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,a,2) else {assert false;return}
+    for z in 4..6 {
+        let .Some(c)=seeded_session_get(s,15,1,z) else {assert false;return}
+        if c.material!=0 {assert seeded_session_erase(mut s,15,1,z)}
+    }
+    assert seeded_session_put(mut s,15,1,5,2)
+    let .Some(grain)=seeded_session_get(s,15,1,5) else {assert false;return}
+    assert seeded_surface_cached(mut s).is_some()
+    assert seeded_session_step_granular(mut s)
+    let .Some(after)=seeded_session_get(s,15,1,4) else {assert false;return}
+    assert after.id==grain.id
+    let .Some(cached)=seeded_surface_cached(mut s) else {assert false;return}
+    let .Some(reference)=seeded_surface_reference(s) else {assert false;return}
+    assert std.json.encode(cached.surface)==std.json.encode(reference)
+    // Reclaim one entire chunk; remaining faces that touched that chunk now
+    // face known empty space, not an unloaded or stale surface packet.
+    for i in 0..CHUNK_CELLS {
+        let x=i%16;let y=i/16%16;let z=i/256
+        let .Some(c)=seeded_session_get(s,x,y,z) else {assert false;return}
+        if c.material!=0 {assert seeded_session_erase(mut s,x,y,z)}
+    }
+    let .Some(empty)=seeded_surface_cached(mut s) else {assert false;return}
+    let .Some(exact)=seeded_surface_reference(s) else {assert false;return}
+    assert std.json.encode(empty.surface)==std.json.encode(exact) && s.surface_cache.len()==1
+    let face=false
+    for c in empty.surface.cells {
+        if c.x==16 && c.y==1 && c.z==0 {face=c.exposed&1!=0 && c.unresolved&1==0}
+    }
+    assert face
 }
