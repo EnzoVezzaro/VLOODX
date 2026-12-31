@@ -420,6 +420,8 @@ def verify_living_matter(server, sdk):
             step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
             liquid_step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
             liquid_stats=bind("vloodx_seeded_liquid_stats",U,U,C.POINTER(U),N)
+            liquid_inject=bind("vloodx_seeded_liquid_inject",C.c_uint32,U,U,U,U)
+            liquid_sources=bind("vloodx_seeded_liquid_injected_roots",C.c_uint32,U,C.POINTER(U),N)
             destroy=bind("vloodx_session_destroy",C.c_uint32,U)
             ctx=create(1,262144)
             assert ctx
@@ -438,6 +440,20 @@ def verify_living_matter(server, sdk):
                 liquid_receipt=(U*6)()
                 assert liquid_stats(h,liquid_receipt,6)==6 and tuple(liquid_receipt[:4])==(1,8,1,1)
                 assert liquid_step(h)==1 and c.tool("liquid_step")["tick"]=="2"
+                c.tool("liquid_inject",fail=True)
+                c.tool("liquid_inject",**water_xyz,fail=True)
+                assert liquid_inject(h,12,12,12)==0
+                source=(U*1)()
+                assert liquid_sources(h,source,1)==1 and source[0]==0
+                inject_xyz=dict(x=14,y=14,z=14)
+                assert c.tool("inspect",**inject_xyz)["material"]==0
+                assert liquid_inject(h,14,14,14)==1
+                added=c.tool("liquid_inject",**inject_xyz)
+                assert added["injected_roots"]==1 and added["mass_kg"]==250 and added["parcels"]==16
+                assert liquid_sources(h,source,1)==1 and source[0]==1
+                assert liquid_inject(h,14,14,14)==0
+                c.tool("liquid_inject",**inject_xyz,fail=True)
+                assert liquid_step(h)==1 and c.tool("liquid_step")["tick"]=="3"
                 n=save(h,None,0)
                 data=(C.c_uint8*n)()
                 assert save(h,data,n)==n

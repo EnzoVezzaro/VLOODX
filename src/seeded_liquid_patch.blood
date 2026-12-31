@@ -9,6 +9,7 @@ pub struct SeededLiquidRoot {pub id:u64,pub x:u64,pub y:u64,pub z:u64}
 pub struct SeededLiquidPatch {
     priv bounds:RegionBounds
     priv roots:Vec<SeededLiquidRoot>
+    priv injected_roots:u64
     priv fluid:vloodx.particle_fluid.Fluid
     // Derived static terrain lookup, rebuilt from actual chunk revisions.
     priv solid_mask:Vec<u8>
@@ -25,6 +26,7 @@ priv struct SeededLiquidSave {
 @derive(std.Json)
 pub struct SeededLiquidReceipt {
     pub roots:u64
+    pub injected_roots:u64
     pub parcels:u64
     pub volume_m3:f64
     pub mass_kg:f64
@@ -37,11 +39,13 @@ priv fn liquid_save(p:SeededLiquidPatch)->SeededLiquidSave {
 }
 priv fn liquid_load(p:SeededLiquidSave)->Option<SeededLiquidPatch> {
     let .Some(f)=vloodx.particle_fluid.restore_checkpoint(p.fluid) else {return .None}
-    .Some(SeededLiquidPatch{bounds:p.bounds,roots:p.roots.clone(),fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0})
+    .Some(SeededLiquidPatch{bounds:p.bounds,roots:p.roots.clone(),injected_roots:0,fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0})
 }
 priv fn liquid_copy(p:Option<SeededLiquidPatch>)->Option<SeededLiquidPatch> {
     let .Some(p)=p else {return .None}
-    liquid_load(liquid_save(p))
+    let .Some(copy)=liquid_load(liquid_save(p)) else {return .None}
+    copy.injected_roots=p.injected_roots
+    .Some(move copy)
 }
 priv fn liquid_resident(s:SeededSession,b:RegionBounds)->bool {
     let .Some(w)=s.world.window else {return false}
@@ -60,11 +64,11 @@ priv fn liquid_static(s:SeededSession,b:RegionBounds,x:i64,y:i64,z:i64)->bool {
 pub fn seeded_liquid_patch_stats(s:SeededSession)->Option<SeededLiquidReceipt> {
     let .Some(p)=s.liquid else {return .None}
     let a=vloodx.particle_fluid.stats(p.fluid)
-    .Some(SeededLiquidReceipt{roots:p.roots.len(),parcels:a.particles,volume_m3:a.nominal_volume_m3,mass_kg:a.mass_kg,tick:a.ticks,resident:liquid_resident(s,p.bounds)})
+    .Some(SeededLiquidReceipt{roots:p.roots.len(),injected_roots:p.injected_roots,parcels:a.particles,volume_m3:a.nominal_volume_m3,mass_kg:a.mass_kg,tick:a.ticks,resident:liquid_resident(s,p.bounds)})
 }
 priv fn liquid_patch_valid(s:SeededSession)->bool {
     let .Some(p)=s.liquid else {return true}
-    if !valid_region(s.world,p.bounds) || p.roots.len()==0 || p.roots.len()>512 {return false}
+    if !valid_region(s.world,p.bounds) || p.roots.len()==0 || p.roots.len()>512 || p.injected_roots>=p.roots.len() {return false}
     let dims=liquid_bound_dims(p.bounds)
     let cp=vloodx.particle_fluid.checkpoint(p.fluid)
     if cp.spacing!=0.25 || cp.bounds.x!=dims.x || cp.bounds.y!=dims.y || cp.bounds.z!=dims.z || cp.positions.len()!=p.roots.len()*8 {return false}
@@ -89,7 +93,7 @@ priv fn liquid_patch_valid(s:SeededSession)->bool {
 // Transfer real native water cells into a single continuous patch. A
 // 0.25m parcel has exactly 1/8 the nominal volume of a 0.5m cell.
 pub fn seeded_liquid_patch_open(mut s:SeededSession,b:RegionBounds)->bool {
-    if s.liquid.is_some() || !valid_region(s.world,b) || !liquid_resident(s,b) {return false}
+    if s.world.next_id>FRAGMENT_BASE || s.liquid.is_some() || !valid_region(s.world,b) || !liquid_resident(s,b) {return false}
     let .Some(f)=vloodx.particle_fluid.new(liquid_bound_dims(b),0.25) else {return false}
     let roots:Vec<SeededLiquidRoot>=[]
     for z in b.z0*16..std.num.min((b.z1+1)*16,s.world.height) {
@@ -97,7 +101,7 @@ pub fn seeded_liquid_patch_open(mut s:SeededSession,b:RegionBounds)->bool {
             for x in b.x0*16..std.num.min((b.x1+1)*16,s.world.width) {
                 let .Some(c)=get(s.world,x,y,z) else {return false}
                 if c.material!=3 {continue}
-                if c.heat_mj!=0 || c.moisture_mg!=0 || roots.len()>=512 {return false}
+                if c.heat_mj!=0 || c.moisture_mg!=0 || fragment_cell_overlap(s,x,y,z) || roots.len()>=512 {return false}
                 roots.push(SeededLiquidRoot{id:c.id,x,y,z})
                 for i in 0..8 {
                     let px=(x-b.x0*16).to_f64()*0.5+0.125+(i%2).to_f64()*0.25
@@ -114,10 +118,41 @@ pub fn seeded_liquid_patch_open(mut s:SeededSession,b:RegionBounds)->bool {
     for r in roots {if !erase(mut staged,r.x,r.y,r.z) {return false}}
     if staged.occupied+roots.len()!=occupied {return false}
     s.world=move staged
-    s.liquid=.Some(SeededLiquidPatch{bounds:b,roots:move roots,fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0})
+    s.liquid=.Some(SeededLiquidPatch{bounds:b,roots:move roots,injected_roots:0,fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0})
     s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
     true
 }
+// Explicit external water source, not a conversion or duplicated coarse cell.
+// Reserve one ordinary world identity transactionally and append eight parcels.
+// The source mass is accounted separately from the original transferred cells.
+pub fn seeded_liquid_patch_inject(mut s:SeededSession,x:u64,y:u64,z:u64)->bool {
+    let .Some(p)=s.liquid else {return false}
+    let b=p.bounds
+    if !liquid_resident(s,b) || !seeded_liquid_patch_contains(s,x,y,z) || p.roots.len()>=512 ||
+       s.world.next_id>=FRAGMENT_BASE || s.world.dirty_version>9223372036854775805u64 ||
+       fragment_cell_overlap(s,x,y,z) || seeded_liquid_overlap_cell(s,x,y,z) {return false}
+    let .Some(cell)=get(s.world,x,y,z) else {return false}
+    if cell.material!=0 {return false}
+    let .Some(staged)=seeded_stage_copy(s.world) else {return false}
+    if !put(mut staged,x,y,z,3) {return false}
+    let .Some(root)=get(staged,x,y,z) else {return false}
+    if !erase(mut staged,x,y,z) || staged.occupied!=s.world.occupied {return false}
+    let .Some(f)=vloodx.particle_fluid.restore_checkpoint(vloodx.particle_fluid.checkpoint(p.fluid)) else {return false}
+    for i in 0..8 {
+        let px=(x-b.x0*16).to_f64()*0.5+0.125+(i%2).to_f64()*0.25
+        let py=(y-b.y0*16).to_f64()*0.5+0.125+(i/2%2).to_f64()*0.25
+        let pz=(z-b.z0*16).to_f64()*0.5+0.125+(i/4).to_f64()*0.25
+        if !vloodx.particle_fluid.add(mut f,liquid_vec(px,py,pz),liquid_vec(0.0,0.0,0.0)) {return false}
+    }
+    if !vloodx.particle_fluid.static_lattice_contact_free(f,0.5,|a,c,d| {liquid_static(s,b,a,c,d)}) {return false}
+    let roots=p.roots.clone();roots.push(SeededLiquidRoot{id:root.id,x,y,z})
+    let injected=p.injected_roots+1
+    s.world=move staged
+    s.liquid=.Some(SeededLiquidPatch{bounds:b,roots:move roots,injected_roots:injected,fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0})
+    s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
+    true
+}
+
 priv fn liquid_refresh_static(s:SeededSession,mut p:SeededLiquidPatch)->bool {
     let b=p.bounds
     let stamp:Vec<u64>=[]
@@ -421,4 +456,56 @@ test "native seeded wood and stone enter the same water basin with different den
     let .Some(stats)=seeded_liquid_patch_stats(s) else {assert false;return}
     assert stats.parcels==512 && stats.mass_kg==8000.0
     assert fragment_state_valid(s) && liquid_patch_valid(s)
+}
+
+
+test "native seeded liquid injection is atomic, explicit mass is conserved and source survives restart" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3)
+    assert seeded_session_put(mut s,10,10,6,1)
+    assert seeded_liquid_patch_open(mut s,b)
+    let .Some(old)=seeded_session_save(s) else {assert false;return}
+    let .Some(before)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert before.injected_roots==0 && before.mass_kg==125.0
+    assert !seeded_liquid_patch_inject(mut s,7,7,6)
+    assert !seeded_liquid_patch_inject(mut s,10,10,6)
+    assert !seeded_liquid_patch_inject(mut s,16,10,6)
+    assert seeded_session_save(s)==.Some(old.clone())
+    assert seeded_liquid_patch_inject(mut s,8,7,6)
+    let .Some(now)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert now.injected_roots==1 && now.roots==2 && now.parcels==16 && now.mass_kg==250.0 && now.volume_m3==0.25
+    let .Some(cell)=seeded_session_get(s,8,7,6) else {assert false;return}
+    assert cell.material==0 && cell.id==0
+    let .Some(first)=seeded_liquid_voxel(s,0) else {assert false;return}
+    let .Some(second)=seeded_liquid_voxel(s,8) else {assert false;return}
+    assert first.id!=second.id && first.root!=second.root
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved.clone()) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(saved.clone())
+    assert !seeded_liquid_patch_inject(mut s,8,7,6) && seeded_session_save(s)==.Some(saved)
+    for _ in 0..10 {assert seeded_liquid_patch_step(mut s) && seeded_liquid_patch_step(mut copy)}
+    assert seeded_session_save(s)==seeded_session_save(copy)
+    let .Some(last)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert last.injected_roots==1 && last.mass_kg==250.0
+}
+
+
+test "native seeded reserved identities cannot alias ordinary cells or live water" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3)
+    assert seeded_session_put(mut s,8,8,6,1)
+    let .Some(stone)=seeded_session_get(s,8,8,6) else {assert false;return}
+    s.world.next_id=FRAGMENT_BASE+1
+    let .Some(high)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_liquid_patch_open(mut s,b)
+    assert !seeded_fragment_break(mut s,8,8,6,stone.id,0.0,0.0,1.0)
+    assert seeded_session_save(s)==.Some(high)
+    s.world.next_id=FRAGMENT_BASE
+    assert seeded_liquid_patch_open(mut s,b)
+    let .Some(active)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_liquid_patch_inject(mut s,9,9,6)
+    assert !seeded_session_put(mut s,9,9,6,1)
+    assert seeded_session_save(s)==.Some(active)
 }

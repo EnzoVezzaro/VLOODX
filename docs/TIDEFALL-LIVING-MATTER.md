@@ -106,3 +106,17 @@ The updated replay passed all 21 game/controller tests, 40 ordinary camera frame
 
 ![Actual initial water geometry with updated native shading](screenshots/tidefall/liquid-before-v5.png)
 ![Actual water geometry after twelve native steps](screenshots/tidefall/liquid-after-v5.png)
+
+### Explicit continuous-water sources and cold-region continuity
+
+The continuous patch accepts an explicit external water source in an empty resident half-metre cell. Each accepted source adds eight existing-size native parcels (0.125 m³, 125 kg) and reserves a unique native root identity without leaving a second coarse cell. Rejected occupied, duplicate, out-of-window, fragment-overlap and capacity cases do not change the checkpoint. A V5 envelope persists the count of injected roots; unmodified V4 checkpoints keep their existing encoding. The local MCP and C SDK expose the explicit source (the previous six-word liquid statistics ABI is unchanged).
+
+The actual Tidefall G action in the continuous trial now calls the native source after the player-placement gate; it reports a pour, not a fictitious metric infiltration. Existing representative-parcel ecology remains a separate legacy route. The native water path no longer triggers the old local animated lagoon wave or click ripple, and water cannot be collected as a solid fragment. The 125 kg source is a coarse test quantity, not a realistic handheld watering-can dose.
+
+Cold native water is retained optically with the same depth and parcel-based surface calculation, but the framebuffer exposes no selectable owner for it. A V5 checkpoint test evicts the patch, rejects physical picking, confirms no progression while dormant, restores the exact particle state and original frame, and preserves the injection count. Physical flow across active/inactive regions is not implemented yet. The reserved identity range is checked at injection, conversion, fragmentation, ordinary insertion and staged region restore; ordinary legacy sessions retain their existing high-counter encoding.
+
+The updated full core suite passed 705 native tests; all five C consumers and the exact SDK/MCP V5 continuation passed. All 22 native game/controller tests passed. The actual headless G action added eight parcels and 125 kg, with 2,732 visible newly injected parcel-owned pixels and zero unresolved pixels after eight physical steps. [Gameplay receipt](../benchmarks/results/cloud-tidefall-water-injection-2026-12-31.log), [SDK/MCP output](../benchmarks/results/cloud-tidefall-water-injection-sdk-mcp-2026-12-31.log).
+
+![Dry source location](screenshots/tidefall/pour-before.png)
+![New native liquid source](screenshots/tidefall/pour-after.png)
+![The same source after eight physical steps](screenshots/tidefall/pour-settling.png)

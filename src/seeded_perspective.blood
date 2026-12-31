@@ -139,7 +139,7 @@ priv fn seeded_view_trace_from(s:vloodx.chunks.SeededSession,stats:vloodx.chunks
                         let .Some(part)=ray_box_interval(origin,q,parcel.lo,parcel.hi,view.near_m,nearest) else {continue}
                         if part.enter<nearest || (part.enter==nearest && water_hit.kind==0) {
                             nearest=part.enter
-                            water_hit=SeededViewHit{kind:if parcel.resident {1u8}else{3u8},x:ax,y:ay,z:az,id:if parcel.resident {parcel.id}else{0u64},material:3,
+                            water_hit=SeededViewHit{kind:if parcel.resident {1u8}else{3u8},x:ax,y:ay,z:az,id:parcel.id,material:3,
                                 depth_m:part.enter,distance_m:part.enter*ray.scale,nx:part.normal.x,ny:part.normal.y,nz:part.normal.z}
                         }
                     }
@@ -331,7 +331,7 @@ priv fn seeded_hit_pixel(view:PerspectiveView,ray:PerspectiveRay,hit:SeededViewH
             (r<<16)+(g<<8)+b
         } else {lit}
     }
-    SeededViewPixel{rgb,kind:hit.kind,owner_id:hit.id,material:hit.material,depth_m:hit.depth_m,distance_m:hit.distance_m}
+    SeededViewPixel{rgb,kind:hit.kind,owner_id:if hit.kind==3 {0u64}else{hit.id},material:hit.material,depth_m:hit.depth_m,distance_m:hit.distance_m}
 }
 
 // The first scalar native path is the geometry/ownership oracle. No
@@ -784,5 +784,47 @@ test "native liquid parcel geometry matches scalar and indexed depth ownership" 
         for i in 0..base.pixels.len() {assert seeded_pixel_equal(base.pixels[i],indexed.pixels[i])}
         assert words[center*6+2]==hit.owner_id && words[center*6+4]==std.f64.to_bits(hit.depth_m)
         assert vloodx.chunks.seeded_session_save(s)==.Some(before)
+    }
+}
+
+
+test "native cold water remains optical but cannot be picked and resumes exact V5 matter" {
+    provide {std.tasks.PoolTasks} {
+        let r=vloodx.chunks.TerrainRecipe{version:1,seed:7,width:32,depth:16,height:16}
+        let a=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+        let b=vloodx.chunks.RegionBounds{x0:1,y0:0,z0:0,x1:1,y1:0,z1:0}
+        let .Some(s)=vloodx.chunks.seeded_session_new(r,a,2) else {assert false;return}
+        for y in 5..10 {for x in 6..12 {for z in 9..12 {
+            if vloodx.chunks.seeded_session_get(s,x,y,z) is .Some(c) {if c.material!=0 {assert vloodx.chunks.seeded_session_erase(mut s,x,y,z)}}
+        }}}
+        assert vloodx.chunks.seeded_session_put(mut s,8,7,10,3)
+        assert vloodx.chunks.seeded_liquid_patch_open(mut s,a)
+        assert vloodx.chunks.seeded_liquid_patch_inject(mut s,9,7,10)
+        let v=PerspectiveView{width:1,height:1,origin_m:vloodx.contact3d.v(3.75,3.625,5.125),forward:vloodx.contact3d.v(1.0,0.0,0.0),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:50.0,near_m:0.0,far_m:5.0,surface_materials:true,shadows:false}
+        let live=Vec.filled(6,0u64)
+        assert seeded_perspective_preview_words_journal(mut s,v,[],mut live).is_some()
+        assert live[1]==1 && live[2]>=vloodx.chunks.SEEDED_WATER_BASE && live[3]==3
+        let .Some(water)=vloodx.chunks.seeded_liquid_patch_snapshot(s) else {assert false;return}
+        let .Some(plan)=vloodx.chunks.seeded_session_prepare(s,b) else {assert false;return}
+        let .Some(out)=vloodx.chunks.seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]) else {assert false;return}
+        assert out.outgoing.len()==1
+        let .Some(coldstats)=vloodx.chunks.seeded_liquid_patch_stats(s) else {assert false;return}
+        assert !coldstats.resident && coldstats.injected_roots==1 && coldstats.mass_kg==250.0
+        let .Some(coldstate)=vloodx.chunks.seeded_session_save(s) else {assert false;return}
+        assert vloodx.chunks.seeded_liquid_patch_step(mut s) && vloodx.chunks.seeded_session_save(s)==.Some(coldstate.clone())
+        let cold=Vec.filled(6,0u64)
+        assert seeded_perspective_preview_words_journal(mut s,v,out.outgoing,mut cold).is_some()
+        assert cold[1]==3 && cold[2]==0 && cold[3]==3 && cold[4]==live[4] && cold[5]==live[5]
+        let .Some(pick)=seeded_perspective_pick(s,v,0,0) else {assert false;return}
+        assert pick.kind==2 && pick.id==0
+        let .Some(copy)=vloodx.chunks.seeded_session_load(coldstate.clone()) else {assert false;return}
+        assert vloodx.chunks.seeded_session_save(copy)==.Some(coldstate)
+        let .Some(back)=vloodx.chunks.seeded_session_prepare(copy,a) else {assert false;return}
+        assert vloodx.chunks.seeded_session_switch(mut copy,a,back.world_version,back.tick,back.token,[out.outgoing[0].packet.clone()]).is_some()
+        let .Some(restored)=vloodx.chunks.seeded_liquid_patch_snapshot(copy) else {assert false;return}
+        assert std.json.encode(restored)==std.json.encode(water)
+        let again=Vec.filled(6,0u64)
+        assert seeded_perspective_preview_words_journal(mut copy,v,[],mut again).is_some()
+        assert again==live
     }
 }
