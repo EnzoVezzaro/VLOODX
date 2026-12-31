@@ -36,6 +36,7 @@ pub fn norm(a:Vec3)->f64 { dot(a,a).sqrt() }
 priv fn valid(x:f64)->bool { x>=-1000000.0 && x<=1000000.0 }
 priv fn vec_valid(a:Vec3)->bool { valid(a.x)&&valid(a.y)&&valid(a.z) }
 
+@inline(always)
 pub fn sphere(position:Vec3,velocity:Vec3,radius:f64,mass:f64)->Option<Body> {
     if !vec_valid(position)||!vec_valid(velocity)||!(radius>=0.0001&&radius<=100.0)||!(mass>=0.000001&&mass<=1000000.0) {
         return .None
@@ -66,7 +67,12 @@ priv fn impulse(b:Body,r:Vec3,p:Vec3)->Body {
 // Unit normal points A->B. Caller provides contact point and nonnegative
 // penetration from narrowphase. Impulses are equal and opposite, friction
 // uses the Coulomb bound. No angular inertia is invented for static bodies.
+@inline(always)
 pub fn resolve(a:Body,b:Body,point:Vec3,normal:Vec3,penetration:f64,restitution:f64,friction:f64)->Option<Pair> {
+    resolve_mode(a,b,point,normal,penetration,restitution,friction,true)
+}
+@inline(always)
+priv fn resolve_mode(a:Body,b:Body,point:Vec3,normal:Vec3,penetration:f64,restitution:f64,friction:f64,shortcut:bool)->Option<Pair> {
     if !vec_valid(point)||!vec_valid(normal)||!(penetration>=0.0&&penetration<=100.0)
         ||!(restitution>=0.0&&restitution<=1.0)||!(friction>=0.0&&friction<=2.0) { return .None }
     let total=a.inv_mass+b.inv_mass
@@ -89,10 +95,24 @@ pub fn resolve(a:Body,b:Body,point:Vec3,normal:Vec3,penetration:f64,restitution:
         let tv=sub(after,mul(normal,dot(after,normal)))
         let speed=norm(tv)
         if speed>0.0000001 {
-            let tangent=mul(tv,1.0/speed)
-            let raw=-speed/denom(aa,bb,ra,rb,tangent)
-            jt=std.num.max(-friction*j,std.num.min(friction*j,raw))
-            let p2=mul(tangent,jt)
+            // For valid bounded inertias, the tangent denominator is
+            // positive and finite. Its negative impulse clamps to signed
+            // zero when friction is zero. Preserve the original sign bits
+            // and zero-impulse writes; skip normalization/denominator only
+            // on this proven domain, with generic fallback otherwise.
+            let safe_zero=shortcut && friction==0.0 && std.f64.is_finite(speed) && std.f64.is_finite(j) && j>=0.0 &&
+                aa.inv_mass>=0.0 && aa.inv_mass<=1000000.0 && bb.inv_mass>=0.0 && bb.inv_mass<=1000000.0 &&
+                aa.inv_inertia>=0.0 && aa.inv_inertia<=1e15 && bb.inv_inertia>=0.0 && bb.inv_inertia<=1e15 &&
+                total>0.0 && vec_valid(ra) && vec_valid(rb)
+            let p2=if safe_zero {
+                jt=std.num.max(-friction*j,std.num.min(friction*j,-1.0))
+                mul(tv,jt)
+            }else{
+                let tangent=mul(tv,1.0/speed)
+                let raw=-speed/denom(aa,bb,ra,rb,tangent)
+                jt=std.num.max(-friction*j,std.num.min(friction*j,raw))
+                mul(tangent,jt)
+            }
             aa=impulse(aa,ra,mul(p2,-1.0))
             bb=impulse(bb,rb,p2)
         }
@@ -362,4 +382,50 @@ test "independent resize separates size from center; subsequent native AABB cont
     let .Some(hit)=cube_contact(large,b,0.0,0.0) else {assert false;return}
     assert hit.a.id==1 && hit.b.id==2
     assert near(hit.b.body.position.x-hit.a.body.position.x,0.375,0.000001)
+}
+
+priv fn contact_bits(a:Body,b:Body)->bool {
+    for x in [a.position.x,a.position.y,a.position.z,a.velocity.x,a.velocity.y,a.velocity.z,a.omega.x,a.omega.y,a.omega.z,a.inv_mass,a.inv_inertia,a.radius] {
+        if !std.f64.is_finite(x) {return false}
+    }
+    let aa=[a.position.x,a.position.y,a.position.z,a.velocity.x,a.velocity.y,a.velocity.z,a.omega.x,a.omega.y,a.omega.z,a.inv_mass,a.inv_inertia,a.radius]
+    let bb=[b.position.x,b.position.y,b.position.z,b.velocity.x,b.velocity.y,b.velocity.z,b.omega.x,b.omega.y,b.omega.z,b.inv_mass,b.inv_inertia,b.radius]
+    for i in 0..aa.len() {if std.f64.to_bits(aa[i])!=std.f64.to_bits(bb[i]) {return false}}
+    true
+}
+
+test "zero-friction contact shortcut preserves exact signed-zero impulse writes" {
+    for sign in [-1.0f64,1.0] {
+        for vf in [0.0f64,-0.0,0.01,-0.2,0.4] {
+            for friction in [0.0f64,-0.0,0.2] {
+                let .Some(a)=sphere(v(0.0,-0.0,0.0),v(sign,-0.0,vf),0.15,2.0) else{assert false;return}
+                let .Some(b)=sphere(v(sign*0.29,0.0,0.0),v(-sign,vf,-0.0),0.15,1.0) else{assert false;return}
+                a.omega=v(vf,-vf,-0.0);b.omega=v(-vf,vf,0.0)
+                let point=v(sign*0.145,0.01,-0.02)
+                let normal=v(sign,0.0,-0.0)
+                let .Some(x)=resolve_mode(a,b,point,normal,0.01,0.0,friction,false) else{assert false;return}
+                let .Some(y)=resolve_mode(a,b,point,normal,0.01,0.0,friction,true) else{assert false;return}
+                assert contact_bits(x.a,y.a) && contact_bits(x.b,y.b)
+                assert std.f64.to_bits(x.normal_impulse)==std.f64.to_bits(y.normal_impulse)
+                assert std.f64.to_bits(x.tangent_impulse)==std.f64.to_bits(y.tangent_impulse)
+            }
+        }
+    }
+}
+
+test "zero-friction shortcut preserves static reaction and leaves excess inertia on the generic path" {
+    for inertia in [0.0f64,2.0e15] {
+        for restitution in [0.0f64,0.75] {
+            let .Some(a)=sphere(v(0.0,0.0,0.0),v(1.0,-0.2,-0.0),0.15,2.0) else{assert false;return}
+            let b=static_body(v(0.29,0.0,0.0))
+            b.inv_inertia=inertia
+            let point=v(0.145,0.02,0.01)
+            let normal=v(1.0,-0.0,0.0)
+            let .Some(x)=resolve_mode(a,b,point,normal,0.01,restitution,0.0,false) else{assert false;return}
+            let .Some(y)=resolve_mode(a,b,point,normal,0.01,restitution,0.0,true) else{assert false;return}
+            assert contact_bits(x.a,y.a) && contact_bits(x.b,y.b)
+            assert std.f64.to_bits(x.normal_impulse)==std.f64.to_bits(y.normal_impulse)
+            assert std.f64.to_bits(x.tangent_impulse)==std.f64.to_bits(y.tangent_impulse)
+        }
+    }
 }
