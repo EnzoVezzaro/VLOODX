@@ -1,0 +1,154 @@
+namespace vloodx.vof_coupled_projection
+
+// Single-phase component momentum transport on the swept MAC dual
+// volumes. The caller supplies the old component velocity and donor
+// velocity at the trimmed boundary; pressure/traction are not applied.
+@derive(Copy)
+priv struct MomentumIncoming {donor:u64,mass_kg:f64}
+@derive(std.Json)
+pub struct DualMomentumTransport {pub transport_velocity_ms:Vec<f64>,pub momentum_flux_kg_ms:Vec<f64>,pub boundary_momentum_kg_ms:Vec<f64>,pub momentum_before_kg_ms:f64,pub momentum_after_kg_ms:f64,pub net_boundary_momentum_kg_ms:f64,pub max_mass_residual_kg:f64,pub max_local_momentum_residual_kg_ms:f64,pub global_momentum_residual_kg_ms:f64,pub kinetic_before_j:f64,pub kinetic_after_j:f64,pub boundary_energy_j:f64,pub time_dissipation_j:f64,pub face_dissipation_j:f64,pub boundary_dissipation_j:f64,pub energy_identity_residual_j:f64,pub max_velocity_bound_error_ms:f64,pub iterations:u64}
+priv fn dual_momentum_transport(g:SpaceTimeGeometry,lift:DualFluxLift,density:f64,old:Vec<f64>,boundary_velocity:Vec<f64>)->Option<DualMomentumTransport> {
+    let count=g.old_volume_m3.len()
+    if !finite(density) || density<=0.0 || density>20000.0 || old.len()!=count || boundary_velocity.len()!=count || lift.boundary_influx_m3.len()!=count || lift.face_flux_m3.len()!=g.faces.len() {return .None}
+    let incoming:Vec<Vec<MomentumIncoming>>=[]
+    let out:Vec<f64>=Vec.filled(count,0.0)
+    let net:Vec<f64>=Vec.filled(count,0.0)
+    let rhs:Vec<f64>=Vec.filled(count,0.0)
+    let diag:Vec<f64>=Vec.filled(count,0.0)
+    let u:Vec<f64>=Vec.filled(count,0.0)
+    let lower=0.0;let upper=0.0;let seen=false
+    for i in 0..count {
+        if !finite(old[i]) || !finite(boundary_velocity[i]) || abs(old[i])>1000.0 || abs(boundary_velocity[i])>1000.0 {return .None}
+        incoming.push([])
+        let mo=density*g.old_volume_m3[i]
+        rhs[i]=mo*old[i]
+        if mo>0.0 {
+            u[i]=old[i]
+            if !seen {lower=old[i];upper=old[i];seen=true}else{lower=min(lower,old[i]);upper=max(upper,old[i])}
+        }
+        let q=density*lift.boundary_influx_m3[i]
+        net[i]+=q
+        if q>0.0 {
+            rhs[i]+=q*boundary_velocity[i]
+            if !seen {lower=boundary_velocity[i];upper=boundary_velocity[i];seen=true}else{lower=min(lower,boundary_velocity[i]);upper=max(upper,boundary_velocity[i])}
+        }else {out[i]-=q}
+    }
+    if !seen {return .None}
+    let scale_u=max(1.0,max(abs(lower),abs(upper)))
+    for j in 0..g.faces.len() {
+        let f=g.faces[j];let q=density*lift.face_flux_m3[j]
+        if q==0.0 {continue}
+        let donor=if q>0.0 {f.low}else{f.high}
+        let recv=if q>0.0 {f.high}else{f.low}
+        let m=abs(q)
+        out[donor]+=m;net[donor]-=m;net[recv]+=m
+        incoming[recv].push(MomentumIncoming{donor,mass_kg:m})
+    }
+    let cell_mass=density*g.dx_m*g.dx_m*g.dx_m
+    let mass_tol=1e-10*cell_mass
+    let max_mass_error=0.0
+    for i in 0..count {
+        let mn=density*g.new_volume_m3[i];let mo=density*g.old_volume_m3[i]
+        max_mass_error=max(max_mass_error,abs(mn-mo-net[i]))
+        diag[i]=mn+out[i]
+        if diag[i]==0.0 && (rhs[i]!=0.0 || incoming[i].len()!=0) {return .None}
+    }
+    if max_mass_error>mass_tol {return .None}
+    let iterations=0u64;let residual=1.0
+    while residual>1e-10*scale_u && iterations<4096 {
+        for i in 0..count {
+            if diag[i]<=0.0 {continue}
+            let p=rhs[i]
+            for f in incoming[i] {p+=f.mass_kg*u[f.donor]}
+            u[i]=p/diag[i]
+            if !finite(u[i]) {return .None}
+        }
+        residual=0.0
+        for i in 0..count {
+            if diag[i]<=0.0 {continue}
+            let p=rhs[i]
+            for f in incoming[i] {p+=f.mass_kg*u[f.donor]}
+            residual=max(residual,abs(diag[i]*u[i]-p)/diag[i])
+        }
+        iterations+=1
+    }
+    if residual>1e-10*scale_u {return .None}
+    let balance:Vec<f64>=Vec.filled(count,0.0)
+    let boundary:Vec<f64>=Vec.filled(count,0.0)
+    let flux:Vec<f64>=[]
+    let before=0.0;let after=0.0;let net_boundary=0.0
+    let eb=0.0;let ea=0.0;let boundary_energy=0.0
+    let time_diss=0.0;let face_diss=0.0;let boundary_diss=0.0;let bound_error=0.0
+    for i in 0..count {
+        let mo=density*g.old_volume_m3[i];let mn=density*g.new_volume_m3[i]
+        let q=density*lift.boundary_influx_m3[i]
+        let donor=if q>0.0 {boundary_velocity[i]}else{u[i]}
+        boundary[i]=q*donor;net_boundary+=boundary[i]
+        balance[i]=mo*old[i]+boundary[i]
+        before+=mo*old[i];after+=mn*u[i]
+        eb+=0.5*mo*sq(old[i]);ea+=0.5*mn*sq(u[i]);boundary_energy+=0.5*q*sq(donor)
+        time_diss+=0.5*mo*sq(u[i]-old[i])
+        if q>0.0 {boundary_diss+=0.5*q*sq(u[i]-donor)}
+        if mn>0.0 {bound_error=max(bound_error,max(0.0,max(lower-u[i],u[i]-upper)))}
+    }
+    for j in 0..g.faces.len() {
+        let f=g.faces[j];let q=density*lift.face_flux_m3[j]
+        let donor=if q>=0.0 {f.low}else{f.high}
+        let recv=if q>=0.0 {f.high}else{f.low}
+        let p=q*u[donor]
+        flux.push(p);balance[f.low]-=p;balance[f.high]+=p
+        face_diss+=0.5*abs(q)*sq(u[recv]-u[donor])
+    }
+    let local_error=0.0
+    for i in 0..count {local_error=max(local_error,abs(balance[i]-density*g.new_volume_m3[i]*u[i]))}
+    let global_error=abs(after-before-net_boundary)
+    let energy_error=abs(ea-eb-boundary_energy+time_diss+face_diss+boundary_diss)
+    if !finite(energy_error) || bound_error>1e-8*scale_u || local_error>2e-10*cell_mass*scale_u || global_error>2e-10*cell_mass*scale_u*count.to_f64() || energy_error>2e-10*cell_mass*sq(scale_u)*count.to_f64() {return .None}
+    .Some(DualMomentumTransport{transport_velocity_ms:move u,momentum_flux_kg_ms:move flux,boundary_momentum_kg_ms:move boundary,momentum_before_kg_ms:before,momentum_after_kg_ms:after,net_boundary_momentum_kg_ms:net_boundary,max_mass_residual_kg:max_mass_error,max_local_momentum_residual_kg_ms:local_error,global_momentum_residual_kg_ms:global_error,kinetic_before_j:eb,kinetic_after_j:ea,boundary_energy_j:boundary_energy,time_dissipation_j:time_diss,face_dissipation_j:face_diss,boundary_dissipation_j:boundary_diss,energy_identity_residual_j:energy_error,max_velocity_bound_error_ms:bound_error,iterations})
+}
+pub fn transport_single_phase_dual_momentum(n:u64,cube:vloodx.vof_cube_cutcell.Cube,dz:f64,axis:u64,primal_fluxes:Vec<f64>,density:f64,old:Vec<f64>,boundary_velocity:Vec<f64>)->Option<DualMomentumTransport> {
+    let .Some(d)=dual_space_time_geometry(n,cube,dz,axis) else{return .None}
+    let .Some(lift)=lift_dual_volume_flux(n,cube,dz,axis,primal_fluxes) else{return .None}
+    dual_momentum_transport(d.local,lift,density,old,boundary_velocity)
+}
+@derive(std.Json)
+pub struct DualMomentumMeasure {pub n:u64,pub axis:u64,pub up:bool,pub uniform:bool,pub accepted:bool,pub appearing_cells:u64,pub max_uniform_error_ms:f64,pub local_momentum_error_kg_ms:f64,pub global_momentum_error_kg_ms:f64,pub max_mass_error_kg:f64,pub energy_identity_error_j:f64,pub numerical_dissipation_j:f64,pub velocity_bound_error_ms:f64,pub iterations:u64}
+pub fn measure_dual_momentum_crossing(n:u64,up:bool)->Option<Vec<DualMomentumMeasure>> {
+    let .Some(c)=sweep_measure(n,up) else{return .None}
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,c.old_center_z_m),edge_m:0.1}
+    let .Some(g)=space_time_geometry(n,cube,c.displacement_m) else{return .None}
+    if c.face_velocity_ms.len()!=g.faces.len() {return .None}
+    let primal:Vec<f64>=[]
+    for i in 0..g.faces.len() {primal.push(g.faces[i].area_m2*c.face_velocity_ms[i]*(1.0/120.0))}
+    let rows:Vec<DualMomentumMeasure>=[]
+    for axis in 0..3 {
+        let .Some(d)=dual_space_time_geometry(n,cube,c.displacement_m,axis) else{return .None}
+        let .Some(lift)=lift_dual_volume_flux(n,cube,c.displacement_m,axis,primal) else{return .None}
+        let local=d.local;let count=local.old_volume_m3.len()
+        for uniform in [true,false] {
+            let old:Vec<f64>=[];let boundary:Vec<f64>=[]
+            for i in 0..count {old.push(if uniform {0.25}else{0.02*(i%7).to_f64()-0.06});boundary.push(if uniform {0.25}else{0.05})}
+            match dual_momentum_transport(local,lift,1000.0,old,boundary) {
+                .Some(r)=>{
+                    let error=0.0
+                    if uniform {for i in 0..count {if local.new_volume_m3[i]>0.0 {error=max(error,abs(r.transport_velocity_ms[i]-0.25))}}}
+                    rows.push(DualMomentumMeasure{n,axis,up,uniform,accepted:true,appearing_cells:local.appearing_cells,max_uniform_error_ms:error,local_momentum_error_kg_ms:r.max_local_momentum_residual_kg_ms,global_momentum_error_kg_ms:r.global_momentum_residual_kg_ms,max_mass_error_kg:r.max_mass_residual_kg,energy_identity_error_j:r.energy_identity_residual_j,numerical_dissipation_j:r.time_dissipation_j+r.face_dissipation_j+r.boundary_dissipation_j,velocity_bound_error_ms:r.max_velocity_bound_error_ms,iterations:r.iterations})
+                },
+                .None=>rows.push(DualMomentumMeasure{n,axis,up,uniform,accepted:false,appearing_cells:local.appearing_cells,max_uniform_error_ms:0.0,local_momentum_error_kg_ms:0.0,global_momentum_error_kg_ms:0.0,max_mass_error_kg:0.0,energy_identity_error_j:0.0,numerical_dissipation_j:0.0,velocity_bound_error_ms:0.0,iterations:0})
+            }
+        }
+    }
+    .Some(move rows)
+}
+
+test "moving dual single phase momentum transports an actual lifted flux conservatively" {
+    let .Some(rows)=measure_dual_momentum_crossing(8,true) else {assert false;return}
+    assert rows.len()==6
+    for r in rows {
+        assert r.accepted && r.max_mass_error_kg<1e-10 && r.local_momentum_error_kg_ms<1e-9 && r.global_momentum_error_kg_ms<1e-8 && r.energy_identity_error_j<1e-9
+        assert r.velocity_bound_error_ms<1e-8
+        if r.uniform {assert r.max_uniform_error_ms<1e-8}else{assert r.numerical_dissipation_j>0.0}
+    }
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.3499),edge_m:0.1}
+    assert transport_single_phase_dual_momentum(8,cube,0.001,0,[],-1.0,[],[]).is_none()
+}
