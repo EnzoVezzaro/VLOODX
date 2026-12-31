@@ -1,0 +1,21 @@
+# Tidefall: a seamless physical open world
+
+Tidefall will be an original voxel sandbox built on Vloodx. The target is a 65.536 km square world, inspired by [MicroDuckventure's approach to procedural worlds](https://github.com/RemiFabre/microduckventure/blob/2777fb61b37fd4112e23a7f6bf95a5d9f32aa871/src/world/terrain.js), with continents, oceans, caves, settlements and materials that can change.
+
+## World contract
+
+At 0.5 m per cell and 256 m of vertical extent, the logical grid is 131,072 × 131,072 × 512 (8,796,093,022,208 positions). This is an addressable extent, not a count of live bodies. Unloaded terrain is not empty. Render distance, physical activation radius, camera zoom and physical cube size are separate controls.
+
+Today Tidefall moves between 24 × 18 × 9 m districts. Each has isolated ticks and identities; visibility, contacts and water do not cross district borders. Do not advertise seamless play until those limitations are removed.
+
+## Implementation
+
+1. **Seeded terrain.** Implement a versioned deterministic integer recipe in Blood. Generate individual 16³ chunks on demand. Initial native materialization uses existing sparse matter insertion and the ordinary checkpoint contract. Test chunk order, finite edges, exact restoration and edits. A recipe is not a replacement for a physical checkpoint.
+2. **Streaming and persistence.** Distinguish never-generated, resident, paged and explicitly edited empty cells. Reserve noncolliding stable identity domains through a reviewed checkpoint version, so load order cannot change IDs. Treat procedural regeneration as a cold-page optimization only. Preserve changed, moving, thermal and liquid matter with exact checkpoints. Validate memory quotas, atomic page transactions, rejected operations and restart.
+3. **Seamless native physics.** Native cross-region contact, pressure, temperature and movement must share the correct physical clock and ledger. No jumps between districts, invisible collisions, deleted matter or paused fluid at seams. Begin with supported dry fixtures; add mixed materials only when conservation and seam tests pass.
+4. **Continuous view.** Reuse derived terrain representation around the camera. Clipmaps, hierarchical visibility and mesh reuse are visual techniques; collision and exact picking use native physical geometry. No change to cube size, physical state or visual quality during camera movement.
+5. **Multiscale assemblies and fracture.** Objects are made of physical cubes at explicit sizes, with bonded members and material strength. Reuse the existing independent-body, microcell, oriented-contact and constraint implementations where compatible. A large intact assembly can be represented compactly, but the first true fracture must materialize bounded children without duplicate matter or overlapping geometry. Preserve constituent IDs, mass, volume, linear/angular momentum and a documented energy ledger, including damage work and dissipative loss. Test a clay vessel dropped against a floor, a wooden beam under ordinary bending, and differently sized joined cubes. Verify cracks, fragments, fine debris, stable contacts and exact save/restore. Use separate visual levels only, never simulate fragments with cosmetic particles. No generic perfect real-world physics claim.
+6. **Tidefall consumer.** Connect the game through public native SDK/MCP operations. Add smooth travel over original seeded terrain, mining/building, persistent modifications and material-specific breakage. Retain existing controls and save compatibility or version/migrate explicitly. No second engine in the client.
+7. **Benchmark.** On fixed hardware and settings report native terrain-generation throughput, memory/resident limits, traversal and page-load latency, physics step time, actual render/presentation times p50/p95/p99, frame/owner parity, checkpoint bytes, and frame-time hitches. Run repeatable same-M2 comparisons with matched Minecraft workload. 120 FPS is a goal (8.33 ms), not a guarantee.
+
+The first milestone is bounded, deterministic native terrain generation and an initial resident window. It does not yet implement live cross-region physics, persistent procedural overrides, fine fracture, or a new playable world. Keep this PR in draft until its claims match executable tests.
