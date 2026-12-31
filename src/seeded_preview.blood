@@ -49,6 +49,44 @@ pub fn seeded_preview_cell(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Option<u8> {
     .Some(terrain_layer(z,p.heights[(y-p.y0)*p.width+x-p.x0]))
 }
 
+// Cache only optical recipe heights/provenance. The visited set can only
+// grow in one live session; load creates a cold cache. A quantized center
+// carries enough padding for every actual camera position in its 16-cell
+// tile, within the existing 192-cell radius cap.
+priv struct SeededPreviewCache {
+    cx:i64
+    cy:i64
+    cz:i64
+    radius:u64
+    visited:u64
+    index:SeededPreviewIndex
+}
+priv fn copy_preview(p:SeededPreviewIndex)->SeededPreviewIndex {
+    SeededPreviewIndex{x0:p.x0,y0:p.y0,z0:p.z0,width:p.width,depth:p.depth,height:p.height,
+        cx0:p.cx0,cy0:p.cy0,cz0:p.cz0,chunk_width:p.chunk_width,chunk_depth:p.chunk_depth,chunk_height:p.chunk_height,
+        heights:p.heights.clone(),virgin:p.virgin.clone()}
+}
+priv fn preview_tile_center(x:i64)->i64 {
+    (x.to_f64()/16.0).floor().to_i64()*16+8
+}
+pub fn seeded_preview_index_cached(mut s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64)->Option<SeededPreviewIndex> {
+    if radius<1 || radius>192 {return .None}
+    let padded=radius<=184
+    let x=if padded {preview_tile_center(cx)}else{cx}
+    let y=if padded {preview_tile_center(cy)}else{cy}
+    let z=if padded {preview_tile_center(cz)}else{cz}
+    let r=if padded {radius+8}else{radius}
+    if s.preview_cache is .Some(c) {
+        if c.cx==x && c.cy==y && c.cz==z && c.radius==r && c.visited==s.visited.len() {
+            return .Some(copy_preview(c.index))
+        }
+    }
+    let .Some(index)=seeded_preview_index(s,x,y,z,r) else {return .None}
+    let out=copy_preview(index)
+    s.preview_cache=.Some(SeededPreviewCache{cx:x,cy:y,cz:z,radius:r,visited:s.visited.len(),index:move index})
+    .Some(move out)
+}
+
 test "native genesis preview never reconstructs visited and erased chunks" {
     let r=TerrainRecipe{version:1,seed:7,width:48,depth:16,height:16}
     let a=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
@@ -66,4 +104,25 @@ test "native genesis preview never reconstructs visited and erased chunks" {
     assert seeded_preview_cell(next,0,0,0).is_none() && seeded_preview_cell(next,16,0,0).is_none()
     assert seeded_preview_cell(next,32,0,0)==terrain_material(r,32,0,0)
     assert seeded_session_save(s)==.Some(after)
+}
+
+test "native genesis preview cache invalidates newly visited provenance and stays cold on restart" {
+    let r=TerrainRecipe{version:1,seed:7,width:48,depth:16,height:16}
+    let a=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    let b=RegionBounds{x0:1,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,a,2) else {assert false;return}
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    let .Some(first)=seeded_preview_index_cached(mut s,16,1,1,32) else {assert false;return}
+    let .Some(second)=seeded_preview_index_cached(mut s,17,2,2,32) else {assert false;return}
+    assert seeded_preview_cell(first,16,0,0)==seeded_preview_cell(second,16,0,0)
+    assert seeded_preview_cell(second,16,0,0).is_some() && seeded_session_save(s)==.Some(before)
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    assert seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]).is_some()
+    let .Some(after)=seeded_preview_index_cached(mut s,17,2,2,32) else {assert false;return}
+    assert seeded_preview_cell(after,16,0,0).is_none() && seeded_preview_cell(after,32,0,0).is_some()
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(cp.clone()) else {assert false;return}
+    assert copy.preview_cache.is_none()
+    let .Some(restored)=seeded_preview_index_cached(mut copy,17,2,2,32) else {assert false;return}
+    assert seeded_preview_cell(restored,16,0,0).is_none() && seeded_session_save(copy)==.Some(cp)
 }
