@@ -1,0 +1,547 @@
+namespace vloodx.chunks
+
+// Fixed-pressure dilute vapor parcel transport. The same 15.625 kg water
+// identity leaves the liquid field; SI enthalpy, position and momentum
+// are preserved. The gas marker is not a rigid volume or pressure solver.
+priv const VAPOR_LATENT_MJ:i64=35265625000
+priv const VAPOR_ZERO_MJ:i64=40495625000
+priv const VAPOR_CP_MJ_K:i64=31187500
+priv const VAPOR_MAX_MJ:i64=43614375000
+priv const VAPOR_CAPACITY:u64=256
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SeededVaporParcel {
+    identity:SeededWaterIdentity
+    x:f64
+    y:f64
+    z:f64
+    vx:f64
+    vy:f64
+    vz:f64
+}
+priv fn vapor_index(p:SeededLiquidPatch,id:u64)->Option<u64> {
+    for i in 0..p.vapor.len() {if p.vapor[i].identity.id==id {return .Some(i)}}
+    .None
+}
+priv fn vapor_fits(w:World,b:RegionBounds,q:SeededVaporParcel)->bool {
+    q.x>=b.x0.to_f64()*8.0 && q.y>=b.y0.to_f64()*8.0 && q.z>=b.z0.to_f64()*8.0 &&
+    q.x<(b.x1+1).to_f64()*8.0 && q.y<(b.y1+1).to_f64()*8.0 && q.z<(b.z1+1).to_f64()*8.0 &&
+    q.x<w.width.to_f64()*0.5 && q.y<w.depth.to_f64()*0.5 && q.z<w.height.to_f64()*0.5
+}
+priv fn vapor_phase_bounds(w:World,p:SeededLiquidPatch)->bool {
+    if p.vapor.len()>VAPOR_CAPACITY {return false}
+    for q in p.vapor {
+        if !vapor_fits(w,p.bounds,q) || !std.f64.is_finite(q.vx) || !std.f64.is_finite(q.vy) || !std.f64.is_finite(q.vz) ||
+           std.f64.abs(q.vx)>20.0 || std.f64.abs(q.vy)>20.0 || std.f64.abs(q.vz)>20.0 {return false}
+    }
+    true
+}
+priv fn vapor_prepare(s:SeededSession,p:SeededLiquidPatch,i:u64)->Option<SeededVaporParcel> {
+    if p.vapor.len()>=VAPOR_CAPACITY || i>=p.active.len() {return .None}
+    let .Some(q)=vloodx.particle_fluid.position_at(p.fluid,i) else {return .None}
+    let .Some(v)=vloodx.particle_fluid.velocity_at(p.fluid,i) else {return .None}
+    let f=SeededVaporParcel{identity:p.active[i],x:q.x+p.bounds.x0.to_f64()*8.0,y:q.y+p.bounds.y0.to_f64()*8.0,z:q.z+p.bounds.z0.to_f64()*8.0,vx:v.x,vy:v.y,vz:v.z}
+    if !vapor_fits(s.world,p.bounds,f) {return .None}
+    .Some(f)
+}
+priv fn vapor_insert(mut p:SeededLiquidPatch,i:u64,q:SeededVaporParcel)->bool {
+    if vloodx.particle_fluid.take_at(mut p.fluid,i).is_none() {return false}
+    p.active[i]=p.active[p.active.len()-1]
+    let _=p.active.pop() ?? q.identity
+    p.vapor.push(q)
+    vloodx.particle_fluid.refresh_contact_density(mut p.fluid)
+    true
+}
+priv fn gas_segment_box(a:SeededVaporParcel,b:SeededVaporParcel,x:f64,y:f64,z:f64,w:f64,d:f64,h:f64)->bool {
+    let p=[a.x,a.y,a.z];let q=[b.x,b.y,b.z];let lo=[x,y,z];let hi=[x+w,y+d,z+h]
+    let enter=0.0;let exit=1.0
+    for k in 0..3 {
+        let v=q[k]-p[k]
+        if v==0.0 {if p[k]<=lo[k] || p[k]>=hi[k] {return false}}
+        else {
+            let t0=(lo[k]-p[k])/v;let t1=(hi[k]-p[k])/v
+            enter=std.num.max(enter,std.num.min(t0,t1));exit=std.num.min(exit,std.num.max(t0,t1))
+            if enter>=exit {return false}
+        }
+    }
+    enter<exit
+}
+priv fn gas_segment_clear(s:SeededSession,p:SeededLiquidPatch,a:SeededVaporParcel,b:SeededVaporParcel)->bool {
+    if !vapor_fits(s.world,p.bounds,b) {return false}
+    let x0=(std.num.min(a.x,b.x)*2.0).floor().to_u64()
+    let y0=(std.num.min(a.y,b.y)*2.0).floor().to_u64()
+    let z0=(std.num.min(a.z,b.z)*2.0).floor().to_u64()
+    let x1=std.num.min(s.world.width,(std.num.max(a.x,b.x)*2.0).floor().to_u64()+1)
+    let y1=std.num.min(s.world.depth,(std.num.max(a.y,b.y)*2.0).floor().to_u64()+1)
+    let z1=std.num.min(s.world.height,(std.num.max(a.z,b.z)*2.0).floor().to_u64()+1)
+    for z in z0..z1 {for y in y0..y1 {for x in x0..x1 {
+        let .Some(c)=get(s.world,x,y,z) else {return false}
+        if c.material!=0 && c.material!=3 {
+            let high=0.5-if c.material==8 {seeded_session_depression(s,x,y,z)}else{0.0}
+            if gas_segment_box(a,b,x.to_f64()*0.5,y.to_f64()*0.5,z.to_f64()*0.5,0.5,0.5,high) {return false}
+        }
+    }}}
+    for f in s.fragments.pieces {
+        let e=seeded_fragment_edge(f)
+        if gas_segment_box(a,b,f.x,f.y,f.z,e,e,e) {return false}
+    }
+    for f in p.ice {
+        let r=seeded_ice_edge()*0.5
+        if gas_segment_box(a,b,f.x-r,f.y-r,f.z-r,r*2.0,r*2.0,r*2.0) {return false}
+    }
+    true
+}
+// Condensed liquid has its actual solver radius; never insert into a
+// solid or unavailable cell, or through an existing ice/dry box.
+priv fn gas_condense_clear(s:SeededSession,p:SeededLiquidPatch,a:SeededVaporParcel)->bool {
+    let r=0.25*0.35
+    if a.x<r || a.y<r || a.z<r || a.x+r>s.world.width.to_f64()*0.5 || a.y+r>s.world.depth.to_f64()*0.5 || a.z+r>s.world.height.to_f64()*0.5 {return false}
+    for z in ((a.z-r)*2.0).floor().to_u64()..((a.z+r)*2.0).ceil().to_u64() {
+        for y in ((a.y-r)*2.0).floor().to_u64()..((a.y+r)*2.0).ceil().to_u64() {
+            for x in ((a.x-r)*2.0).floor().to_u64()..((a.x+r)*2.0).ceil().to_u64() {
+                let .Some(c)=get(s.world,x,y,z) else {return false}
+                if c.material==0 || c.material==3 {continue}
+                let height=0.5-if c.material==8 {seeded_session_depression(s,x,y,z)}else{0.0}
+                if vapor_sphere_box(a,x.to_f64()*0.5,y.to_f64()*0.5,z.to_f64()*0.5,0.5,0.5,height) {return false}
+            }
+        }
+    }
+    for f in s.fragments.pieces {
+        let e=seeded_fragment_edge(f)
+        if vapor_sphere_box(a,f.x,f.y,f.z,e,e,e) {return false}
+    }
+    for f in p.ice {let e=seeded_ice_edge();let r=e*0.5
+        if vapor_sphere_box(a,f.x-r,f.y-r,f.z-r,e,e,e) {return false}}
+    true
+}
+priv fn vapor_sphere_box(a:SeededVaporParcel,x:f64,y:f64,z:f64,w:f64,d:f64,h:f64)->bool {
+    let r=0.25*0.35
+    let dx=a.x-std.num.max(x,std.num.min(x+w,a.x))
+    let dy=a.y-std.num.max(y,std.num.min(y+d,a.y))
+    let dz=a.z-std.num.max(z,std.num.min(z+h,a.z))
+    dx*dx+dy*dy+dz*dz<r*r
+}
+priv fn vapor_condense(s:SeededSession,mut p:SeededLiquidPatch,i:u64)->bool {
+    let a=p.vapor[i]
+    if !gas_condense_clear(s,p,a) {return false}
+    let q=liquid_vec(a.x-p.bounds.x0.to_f64()*8.0,a.y-p.bounds.y0.to_f64()*8.0,a.z-p.bounds.z0.to_f64()*8.0)
+    if !vloodx.particle_fluid.add(mut p.fluid,q,liquid_vec(a.vx,a.vy,a.vz)) {return false}
+    p.active.push(a.identity)
+    let _=p.vapor.swap_remove(i) ?? a
+    vloodx.particle_fluid.refresh_contact_density(mut p.fluid)
+    true
+}
+priv fn vapor_advance(s:SeededSession,mut p:SeededLiquidPatch) {
+    let .Some(t)=p.thermal else {return}
+    let dt:f64=1.0/120.0
+    for i in 0..p.vapor.len() {
+        let a=p.vapor[i];let temp=phase_temperature(t.energy_mj[a.identity.id-SEEDED_WATER_BASE-1])
+        let q=a
+        q.vx*=1.0-2.0*dt;q.vy*=1.0-2.0*dt
+        q.vz=q.vz*(1.0-2.0*dt)+s.gravity_m_s2*std.num.max(0.0,1.0-293.15/(temp+273.15))*dt
+        let speed=(q.vx*q.vx+q.vy*q.vy+q.vz*q.vz).sqrt()
+        if speed>6.0 {let k=6.0/speed;q.vx*=k;q.vy*=k;q.vz*=k}
+        for axis in 0..3 {
+            let trial=q
+            if axis==0 {trial.x+=q.vx*dt}else if axis==1 {trial.y+=q.vy*dt}else{trial.z+=q.vz*dt}
+            if gas_segment_clear(s,p,q,trial) {q=trial}
+            else if axis==0 {q.vx=0.0}else if axis==1 {q.vy=0.0}else{q.vz=0.0}
+        }
+        p.vapor[i]=q
+    }
+}
+
+priv fn thermal_has_vapor(t:SeededLiquidThermalState)->bool {
+    for e in t.energy_mj {if e>WATER_ENERGY_MAX {return true}}
+    false
+}
+priv fn vapor_volume_m3(e:i64)->f64 {
+    // Ideal-gas *reference* volume at declared atmospheric pressure;
+    // no assertion of spatial pressure or mechanical volume confinement.
+    15.625*461.5*(phase_temperature(e)+273.15)/101325.0
+}
+priv fn vapor_total_reference_volume(p:SeededLiquidPatch)->f64 {
+    let .Some(t)=p.thermal else {return 0.0}
+    let total=0.0
+    for q in p.vapor {total+=vapor_volume_m3(t.energy_mj[q.identity.id-SEEDED_WATER_BASE-1])}
+    total
+}
+pub fn seeded_vapor_count(s:SeededSession)->u64 {
+    if s.liquid is .Some(p) {return p.vapor.len()}
+    0
+}
+@derive(Copy)
+pub struct SeededVaporView {
+    pub id:u64
+    pub x:f64
+    pub y:f64
+    pub z:f64
+    pub mass_kg:f64
+    pub reference_volume_m3:f64
+    pub diagnostic_radius_m:f64
+    pub resident:bool
+}
+pub fn seeded_vapor_view(s:SeededSession,i:u64)->Option<SeededVaporView> {
+    let .Some(p)=s.liquid else {return .None}
+    let .Some(t)=p.thermal else {return .None}
+    if i>=p.vapor.len() {return .None}
+    let q=p.vapor[i]
+    let volume=vapor_volume_m3(t.energy_mj[q.identity.id-SEEDED_WATER_BASE-1])
+    let radius:f64=1.0
+    let v=volume*3.0/(4.0*3.141592653589793)
+    for _ in 0..10 {radius=(2.0*radius+v/(radius*radius))/3.0}
+    .Some(SeededVaporView{id:q.identity.id,x:q.x,y:q.y,z:q.z,mass_kg:15.625,
+        reference_volume_m3:volume,diagnostic_radius_m:radius,resident:liquid_resident(s,p.bounds)})
+}
+priv fn vapor_complete_transitions(s:SeededSession,mut p:SeededLiquidPatch,t:SeededLiquidThermalState) {
+    if !thermal_has_vapor(t) && p.vapor.len()==0 {return}
+    let i=0u64
+    while i<p.active.len() {
+        let a=p.active[i].id-SEEDED_WATER_BASE-1
+        if t.energy_mj[a]==VAPOR_ZERO_MJ {
+            if vapor_prepare(s,p,i) is .Some(q) {if vapor_insert(mut p,i,q) {continue}}
+        }
+        i+=1
+    }
+    i=0
+    while i<p.vapor.len() {
+        let a=p.vapor[i].identity.id-SEEDED_WATER_BASE-1
+        if t.energy_mj[a]==WATER_ENERGY_MAX && vapor_condense(s,mut p,i) {continue}
+        i+=1
+    }
+}
+priv fn vapor_ambient_exchange(mut p:SeededLiquidPatch,mut t:SeededLiquidThermalState,dt_ms:u64) {
+    // Declared 20 C ambient boundary, same lumped heat exchange as mixed
+    // vapor reference. The actual input/output is recorded in the common
+    // external energy ledger. Ambient volume and pressure are not solved.
+    for q in p.vapor {
+        let a=q.identity.id-SEEDED_WATER_BASE-1
+        let e=t.energy_mj[a]
+        let amount=std.num.min(e-WATER_ENERGY_MAX,(20.0*15.625*std.num.max(0.0,phase_temperature(e)-20.0)*dt_ms.to_f64()).floor().to_i64())
+        if amount>0 {t.energy_mj[a]-=amount;t.external_mj-=amount}
+    }
+}
+
+test "native boiling stores latent heat then transfers original water identity to actual vapor" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3) && seeded_liquid_patch_open(mut s,b)
+    let id=SEEDED_WATER_BASE+1
+    let partial=WATER_ENERGY_MAX+VAPOR_LATENT_MJ/2
+    assert seeded_liquid_apply_heat(mut s,id,partial)
+    let .Some(phase)=seeded_water_phase(s,id) else {assert false;return}
+    assert phase.phase==3 && phase.latent_vapor_permille==500 && phase.temperature_mc==100000
+    assert seeded_liquid_count(s)==8 && seeded_vapor_count(s)==0
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(cp) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(cp.clone())
+    let .Ok(env)=try std.json.decode<CheckpointEnvelope>(cp) else {assert false;return}
+    let .Ok(v10)=try std.json.decode<SeededSessionSaveV10>(env.payload) else {assert false;return}
+    assert v10.version==10 && v10.vapor.len()==0
+    assert seeded_liquid_apply_heat(mut copy,id,VAPOR_LATENT_MJ/2)
+    let .Some(gas)=seeded_water_phase(copy,id) else {assert false;return}
+    assert gas.phase==14 && gas.latent_vapor_permille==1000 && gas.mass_kg==15.625 && gas.temperature_mc==100000
+    assert gas.volume_m3>26.0 && gas.volume_m3<27.0 && seeded_liquid_count(copy)==7 && seeded_vapor_count(copy)==1
+    let .Some(pos)=seeded_vapor_view(copy,0) else {assert false;return}
+    assert pos.id==id && pos.resident
+    let .Some(receipt)=seeded_liquid_patch_stats(copy) else {assert false;return}
+    assert receipt.mass_kg==125.0
+    for _ in 0..24 {assert seeded_liquid_patch_step(mut copy)}
+    let .Some(after)=seeded_vapor_view(copy,0) else {assert false;return}
+    assert after.z>pos.z && after.id==id
+    let .Some(ledger)=seeded_liquid_thermal_stats(copy) else {assert false;return}
+    assert ledger.residual_mj==0 && ledger.total_energy_mj==VAPOR_ZERO_MJ
+    let .Some(saved)=seeded_session_save(copy) else {assert false;return}
+    let .Some(restart)=seeded_session_load(saved) else {assert false;return}
+    assert seeded_session_save(restart)==.Some(saved)
+    assert seeded_liquid_patch_step(mut copy) && seeded_liquid_patch_step(mut restart)
+    assert seeded_session_save(copy)==seeded_session_save(restart)
+}
+
+test "native fixed atmosphere cools vapor through latent endpoint into actual condensed liquid" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3) && seeded_liquid_patch_open(mut s,b)
+    let id=SEEDED_WATER_BASE+1
+    assert seeded_liquid_apply_heat(mut s,id,VAPOR_ZERO_MJ)
+    for _ in 0..120 {assert seeded_liquid_patch_step(mut s)}
+    assert seeded_liquid_apply_heat(mut s,id,-VAPOR_LATENT_MJ+1)
+    let .Some(before)=seeded_water_phase(s,id) else {assert false;return}
+    assert before.phase==14 && before.temperature_mc==100000 && before.energy_mj==WATER_ENERGY_MAX+1
+    let .Some(ledger)=seeded_liquid_thermal_stats(s) else {assert false;return}
+    for _ in 0..12 {assert seeded_liquid_patch_step(mut s)}
+    let .Some(n)=seeded_liquid_thermal_step(mut s,100) else {assert false;return}
+    let .Some(after)=seeded_water_phase(s,id) else {assert false;return}
+    assert after.phase==3 && after.mass_kg==15.625 && after.energy_mj==WATER_ENERGY_MAX
+    assert seeded_vapor_count(s)==0 && seeded_liquid_count(s)==8
+    let .Some(end)=seeded_liquid_thermal_stats(s) else {assert false;return}
+    assert end.total_energy_mj==ledger.total_energy_mj-1 && end.external_heat_mj==ledger.external_heat_mj-1 && end.residual_mj==0
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(saved)
+}
+
+test "native vapor has no buoyant rise in zero gravity" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3) && seeded_liquid_patch_open(mut s,b)
+    assert seeded_session_set_gravity(mut s,0.0) && seeded_liquid_apply_heat(mut s,SEEDED_WATER_BASE+1,VAPOR_ZERO_MJ)
+    let .Some(before)=seeded_vapor_view(s,0) else {assert false;return}
+    for _ in 0..24 {assert seeded_liquid_patch_step(mut s)}
+    let .Some(after)=seeded_vapor_view(s,0) else {assert false;return}
+    assert after.x==before.x && after.y==before.y && after.z==before.z
+}
+
+
+pub fn seeded_vapor_phase_target(mut s:SeededSession,id:u64,boil:bool)->bool {
+    let .Some(t)=seeded_water_phase(s,id) else {return false}
+    if boil && t.phase!=3 || !boil && t.phase!=14 {return false}
+    let goal=if boil {VAPOR_ZERO_MJ}else{WATER_ENERGY_MAX}
+    seeded_liquid_apply_heat(mut s,id,goal-t.energy_mj)
+}
+
+// Characteristic local gas thermal contact. The dilute reference uses
+// a two-edge (0.5 m) support around the marker, harmonic conductance,
+// straight unobstructed paths, and explicit pairwise conserved mJ.
+// This does not assert compressible flow, pressure or dew point.
+priv fn vapor_near(a:SeededVaporParcel,b:SeededVaporParcel)->bool {
+    let x=a.x-b.x;let y=a.y-b.y;let z=a.z-b.z
+    x*x+y*y+z*z<=0.5*0.5
+}
+priv fn vapor_thermal_contacts(s:SeededSession,p:SeededLiquidPatch,mut t:SeededLiquidThermalState,dt_ms:u64)->u64 {
+    if p.vapor.len()==0 {return 0}
+    let contacts=0u64
+    let kl:f64=2.0*0.025*0.6/(0.025+0.6)
+    let ki:f64=2.0*0.025*2.2/(0.025+2.2)
+    for i in 0..p.vapor.len() {
+        let q=p.vapor[i];let a=q.identity.id-SEEDED_WATER_BASE-1
+        for j in 0..p.active.len() {
+            let b=p.active[j].id-SEEDED_WATER_BASE-1
+            if phase_temperature(t.energy_mj[a])==phase_temperature(t.energy_mj[b]) {continue}
+            let .Some(v)=vloodx.particle_fluid.position_at(p.fluid,j) else {continue}
+            let target=q;target.x=v.x+p.bounds.x0.to_f64()*8.0;target.y=v.y+p.bounds.y0.to_f64()*8.0;target.z=v.z+p.bounds.z0.to_f64()*8.0
+            if vapor_near(q,target) && gas_segment_clear(s,p,q,target) && phase_pair_transfer_kind(mut t,a,b,14,3,kl,0.25,dt_ms) {contacts+=1}
+        }
+        for j in 0..p.ice.len() {
+            let f=p.ice[j];let b=f.identity.id-SEEDED_WATER_BASE-1
+            let target=q;target.x=f.x;target.y=f.y;target.z=f.z
+            // Evaluate the unobstructed path up to the nearest ice surface,
+            // not through the target collider.
+            let r=seeded_ice_edge()*0.5
+            target.x=std.num.max(f.x-r,std.num.min(f.x+r,q.x))
+            target.y=std.num.max(f.y-r,std.num.min(f.y+r,q.y))
+            target.z=std.num.max(f.z-r,std.num.min(f.z+r,q.z))
+            if vapor_near(q,target) && gas_segment_clear(s,p,q,target) && phase_pair_transfer_kind(mut t,a,b,14,13,ki,0.25,dt_ms) {contacts+=1}
+        }
+        for j in i+1..p.vapor.len() {
+            let target=p.vapor[j];let b=target.identity.id-SEEDED_WATER_BASE-1
+            if vapor_near(q,target) && gas_segment_clear(s,p,q,target) && phase_pair_transfer_kind(mut t,a,b,14,14,0.025,0.25,dt_ms) {contacts+=1}
+        }
+    }
+    contacts
+}
+
+test "native vapor water contact transfers enthalpy without artificial mass movement" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3) && seeded_liquid_patch_open(mut s,b)
+    let id=SEEDED_WATER_BASE+1
+    assert seeded_liquid_apply_heat(mut s,id,VAPOR_ZERO_MJ)
+    let .Some(p)=move s.liquid else {assert false;return}
+    s.liquid=.None
+    let .Some(t)=move p.thermal else {assert false;return};p.thermal=.None
+    let energy=t.energy_mj[0];let total=t.external_mj
+    assert vapor_thermal_contacts(s,p,mut t,100)>0
+    assert t.energy_mj[0]<energy
+    p.thermal=.Some(move t);s.liquid=.Some(move p)
+    let .Some(stats)=seeded_liquid_thermal_stats(s) else {assert false;return}
+    assert stats.total_energy_mj==total && stats.residual_mj==0
+    assert seeded_vapor_count(s)==1 && seeded_liquid_count(s)==7
+}
+
+test "native buoyant vapor transport stops at actual stone roof" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3)
+    assert seeded_session_put(mut s,7,7,7,1) && seeded_liquid_patch_open(mut s,b)
+    let id=SEEDED_WATER_BASE+1
+    assert seeded_vapor_phase_target(mut s,id,true)
+    let .Some(before)=seeded_vapor_view(s,0) else {assert false;return}
+    for _ in 0..240 {assert seeded_liquid_patch_step(mut s)}
+    let .Some(after)=seeded_vapor_view(s,0) else {assert false;return}
+    assert after.z>before.z && after.z<=3.5 && after.id==id
+    let .Some(m)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert m.mass_kg==125.0
+    assert seeded_session_save(s).is_some()
+}
+
+test "dormant V10 refuses malformed vapor outside logical world and duplicate owner" {
+    let r=TerrainRecipe{version:1,seed:7,width:17,depth:16,height:16}
+    let all=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let right=RegionBounds{x0:1,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,all,2) else {assert false;return}
+    for z in 1..16 {for y in 0..16 {for x in 0..17 {
+        let .Some(c)=get(s.world,x,y,z) else {assert false;return}
+        if c.material!=0 {assert seeded_session_erase(mut s,x,y,z)}
+    }}}
+    assert seeded_session_put(mut s,7,7,7,3) && seeded_liquid_patch_open(mut s,all)
+    assert seeded_vapor_phase_target(mut s,SEEDED_WATER_BASE+1,true)
+    let .Some(plan)=seeded_session_prepare(s,right) else {assert false;return}
+    assert seeded_session_switch_live(mut s,right,plan.world_version,plan.tick,plan.token,[]).is_some()
+    let .Some(view)=seeded_vapor_view(s,0) else {assert false;return}
+    assert !view.resident
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(saved.clone())
+    let .Ok(env)=try std.json.decode<CheckpointEnvelope>(saved) else {assert false;return}
+    let .Ok(v10)=try std.json.decode<SeededSessionSaveV10>(env.payload) else {assert false;return}
+    let q=v10.vapor[0];v10.vapor[0].x=9.0
+    let invalid=std.json.encode(v10)
+    assert seeded_session_load(std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(invalid),payload:move invalid})).is_none()
+    v10.vapor[0]=q;v10.vapor[0].identity=v10.active[0]
+    let duplicate=std.json.encode(v10)
+    assert seeded_session_load(std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(duplicate),payload:move duplicate})).is_none()
+}
+// A moving hard body may engulf a marker during its discrete motion.
+// Displace the point through the nearest free face of the newly overlapping
+// known solid; no pressure impulse is inferred. If the point is entirely
+// enclosed, refuse the owner transaction rather than dropping the gas.
+@derive(Copy)
+priv struct VaporCorrection {q:SeededVaporParcel,dist:f64,found:bool}
+priv fn vapor_try_box(s:SeededSession,p:SeededLiquidPatch,q:SeededVaporParcel,x:f64,y:f64,z:f64,w:f64,d:f64,h:f64,mut best:VaporCorrection) {
+    if !gas_segment_box(q,q,x,y,z,w,d,h) {return}
+    let eps=0.000000001
+    for axis in 0..3 {
+        for side in 0..2 {
+            let next=q
+            if axis==0 {next.x=if side==0 {x-eps}else{x+w+eps};next.vx=0.0}
+            else if axis==1 {next.y=if side==0 {y-eps}else{y+d+eps};next.vy=0.0}
+            else {next.z=if side==0 {z-eps}else{z+h+eps};next.vz=0.0}
+            let dx=next.x-q.x;let dy=next.y-q.y;let dz=next.z-q.z
+            let dist=dx*dx+dy*dy+dz*dz
+            if (!best.found || dist<best.dist) && gas_segment_clear(s,p,next,next) {
+                best=VaporCorrection{q:next,dist,found:true}
+            }
+        }
+    }
+}
+priv fn vapor_displace(s:SeededSession,p:SeededLiquidPatch,q:SeededVaporParcel)->Option<SeededVaporParcel> {
+    if gas_segment_clear(s,p,q,q) {return .Some(q)}
+    if !vapor_fits(s.world,p.bounds,q) {return .None}
+    let best=VaporCorrection{q,dist:0.0,found:false}
+    let x=(q.x*2.0).floor().to_u64();let y=(q.y*2.0).floor().to_u64();let z=(q.z*2.0).floor().to_u64()
+    if get(s.world,x,y,z) is .Some(c) {
+        if c.material!=0 && c.material!=3 {
+            let high=0.5-if c.material==8 {seeded_session_depression(s,x,y,z)}else{0.0}
+            vapor_try_box(s,p,q,x.to_f64()*0.5,y.to_f64()*0.5,z.to_f64()*0.5,0.5,0.5,high,mut best)
+        }
+    }
+    for f in s.fragments.pieces {let e=seeded_fragment_edge(f);vapor_try_box(s,p,q,f.x,f.y,f.z,e,e,e,mut best)}
+    for f in p.ice {let e=seeded_ice_edge();let r=e*0.5;vapor_try_box(s,p,q,f.x-r,f.y-r,f.z-r,e,e,e,mut best)}
+    if best.found {.Some(best.q)}else{.None}
+}
+priv fn vapor_resolve_solid_motion(s:SeededSession,mut p:SeededLiquidPatch)->bool {
+    for i in 0..p.vapor.len() {
+        let .Some(q)=vapor_displace(s,p,p.vapor[i]) else {return false}
+        p.vapor[i]=q
+    }
+    true
+}
+priv fn vapor_marker_in_cell(s:SeededSession,x:u64,y:u64,z:u64)->bool {
+    let .Some(p)=s.liquid else {return false}
+    for q in p.vapor {
+        if (q.x*2.0).floor().to_u64()==x && (q.y*2.0).floor().to_u64()==y && (q.z*2.0).floor().to_u64()==z {return true}
+    }
+    false
+}
+
+test "native vapor cannot be erased by a coarse solid edit at its actual marker" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3) && seeded_liquid_patch_open(mut s,b)
+    assert seeded_vapor_phase_target(mut s,SEEDED_WATER_BASE+1,true)
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_session_put(mut s,7,7,6,1) && seeded_session_save(s)==.Some(saved)
+    let .Some(m)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert m.mass_kg==125.0 && seeded_vapor_count(s)==1
+}
+
+test "native moving solid displacement preserves actual vapor marker identity" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3) && seeded_liquid_patch_open(mut s,b)
+    let id=SEEDED_WATER_BASE+1
+    assert seeded_vapor_phase_target(mut s,id,true)
+    assert seeded_water_phase_target(mut s,id+1,true)
+    let .Some(p)=move s.liquid else {assert false;return}
+    s.liquid=.None
+    let gas=p.vapor[0]
+    // A controlled fixture of a newly moved metric ice body overlapping
+    // the point before the gas correction. The corrected marker, not its
+    // visual kernel, must be outside all actual collider geometry.
+    let f=p.ice[0];f.x=gas.x;f.y=gas.y;f.z=gas.z;p.ice[0]=f
+    assert !gas_segment_clear(s,p,gas,gas)
+    assert vapor_resolve_solid_motion(s,mut p)
+    assert p.vapor[0].identity.id==id && gas_segment_clear(s,p,p.vapor[0],p.vapor[0])
+    assert std.f64.abs(p.vapor[0].x-gas.x)+std.f64.abs(p.vapor[0].y-gas.y)+std.f64.abs(p.vapor[0].z-gas.z)<0.2
+}
+
+// Call after dry-body motion with known live gas. Keep the source owner
+// on failure: no partial gas displacement, no lost parcel.
+priv fn vapor_resolve_session(mut s:SeededSession)->bool {
+    let .Some(p)=move s.liquid else {s.liquid=.None;return true}
+    s.liquid=.None
+    let before=p.vapor.clone()
+    let ok=if liquid_resident(s,p.bounds) {vapor_resolve_solid_motion(s,mut p)}else{true}
+    if !ok {p.vapor=move before}
+    s.liquid=.Some(move p)
+    ok
+}
+
+test "native coarse falling material displaces gas without treating it as rigid support" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3) && seeded_liquid_patch_open(mut s,b)
+    let id=SEEDED_WATER_BASE+1
+    assert seeded_vapor_phase_target(mut s,id,true)
+    // Clear the other parcels from the point's exact destination in
+    // this controlled fixture so a normal solid translation can occur.
+    let .Some(p)=move s.liquid else {assert false;return}
+    s.liquid=.None
+    let cp=vloodx.particle_fluid.checkpoint(p.fluid)
+    for i in 0..cp.positions.len() {cp.positions[i]=liquid_vec(1.0+(i%2).to_f64()*0.25,1.0+(i/2%2).to_f64()*0.25,3.0+(i/4).to_f64()*0.25)}
+    let .Some(fluid)=vloodx.particle_fluid.restore_checkpoint(cp) else {assert false;return};p.fluid=move fluid;s.liquid=.Some(move p)
+    assert seeded_session_put(mut s,7,7,7,12)
+    let .Some(before)=seeded_session_get(s,7,7,7) else {assert false;return}
+    assert seeded_shift(mut s,7,7,7,7,7,6)
+    let .Some(after)=seeded_session_get(s,7,7,6) else {assert false;return}
+    assert before.id==after.id && after.material==12
+    let .Some(gas)=seeded_vapor_view(s,0) else {assert false;return}
+    let .Some(p)=s.liquid else {assert false;return}
+    assert gas.id==id && gas_segment_clear(s,p,p.vapor[0],p.vapor[0])
+    assert seeded_session_save(s).is_some()
+}
+
+test "native moving ice pushes vapor marker through actual owner step without losing mass" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,6,3) && seeded_liquid_patch_open(mut s,b)
+    assert seeded_session_set_gravity(mut s,0.0)
+    let id=SEEDED_WATER_BASE+1
+    assert seeded_vapor_phase_target(mut s,id,true) && seeded_water_phase_target(mut s,id+1,true)
+    let .Some(p)=move s.liquid else {assert false;return}
+    s.liquid=.None
+    let gas=p.vapor[0];let ice=p.ice[0]
+    ice.x=gas.x-0.25;ice.y=gas.y;ice.z=gas.z;ice.vx=2.0;ice.vy=0.0;ice.vz=0.0;p.ice[0]=ice
+    let cp=vloodx.particle_fluid.checkpoint(p.fluid)
+    for i in 0..cp.positions.len() {cp.positions[i]=liquid_vec(1.0+(i%2).to_f64()*0.25,1.0+(i/2%2).to_f64()*0.25,3.0+(i/4).to_f64()*0.25)}
+    let .Some(fluid)=vloodx.particle_fluid.restore_checkpoint(cp) else {assert false;return};p.fluid=move fluid;s.liquid=.Some(move p)
+    assert seeded_session_save(s).is_some()
+    for _ in 0..12 {assert seeded_liquid_patch_step(mut s)}
+    let .Some(after)=seeded_vapor_view(s,0) else {assert false;return}
+    assert after.id==id && after.x>gas.x
+    let .Some(p)=s.liquid else {assert false;return}
+    assert gas_segment_clear(s,p,p.vapor[0],p.vapor[0])
+    let .Some(stats)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert stats.mass_kg==125.0 && seeded_session_save(s).is_some()
+}

@@ -23,15 +23,17 @@ priv fn liquid_thermal_copy(p:SeededLiquidPatch,new_slots:u64)->Option<SeededLiq
     .Some(SeededLiquidThermalState{energy_mj:move energy,external_mj:t.external_mj,last_tick:t.last_tick,contacts:t.contacts})
 }
 priv fn liquid_thermal_valid(p:SeededLiquidPatch)->bool {
-    let .Some(t)=p.thermal else {return p.ice.len()==0}
+    let .Some(t)=p.thermal else {return p.ice.len()==0 && p.vapor.len()==0}
     if t.energy_mj.len()!=p.roots.len()*8 || t.last_tick>vloodx.particle_fluid.physical_tick(p.fluid) || t.contacts>9223372036854775807 {return false}
     let sum=0i64
     for i in 0..t.energy_mj.len() {
         let e=t.energy_mj[i]
         let frozen=ice_index(p,SEEDED_WATER_BASE+i+1).is_some()
-        if frozen {if e<ICE_MIN_MJ || e>WATER_ENERGY_MIN {return false}}
-        else if e<ICE_ZERO_MJ || e>WATER_ENERGY_MAX {return false}
-        if !frozen && e<WATER_ENERGY_MIN {
+        let vapor=vapor_index(p,SEEDED_WATER_BASE+i+1).is_some()
+        if frozen {if e<ICE_MIN_MJ || e>WATER_ENERGY_MIN || vapor {return false}}
+        else if vapor {if e<WATER_ENERGY_MAX || e>VAPOR_MAX_MJ {return false}}
+        else if e<ICE_ZERO_MJ || e>VAPOR_ZERO_MJ {return false}
+        if !frozen && !vapor && (e<WATER_ENERGY_MIN || e>WATER_ENERGY_MAX) {
             for q in p.retained {if q.identity.id==SEEDED_WATER_BASE+i+1 {return false}}
         }
         sum+=e
@@ -43,7 +45,7 @@ pub fn seeded_liquid_temperature(s:SeededSession,id:u64)->Option<SeededLiquidThe
     if id<=SEEDED_WATER_BASE || id>SEEDED_WATER_BASE+p.roots.len()*8 {return .None}
     let i=id-SEEDED_WATER_BASE-1
     let e=if p.thermal is .Some(t) {t.energy_mj[i]}else{0i64}
-    .Some(SeededLiquidThermalReceipt{id:"$id",temperature_mc:if e<ICE_ZERO_MJ {(e-ICE_ZERO_MJ)*1000/ICE_CP_MJ_K}else if e<WATER_ENERGY_MIN {0i64}else{20000+e*1000/WATER_CP_MJ_K},energy_mj:e,mass_kg:15.625})
+    .Some(SeededLiquidThermalReceipt{id:"$id",temperature_mc:if e<ICE_ZERO_MJ {(e-ICE_ZERO_MJ)*1000/ICE_CP_MJ_K}else if e<WATER_ENERGY_MIN {0i64}else if e>VAPOR_ZERO_MJ {100000+(e-VAPOR_ZERO_MJ)*1000/VAPOR_CP_MJ_K}else if e>WATER_ENERGY_MAX {100000i64}else{20000+e*1000/WATER_CP_MJ_K},energy_mj:e,mass_kg:15.625})
 }
 pub fn seeded_liquid_thermal_stats(s:SeededSession)->Option<SeededLiquidThermalStats> {
     let .Some(p)=s.liquid else {return .None}
@@ -56,12 +58,15 @@ pub fn seeded_liquid_apply_heat(mut s:SeededSession,id:u64,delta_mj:i64)->bool {
     if !liquid_resident(s,p.bounds) || id<=SEEDED_WATER_BASE || id>SEEDED_WATER_BASE+p.roots.len()*8 || s.world.dirty_version>=9223372036854775807 {return false}
     let i=id-SEEDED_WATER_BASE-1
     let current=if p.thermal is .Some(t) {t.energy_mj[i]}else{0i64}
-    if delta_mj<ICE_MIN_MJ-current || delta_mj>WATER_ENERGY_MAX-current {return false}
+    if delta_mj<ICE_MIN_MJ-current || delta_mj>VAPOR_MAX_MJ-current {return false}
     let next=current+delta_mj
     let frozen=ice_index(p,id)
+    let vapor=vapor_index(p,id)
+    if frozen.is_some() && next>WATER_ENERGY_MAX || vapor.is_some() && next<WATER_ENERGY_MIN {return false}
     let freeze_index=p.active.len()
     let prepared:Option<SeededIceBody>=.None
-    if frozen.is_none() && next<WATER_ENERGY_MIN {
+    let boiled:Option<SeededVaporParcel>=.None
+    if frozen.is_none() && vapor.is_none() && (next<WATER_ENERGY_MIN || next>WATER_ENERGY_MAX) {
         // Latent heat is stored for an active parcel on the 0 C plateau;
         // only the complete endpoint can admit expanded solid geometry.
         for j in 0..p.active.len() {if p.active[j].id==id {freeze_index=j;break}}
@@ -69,16 +74,23 @@ pub fn seeded_liquid_apply_heat(mut s:SeededSession,id:u64,delta_mj:i64)->bool {
         if next<=ICE_ZERO_MJ {
             prepared=ice_prepare_freeze(s,p,freeze_index)
             if prepared.is_none() {return false}
+        }else if next>=VAPOR_ZERO_MJ {
+            boiled=vapor_prepare(s,p,freeze_index)
+            if boiled.is_none() {return false}
         }
     }
-    if delta_mj==0 && prepared.is_none() && !(frozen.is_some() && next>=WATER_ENERGY_MIN) {return true}
+    if delta_mj==0 && prepared.is_none() && boiled.is_none() && !(frozen.is_some() && next>=WATER_ENERGY_MIN) && !(vapor.is_some() && next<=WATER_ENERGY_MAX) {return true}
     let tick=vloodx.particle_fluid.physical_tick(p.fluid)
     let .Some(p)=move s.liquid else {s.liquid=.None;return false}
     s.liquid=.None
     if prepared is .Some(f) {
         if !ice_insert(mut p,freeze_index,f) {s.liquid=.Some(move p);return false}
+    }else if boiled is .Some(q) {
+        if !vapor_insert(mut p,freeze_index,q) {s.liquid=.Some(move p);return false}
     }else if frozen is .Some(j) {
         if next>=WATER_ENERGY_MIN && !ice_thaw(mut p,j) {s.liquid=.Some(move p);return false}
+    }else if vapor is .Some(j) {
+        if next<=WATER_ENERGY_MAX && !vapor_condense(s,mut p,j) {s.liquid=.Some(move p);return false}
     }
     let t=match move p.thermal {
         .Some(t)=>move t,
@@ -101,7 +113,7 @@ pub fn seeded_liquid_thermal_step(mut s:SeededSession,dt_ms:u64)->Option<u64> {
     let .Some(state)=p.thermal else {return .Some(0)}
     let tick=vloodx.particle_fluid.physical_tick(p.fluid)
     if !liquid_resident(s,p.bounds) || tick<state.last_tick || tick-state.last_tick<dt_ms*120/1000 {return .Some(0)}
-    let max_contacts=if p.ice.len()==0 {8388608u64}else{10485760u64}
+    let max_contacts=if p.vapor.len()>0 {12582912u64}else if p.ice.len()==0 {8388608u64}else{10485760u64}
     if state.contacts>9223372036854775807u64-max_contacts {return .None}
     let .Some(p)=move s.liquid else {s.liquid=.None;return .None}
     s.liquid=.None
@@ -121,7 +133,7 @@ pub fn seeded_liquid_thermal_step(mut s:SeededSession,dt_ms:u64)->Option<u64> {
             let .Some(b)=vloodx.particle_fluid.position_at(p.fluid,j) else {continue}
             let dx=a.x-b.x;let dy=a.y-b.y;let dz=a.z-b.z
             if dx*dx+dy*dy+dz*dz>0.2505*0.2505 {continue}
-            if t.energy_mj[ai]<WATER_ENERGY_MIN || t.energy_mj[bi]<WATER_ENERGY_MIN {
+            if t.energy_mj[ai]<WATER_ENERGY_MIN || t.energy_mj[bi]<WATER_ENERGY_MIN || t.energy_mj[ai]>WATER_ENERGY_MAX || t.energy_mj[bi]>WATER_ENERGY_MAX {
                 if phase_pair_transfer(mut t,ai,bi,false,false,0.6,0.25,dt_ms) {contacts+=1}
                 continue
             }
@@ -135,7 +147,9 @@ pub fn seeded_liquid_thermal_step(mut s:SeededSession,dt_ms:u64)->Option<u64> {
     }
     vloodx.particle_fluid.reclaim_thermal_neighbors(mut p.fluid,move near)
     contacts+=ice_thermal_contacts(mut p,mut t,dt_ms)
+    if p.vapor.len()>0 {contacts+=vapor_thermal_contacts(s,p,mut t,dt_ms);vapor_ambient_exchange(mut p,mut t,dt_ms)}
     phase_complete_freezes(s,mut p,t)
+    vapor_complete_transitions(s,mut p,t)
     t.last_tick=tick;t.contacts+=contacts
     p.thermal=.Some(move t);s.liquid=.Some(move p)
     s.world.dirty_version+=1;s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
@@ -151,7 +165,7 @@ test "native metric water heat diffuses across physical parcel contacts with exa
     let .Some(c)=seeded_liquid_temperature(s,q.id) else {assert false;return}
     assert c.temperature_mc==20000 && c.mass_kg==15.625
     let .Some(before)=seeded_session_save(s) else {assert false;return}
-    assert !seeded_liquid_apply_heat(mut s,q.id,WATER_ENERGY_MAX+1) && seeded_session_save(s)==.Some(before)
+    assert !seeded_liquid_apply_heat(mut s,q.id,VAPOR_MAX_MJ+1) && seeded_session_save(s)==.Some(before)
     let source=40*WATER_CP_MJ_K
     assert seeded_liquid_apply_heat(mut s,q.id,source)
     let .Some(hot)=seeded_liquid_temperature(s,q.id) else {assert false;return}

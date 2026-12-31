@@ -720,7 +720,7 @@ def verify_liquid_thermal(server,sdk):
         pid=13835058055282163713;heat=2615000000
         original=export(c,"checkpoint_prepare")
         c.tool("liquid_heat",id=str(pid),fail=True)
-        c.tool("liquid_heat",id=str(pid),delta_mj=6537500000,fail=True)
+        c.tool("liquid_heat",id=str(pid),delta_mj=43614375001,fail=True)
         c.tool("liquid_heat",id="0",delta_mj=1,fail=True)
         assert export(c,"checkpoint_prepare")==original
         hot=c.tool("liquid_heat",id=str(pid),delta_mj=heat)
@@ -750,7 +750,7 @@ def verify_liquid_thermal(server,sdk):
             ctx=create(1,262144);assert ctx
             try:
                 raw=original.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
-                assert add(h,pid,6537500000)==0 and add(h,pid,heat)==1
+                assert add(h,pid,43614375001)==0 and add(h,pid,heat)==1
                 n=(U*1)();assert thermal(h,100,n,1)==1 and n[0]==0
                 for _ in range(12): assert step(h)==1
                 assert thermal(h,100,n,1)==1 and n[0]>0
@@ -842,6 +842,71 @@ def verify_water_phase(server,sdk):
         c.close();replay.close()
 
 
+def verify_vapor_phase(server,sdk):
+    c=Client(server);replay=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(6,10):
+            for x in range(6,10):
+                for z in range(4,9):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]:c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=1)
+        c.tool("put",x=7,y=7,z=6,material=3)
+        assert c.tool("liquid_open",bounds=b)["mass_kg"]==125
+        pid=13835058055282163713;boil=40495625000;latent=35265625000
+        original=export(c,"checkpoint_prepare")
+        partial_heat=5230000000+latent//2
+        c.tool("liquid_heat",id=str(pid),delta_mj=partial_heat)
+        partial=c.tool("liquid_phase",id=str(pid));assert partial["phase"]==3 and partial["latent_vapor_permille"]==500
+        partial_cp=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(partial_cp)["payload"])["version"]==10
+        c.tool("liquid_heat",id=str(pid),delta_mj=latent//2)
+        vapor=c.tool("liquid_phase",id=str(pid));assert vapor["phase"]==14 and vapor["mass_kg"]==15.625 and 26<vapor["volume_m3"]<27
+        gas_cp=export(c,"checkpoint_prepare")
+        import_data(replay,"checkpoint",gas_cp)
+        assert export(replay,"checkpoint_prepare")==gas_cp
+        for _ in range(24):c.tool("liquid_step");replay.tool("liquid_step")
+        moved=export(c,"checkpoint_prepare");assert moved==export(replay,"checkpoint_prepare")
+        c.tool("liquid_heat",id=str(pid),delta_mj=-latent+1)
+        for _ in range(12):c.tool("liquid_step")
+        c.tool("liquid_thermal_step",dt_ms=100)
+        condensed=c.tool("liquid_phase",id=str(pid));ledger=c.tool("liquid_thermal_stats")
+        assert condensed["phase"]==3 and condensed["mass_kg"]==15.625 and ledger["residual_mj"]==0
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N);save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            heat=bind("vloodx_seeded_liquid_heat",C.c_uint32,U,U,C.c_int64)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            phase=bind("vloodx_seeded_liquid_phase",U,U,U,P,N)
+            stats=bind("vloodx_seeded_liquid_thermal_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=original.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                def read(fn,*a):
+                    n=fn(h,*a,None,0);buf=(C.c_uint8*n)();assert n and fn(h,*a,buf,n)==n
+                    return bytes(buf).decode("ascii")
+                assert heat(h,pid,partial_heat)==1 and read(save)==partial_cp and json.loads(read(phase,pid))==partial
+                assert heat(h,pid,latent//2)==1 and read(save)==gas_cp and json.loads(read(phase,pid))==vapor
+                for _ in range(24):assert step(h)==1
+                assert read(save)==moved and heat(h,pid,-latent+1)==1
+                for _ in range(12):assert step(h)==1
+                n=(U*1)();assert thermal(h,100,n,1)==1
+                assert read(save)==final and json.loads(read(phase,pid))==condensed and json.loads(read(stats))==ledger
+                print("PASS native V10 vapor C/MCP exact partial boiling, gas transport, ambient condensation, ledger and checkpoint")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close();replay.close()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -853,6 +918,7 @@ def main():
     verify_liquid_reframe(args.server,args.sdk)
     verify_liquid_thermal(args.server,args.sdk)
     verify_water_phase(args.server,args.sdk)
+    verify_vapor_phase(args.server,args.sdk)
     first = Client(args.server)
     second = None
     try:

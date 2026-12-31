@@ -21,6 +21,7 @@ pub struct SeededLiquidPatch {
     priv wet_tick:u64
     priv thermal:Option<SeededLiquidThermalState>
     priv ice:Vec<SeededIceBody>
+    priv vapor:Vec<SeededVaporParcel>
     priv fluid:vloodx.particle_fluid.Fluid
     // Derived static terrain lookup, rebuilt from actual chunk revisions.
     priv solid_mask:Vec<u8>
@@ -68,13 +69,13 @@ priv fn liquid_identity_slot(p:SeededLiquidPatch,a:SeededWaterIdentity)->Option<
 }
 priv fn liquid_load(p:SeededLiquidSave)->Option<SeededLiquidPatch> {
     let .Some(f)=vloodx.particle_fluid.restore_checkpoint(p.fluid) else {return .None}
-    .Some(SeededLiquidPatch{bounds:p.bounds,roots:p.roots.clone(),injected_roots:0,reframes:0,active:liquid_identities(p.roots),retained:[],credits:[],wet_tick:0,thermal:.None,ice:[],fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0})
+    .Some(SeededLiquidPatch{bounds:p.bounds,roots:p.roots.clone(),injected_roots:0,reframes:0,active:liquid_identities(p.roots),retained:[],credits:[],wet_tick:0,thermal:.None,ice:[],vapor:[],fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0})
 }
 priv fn liquid_copy(p:Option<SeededLiquidPatch>)->Option<SeededLiquidPatch> {
     let .Some(p)=p else {return .None}
     let .Some(copy)=liquid_load(liquid_save(p)) else {return .None}
     copy.injected_roots=p.injected_roots;copy.reframes=p.reframes
-    copy.active=p.active.clone();copy.retained=p.retained.clone();copy.credits=p.credits.clone();copy.wet_tick=p.wet_tick;copy.thermal=liquid_thermal_copy(p,p.roots.len()*8);copy.ice=p.ice.clone()
+    copy.active=p.active.clone();copy.retained=p.retained.clone();copy.credits=p.credits.clone();copy.wet_tick=p.wet_tick;copy.thermal=liquid_thermal_copy(p,p.roots.len()*8);copy.ice=p.ice.clone();copy.vapor=p.vapor.clone()
     .Some(move copy)
 }
 priv fn liquid_resident(s:SeededSession,b:RegionBounds)->bool {
@@ -94,14 +95,14 @@ priv fn liquid_static(s:SeededSession,b:RegionBounds,x:i64,y:i64,z:i64)->bool {
 pub fn seeded_liquid_patch_stats(s:SeededSession)->Option<SeededLiquidReceipt> {
     let .Some(p)=s.liquid else {return .None}
     let a=vloodx.particle_fluid.stats(p.fluid)
-    .Some(SeededLiquidReceipt{roots:p.roots.len(),injected_roots:p.injected_roots,parcels:a.particles,retained_parcels:p.retained.len(),retained_mass_kg:p.retained.len().to_f64()*15.625,volume_m3:a.nominal_volume_m3+p.retained.len().to_f64()*0.015625+p.ice.len().to_f64()*15.625/917.0,mass_kg:a.mass_kg+(p.retained.len()+p.ice.len()).to_f64()*15.625,tick:a.ticks,resident:liquid_resident(s,p.bounds)})
+    .Some(SeededLiquidReceipt{roots:p.roots.len(),injected_roots:p.injected_roots,parcels:a.particles,retained_parcels:p.retained.len(),retained_mass_kg:p.retained.len().to_f64()*15.625,volume_m3:a.nominal_volume_m3+p.retained.len().to_f64()*0.015625+p.ice.len().to_f64()*15.625/917.0+vapor_total_reference_volume(p),mass_kg:a.mass_kg+(p.retained.len()+p.ice.len()+p.vapor.len()).to_f64()*15.625,tick:a.ticks,resident:liquid_resident(s,p.bounds)})
 }
 priv fn liquid_patch_valid(s:SeededSession)->bool {
     let .Some(p)=s.liquid else {return true}
-    if !ice_phase_bounds(s.world,p) || !liquid_thermal_valid(p) || !valid_region(s.world,p.bounds) || p.reframes>s.world.dirty_version || p.roots.len()==0 || p.roots.len()>512 || p.injected_roots>=p.roots.len() {return false}
+    if !ice_phase_bounds(s.world,p) || !vapor_phase_bounds(s.world,p) || !liquid_thermal_valid(p) || !valid_region(s.world,p.bounds) || p.reframes>s.world.dirty_version || p.roots.len()==0 || p.roots.len()>512 || p.injected_roots>=p.roots.len() {return false}
     let dims=liquid_bound_dims(p.bounds)
     let cp=vloodx.particle_fluid.checkpoint(p.fluid)
-    if cp.spacing!=0.25 || cp.bounds.x!=dims.x || cp.bounds.y!=dims.y || cp.bounds.z!=dims.z || cp.positions.len()!=p.active.len() || p.active.len()+p.retained.len()+p.ice.len()!=p.roots.len()*8 {return false}
+    if cp.spacing!=0.25 || cp.bounds.x!=dims.x || cp.bounds.y!=dims.y || cp.bounds.z!=dims.z || cp.positions.len()!=p.active.len() || p.active.len()+p.retained.len()+p.ice.len()+p.vapor.len()!=p.roots.len()*8 {return false}
     if p.wet_tick>cp.tick || p.credits.len()>4096 {return false}
     let seen:Map<u64,bool>=Map.new()
     for r in p.roots {
@@ -123,6 +124,11 @@ priv fn liquid_patch_valid(s:SeededSession)->bool {
         for f in s.fragments.pieces {if fragment_hits_box(f,q.x-radius,q.y-radius,q.z-radius,edge,edge,edge) {return false}}
         for f in p.ice {if f.identity.id!=q.identity.id && ice_box_hits(f,q.x-radius,q.y-radius,q.z-radius,edge,edge,edge) {return false}}
         if liquid_resident(s,p.bounds) && !ice_coarse_clear(s,p.bounds,q) {return false}
+    }
+    for q in p.vapor {
+        let .Some(i)=liquid_identity_slot(p,q.identity) else {return false}
+        if slots[i] {return false};slots[i]=true
+        if liquid_resident(s,p.bounds) && !gas_segment_clear(s,p,q,q) {return false}
     }
     let hosts:Map<u64,u64>=Map.new()
     let capacity=seeded_soil_capacity()
@@ -186,7 +192,7 @@ pub fn seeded_liquid_patch_open(mut s:SeededSession,b:RegionBounds)->bool {
     if staged.occupied+roots.len()!=occupied {return false}
     let active=liquid_identities(roots)
     s.world=move staged
-    s.liquid=.Some(SeededLiquidPatch{bounds:b,roots:move roots,injected_roots:0,reframes:0,active:move active,retained:[],credits:[],wet_tick:0,thermal:.None,ice:[],fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0})
+    s.liquid=.Some(SeededLiquidPatch{bounds:b,roots:move roots,injected_roots:0,reframes:0,active:move active,retained:[],credits:[],wet_tick:0,thermal:.None,ice:[],vapor:[],fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0})
     s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
     true
 }
@@ -214,11 +220,11 @@ pub fn seeded_liquid_patch_inject(mut s:SeededSession,x:u64,y:u64,z:u64)->bool {
     }
     if !vloodx.particle_fluid.static_lattice_contact_free(f,0.5,|a,c,d| {liquid_static(s,b,a,c,d)}) {return false}
     let roots=p.roots.clone();roots.push(SeededLiquidRoot{id:root.id,x,y,z})
-    let injected=p.injected_roots+1;let reframes=p.reframes;let thermal=liquid_thermal_copy(p,roots.len()*8);let ice=p.ice.clone()
+    let injected=p.injected_roots+1;let reframes=p.reframes;let thermal=liquid_thermal_copy(p,roots.len()*8);let ice=p.ice.clone();let vapor=p.vapor.clone()
     let active=p.active.clone();let retained=p.retained.clone();let credits=p.credits.clone();let wet_tick=p.wet_tick
     for i in 0..8 {active.push(SeededWaterIdentity{id:SEEDED_WATER_BASE+p.roots.len()*8+i+1,root:root.id})}
     s.world=move staged
-    s.liquid=.Some(SeededLiquidPatch{bounds:b,roots:move roots,injected_roots:injected,reframes,active:move active,retained:move retained,credits:move credits,wet_tick,thermal:move thermal,ice:move ice,fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0})
+    s.liquid=.Some(SeededLiquidPatch{bounds:b,roots:move roots,injected_roots:injected,reframes,active:move active,retained:move retained,credits:move credits,wet_tick,thermal:move thermal,ice:move ice,vapor:move vapor,fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0})
     s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
     true
 }
@@ -247,7 +253,7 @@ priv fn liquid_reframe_resident_subset(mut s:SeededSession,b:RegionBounds,fast:b
     // subset adds no coarse water and removes no terrain. Only the parcel
     // owner and version need replacing; avoid a second world copy.
     let patch=SeededLiquidPatch{bounds:b,roots:p.roots.clone(),injected_roots:p.injected_roots,reframes:p.reframes+1,
-        active:p.active.clone(),retained:p.retained.clone(),credits:p.credits.clone(),wet_tick:p.wet_tick,thermal:liquid_thermal_copy(p,p.roots.len()*8),ice:p.ice.clone(),
+        active:p.active.clone(),retained:p.retained.clone(),credits:p.credits.clone(),wet_tick:p.wet_tick,thermal:liquid_thermal_copy(p,p.roots.len()*8),ice:p.ice.clone(),vapor:p.vapor.clone(),
         fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0}
     let previous=move s.liquid
     s.liquid=.Some(move patch)
@@ -262,6 +268,7 @@ priv fn liquid_reframe_fluid(s:SeededSession,p:SeededLiquidPatch,b:RegionBounds,
     cp.bounds=liquid_bound_dims(b)
     if reframe {
         for q in p.ice {if !ice_fits(b,q) {return .None}}
+        for q in p.vapor {if !vapor_fits(s.world,b,q) {return .None}}
         let dx=(old.x0.to_f64()-b.x0.to_f64())*8.0
         let dy=(old.y0.to_f64()-b.y0.to_f64())*8.0
         let dz=(old.z0.to_f64()-b.z0.to_f64())*8.0
@@ -320,9 +327,9 @@ priv fn liquid_admit_impl(mut s:SeededSession,b:RegionBounds,certify:bool,refram
     // It checks real static occupancy and the original root/retained/active
     // identities before anything becomes visible. A size/quota failure
     // leaves the original world and fluid state unchanged.
-    let thermal=liquid_thermal_copy(p,roots.len()*8);let ice=p.ice.clone()
+    let thermal=liquid_thermal_copy(p,roots.len()*8);let ice=p.ice.clone();let vapor=p.vapor.clone()
     let patch=SeededLiquidPatch{bounds:b,roots:move roots,injected_roots:p.injected_roots,reframes:p.reframes+(if reframe {1u64}else{0u64}),active:move active,
-        retained:p.retained.clone(),credits:p.credits.clone(),wet_tick:p.wet_tick,thermal:move thermal,ice:move ice,fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0}
+        retained:p.retained.clone(),credits:p.credits.clone(),wet_tick:p.wet_tick,thermal:move thermal,ice:move ice,vapor:move vapor,fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0}
     staged.dirty_version+=1
     let visited:Map<u64,bool>=Map.new()
     for key in s.visited.keys() {visited.insert(key,true)}
@@ -423,8 +430,18 @@ priv fn liquid_step_owner(mut s:SeededSession,mode:u8,player:Option<SeededPlayer
     let mask=move p.solid_mask;p.solid_mask=[]
     let width=(b.x1-b.x0+1)*16;let depth=(b.y1-b.y0+1)*16;let height=(b.z1-b.z0+1)*16
     let previous_ice=p.ice.clone()
+    let gas_fragments:Option<SeededFragmentState>=if p.vapor.len()>0 && s.fragments.pieces.len()>0 {.Some(fragment_copy(s.fragments))}else{.None}
     if p.ice.len()>0 {ice_advance(s,mut p,player)}
     let cubes=liquid_fragment_cubes(s,p)
+    // With no moving solid contact candidates, the liquid step cannot
+    // move a solid into a valid gas marker. Preflight immutable geometry
+    // instead of copying a full fluid checkpoint on every gas-only tick.
+    if cubes.len()==0 && p.vapor.len()>0 {
+        for q in p.vapor {
+            if !gas_segment_clear(s,p,q,q) {p.solid_mask=move mask;p.last_failure=7;s.liquid=.Some(move p);return false}
+        }
+    }
+    let gas_before=if cubes.len()>0 {p.vapor.clone()}else{[]}
     // Only the coupled path needs a rollback receipt. The static-only
     // native pressure path stays allocation-light.
     let rollback:Option<vloodx.particle_fluid.Checkpoint>=if cubes.len()>0 {.Some(vloodx.particle_fluid.checkpoint(p.fluid))}else{.None}
@@ -459,10 +476,18 @@ priv fn liquid_step_owner(mut s:SeededSession,mode:u8,player:Option<SeededPlayer
         if ok && !liquid_apply_fragments(mut s,mut p,b,cubes,player) {ok=false;failure=5}
         if ok && delayed && needs_refresh {vloodx.particle_fluid.refresh_contact_density(mut p.fluid)}
         if !ok {
-            p.ice=move previous_ice
+            p.ice=previous_ice.clone()
             if rollback is .Some(cp) {
                 if vloodx.particle_fluid.restore_checkpoint(cp) is .Some(old) {p.fluid=move old}
             }
+        }
+    }
+    if ok && p.vapor.len()>0 {
+        if cubes.len()==0 || vapor_resolve_solid_motion(s,mut p) {vapor_advance(s,mut p)}
+        else {
+            ok=false;failure=7;p.vapor=move gas_before;p.ice=move previous_ice
+            if gas_fragments is .Some(old) {s.fragments=move old}
+            if rollback is .Some(cp) {if vloodx.particle_fluid.restore_checkpoint(cp) is .Some(old) {p.fluid=move old}}
         }
     }
     p.solid_mask=move mask;p.last_failure=failure
