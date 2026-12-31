@@ -177,6 +177,17 @@ int main(void) {
     assert(preview_words[1]==3 && preview_words[2]==0 && preview_meta[5]==1);
     assert(vloodx_seeded_perspective_pick(c,1,1,vista,12,0,0,hit,6,geometric,5));
     assert(hit[0]==2 && hit[4]==0 && hit[1]==32);
+    /* High-resolution preview selects certified brick skipping. Oversized
+       output is the independent no-skip frame/copy oracle. */
+    const uint64_t large_words=640*360*6;
+    uint64_t *large=malloc(large_words*sizeof *large),*reference=malloc((large_words+1)*sizeof *reference);
+    assert(large && reference);
+    reference[large_words]=UINT64_C(0x123456789abcdef0);
+    uint64_t large_meta[6],ref_meta[6];
+    assert(vloodx_seeded_perspective_render_quality_v2(c,640,360,camera,12,6,large,large_words,large_meta,6)==large_words);
+    assert(vloodx_seeded_perspective_render_quality_v2(c,640,360,camera,12,6,reference,large_words+1,ref_meta,6)==large_words);
+    assert(reference[large_words]==UINT64_C(0x123456789abcdef0) && memcmp(large,reference,large_words*sizeof *large)==0 && memcmp(large_meta,ref_meta,sizeof large_meta)==0);
+    free(large);free(reference);
     assert(vloodx_session_destroy(ctx));
     assert(!vloodx_seeded_inspect(a,16,0,0,cell,3));
     blood_thread_leave();
