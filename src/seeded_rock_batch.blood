@@ -97,16 +97,51 @@ pub fn seeded_rock_batch_plan(s:SeededSession,max_component:u64,max_moves:u64,in
     .Some(move result)
 }
 
+// Only an admitted, unchanged, completely settled resident authority can
+// skip the copy/scan. Derived proof is never serialized or copied to a
+// new session. Count all actual native ticks; no rendering reuse involved.
+@derive(Copy)
+priv struct SeededRockIdleCertificate {
+    world_version:u64
+    visited:u64
+    bounds:Option<RegionBounds>
+    max_component:u64
+    components:u64
+    examined_cells:u64
+    stone_cells:u64
+    anchored:u64
+    unresolved:u64
+    oversized:u64
+}
+
 pub fn seeded_rock_batch_step(mut s:SeededSession,version:u64,tick:u64,max_component:u64,max_moves:u64,indexed:bool)->Option<SeededRockBatchStep> {
+    seeded_rock_batch_step_impl(mut s,version,tick,max_component,max_moves,indexed,indexed)
+}
+// Matched native reference for evidence: same indexed planner, no memo.
+pub fn seeded_rock_batch_step_uncached(mut s:SeededSession,version:u64,tick:u64,max_component:u64,max_moves:u64)->Option<SeededRockBatchStep> {
+    seeded_rock_batch_step_impl(mut s,version,tick,max_component,max_moves,true,false)
+}
+priv fn seeded_rock_batch_step_impl(mut s:SeededSession,version:u64,tick:u64,max_component:u64,max_moves:u64,indexed:bool,allow_idle:bool)->Option<SeededRockBatchStep> {
     if max_component<1 || max_component>4096 || max_moves<1 || max_moves>CHECKPOINT_CELLS || s.world.dirty_version!=version || s.world.tick!=tick || tick==std.u64.MAX {return .None}
     if s.world.dirty_version>9223372036854775807u64-(max_moves+s.world.active_cells.len())*2 {return .None}
+    // The initial full admission proved the bounded canonical checkpoint.
+    // With no active grains and unchanged geometry, step_granular changes
+    // only tick (at most 20 decimal digits) and clears already-zero counts.
+    if allow_idle && s.world.active_cells.len()==0 && s.world.scanned==0 && s.world.last_moves==0 {
+        if s.rock_idle is .Some(c) {
+            if c.world_version==version && c.visited==s.visited.len() && c.bounds==s.world.window && c.max_component==max_component {
+                if !step_granular(mut s.world) {return .None}
+                return .Some(SeededRockBatchStep{tick:s.world.tick,world_version:s.world.dirty_version,components:c.components,examined_cells:c.examined_cells,stone_cells:c.stone_cells,anchored:c.anchored,unresolved:c.unresolved,oversized:c.oversized,moved_components:0,moved_cells:0})
+            }
+        }
+    }
     let .Some(staged)=seeded_stage_copy(s.world) else {return .None}
     let heat=staged.heat_resident_mj;let moisture=staged.moisture_resident_mg;let occupied=staged.occupied;let next_id=staged.next_id
     // Sand advances first; a newly blocked destination remains supported.
     if !step_granular(mut staged) {return .None}
     let visited:Map<u64,bool>=Map.new()
     for k in s.visited.keys() {visited.insert(k,true)}
-    let candidate=SeededSession{recipe:s.recipe,world:move staged,visited:move visited,surface_cache:Map.new(),preview_cache:.None,rgb_hint:.None,rgb_cache:.None}
+    let candidate=SeededSession{recipe:s.recipe,world:move staged,visited:move visited,surface_cache:Map.new(),preview_cache:.None,rgb_hint:.None,rgb_cache:.None,rock_idle:.None}
     let .Some(plan)=seeded_rock_batch_plan(candidate,max_component,max_moves,indexed) else {return .None}
     let no_sand=plan.cells.len()>=128 && rock_no_resident_sand(candidate.world)
     for row in plan.cells {
@@ -117,9 +152,19 @@ pub fn seeded_rock_batch_step(mut s:SeededSession,version:u64,tick:u64,max_compo
     }
     if candidate.world.heat_resident_mj!=heat || candidate.world.moisture_resident_mg!=moisture || candidate.world.occupied!=occupied || candidate.world.next_id!=next_id {return .None}
     candidate.world.scanned+=plan.cells.len();candidate.world.last_moves+=plan.cells.len()
-    if seeded_session_save(candidate).is_none() {return .None}
+    // The outer escaped checkpoint is no smaller than its inner sparse
+    // checkpoint. Require margin against the stricter inner byte limit,
+    // not just the 48MiB outer envelope, even if idle ticks gain digits.
+    let certificate:Option<SeededRockIdleCertificate>=.None
+    if allow_idle && plan.cells.len()==0 && candidate.world.active_cells.len()==0 && candidate.world.scanned==0 && candidate.world.last_moves==0 {
+        let .Some(saved)=seeded_session_save(candidate) else {return .None}
+        if std.bytes.of_str(saved).len()<=CHECKPOINT_BYTES-32 {
+            certificate=.Some(SeededRockIdleCertificate{world_version:candidate.world.dirty_version,visited:candidate.visited.len(),bounds:candidate.world.window,max_component,components:plan.components,examined_cells:plan.examined_cells,stone_cells:plan.stone_cells,anchored:plan.anchored,unresolved:plan.unresolved,oversized:plan.oversized})
+        }
+    }else if seeded_session_save(candidate).is_none() {return .None}
     let receipt=SeededRockBatchStep{tick:candidate.world.tick,world_version:candidate.world.dirty_version,components:plan.components,examined_cells:plan.examined_cells,stone_cells:plan.stone_cells,anchored:plan.anchored,unresolved:plan.unresolved,oversized:plan.oversized,moved_components:plan.movable_components,moved_cells:plan.cells.len()}
     s.world=move candidate.world
+    s.rock_idle=certificate
     .Some(receipt)
 }
 
@@ -183,4 +228,82 @@ test "native rock batch never moves an oversized component prefix" {
     assert r.moved_cells==1 && seeded_session_get(s,4,4,8)==.Some(large)
     let .Some(d)=seeded_session_get(s,10,10,7) else {assert false;return}
     assert d.id==small.id
+}
+
+test "native settled rock certificate advances exact clock and invalidates support edits" {
+    let .Some(s)=rock_fixture() else {assert false;return}
+    assert seeded_session_put(mut s,5,5,5,1) && seeded_session_put(mut s,5,5,4,8)
+    let .Some(stone)=seeded_session_get(s,5,5,5) else {assert false;return}
+    // Exercise decimal boundary growth on the actual checkpoint bytes.
+    s.world.tick=8
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(reference)=seeded_session_load(cp) else {assert false;return}
+    let st=seeded_session_stats(s)
+    let .Some(first)=seeded_rock_batch_step(mut s,st.dirty_version,st.tick,8,16,true) else {assert false;return}
+    let .Some(ref)=seeded_rock_batch_step_uncached(mut reference,st.dirty_version,st.tick,8,16) else {assert false;return}
+    assert std.json.encode(first)==std.json.encode(ref) && s.rock_idle.is_some()
+    for _ in 0..3 {
+        let q=seeded_session_stats(s)
+        let .Some(a)=seeded_rock_batch_step(mut s,q.dirty_version,q.tick,8,16,true) else {assert false;return}
+        let .Some(b)=seeded_rock_batch_step_uncached(mut reference,q.dirty_version,q.tick,8,16) else {assert false;return}
+        assert std.json.encode(a)==std.json.encode(b) && seeded_session_save(s)==seeded_session_save(reference)
+    }
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(restored)=seeded_session_load(saved) else {assert false;return}
+    assert restored.rock_idle.is_none()
+    let q=seeded_session_stats(s)
+    assert seeded_rock_batch_step(mut s,q.dirty_version+1,q.tick,8,16,true).is_none() && seeded_session_save(s)==seeded_session_save(reference)
+    // Change the actual support before the next native step. Stale memo cannot fall through.
+    assert seeded_session_erase(mut s,5,5,4) && seeded_session_erase(mut reference,5,5,4)
+    let after=seeded_session_stats(s)
+    let .Some(a)=seeded_rock_batch_step(mut s,after.dirty_version,after.tick,8,16,true) else {assert false;return}
+    let .Some(b)=seeded_rock_batch_step_uncached(mut reference,after.dirty_version,after.tick,8,16) else {assert false;return}
+    assert a.moved_cells==1 && std.json.encode(a)==std.json.encode(b) && seeded_session_save(s)==seeded_session_save(reference)
+    assert s.rock_idle.is_none()
+    let .Some(c)=seeded_session_get(s,5,5,4) else {assert false;return}
+    assert c.id==stone.id
+}
+
+test "native settled rock certificate invalidates resident travel and bound change" {
+    let .Some(s)=rock_fixture() else {assert false;return}
+    let st=seeded_session_stats(s)
+    assert seeded_rock_batch_step(mut s,st.dirty_version,st.tick,8,16,true).is_some() && s.rock_idle.is_some()
+    let q=seeded_session_stats(s)
+    let .Some(out)=seeded_rock_batch_step(mut s,q.dirty_version,q.tick,16,16,true) else {assert false;return}
+    let .Some(c)=s.rock_idle else {assert false;return}
+    assert out.moved_cells==0 && c.max_component==16
+    let target=RegionBounds{x0:1,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(plan)=seeded_session_prepare(s,target) else {assert false;return}
+    assert seeded_session_switch(mut s,target,plan.world_version,plan.tick,plan.token,[]).is_some() && s.rock_idle.is_none()
+}
+
+test "native settled rock certificate refuses overflow and stale resource bound" {
+    let .Some(s)=rock_fixture() else {assert false;return}
+    s.world.tick=std.u64.MAX-2
+    let q=seeded_session_stats(s)
+    assert seeded_rock_batch_step(mut s,q.dirty_version,q.tick,8,16,true).is_some() && s.rock_idle.is_some()
+    let pre=seeded_session_stats(s)
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    assert seeded_rock_batch_step(mut s,pre.dirty_version,pre.tick,8,0,true).is_none() && seeded_session_save(s)==.Some(cp.clone())
+    let .Some(reference)=seeded_session_load(cp) else {assert false;return}
+    let .Some(a)=seeded_rock_batch_step(mut s,pre.dirty_version,pre.tick,8,16,true) else {assert false;return}
+    let .Some(b)=seeded_rock_batch_step_uncached(mut reference,pre.dirty_version,pre.tick,8,16) else {assert false;return}
+    assert a.tick==std.u64.MAX && std.json.encode(a)==std.json.encode(b) && seeded_session_save(s)==seeded_session_save(reference)
+    assert seeded_rock_batch_step(mut s,a.world_version,a.tick,8,16,true).is_none() && seeded_session_save(s)==seeded_session_save(reference)
+}
+
+test "native settled rock certificate never skips newly active granular matter" {
+    let .Some(s)=rock_fixture() else {assert false;return}
+    let st=seeded_session_stats(s)
+    assert seeded_rock_batch_step(mut s,st.dirty_version,st.tick,8,16,true).is_some() && s.rock_idle.is_some()
+    assert seeded_session_put(mut s,6,6,8,2)
+    let .Some(grain)=seeded_session_get(s,6,6,8) else {assert false;return}
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(ref)=seeded_session_load(cp) else {assert false;return}
+    let q=seeded_session_stats(s)
+    let .Some(a)=seeded_rock_batch_step(mut s,q.dirty_version,q.tick,8,16,true) else {assert false;return}
+    let .Some(b)=seeded_rock_batch_step_uncached(mut ref,q.dirty_version,q.tick,8,16) else {assert false;return}
+    assert std.json.encode(a)==std.json.encode(b) && seeded_session_save(s)==seeded_session_save(ref) && s.rock_idle.is_none()
+    let .Some(d)=seeded_session_get(s,6,6,7) else {assert false;return}
+    assert d.id==grain.id && seeded_session_stats(s).last_moves==1
 }

@@ -262,6 +262,33 @@ def sdk_rock_batch(path, packet, version, tick, receipt):
         assert destroy(ctx)==1
 
 
+def sdk_idle_rock_steps(path,packet,version,tick,receipts,max_cells,max_moves):
+    lib=C.CDLL(str(path.resolve()))
+    U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+    def bind(name,result,*args):
+        fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+    create=bind("vloodx_session_create",U,C.c_uint32,U)
+    load=bind("vloodx_session_seeded_load",U,U,P,N)
+    save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+    batch=bind("vloodx_seeded_rock_batch_step_v1",U,*([U]*5),C.POINTER(U),N)
+    destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+    ctx=create(1,262144);assert ctx
+    try:
+        data=packet.encode("ascii")
+        h=load(ctx,(C.c_uint8*len(data)).from_buffer_copy(data),len(data));assert h
+        keys=("tick","world_version","components","examined_cells","stone_cells","anchored","unresolved","oversized","moved_components","moved_cells")
+        for receipt in receipts:
+            out=(U*10)()
+            assert batch(h,version,tick,max_cells,max_moves,out,10)==10
+            assert tuple(out)==tuple(int(receipt[k]) for k in keys)
+            version=int(out[1]);tick=int(out[0])
+        n=save(h,None,0);assert 0<n<=50331648
+        out=(C.c_uint8*n)();assert save(h,out,n)==n
+        return bytes(out).decode("ascii")
+    finally:
+        assert destroy(ctx)==1
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -497,6 +524,24 @@ def main():
             assert sdk_rock_batch(args.sdk,before_batch,int(ver),int(tick),receipt)==after_batch
         first.tool("close",sha256=digest(after_batch))
         print("PASS native simultaneous 514-cell stone batch C/MCP parity",digest(after_batch))
+        # One actual settled native terrain chunk; repeated explicit batch
+        # ticks still advance the physical clock and preserve exact matter.
+        first.tool("create",recipe=recipe,bounds=a,max_chunks=1)
+        before_idle=export(first,"checkpoint_prepare")
+        stats=first.tool("status")["stats"]
+        ver=int(stats["dirty_version"]);tick=int(stats["tick"])
+        assert stats["active_cells"]==0
+        idle_receipts=[]
+        for i in range(4):
+            out=first.tool("rock_batch_step",world_version=str(ver),tick=str(tick+i),max_cells=4096,max_moves=4096)
+            assert int(out["tick"])==tick+i+1 and int(out["world_version"])==ver and out["moved_cells"]==0
+            idle_receipts.append(out)
+        after_idle=export(first,"checkpoint_prepare")
+        assert native_resident_cells(before_idle)==native_resident_cells(after_idle)
+        if args.sdk:
+            assert sdk_idle_rock_steps(args.sdk,before_idle,ver,tick,idle_receipts,4096,4096)==after_idle
+        first.tool("close",sha256=digest(after_idle))
+        print("PASS repeated exact settled native C/MCP physical ticks",digest(after_idle))
         print("PASS native seeded MCP: real edits, stale rejection, cold page round-trip, chunked checkpoint, fresh process and deterministic continuation",digest(final))
     finally:
         if second:
