@@ -160,6 +160,7 @@ pub fn measure_octant_phase(n:u64,up:bool)->Option<OctantPhaseMeasure> {
         return .Some(OctantPhaseMeasure{n,up,accepted:false,fine_cells:0,fine_faces:0,max_flux_split_m3:0.0,max_aperture_error_m2:0.0,max_fine_volume_residual_m3:0.0,max_component_incompatibility_m3:0.0,max_phase_balance_m3:0.0,water_drift_m3:0.0,air_drift_m3:0.0,water_in_appearing_cells_m3:0.0,phase_iterations:0})
     }
     let .Some(w)=octant_initial_water(lift.geometry,0.35) else{return .None}
+    if !octant_phase_input_valid(n,lift,w) {return .None}
     let .Some(p)=swept_phase(lift.geometry,w,lift.flux_m3) else{return .None}
     .Some(OctantPhaseMeasure{n,up,accepted:true,fine_cells:lift.geometry.old_volume_m3.len(),fine_faces:lift.geometry.faces.len(),max_flux_split_m3:lift.max_external_split_error_m3,max_aperture_error_m2:lift.max_aperture_error_m2,max_fine_volume_residual_m3:lift.max_fine_volume_residual_m3,max_component_incompatibility_m3:lift.max_component_incompatibility_m3,max_phase_balance_m3:max(p.max_water_balance_residual_m3,p.max_air_balance_residual_m3),water_drift_m3:abs(p.new_water_m3-p.old_water_m3),air_drift_m3:abs(p.new_air_m3-p.old_air_m3),water_in_appearing_cells_m3:p.appearing_water_m3,phase_iterations:p.iterations})
 }
@@ -167,20 +168,67 @@ pub fn measure_octant_phase(n:u64,up:bool)->Option<OctantPhaseMeasure> {
 // One refined transport state. All three staggered mass grids are views
 // derived from this state and its actual phase fluxes, not independently
 // advected or reseeded water fractions.
-@derive(std.Json)
+// Opaque state: only the validated native transport constructors create it.
 pub struct OctantPhaseState {priv lift:OctantLift,priv old_water_m3:Vec<f64>,priv phase:SweptPhase}
+// Check all refined cell/face inputs before the phase solve. The native
+// upwind iteration uses sums of outgoing/incoming volumes and density-
+// scaled fluxes, so an extreme finite circulation must not overflow them.
+priv fn octant_phase_input_valid(n:u64,lift:OctantLift,old_water:Vec<f64>)->bool {
+    let f=lift.geometry
+    if n<4 || n>24 || n%2!=0 || f.nx!=2*n || f.ny!=2*n || f.nz!=3*n || !finite(f.dx_m) || f.dx_m<=0.0 {return false}
+    let count=f.nx*f.ny*f.nz;let full=f.dx_m*f.dx_m*f.dx_m
+    if f.old_volume_m3.len()!=count || f.new_volume_m3.len()!=count || f.average_volume_m3.len()!=count || f.secant_jz_m2.len()!=count || old_water.len()!=count || lift.flux_m3.len()!=f.faces.len() {return false}
+    let incoming:Vec<f64>=Vec.filled(count,0.0);let outgoing:Vec<f64>=Vec.filled(count,0.0)
+    for i in 0..count {
+        let a=f.old_volume_m3[i];let b=f.new_volume_m3[i];let c=f.average_volume_m3[i];let w=old_water[i]
+        if !finite(a) || !finite(b) || !finite(c) || !finite(w) || !finite(f.secant_jz_m2[i]) || a<0.0 || b<0.0 || c<0.0 || a>full*(1.0+1e-12) || b>full*(1.0+1e-12) || c>full*(1.0+1e-12) || w<0.0 || w>a {return false}
+    }
+    for j in 0..f.faces.len() {
+        let e=f.faces[j];let q=lift.flux_m3[j]
+        if e.low>=count || e.high>=count || e.axis>2 || !finite(e.area_m2) || e.area_m2<=0.0 || !finite(q) || !finite(1000.0*q) {return false}
+        let i=e.low
+        if (e.axis==0 && i%f.nx+1>=f.nx) || (e.axis==1 && (i/f.nx)%f.ny+1>=f.ny) || (e.axis==2 && i/(f.nx*f.ny)+1>=f.nz) {return false}
+        let stride=if e.axis==0 {1u64}else if e.axis==1 {f.nx}else{f.nx*f.ny}
+        if e.high!=i+stride || f.average_volume_m3[i]<=0.0 || f.average_volume_m3[e.high]<=0.0 {return false}
+        let donor=if q>=0.0 {e.low}else{e.high};let recv=if q>=0.0 {e.high}else{e.low}
+        outgoing[donor]+=abs(q);incoming[recv]+=abs(q)
+        if !finite(1000.0*outgoing[donor]) || !finite(1000.0*incoming[recv]) {return false}
+    }
+    for i in 0..count {if !finite(1000.0*(incoming[i]+old_water[i])) || !finite(1000.0*(outgoing[i]+f.new_volume_m3[i])) {return false}}
+    true
+}
+priv fn octant_phase_state_valid(n:u64,s:OctantPhaseState)->bool {
+    if !octant_phase_input_valid(n,s.lift,s.old_water_m3) {return false}
+    let f=s.lift.geometry;let p=s.phase
+    if p.water_m3.len()!=f.new_volume_m3.len() || p.water_face_flux_m3.len()!=f.faces.len() || p.mass_face_flux_kg.len()!=f.faces.len() {return false}
+    if !finite(p.old_water_m3) || !finite(p.new_water_m3) || !finite(p.old_air_m3) || !finite(p.new_air_m3) || !finite(p.max_geometric_residual_m3) || !finite(p.max_water_balance_residual_m3) || !finite(p.max_air_balance_residual_m3) || !finite(p.max_outflow_to_old_volume) || !finite(p.appearing_water_m3) || !finite(p.disappearing_water_m3) {return false}
+    for i in 0..p.water_m3.len() {if !finite(p.water_m3[i]) || p.water_m3[i]<0.0 || p.water_m3[i]>f.new_volume_m3[i] {return false}}
+    for j in 0..f.faces.len() {
+        let vq=s.lift.flux_m3[j];let wq=p.water_face_flux_m3[j];let mq=p.mass_face_flux_kg[j]
+        if !finite(wq) || !finite(mq) || (vq>=0.0 && (wq<0.0 || wq>vq)) || (vq<0.0 && (wq>0.0 || wq<vq)) {return false}
+        let expected=1000.0*wq+1.2*(vq-wq)
+        if !finite(expected) || mq!=expected {return false}
+    }
+    true
+}
 pub fn octant_flat_phase_reference(n:u64,cube:vloodx.vof_cube_cutcell.Cube,dz:f64,fluxes:Vec<f64>,height:f64)->Option<OctantPhaseState> {
     let .Some(g)=space_time_geometry(n,cube,dz) else{return .None}
     let .Some(lift)=octant_lift(g,fluxes) else{return .None}
     let .Some(w)=octant_initial_water(lift.geometry,height) else{return .None}
+    if !octant_phase_input_valid(n,lift,w) {return .None}
     let .Some(p)=swept_phase(lift.geometry,w,lift.flux_m3) else{return .None}
-    .Some(OctantPhaseState{lift:move lift,old_water_m3:move w,phase:move p})
+    let state=OctantPhaseState{lift:move lift,old_water_m3:move w,phase:move p}
+    if !octant_phase_state_valid(n,state) {return .None}
+    .Some(move state)
 }
 pub fn octant_phase_transport(n:u64,cube:vloodx.vof_cube_cutcell.Cube,dz:f64,fluxes:Vec<f64>,old_water:Vec<f64>)->Option<OctantPhaseState> {
     let .Some(g)=space_time_geometry(n,cube,dz) else{return .None}
     let .Some(lift)=octant_lift(g,fluxes) else{return .None}
+    if !octant_phase_input_valid(n,lift,old_water) {return .None}
     let .Some(p)=swept_phase(lift.geometry,old_water,lift.flux_m3) else{return .None}
-    .Some(OctantPhaseState{lift:move lift,old_water_m3:old_water.clone(),phase:move p})
+    let state=OctantPhaseState{lift:move lift,old_water_m3:old_water.clone(),phase:move p}
+    if !octant_phase_state_valid(n,state) {return .None}
+    .Some(move state)
 }
 priv fn dual_cell_for_octant(f:SpaceTimeGeometry,d:SpaceTimeGeometry,axis:u64,i:u64)->Option<u64> {
     let x=i%f.nx;let y=(i/f.nx)%f.ny;let z=i/(f.nx*f.ny)
@@ -194,7 +242,7 @@ priv fn dual_cell_for_octant(f:SpaceTimeGeometry,d:SpaceTimeGeometry,axis:u64,i:
 @derive(std.Json)
 pub struct OctantDualMass {pub axis:u64,pub old_water_m3:Vec<f64>,pub new_water_m3:Vec<f64>,pub old_mass_kg:Vec<f64>,pub new_mass_kg:Vec<f64>,pub volume_face_flux_m3:Vec<f64>,pub water_face_flux_m3:Vec<f64>,pub mass_face_flux_kg:Vec<f64>,pub boundary_volume_in_m3:Vec<f64>,pub boundary_water_in_m3:Vec<f64>,pub boundary_mass_in_kg:Vec<f64>,pub max_volume_residual_m3:f64,pub max_water_residual_m3:f64,pub max_air_residual_m3:f64,pub max_mass_residual_kg:f64,pub max_geometry_error_m3:f64,pub max_closed_face_mass_kg:f64,pub global_mass_residual_kg:f64}
 pub fn aggregate_octant_dual_mass(n:u64,state:OctantPhaseState,axis:u64)->Option<OctantDualMass> {
-    if axis>2 || n<4 || n>24 {return .None}
+    if axis>2 || !octant_phase_state_valid(n,state) {return .None}
     let f=state.lift.geometry
     if f.nx!=2*n || f.ny!=2*n || f.nz!=3*n || state.old_water_m3.len()!=f.old_volume_m3.len() || state.phase.water_m3.len()!=f.new_volume_m3.len() || state.lift.flux_m3.len()!=f.faces.len() || state.phase.water_face_flux_m3.len()!=f.faces.len() || state.phase.mass_face_flux_kg.len()!=f.faces.len() {return .None}
     let .Some(geo)=dual_space_time_geometry(n,f.old_cube,f.displacement_m,axis) else{return .None}
@@ -216,8 +264,10 @@ pub fn aggregate_octant_dual_mass(n:u64,state:OctantPhaseState,axis:u64)->Option
     }
     let geometry_error=0.0
     for i in 0..count {
+        if !finite(ov[i]) || !finite(nv[i]) || !finite(ow[i]) || !finite(nw[i]) {return .None}
         geometry_error=max(geometry_error,max(abs(ov[i]-d.old_volume_m3[i]),abs(nv[i]-d.new_volume_m3[i])))
         om[i]=1000.0*ow[i]+1.2*(ov[i]-ow[i]);nm[i]=1000.0*nw[i]+1.2*(nv[i]-nw[i])
+        if !finite(om[i]) || !finite(nm[i]) {return .None}
     }
     let vf:Vec<f64>=Vec.filled(count*3,0.0);let wf:Vec<f64>=Vec.filled(count*3,0.0);let mf:Vec<f64>=Vec.filled(count*3,0.0)
     let vb:Vec<f64>=Vec.filled(count,0.0);let wb:Vec<f64>=Vec.filled(count,0.0);let mb:Vec<f64>=Vec.filled(count,0.0)
@@ -235,8 +285,10 @@ pub fn aggregate_octant_dual_mass(n:u64,state:OctantPhaseState,axis:u64)->Option
             vf[key]+=vq;wf[key]+=wq;mf[key]+=mq
         }
     }
+    for i in 0..vf.len() {if !finite(vf[i]) || !finite(wf[i]) || !finite(mf[i]) {return .None}}
     let present:Vec<bool>=Vec.filled(count*3,false)
     let vout:Vec<f64>=[];let wout:Vec<f64>=[];let mout:Vec<f64>=[]
+    for i in 0..count {if !finite(vb[i]) || !finite(wb[i]) || !finite(mb[i]) {return .None}}
     let vn=vb.clone();let wn=wb.clone();let mn=mb.clone()
     for e in d.faces {
         let key=e.low*3+e.axis;present[key]=true
@@ -255,8 +307,10 @@ pub fn aggregate_octant_dual_mass(n:u64,state:OctantPhaseState,axis:u64)->Option
     let ve=0.0;let we=0.0;let ae=0.0;let me=0.0;let global=0.0
     for i in 0..count {
         let dv=nv[i]-ov[i];let dw=nw[i]-ow[i];let dm=nm[i]-om[i]
+        if !finite(vn[i]) || !finite(wn[i]) || !finite(mn[i]) || !finite(dv) || !finite(dw) || !finite(dm) {return .None}
         ve=max(ve,abs(dv-vn[i]));we=max(we,abs(dw-wn[i]));ae=max(ae,abs((dv-dw)-(vn[i]-wn[i])));me=max(me,abs(dm-mn[i]))
         global+=dm-mb[i]
+        if !finite(global) {return .None}
     }
     if geometry_error>volume_tol || ve>volume_tol || we>2.0*volume_tol || ae>2.0*volume_tol || me>2000.0*volume_tol || closed>1000.0*volume_tol || abs(global)>2000.0*volume_tol*count.to_f64() {return .None}
     .Some(OctantDualMass{axis,old_water_m3:move ow,new_water_m3:move nw,old_mass_kg:move om,new_mass_kg:move nm,volume_face_flux_m3:move vout,water_face_flux_m3:move wout,mass_face_flux_kg:move mout,boundary_volume_in_m3:move vb,boundary_water_in_m3:move wb,boundary_mass_in_kg:move mb,max_volume_residual_m3:ve,max_water_residual_m3:we,max_air_residual_m3:ae,max_mass_residual_kg:me,max_geometry_error_m3:geometry_error,max_closed_face_mass_kg:closed,global_mass_residual_kg:abs(global)})
@@ -285,7 +339,7 @@ pub fn measure_octant_authority(n:u64,up:bool)->Option<Vec<OctantAuthorityMeasur
 @derive(std.Json)
 pub struct OctantPrimalMass {pub old_water_m3:Vec<f64>,pub new_water_m3:Vec<f64>,pub old_mass_kg:Vec<f64>,pub new_mass_kg:Vec<f64>,pub water_face_flux_m3:Vec<f64>,pub mass_face_flux_kg:Vec<f64>,pub max_volume_residual_m3:f64,pub max_water_residual_m3:f64,pub max_air_residual_m3:f64,pub max_mass_residual_kg:f64,pub max_geometry_error_m3:f64,pub global_mass_residual_kg:f64}
 pub fn aggregate_octant_primal_mass(n:u64,state:OctantPhaseState)->Option<OctantPrimalMass> {
-    if n<4 || n>24 {return .None}
+    if !octant_phase_state_valid(n,state) {return .None}
     let f=state.lift.geometry
     if f.nx!=2*n || f.ny!=2*n || f.nz!=3*n {return .None}
     let .Some(g)=space_time_geometry(n,f.old_cube,f.displacement_m) else{return .None}
@@ -300,8 +354,10 @@ pub fn aggregate_octant_primal_mass(n:u64,state:OctantPhaseState)->Option<Octant
     }
     let geometry_error=0.0
     for i in 0..count {
+        if !finite(ov[i]) || !finite(nv[i]) || !finite(ow[i]) || !finite(nw[i]) {return .None}
         geometry_error=max(geometry_error,max(abs(ov[i]-g.old_volume_m3[i]),abs(nv[i]-g.new_volume_m3[i])))
         om[i]=1000.0*ow[i]+1.2*(ov[i]-ow[i]);nm[i]=1000.0*nw[i]+1.2*(nv[i]-nw[i])
+        if !finite(om[i]) || !finite(nm[i]) {return .None}
     }
     let vf:Vec<f64>=Vec.filled(count*3,0.0);let wf:Vec<f64>=Vec.filled(count*3,0.0);let mf:Vec<f64>=Vec.filled(count*3,0.0)
     for j in 0..f.faces.len() {
@@ -310,6 +366,7 @@ pub fn aggregate_octant_primal_mass(n:u64,state:OctantPhaseState)->Option<Octant
         let key=a*3+e.axis
         vf[key]+=state.lift.flux_m3[j];wf[key]+=state.phase.water_face_flux_m3[j];mf[key]+=state.phase.mass_face_flux_kg[j]
     }
+    for i in 0..vf.len() {if !finite(vf[i]) || !finite(wf[i]) || !finite(mf[i]) {return .None}}
     let present:Vec<bool>=Vec.filled(count*3,false)
     let wout:Vec<f64>=[];let mout:Vec<f64>=[]
     let vn:Vec<f64>=Vec.filled(count,0.0);let wn:Vec<f64>=Vec.filled(count,0.0);let mn:Vec<f64>=Vec.filled(count,0.0)
@@ -324,7 +381,9 @@ pub fn aggregate_octant_primal_mass(n:u64,state:OctantPhaseState)->Option<Octant
     let ve=0.0;let we=0.0;let ae=0.0;let me=0.0;let global=0.0
     for i in 0..count {
         let dv=nv[i]-ov[i];let dw=nw[i]-ow[i];let dm=nm[i]-om[i]
+        if !finite(vn[i]) || !finite(wn[i]) || !finite(mn[i]) || !finite(dv) || !finite(dw) || !finite(dm) {return .None}
         ve=max(ve,abs(dv-vn[i]));we=max(we,abs(dw-wn[i]));ae=max(ae,abs((dv-dw)-(vn[i]-wn[i])));me=max(me,abs(dm-mn[i]));global+=dm
+        if !finite(global) {return .None}
     }
     if geometry_error>tol || ve>tol || we>2.0*tol || ae>2.0*tol || me>2000.0*tol || abs(global)>2000.0*tol*count.to_f64() {return .None}
     .Some(OctantPrimalMass{old_water_m3:move ow,new_water_m3:move nw,old_mass_kg:move om,new_mass_kg:move nm,water_face_flux_m3:move wout,mass_face_flux_kg:move mout,max_volume_residual_m3:ve,max_water_residual_m3:we,max_air_residual_m3:ae,max_mass_residual_kg:me,max_geometry_error_m3:geometry_error,global_mass_residual_kg:abs(global)})
@@ -354,4 +413,13 @@ test "one transported octant phase supplies primal and all dual mass balances" {
     assert octant_flat_phase_reference(8,cube,c.displacement_m,Vec.filled(g.faces.len(),0.0),0.35).is_none()
     assert octant_flat_phase_reference(8,cube,c.displacement_m,Vec.filled(g.faces.len(),1e308),0.35).is_none()
     assert octant_phase_transport(8,cube,c.displacement_m,q,[]).is_none()
+    assert octant_phase_transport(8,cube,c.displacement_m,q,Vec.filled(s.old_water_m3.len(),1.0)).is_none()
+    let huge=q.clone()
+    let changed=0u64
+    for i in 0..g.faces.len() {
+        let e=g.faces[i]
+        if (e.low==0 && e.axis==0) || (e.low==1 && e.axis==1) {huge[i]+=1e307;changed+=1}
+        if (e.low==8 && e.axis==0) || (e.low==0 && e.axis==1) {huge[i]-=1e307;changed+=1}
+    }
+    assert changed==4 && octant_flat_phase_reference(8,cube,c.displacement_m,huge,0.35).is_none()
 }
