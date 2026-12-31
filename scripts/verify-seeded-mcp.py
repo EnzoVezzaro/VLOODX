@@ -1343,6 +1343,68 @@ def verify_dry_material_fracture(server,sdk):
     finally:
         c.close()
 
+def verify_atom_region_cut(server,sdk):
+    c=Client(server)
+    try:
+        bounds=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=bounds,max_chunks=1)
+        c.tool("metric_heat_enable")
+        ids=[]
+        for i,m in enumerate((1,2,6,7,8,9,11,8)):
+            pos=dict(x=4+(i&1),y=4+((i//2)&1),z=12+((i//4)&1))
+            prev=c.tool("inspect",**pos)
+            if prev["material"]:c.tool("erase",**pos,id=prev["id"])
+            c.tool("put",**pos,material=m)
+            sid=c.tool("inspect",**pos)["id"]
+            c.tool("metric_heat_add",**pos,id=sid,delta_mj=8000000)
+            ids.append(sid)
+        pos=dict(x=4,y=4,z=12,atom_level=1)
+        atom=c.tool("atom_region",**pos)
+        stats=c.tool("status")["stats"]
+        initial=export(c,"checkpoint_prepare")
+        args={**pos,"ids":ids,"normal":[1,0,0],"world_version":stats["dirty_version"],"tick":stats["tick"]}
+        c.tool("status",ids=ids,fail=True)
+        c.tool("fragment_cut_region",**{**args,"ids":ids[:-1]+[ids[0]]},fail=True)
+        c.tool("fragment_cut_region",**{**args,"world_version":str(int(stats["dirty_version"])-1)},fail=True)
+        c.tool("fragment_cut_region",**{k:v for k,v in args.items() if k!="atom_level"},fail=True)
+        assert export(c,"checkpoint_prepare")==initial
+        cut=c.tool("fragment_cut_region",**args)
+        assert cut["pieces_added"]==64 and cut["root_ids"]==ids and cut["summary"]==atom["summary"]
+        for _ in range(120):c.tool("fragment_step")
+        assert c.tool("fragment_stats")["pieces"]==64
+        heat=c.tool("combined_heat_stats")
+        assert heat["total_mj"]=="64000000" and heat["residual_mj"]=="0"
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P,D=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8),C.c_double
+            def bind(name,result,*args):
+                fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            fracture=bind("vloodx_seeded_fragment_cut_region_v1",C.c_uint32,U,U,U,U,U,U,U,C.POINTER(U),N,D,D,D)
+            step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                arr=(U*8)(*map(int,ids))
+                wrong=(U*8)(*map(int,ids[:-1]+[ids[0]]))
+                version=int(stats["dirty_version"]);tick=int(stats["tick"])
+                assert fracture(h,4,4,12,1,version,tick,wrong,8,1,0,0)==0
+                assert fracture(h,4,4,12,1,version,tick,arr,7,1,0,0)==0
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==initial
+                assert fracture(h,4,4,12,1,version,tick,arr,8,1,0,0)==1
+                for _ in range(120):assert step(h)==1
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS heterogeneous atom region C/MCP atomic physical refinement 4096 atoms 64 fragments",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -1360,6 +1422,7 @@ def main():
     verify_metric_fragment_water_heat(args.server,args.sdk)
     verify_material_fracture(args.server,args.sdk)
     verify_dry_material_fracture(args.server,args.sdk)
+    verify_atom_region_cut(args.server,args.sdk)
     verify_liquid_thermal(args.server,args.sdk)
     verify_water_phase(args.server,args.sdk)
     verify_vapor_phase(args.server,args.sdk)

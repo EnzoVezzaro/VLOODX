@@ -1,0 +1,100 @@
+namespace vloodx.chunks
+
+// Atomic, explicit refinement of a selected heterogeneous coarse region.
+// This is an actual material edit, not an optical LOD or implicit impact
+// solver. The native atom receipt records the material composition before
+// releasing each occupied coarse cell into its existing physical owner.
+@derive(std.Json)
+pub struct SeededFragmentRegionCut {
+    pub x:u64
+    pub y:u64
+    pub z:u64
+    pub coarse_edge:u64
+    pub root_ids:Vec<str>
+    pub pieces_added:u64
+    pub world_version:str
+    pub summary:vloodx.matter.AtomSummary
+}
+
+// Only aligned 1x1x1 or 2x2x2 fully occupied, dry, ordinary material
+// regions are admitted. IDs use the same Morton child order as atom_region.
+// A stale selection, one unsupported cell, or a failed staged validation
+// leaves the physical checkpoint unchanged. There is no new body store.
+pub fn seeded_fragment_cut_region(mut s:SeededSession,x:u64,y:u64,z:u64,level:u64,version:u64,tick:u64,ids:[u64],nx:f64,ny:f64,nz:f64)->Option<SeededFragmentRegionCut> {
+    if level>1 || s.world.dirty_version!=version || s.world.tick!=tick || z==0 ||
+        !(std.f64.abs(nx)+std.f64.abs(ny)+std.f64.abs(nz)==1.0) {return .None}
+    let edge=1u64<<level;let count=edge*edge*edge
+    if ids.len()!=count || s.fragments.pieces.len()+8*count>FRAGMENT_LIMIT ||
+        s.fragments.roots.len()+count>FRAGMENT_LIMIT/8 || version>9223372036854775807u64-count {return .None}
+    let .Some(atom)=seeded_atom_region(s,x,y,z,level) else {return .None}
+    if atom.summary.matter_atoms!=atom.summary.atom_count || atom.summary.water_mg!=0 {return .None}
+    for i in 0..count {
+        let a=x+(i&1)*(edge-1);let b=y+(i/2&1)*(edge-1);let c=z+(i/4&1)*(edge-1)
+        let .Some(cell)=get(s.world,a,b,c) else {return .None}
+        if cell.id!=ids[i] || cell.id==0 || !fragment_material(cell.material) ||
+            !fragment_soil_surface_clear(s,cell) {return .None}
+    }
+    let .Some(world)=seeded_stage_copy(s.world) else {return .None}
+    let liquid=liquid_copy(s.liquid)
+    if s.liquid.is_some() && liquid.is_none() {return .None}
+    let visited:Map<u64,bool>=Map.new()
+    for key in s.visited.keys() {visited.insert(key,true)}
+    let candidate=SeededSession{recipe:s.recipe,gravity_m_s2:s.gravity_m_s2,world:move world,visited:move visited,
+        surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,
+        fragments:fragment_copy(s.fragments),fragment_heat:fragment_heat_copy(s.fragment_heat),fragment_contact_heat:fragment_contact_heat_copy(s.fragment_contact_heat),liquid:move liquid,ecology:ecology_copy(s.ecology)}
+    let roots:Vec<str>=[]
+    for i in 0..count {
+        let a=x+(i&1)*(edge-1);let b=y+(i/2&1)*(edge-1);let c=z+(i/4&1)*(edge-1)
+        if !seeded_fragment_break_dry(mut candidate,a,b,c,ids[i],nx,ny,nz) {return .None}
+        roots.push("${ids[i]}")
+    }
+    if seeded_session_save(candidate).is_none() {return .None}
+    s.world=move candidate.world;s.fragments=move candidate.fragments;s.fragment_heat=move candidate.fragment_heat
+    s.fragment_contact_heat=move candidate.fragment_contact_heat;s.liquid=move candidate.liquid;s.ecology=move candidate.ecology
+    s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
+    .Some(SeededFragmentRegionCut{x,y,z,coarse_edge:edge,root_ids:move roots,pieces_added:8*count,world_version:"${s.world.dirty_version}",summary:atom.summary})
+}
+
+test "native heterogeneous atom region cuts atomically into real distinct material fragments" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    assert seeded_session_enable_metric_heat(mut s)
+    let ids:Vec<u64>=[]
+    let materials=[1u8,2u8,6u8,7u8,8u8,9u8,11u8,8u8]
+    for i in 0..8 {
+        let x=4+(i&1);let y=4+(i/2&1);let z=8+(i/4&1)
+        assert seeded_session_put(mut s,x,y,z,materials[i])
+        let .Some(c)=seeded_session_get(s,x,y,z) else {assert false;return}
+        ids.push(c.id)
+        assert seeded_session_metric_heat_add(mut s,x,y,z,8000000)
+    }
+    let .Some(atom)=seeded_atom_region(s,4,4,8,1) else {assert false;return}
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    let version=s.world.dirty_version;let tick=s.world.tick
+    assert seeded_fragment_cut_region(mut s,4,4,8,1,version-1,tick,ids,1.0,0.0,0.0).is_none()
+    let wrong=ids.clone();wrong[7]=ids[0]
+    assert seeded_fragment_cut_region(mut s,4,4,8,1,version,tick,wrong,1.0,0.0,0.0).is_none()
+    assert seeded_session_save(s)==.Some(before.clone())
+    let .Some(receipt)=seeded_fragment_cut_region(mut s,4,4,8,1,version,tick,ids,1.0,0.0,0.0) else {assert false;return}
+    assert receipt.pieces_added==64 && receipt.root_ids.len()==8 && receipt.summary.matter_atoms==4096 && receipt.summary.heat_mj==64000000
+    assert receipt.summary.dry_mass_kg==atom.summary.dry_mass_kg
+    let stats=seeded_fragment_stats(s)
+    assert stats.roots==8 && stats.pieces==64 && stats.volume_units==4096
+    assert std.f64.abs(stats.mass_kg-atom.summary.dry_mass_kg)<0.00000001
+    for i in 0..64 {
+        let .Some(p)=seeded_fragment(s,i) else {assert false;return}
+        assert p.root==ids[i/8] && p.material==materials[i/8]
+    }
+    for _ in 0..120 {assert seeded_fragment_step(mut s,.None)}
+    let .Some(heat)=seeded_combined_heat(s) else {assert false;return}
+    assert heat.total_mj=="64000000" && heat.residual_mj=="0"
+    let .Some(final)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(final.clone()) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(final)
+    // A single deformed cell must not partially fracture the other seven.
+    let .Some(blocked)=seeded_session_load(before) else {assert false;return}
+    assert seeded_session_footfall(mut blocked,5,5,9)
+    let .Some(old)=seeded_session_save(blocked) else {assert false;return}
+    let v=blocked.world.dirty_version;let t=blocked.world.tick
+    assert seeded_fragment_cut_region(mut blocked,4,4,8,1,v,t,ids,1.0,0.0,0.0).is_none()
+    assert seeded_session_save(blocked)==.Some(old)
+}
