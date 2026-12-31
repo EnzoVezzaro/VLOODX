@@ -1405,6 +1405,58 @@ def verify_atom_region_cut(server,sdk):
     finally:
         c.close()
 
+def verify_depressed_soil_contact(server,sdk):
+    c=Client(server)
+    try:
+        bounds=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=32,depth=16,height=16),bounds=bounds,max_chunks=2)
+        cells=native_resident_cells(export(c,"checkpoint_prepare"))
+        for (x,y,z),cell in sorted(cells.items(),key=lambda row:(row[0][2],row[0][1],row[0][0])):
+            if z:c.tool("erase",x=x,y=y,z=z,id=str(cell["id"]))
+        for y in range(6,10):
+            for x in range(6,10):c.tool("put",x=x,y=y,z=4,material=8)
+        c.tool("put",x=7,y=7,z=5,material=3)
+        initial=export(c,"checkpoint_prepare")
+        for _ in range(14):c.tool("footfall",x=7,y=7,z=4)
+        c.tool("liquid_open",bounds=bounds)
+        for _ in range(120):c.tool("liquid_step")
+        contact=c.tool("liquid_contact",x=7,y=7,z=4)["id"];assert contact!="0"
+        c.tool("liquid_absorb",x=7,y=7,z=4,id=contact)
+        for _ in range(24):c.tool("liquid_step")
+        final=export(c,"checkpoint_prepare")
+        wet=c.tool("metric_soil",x=7,y=7,z=4)
+        assert wet["retained_parcels"]==1 and wet["water_mg"]==15625000
+        assert c.tool("liquid_stats")["mass_kg"]==125
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,result,*args):
+                fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            footfall=bind("vloodx_seeded_footfall",C.c_uint32,U,U,U,U)
+            liquid_open=bind("vloodx_seeded_liquid_open",C.c_uint32,*([U]*7))
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            liquid_contact=bind("vloodx_seeded_liquid_contact",U,U,U,U,U)
+            absorb=bind("vloodx_seeded_liquid_absorb",C.c_uint32,U,U,U,U,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                for _ in range(14):assert footfall(h,7,7,4)==1
+                assert liquid_open(h,0,0,0,0,0,0)==1
+                for _ in range(120):assert step(h)==1
+                assert liquid_contact(h,7,7,4)==int(contact)
+                assert absorb(h,int(contact),7,7,4)==1
+                for _ in range(24):assert step(h)==1
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS actual depressed soil contact, retained water and continuation C/MCP exact checkpoint",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -1423,6 +1475,7 @@ def main():
     verify_material_fracture(args.server,args.sdk)
     verify_dry_material_fracture(args.server,args.sdk)
     verify_atom_region_cut(args.server,args.sdk)
+    verify_depressed_soil_contact(args.server,args.sdk)
     verify_liquid_thermal(args.server,args.sdk)
     verify_water_phase(args.server,args.sdk)
     verify_vapor_phase(args.server,args.sdk)
