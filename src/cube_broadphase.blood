@@ -53,28 +53,50 @@ priv fn key(p:vloodx.contact3d.Vec3,pitch:f64)->(i64,i64,i64) {
     ((p.x/pitch).floor().to_i64(),(p.y/pitch).floor().to_i64(),(p.z/pitch).floor().to_i64())
 }
 
-priv fn dense_build(keys:Vec<(i64,i64,i64)>,pitch:f64,low:vloodx.contact3d.Vec3,high:vloodx.contact3d.Vec3)->DenseIndex {
+priv fn dense_rebuild(mut dense:DenseIndex,keys:Vec<(i64,i64,i64)>,pitch:f64,low:vloodx.contact3d.Vec3,high:vloodx.contact3d.Vec3) {
     let n=keys.len()
-    if n<48 {return dense_empty()}
+    if n<48 {dense=dense_empty();return}
     let (lx,ly,lz)=key(low,pitch)
     let (hx,hy,hz)=key(high,pitch)
     let nx=(hx-lx+5).to_u64()
     let ny=(hy-ly+5).to_u64()
     let nz=(hz-lz+5).to_u64()
     // Avoid overflow for very dispersed geometry, and bound scratch memory.
-    if nx>32768 || ny>32768 || nz>32768 {return dense_empty()}
+    if nx>32768 || ny>32768 || nz>32768 {dense=dense_empty();return}
     let area=nx*ny*nz
-    if area>32768 || area>n*12 {return dense_empty()}
-    let head:Vec<u64>=Vec.filled(area,n)
-    let tail:Vec<u64>=Vec.filled(area,n)
-    let next:Vec<u64>=Vec.filled(n,n)
+    if area>32768 || area>n*12 {dense=dense_empty();return}
+    // Capacity survives compact-to-compact rebuilds; every bin, link,
+    // cached span and bit is reset before current membership is inserted.
+    if dense.head.len()==area {dense.head.items.fill(n)}
+    else {
+        dense.head.clear();dense.head.reserve(area)
+        for _ in 0..area {dense.head.push(n)}
+    }
+    if dense.cache.len()==area {dense.cache.items.fill(missing_span())}
+    else {
+        dense.cache.clear();dense.cache.reserve(area)
+        for _ in 0..area {dense.cache.push(missing_span())}
+    }
+    if dense.next.len()!=n {
+        dense.next.clear();dense.next.reserve(n)
+        for _ in 0..n {dense.next.push(n)}
+    }
     for i in 0..n {
         let (x,y,z)=keys[i]
         let a=(x-lx+2).to_u64()+nx*((y-ly+2).to_u64()+ny*(z-lz+2).to_u64())
-        if head[a]==n {head[a]=i} else {next[tail[a]]=i}
-        tail[a]=i
+        // Insert at the head. The candidate bitset still emits ascending
+        // indices, independent of the traversal order within each bin.
+        dense.next[i]=dense.head[a]
+        dense.head[a]=i
     }
-    DenseIndex{lx:lx-2,ly:ly-2,lz:lz-2,nx,ny,nz,head:move head,next:move next,cache:Vec.filled(area,missing_span()),bits:Vec.filled((n+63)/64,0)}
+    let words=(n+63)/64
+    if dense.bits.len()==words {dense.bits.items.fill(0)}
+    else {
+        dense.bits.clear();dense.bits.reserve(words)
+        for _ in 0..words {dense.bits.push(0)}
+    }
+    dense.lx=lx-2;dense.ly=ly-2;dense.lz=lz-2
+    dense.nx=nx;dense.ny=ny;dense.nz=nz
 }
 
 priv fn geometry(cubes:Vec<vloodx.contact3d.CubeBody>,query_radius:f64,tolerance:f64)->(f64,vloodx.contact3d.Vec3,vloodx.contact3d.Vec3) {
@@ -101,7 +123,7 @@ priv fn rebuild_at(mut index:Index,cubes:Vec<vloodx.contact3d.CubeBody>,pitch:f6
     let n=cubes.len()
     index.keys.clear();index.keys.reserve(n)
     for c in cubes {index.keys.push(key(c.body.position,pitch))}
-    index.dense=dense_build(index.keys,pitch,low,high)
+    dense_rebuild(mut index.dense,index.keys,pitch,low,high)
     index.bins.clear();index.cache.clear()
     index.sparse_next.clear();index.sparse_prev.clear();index.changed.clear();index.sparse_bits.clear()
     index.indices.clear();index.indices.reserve(n*27)
@@ -553,4 +575,42 @@ test "thermal sparse scratch retention checks both independent ceilings" {
     assert thermal_index_retainable(index)
     index.cache.insert((48*32,0,0),empty_span())
     assert !thermal_index_retainable(index)
+}
+
+test "compact cube rebuild reuses warm bins and resets every cached span" {
+    let cubes:Vec<vloodx.contact3d.CubeBody>=[]
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    for i in 0..96 {
+        let p=vloodx.contact3d.v(0.04+(i%8).to_f64()*0.09,0.04+(i/8%6).to_f64()*0.09,0.04+(i/48).to_f64()*0.09)
+        let .Some(c)=vloodx.contact3d.cube_body(i+1,4,p,zero,0.08,1600.0) else {assert false;return}
+        cubes.push(move c)
+    }
+    let index=build(cubes,0.0,0.000001)
+    assert compact_index(index)
+    for c in cubes {let _=candidate_span(mut index,c.body.position)}
+    for pass in 0..2 {
+        let allocations=std.perf.heap_allocs()
+        let bytes=std.perf.heap_bytes()
+        if pass==0 {cubes[10].body.position.x+=0.09}
+        else {cubes[10].body.position.x-=0.09}
+        assert !refresh(mut index,cubes,0.0,0.000001)
+        assert compact_index(index)
+        for c in cubes {let _=candidate_span(mut index,c.body.position)}
+        assert std.perf.heap_allocs()==allocations && std.perf.heap_bytes()==bytes
+        let fresh=build(cubes,0.0,0.000001)
+        for c in cubes {assert candidates(mut index,c.body.position)==candidates(mut fresh,c.body.position)}
+    }
+    assert !refresh(mut index,cubes,0.2,0.000001)
+    assert compact_index(index)
+    let fresh=build(cubes,0.2,0.000001)
+    for c in cubes {assert candidates(mut index,c.body.position)==candidates(mut fresh,c.body.position)}
+    // Dense-to-sparse drops dense arrays before future re-admission.
+    cubes[10].body.position.x+=40.0
+    assert !refresh(mut index,cubes,0.0,0.000001) && !compact_index(index)
+    let dispersed=build(cubes,0.0,0.000001)
+    for c in cubes {assert candidates(mut index,c.body.position)==candidates(mut dispersed,c.body.position)}
+    cubes[10].body.position.x-=40.0
+    assert !refresh(mut index,cubes,0.0,0.000001) && compact_index(index)
+    let restored=build(cubes,0.0,0.000001)
+    for c in cubes {assert candidates(mut index,c.body.position)==candidates(mut restored,c.body.position)}
 }
