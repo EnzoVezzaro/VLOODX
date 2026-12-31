@@ -216,6 +216,36 @@ def sdk_rock_relax(path,packet,probe,x,y,z):
         assert destroy(ctx)==1
 
 
+def sdk_rock_shape(path,packet,sid,shape,overlap,words):
+    lib=C.CDLL(str(path.resolve()))
+    U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+    def bind(name,result,*args):
+        f=getattr(lib,name);f.restype=result;f.argtypes=args;return f
+    create=bind("vloodx_session_create",U,C.c_uint32,U)
+    load=bind("vloodx_session_seeded_load",U,U,P,N)
+    save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+    inspect=bind("vloodx_seeded_rock_shape_v1",U,*([U]*7),P,N)
+    query=bind("vloodx_seeded_rock_overlap_v1",U,*([U]*7),C.POINTER(C.c_double),N,P,N)
+    destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+    ctx=create(1,262144);assert ctx
+    try:
+        data=packet.encode("ascii")
+        h=load(ctx,(C.c_uint8*len(data)).from_buffer_copy(data),len(data));assert h
+        def text(fn,*args):
+            n=fn(*args,None,0);assert 0<n<=50331648
+            out=(C.c_uint8*n)();assert fn(*args,out,n)==n
+            return bytes(out).decode("ascii")
+        base=(h,5,5,13,int(sid),8,8)
+        assert json.loads(text(inspect,*base))==shape
+        values=(C.c_double*len(words))(*words)
+        assert json.loads(text(query,*base,values,len(words)))==overlap
+        assert query(*base,values,5,None,0)==0
+        assert inspect(h,5,5,13,int(sid),8,1,None,0)==0
+        assert text(save,h)==packet
+    finally:
+        assert destroy(ctx)==1
+
+
 def native_resident_cells(packet):
     seeded=json.loads(json.loads(packet)["payload"])
     world=json.loads(json.loads(seeded["world"])["payload"])
@@ -417,6 +447,22 @@ def main():
         probe=first.tool("rock_probe",x=5,y=5,z=13,id=sid,max_cells=8)
         assert probe["can_relax"] and len(probe["cells"])==3
         rock_before=export(first,"checkpoint_prepare")
+        first.tool("rock_shape",x=5,y=5,z=13,id=sid,max_cells=8,fail=True)
+        first.tool("rock_shape",x=5,y=5,z=13,id=sid,max_cells=8,max_boxes=1,fail=True)
+        shape=first.tool("rock_shape",x=5,y=5,z=13,id=sid,max_cells=8,max_boxes=8)
+        assert shape["cells"]==3 and shape["volume_m3"]==.375 and not shape["unresolved"]
+        assert sorted(i for b in shape["boxes"] for i in b["member_ids"])==sorted(c["id"] for c in probe["cells"])
+        words=[3.1,2.6,6.6,3.4,2.9,6.9, 2.6,2.6,6.6,2.9,2.9,6.9, 2.0,2.5,6.5,2.5,3.0,7.0, 3.1,2.6,7.1,3.4,2.9,7.4]
+        kwargs=dict(x=5,y=5,z=13,id=sid,max_cells=8,max_boxes=8)
+        overlap=first.tool("rock_overlap",**kwargs,queries=words)
+        assert overlap["overlaps"]==[False,True,False,True] and overlap["cells"]==3
+        first.tool("rock_overlap",**kwargs,queries=words[:5],fail=True)
+        first.tool("rock_overlap",**kwargs,queries=[2,2,2,1,3,3],fail=True)
+        first.tool("rock_overlap",**kwargs,fail=True)
+        assert export(first,"checkpoint_prepare")==rock_before
+        if args.sdk:
+            sdk_rock_shape(args.sdk,rock_before,sid,shape,overlap,words)
+            print("PASS exact C/MCP compound shapes and metric overlaps.")
         first.tool("rock_relax",x=5,y=5,z=13,id=sid,max_cells=8,world_version=str(int(probe["world_version"])+1),tick=probe["tick"],fail=True)
         assert export(first,"checkpoint_prepare")==rock_before
         moved=first.tool("rock_relax",x=5,y=5,z=13,id=sid,max_cells=8,world_version=probe["world_version"],tick=probe["tick"])
