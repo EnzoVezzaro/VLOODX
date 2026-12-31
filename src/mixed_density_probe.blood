@@ -1,0 +1,116 @@
+namespace vloodx.mixed_density_probe
+
+// Direct isothermal contact benchmark: an ordinary stepped stone bed and
+// four liquid layers. Use the mixed authority directly so thermal
+// migration does not activate conduction. Measure 600 physical steps.
+
+@derive(std.Json)
+priv struct DenseTrace {
+    model_hz:u64
+    physical_ticks:u64
+    samples_ns:Vec<u64>
+    p50_ns:u64
+    p95_ns:u64
+    p99_ns:u64
+    max_ns:u64
+    under_60:u64
+    under_120:u64
+    mass_residual_kg:f64
+    energy_residual_j:f64
+    solids:u64
+    liquid:u64
+    water_contacts:u64
+    thermal_contacts:u64
+    total_thread_allocs:u64
+    total_thread_bytes:u64
+    total_thread_copies:u64
+    final_state_sha256:str
+    final_checkpoint_sha256:str
+}
+
+@derive(std.Json)
+priv struct PhaseTrace {
+    trace:DenseTrace
+    phases:Vec<vloodx.mixed_world.TickPhases>
+    outer_remainder_ns:Vec<u64>
+}
+
+pub fn main()->u8 needs {std.sys.Stdio} {run(false)}
+
+pub fn run(profile:bool)->u8 needs {std.sys.Stdio} {
+    let .Some(w)=vloodx.mixed_world.new(vloodx.contact3d.v(4.0,4.0,1.2),0.1) else {return 1}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    let id=1u64
+    for y in 4..36 {
+        for x in 4..36 {
+            let z=if x>=20 {0.151} else {0.051}
+            let px=(x.to_f64()+0.5)*0.101
+            let py=(y.to_f64()+0.5)*0.101
+            if !vloodx.mixed_world.add_solid(mut w,id,4,vloodx.contact3d.v(px,py,z),zero,0.1,1800.0) {return 2}
+            id+=1
+            for k in 1..5 {
+                if !vloodx.mixed_world.add_water(mut w,id,vloodx.contact3d.v(px,py,z+k.to_f64()*0.101),zero) {return 3}
+                id+=1
+            }
+        }
+    }
+    let before=vloodx.mixed_world.snapshot(w)
+    if before.solids.len()!=1024 || before.water.len()!=4096 {return 4}
+    let count=if profile {600u64} else {0u64}
+    let phases:Vec<vloodx.mixed_world.TickPhases>=Vec.with_capacity(count)
+    let remainder:Vec<u64>=Vec.with_capacity(count)
+    let times:Vec<u64>=Vec.with_capacity(600)
+    let under60:u64=0
+    let under120:u64=0
+    let allocs=std.perf.heap_allocs()
+    let bytes=std.perf.heap_bytes()
+    let copies=std.perf.buffer_copies()
+    for _ in 0..600 {
+        let t=std.perf.now_ns()
+        let ns=if profile {
+            let .Some(row)=vloodx.mixed_world.profile_tick(mut w) else {return 9}
+            let elapsed=std.perf.now_ns()-t
+            let measured=row.gravity_support_ns+row.liquid_step_ns+row.coupling_ns+
+                row.vapor_moisture_ns+row.conduction_phase_ns+row.diagnostics_ns
+            if measured>elapsed {return 10}
+            phases.push(row)
+            remainder.push(elapsed-measured)
+            elapsed
+        } else {
+            if !vloodx.mixed_world.step(mut w,1) {return 5}
+            std.perf.now_ns()-t
+        }
+        times.push(ns)
+        if ns<=16666667 {under60+=1}
+        if ns<=8333333 {under120+=1}
+    }
+    let heap=std.perf.heap_allocs()-allocs
+    let allocated=std.perf.heap_bytes()-bytes
+    let copied=std.perf.buffer_copies()-copies
+    let ordered=times.clone()
+    ordered.sort()
+    let s=vloodx.mixed_world.snapshot(w)
+    if s.ticks!=600 || s.fluid_contacts==0 || s.thermal_contacts!=0 || std.f64.abs(s.mass_residual_kg)>0.000001 ||
+       std.f64.abs(s.energy_residual_j)>0.001 || s.solids.len()+s.water.len()!=5120 {return 7}
+    let .Some(checkpoint)=vloodx.mixed_world.save_checkpoint(w) else {return 8}
+    let p50=ordered[299]
+    let p95=ordered[569]
+    let p99=ordered[593]
+    let max=ordered[599]
+    let snapshot=std.json.encode(s)
+    let trace=DenseTrace{model_hz:120,physical_ticks:600,samples_ns:move times,p50_ns:p50,p95_ns:p95,p99_ns:p99,max_ns:max,under_60:under60,under_120:under120,
+        mass_residual_kg:s.mass_residual_kg,energy_residual_j:s.energy_residual_j,solids:s.solids.len(),liquid:s.water.len(),water_contacts:s.fluid_contacts,thermal_contacts:s.thermal_contacts,
+        total_thread_allocs:heap,total_thread_bytes:allocated,total_thread_copies:copied,final_state_sha256:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(snapshot))),final_checkpoint_sha256:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(checkpoint)))}
+    // Fail closed on the pinned direct physical reference, but retain
+    // the report for debugging. This check runs after the timed steps.
+    let mismatch=trace.final_state_sha256!="7baafc432e39dd3f43a7e1341650a545f66c47bfed3cc4569b4293577d76ae0d" ||
+        trace.final_checkpoint_sha256!="5ecbdfd4b6929efc53f0c87c0877df1346a153846df8eb3d1f3b1b9aef175309" ||
+        trace.water_contacts!=8807086 || trace.thermal_contacts!=0 ||
+        trace.mass_residual_kg != -0.00000000014097167877480388 || trace.energy_residual_j!=0.0
+    let report=if profile {
+        std.json.encode(PhaseTrace{trace:move trace,phases:move phases,outer_remainder_ns:move remainder})
+    } else {std.json.encode(trace)}
+    std.sys.Stdio.write_out("$report\n") ?? ()
+    if mismatch {return 11}
+    0
+}
