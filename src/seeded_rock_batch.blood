@@ -121,6 +121,35 @@ pub fn seeded_rock_batch_step(mut s:SeededSession,version:u64,tick:u64,max_compo
 pub fn seeded_rock_batch_step_uncached(mut s:SeededSession,version:u64,tick:u64,max_component:u64,max_moves:u64)->Option<SeededRockBatchStep> {
     seeded_rock_batch_step_impl(mut s,version,tick,max_component,max_moves,true,false)
 }
+// Prototype admission proof for a fully occupied bounded resident window.
+// With no pages, no active grains and no available empty destination, the
+// native batch cannot move stone. The indexed plan still computes its exact
+// component/anchor/unknown receipt. This proves only the bounded checkpoint
+// envelope, not an unsaved generic world or a continuous-body simulation.
+priv fn dense_cold_checkpoint_bound(s:SeededSession)->bool {
+    if s.world.paged.len()!=0 || s.world.active_cells.len()!=0 || s.world.chunks.len()>16 || s.visited.len()>16 || s.world.occupied>CHECKPOINT_CELLS || s.world.dirty_version>9223372036854775807u64 {return false}
+    let .Some(b)=s.world.window else {return false}
+    // The native seeded constructor/load guarantees the explicit window;
+    // this proof also requires every logical cell in the current window is occupied.
+    let width=std.num.min(s.world.width,(b.x1+1)*16)-b.x0*16
+    let depth=std.num.min(s.world.depth,(b.y1+1)*16)-b.y0*16
+    let height=std.num.min(s.world.height,(b.z1+1)*16)-b.z0*16
+    let cells=width*depth*height
+    if cells==0 || cells>CHECKPOINT_CELLS || s.world.occupied!=cells {return false}
+    // An integer-only CellRecord (incl. max width signed/u64 and all
+    // fixed field names) is <=154 ASCII bytes before escaping; after
+    // one JSON string layer <=170 and after three <=266. Include comma
+    // and conservative slack. Each chunk record's fixed metadata fits
+    // 1024/2048 respectively, and root metadata/hash/16 visited keys
+    // fit generous constant budgets. All dynamic text is fixed-length
+    // lowercase hash; pages are absent. Count total chunk slots, not
+    // trusted occupied count, so no underestimated cell record count.
+    let slots=s.world.chunks.len()*CHUNK_CELLS
+    let inner=4096+s.world.chunks.len()*1024+slots*224
+    let outer=8192+s.world.chunks.len()*2048+slots*384+s.visited.len()*64
+    inner<=CHECKPOINT_BYTES-32 && outer<=CHECKPOINT_BYTES*3-32
+}
+
 priv fn seeded_rock_batch_step_impl(mut s:SeededSession,version:u64,tick:u64,max_component:u64,max_moves:u64,indexed:bool,allow_idle:bool)->Option<SeededRockBatchStep> {
     if max_component<1 || max_component>4096 || max_moves<1 || max_moves>CHECKPOINT_CELLS || s.world.dirty_version!=version || s.world.tick!=tick || tick==std.u64.MAX {return .None}
     if s.world.dirty_version>9223372036854775807u64-(max_moves+s.world.active_cells.len())*2 {return .None}
@@ -132,6 +161,18 @@ priv fn seeded_rock_batch_step_impl(mut s:SeededSession,version:u64,tick:u64,max
             if c.world_version==version && c.visited==s.visited.len() && c.bounds==s.world.window && c.max_component==max_component {
                 if !step_granular(mut s.world) {return .None}
                 return .Some(SeededRockBatchStep{tick:s.world.tick,world_version:s.world.dirty_version,components:c.components,examined_cells:c.examined_cells,stone_cells:c.stone_cells,anchored:c.anchored,unresolved:c.unresolved,oversized:c.oversized,moved_components:0,moved_cells:0})
+            }
+        }
+    }
+    // Cold full resident window: conservative checkpoint size admission
+    // and exact component receipt, without serializing a stationary scene.
+    // Moving/sparse/paged worlds remain on the ordinary staged path.
+    if allow_idle && dense_cold_checkpoint_bound(s) {
+        if seeded_rock_batch_plan(s,max_component,max_moves,true) is .Some(plan) {
+            if plan.cells.len()==0 {
+                if !step_granular(mut s.world) {return .None}
+                s.rock_idle=.Some(SeededRockIdleCertificate{world_version:s.world.dirty_version,visited:s.visited.len(),bounds:s.world.window,max_component,components:plan.components,examined_cells:plan.examined_cells,stone_cells:plan.stone_cells,anchored:plan.anchored,unresolved:plan.unresolved,oversized:plan.oversized})
+                return .Some(SeededRockBatchStep{tick:s.world.tick,world_version:s.world.dirty_version,components:plan.components,examined_cells:plan.examined_cells,stone_cells:plan.stone_cells,anchored:plan.anchored,unresolved:plan.unresolved,oversized:plan.oversized,moved_components:0,moved_cells:0})
             }
         }
     }
@@ -306,4 +347,76 @@ test "native settled rock certificate never skips newly active granular matter" 
     assert std.json.encode(a)==std.json.encode(b) && seeded_session_save(s)==seeded_session_save(ref) && s.rock_idle.is_none()
     let .Some(d)=seeded_session_get(s,6,6,7) else {assert false;return}
     assert d.id==grain.id && seeded_session_stats(s).last_moves==1
+}
+
+
+test "native dense cold size proof includes maximum-width nested cell encoding" {
+    let row=CellRecord{index:4095,cell:Cell{id:std.u64.MAX,material:255,moved_tick:std.u64.MAX,heat_mj: -9223372036854775807i64-1,moisture_mg:4294967295u32}}
+    let model=std.json.encode(row)
+    let inner=std.json.encode(model)
+    let twice=std.json.encode(inner)
+    let outer=std.json.encode(twice)
+    assert std.bytes.of_str(inner).len()+1<=224 && std.bytes.of_str(outer).len()+1<=384
+}
+
+test "native cold fully occupied resident batch matches staged dense reference" {
+    let r=TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+    let b=RegionBounds{x0:4095,y0:4095,z0:0,x1:4098,y1:4098,z1:0}
+    let .Some(s)=seeded_session_new(r,b,16) else {assert false;return}
+    assert dense_cold_checkpoint_bound(s) && seeded_session_stats(s).occupied==65536
+    s.world.tick=std.u64.MAX-2
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(reference)=seeded_session_load(cp) else {assert false;return}
+    assert s.rock_idle.is_none()
+    let st=seeded_session_stats(s)
+    let .Some(a)=seeded_rock_batch_step(mut s,st.dirty_version,st.tick,4096,65536,true) else {assert false;return}
+    let .Some(q)=seeded_rock_batch_step_uncached(mut reference,st.dirty_version,st.tick,4096,65536) else {assert false;return}
+    assert a.moved_cells==0 && a.examined_cells==65536 && s.rock_idle.is_some()
+    assert std.json.encode(a)==std.json.encode(q) && seeded_session_save(s)==seeded_session_save(reference)
+    let .Some(next)=seeded_rock_batch_step(mut s,a.world_version,a.tick,4096,65536,true) else {assert false;return}
+    let .Some(other)=seeded_rock_batch_step_uncached(mut reference,q.world_version,q.tick,4096,65536) else {assert false;return}
+    assert next.tick==std.u64.MAX && std.json.encode(next)==std.json.encode(other) && seeded_session_save(s)==seeded_session_save(reference)
+    assert seeded_rock_batch_step(mut s,next.world_version,next.tick,4096,65536,true).is_none()
+}
+
+test "native dense cold proof refuses sparse paged or active terrain" {
+    let .Some(s)=rock_fixture() else {assert false;return}
+    assert !dense_cold_checkpoint_bound(s)
+    assert seeded_session_put(mut s,5,5,8,2) && !dense_cold_checkpoint_bound(s)
+    let q=seeded_session_stats(s)
+    let .Some(a)=seeded_rock_batch_step(mut s,q.dirty_version,q.tick,4096,65536,true) else {assert false;return}
+    assert a.tick==q.tick+1 && seeded_session_stats(s).last_moves>0
+}
+
+test "native dense cold proof refuses real reserved pages after travel" {
+    let r=TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+    let a=RegionBounds{x0:4095,y0:4095,z0:0,x1:4095,y1:4095,z1:0}
+    let b=RegionBounds{x0:4096,y0:4095,z0:0,x1:4096,y1:4095,z1:0}
+    let .Some(s)=seeded_session_new(r,a,1) else {assert false;return}
+    assert dense_cold_checkpoint_bound(s)
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    assert seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]).is_some()
+    assert s.world.paged.len()==1 && !dense_cold_checkpoint_bound(s)
+}
+
+test "native cold dense continuation remains exact after ordinary edits" {
+    let r=TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+    let b=RegionBounds{x0:4095,y0:4095,z0:0,x1:4095,y1:4095,z1:0}
+    let .Some(s)=seeded_session_new(r,b,1) else {assert false;return}
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(ref)=seeded_session_load(cp) else {assert false;return}
+    let q=seeded_session_stats(s)
+    assert seeded_rock_batch_step(mut s,q.dirty_version,q.tick,4096,4096,true).is_some()
+    assert seeded_rock_batch_step_uncached(mut ref,q.dirty_version,q.tick,4096,4096).is_some()
+    assert seeded_session_save(s)==seeded_session_save(ref)
+    for z in [4u64,5] {
+        assert seeded_session_erase(mut s,65524,65524,z) && seeded_session_erase(mut ref,65524,65524,z)
+    }
+    assert seeded_session_put(mut s,65524,65524,5,2) && seeded_session_put(mut ref,65524,65524,5,2)
+    let st=seeded_session_stats(s)
+    let .Some(a)=seeded_rock_batch_step(mut s,st.dirty_version,st.tick,4096,4096,true) else {assert false;return}
+    let .Some(c)=seeded_rock_batch_step_uncached(mut ref,st.dirty_version,st.tick,4096,4096) else {assert false;return}
+    assert std.json.encode(a)==std.json.encode(c) && seeded_session_save(s)==seeded_session_save(ref)
+    let .Some(grain)=seeded_session_get(s,65524,65524,4) else {assert false;return}
+    assert grain.material==2
 }
