@@ -1,0 +1,102 @@
+namespace isles
+
+// Native presentation pass over Vloodx's axial depth and material receipts.
+// No camera-relative noise. Sky directions and surface samples use the 67° view.
+@derive(Copy)
+priv struct Lens {x:f64,y:f64,z:f64,cy:f64,sy:f64,cp:f64,sp:f64}
+priv fn lens(g:Game)->Lens {
+    let x=g.wild.body.x;let y=g.wild.body.y;let z=g.wild.body.z+1.6
+    Lens{x,y,z,cy:std.f64.cos(g.yaw),sy:std.f64.sin(g.yaw),cp:std.f64.cos(g.pitch),sp:std.f64.sin(g.pitch)}
+}
+priv fn mix_pixel(a:u64,b:u64,q:u64)->u64 {
+    let rb=((a&0xff00ff)*(256-q)+(b&0xff00ff)*q)>>8
+    let green=((a&0xff00)*(256-q)+(b&0xff00)*q)>>8
+    (rb&0xff00ff)|(green&0xff00)
+}
+priv fn patch(x:u64,y:u64)->u64 {
+    let k=(x*3727+y*8161)%65521
+    ((k*k+193*k)/97)%256
+}
+priv fn billow(a:f64,b:f64)->f64 {
+    let x=a.floor().to_u64()
+    let y=b.floor().to_u64()
+    let u=a-x.to_f64()
+    let v=b-y.to_f64()
+    let f=u*u*(3.0-2.0*u)
+    let h=v*v*(3.0-2.0*v)
+    (patch(x,y).to_f64()*(1.0-f)+patch(x+1,y).to_f64()*f)*(1.0-h)+
+        (patch(x,y+1).to_f64()*(1.0-f)+patch(x+1,y+1).to_f64()*f)*h
+}
+priv fn daylight(dx:f64,dy:f64,dz:f64)->u64 {
+    let inv=1.0/(dx*dx+dy*dy+dz*dz).sqrt()
+    let up=std.num.max(0.0,dz*inv)
+    let sun=std.num.max(0.0,(-0.58*dx-0.36*dy+0.730616178*dz)*inv)
+    let sky=mix_pixel(0xffefd5,0x297bcc,std.num.min(256.0,up*450.0).to_u64())
+    let k=sun*sun*sun*sun
+    sky=mix_pixel(sky,0xffebbb,(k*k*172.0).to_u64())
+    if sun>0.998 {sky=0xfffadc}
+    if up>0.045 {
+        let u=dx*3.0/(dz+0.08)+200.0
+        let v=dy*3.0/(dz+0.08)+200.0
+        let density=billow(u,v)*0.72+billow(u*3.0,v*3.0)*0.28
+        if density>142.0 {
+            let cloud=mix_pixel(0xb2cbe4,0xfffcf5,std.num.min(256.0,(density-142.0)*5.0).to_u64())
+            sky=mix_pixel(sky,cloud,std.num.min(239.0,std.num.min((up-0.045)*1400.0,(density-142.0)*9.0)).to_u64())
+        }
+    }
+    sky
+}
+priv fn contact_weight(w:[u64],j:u64,z:f64)->u64 {
+    let diff=z-std.f64.from_bits(w[j])
+    if diff>0.055 && diff<0.78 && w[j-1]!=3 {12u64} else {0u64}
+}
+priv fn develop(w:[u64],i:u64,x:u64,y:u64,l:Lens)->u32 {
+    let m=w[i+2]
+    let rgb=w[i]&0xffffff
+    if rgb==0x66717a && m==0 {return rgb.to_u32()}
+    let u=(x.to_f64()-239.5)*0.004903
+    let v=(134.5-y.to_f64())*0.004903
+    let a=l.cp-l.sp*v
+    let dx=l.cy*a+l.sy*u
+    let dy=l.sy*a-l.cy*u
+    let dz=l.sp+l.cp*v
+    if m==0 {return daylight(dx,dy,dz).to_u32()}
+    let depth=std.f64.from_bits(w[i+3])
+    if depth<=0.0 {return rgb.to_u32()}
+    if m==8 || m==11 {
+        let sx=std.num.max(0.0,l.x+depth*dx)
+        let sy=std.num.max(0.0,l.y+depth*dy)
+        let sz=std.num.max(0.0,l.z+depth*dz)
+        let a=patch((sx*0.85).to_u64(),(sy*0.85).to_u64())
+        let b=patch((sx*7.0).to_u64()+(sz*7.0).to_u64()*31,(sy*7.0).to_u64())
+        let tone=if m==8 {mix_pixel(0x345a39,0xdabb48,a)}else{mix_pixel(0x063f3c,0xb3cb35,a)}
+        rgb=mix_pixel(rgb,tone,if depth<10.0 {58+b/4}else{82u64})
+    }
+    if x>=3 && x<477 && y>=3 && y<267 && m!=3 && depth<16.0 {
+        let s=i+3
+        let shade=contact_weight(w,s-15,depth)+contact_weight(w,s+15,depth)+contact_weight(w,s-7200,depth)+contact_weight(w,s+7200,depth)
+        rgb=mix_pixel(rgb,0x121931,shade)
+    }
+    let haze=std.num.min(209.0,depth*depth*0.16+depth*0.8).to_u64()
+    mix_pixel(rgb,0xb6d9ed,haze).to_u32()
+}
+
+// Only the water colour depends on transient wave slopes. Keep cached
+// visibility, distances and picks intact even with a stationary camera.
+priv fn lagoon(l:Lens,waves:[i64],x:u64,y:u64,d:f64)->u32 {
+    let u=(x.to_f64()-239.5)*0.004903
+    let v=(134.5-y.to_f64())*0.004903
+    let a=l.cp-l.sp*v
+    let dx=l.cy*a+l.sy*u;let dy=l.sy*a-l.cy*u;let dz=l.sp+l.cp*v
+    let sx=2.0*(l.x+d*dx)-65536.0;let sy=2.0*(l.y+d*dy)-65528.0
+    let slope=0.0
+    if sx>=1.0 && sx<15.0 && sy>=1.0 && sy<15.0 {
+        let i=sx.floor().to_u64()+16*sy.floor().to_u64()
+        slope=(dx*(waves[i+1]-waves[i-1]).to_f64()+dy*(waves[i+16]-waves[i-16]).to_f64())/512.0
+    }
+    let cos=std.num.min(1.0,std.num.max(0.0,-dz+slope))
+    let grazing=1.0-cos
+    let sky=daylight(dx,dy,-dz+2.0*slope)
+    let sea=mix_pixel(0x0a4663,0x19bba7,(cos*235.0).to_u64())
+    mix_pixel(sea,sky,(28.0+211.0*grazing*grazing*grazing).to_u64()).to_u32()
+}

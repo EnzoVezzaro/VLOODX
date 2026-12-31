@@ -1,6 +1,6 @@
-# Tidefall · Coral Reach
+# Tidefall · The Living Isles
 
-**[Native Mac game and M2 audit](desktop/README.md)** — run `./desktop/build.sh` with Blood 0.0.28, then `./Tidefall.command`. The native build uses this checkout directly. The Python instructions below apply only to the reference host.
+**[Native open world and presentation audit](desktop/README.md)** — run `./desktop/build.sh` with Blood 0.0.28, then `./Tidefall.command`. The native build uses this checkout directly. The Python instructions below apply only to the reference host.
 
 ## Legacy benchmark client
 

@@ -190,11 +190,14 @@ priv fn invalidate_seed_index(mut f:Fluid) {
 
 // Fixed support h=2*spacing. Poly6 kernel multiplied by particle nominal
 // volume gives a dimensionless density contribution (mass/rho_0 * W).
-priv fn kernel(f:Fluid,r2:f64)->f64 {
-    let q=1.0-r2/(f.h*f.h)
-    if q<=0.0 { return 0.0 }
-    let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
+@inline(always)
+priv fn kernel_constants(h2:f64,coeff:f64,r2:f64)->f64 {
+    let q=1.0-r2/h2
+    if q<=0.0 {return 0.0}
     coeff*q*q*q
+}
+priv fn kernel(f:Fluid,r2:f64)->f64 {
+    kernel_constants(f.h*f.h,315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h),r2)
 }
 
 // Support radius is the neighborhood bucket edge. The insertion threshold
@@ -487,12 +490,15 @@ priv fn density_from(f:Fluid,near:NeighborGraph)->Density {
     let compression=0.0
     let max_compression=0.0
     let count:u64=0
+    let h2=f.h*f.h
+    let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
+    let self_weight=kernel_constants(h2,coeff,0.0)
     for i in 0..n {
-        let rho=kernel(f,0.0)
+        let rho=self_weight
         for k in near.offsets[i]..near.offsets[i+1] {
             let j=near.indices[k].to_u64()
             let r2=length2(minus(f.positions[i],f.positions[j]))
-            rho+=kernel(f,r2)
+            rho+=kernel_constants(h2,coeff,r2)
             count+=1
         }
         let excess=std.num.max(0.0,rho-1.0)
@@ -647,7 +653,9 @@ priv fn finish_velocity_rows(mut f:Fluid,near:NeighborGraph,record_final:bool)->
     let finalize_mark=if f.profile_enabled {std.perf.now_ns()} else {0u64}
     let speed_cap=f.spacing*48.0
     if record_final {f.region_after_terms.clear();f.region_after_terms.reserve(n)}
-    let self_weight=kernel(f,0.0)
+    let h2=f.h*f.h
+    let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
+    let self_weight=kernel_constants(h2,coeff,0.0)
     let compression=0.0
     f.velocity_scratch.clear();f.velocity_scratch.reserve(n)
     for i in 0..n {
@@ -656,7 +664,7 @@ priv fn finish_velocity_rows(mut f:Fluid,near:NeighborGraph,record_final:bool)->
         let weights=0.0
         for k in near.offsets[i]..near.offsets[i+1] {
             let j=near.indices[k].to_u64()
-            let weight=kernel(f,length2(minus(f.positions[i],f.positions[j])))
+            let weight=kernel_constants(h2,coeff,length2(minus(f.positions[i],f.positions[j])))
             rho+=weight
             if weight>0.0 {
                 sum=plus(sum,scaled(minus(f.velocities[j],f.velocities[i]),weight))
@@ -1367,4 +1375,38 @@ test "pathologically dense ordinary fluid graph scratch is discarded above bound
     // The large transient graph was physically evaluated, then not retained.
     assert f.neighbor_scratch.indices.len()==0 && f.neighbor_scratch.high_water==0
     assert f.positions.len()==n
+}
+
+test "hoisted Poly6 constants preserve scalar kernel and density bits" {
+    for spacing in [0.02f64,0.1,0.125,0.4] {
+        let .Some(f)=new(vec(4.0,4.0,4.0),spacing) else{assert false;return}
+        let h2=f.h*f.h
+        let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
+        for ratio in [0.0f64,0.00000000000001,0.125,0.5,0.875,0.9999999999999999,1.0,1.0000000000000002,4.0] {
+            let r2=h2*ratio
+            let q=1.0-r2/(f.h*f.h)
+            let expected=if q<=0.0 {0.0}else{(315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h))*q*q*q}
+            assert std.f64.to_bits(kernel_constants(h2,coeff,r2))==std.f64.to_bits(expected)
+        }
+        let zero=vec(0.0,0.0,0.0)
+        for z in 0..4 {for y in 0..4 {for x in 0..4 {
+            assert add(mut f,vec(0.5+x.to_f64()*spacing*0.94,0.5+y.to_f64()*spacing*0.94,0.5+z.to_f64()*spacing*0.94),zero)
+        }}}
+        let g=neighbors(f)
+        let d=density_from(f,g)
+        let sum=0.0;let compression=0.0;let peak=0.0
+        for i in 0..f.positions.len() {
+            let rho=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
+            for k in g.offsets[i]..g.offsets[i+1] {
+                let r2=length2(minus(f.positions[i],f.positions[g.indices[k].to_u64()]))
+                let q=1.0-r2/(f.h*f.h)
+                rho+=if q<=0.0 {0.0}else{(315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h))*q*q*q}
+            }
+            let c=std.num.max(0.0,rho-1.0);sum+=rho;compression+=c;peak=std.num.max(peak,c)
+        }
+        let n=f.positions.len().to_f64()
+        assert std.f64.to_bits(d.mean)==std.f64.to_bits(sum/n)
+        assert std.f64.to_bits(d.mean_compression)==std.f64.to_bits(compression/n)
+        assert std.f64.to_bits(d.max_compression)==std.f64.to_bits(peak)
+    }
 }

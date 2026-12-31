@@ -26,10 +26,10 @@ mkdir -p "$stage/Tidefall.app/Contents/MacOS"
 cp Info.plist "$stage/Tidefall.app/Contents/"
 cd "$stage"
 export BLOOD_JOBS=${BLOOD_JOBS:-2}
-"$blood" check coral
-"$blood" lint coral
-"$blood" test coral tidefall --engine native
-BLOOD_CPU=native "$blood" build coral.main --release --opt 3 -o Tidefall.app/Contents/MacOS/Tidefall
+"$blood" check isles
+"$blood" lint isles
+"$blood" test isles tidefall --engine native
+BLOOD_CPU=native "$blood" build isles.main --release --opt 3 -o Tidefall.app/Contents/MacOS/Tidefall
 codesign --force --sign - Tidefall.app
 codesign --verify --strict Tidefall.app
 mkdir -p "$game/dist"
