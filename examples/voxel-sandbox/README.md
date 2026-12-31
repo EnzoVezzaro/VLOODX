@@ -87,3 +87,22 @@ sizes and frame counts. Record OS, CPU, power and display conditions.
 
 The 120 Hz controller rate is independent of achieved presentation cadence.
 These workloads measure Tidefall alone.
+
+### Local metric fall and Metal checks
+
+A source build with `TIDE_LOCAL_BUILD=1` uses the trusted ABI 1 SDK in
+`$TIDE_SDK/lib` and labels reports `local-abi1`. The default still checks the
+pinned distribution. See the [M2 test and benchmark](../../addons/blood-gpu/README.md)
+for build paths and optional strict Metal output packing.
+
+In ordinary metric grids loose solids and unsupported sand share the same
+vertical fixed-point integrator in air. A clear 5 m drop at 0.5 m per cell,
+30 Hz and 9.81 m/s² takes 30 steps, compared with 1.010 s analytically.
+Perspective samples, shadows and picks use the signed 1/256-cell vertical
+remainder and the original owner ID. Step positions come from Blood.
+A pair of rendered frames between physics steps can still be identical.
+
+Occupancy, player collision and edits still operate on grid cells. The
+fractional ray path excludes linked microgrids. Horizontal motion, diagonal
+grain relaxation on slopes, liquids and non-metric fixtures retain their
+existing rules. This is not a continuous general rigid-body solver.

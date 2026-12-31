@@ -8,14 +8,18 @@ import sys
 ROOT = Path(os.environ["TIDE_SDK"]).resolve()
 SIZE = (18, 8, 7)
 RELEASE = "v0.8.0" if sys.platform=="darwin" else "v0.8.1"
+LOCAL = os.environ.get("TIDE_LOCAL_BUILD") == "1"
+if LOCAL:
+    RELEASE = "local-abi1"
 U, I, H = c.c_uint32, c.c_int32, c.c_uint64
 
 
 class World:
     def __init__(self, size=SIZE):
-        manifest = json.loads((ROOT/"manifest.json").read_text())
-        if "v"+manifest["version"]!=RELEASE or manifest["abi_version"]!=1:
-            raise RuntimeError("Expected pinned platform Vloodx ABI 1")
+        if not LOCAL:
+            manifest = json.loads((ROOT/"manifest.json").read_text())
+            if "v"+manifest["version"]!=RELEASE or manifest["abi_version"]!=1:
+                raise RuntimeError("Expected pinned platform Vloodx ABI 1")
         self.size = size
         self.resident = {}
         self.staging = 0
@@ -51,7 +55,7 @@ class World:
         self.pick = bind("vloodx_world_perspective_pick", U, *args, U, U, P(H), N, P(D), N)
 
         self.audit = None
-        if RELEASE=="v0.8.1":
+        if LOCAL or RELEASE=="v0.8.1":
             self.audit = bind("vloodx_world_perspective_audit", H, *args,
                               P(H), N, P(H), N, P(H), N, H, P(H), N)
 

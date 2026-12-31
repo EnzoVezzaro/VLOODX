@@ -127,7 +127,12 @@ class View:
         if result!=2:
             raise RuntimeError("Camera rejected")
         cell = tuple(math.floor((p-n*1e-6)/EDGE) for p,n in zip(loc[2:5],loc[5:]))
-        if not inside(cell) or w.inspect(cell)!=(hit[1],hit[0]):
+        # A Q8 vertical hit can be in the adjacent bin. Only the SDK's
+        # original stable identity may receive this edit.
+        x,y,z = cell
+        cell = next((p for p in ((x,y,z),(x,y,z+1),(x,y,z-1))
+                     if inside(p) and w.inspect(p)==(hit[1],hit[0])), None)
+        if cell is None:
             return None
         face = tuple(i+int(n) for i,n in zip(cell,loc[5:]))
         return cell,face,hit[0],loc[1]

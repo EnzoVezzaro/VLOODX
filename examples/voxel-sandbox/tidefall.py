@@ -1,5 +1,6 @@
 """Native Blood SDK client. pygame presents RGB and collects input only."""
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import math
@@ -89,10 +90,14 @@ def benchmark(args):
 def play(args):
     os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
     import pygame as pg
+    pack = nullcontext()
+    if args.metal_pack:
+        from metal_pack import MetalPack
+        pack = MetalPack(args.metal_pack, args.width * args.height)
     pg.display.init()
     pg.font.init()
     try:
-        with World(EXTENT) as world, Controller() as controller, tempfile.TemporaryDirectory() as cache:
+        with World(EXTENT) as world, Controller() as controller, tempfile.TemporaryDirectory() as cache, pack as metal:
             author(world)
             view = View(world,args.width,args.height)
             player = Journey(world,controller,cache)
@@ -194,7 +199,7 @@ def play(args):
                 words = view.frame()
                 ms = (now()-start)/1e6
                 raster_end = now()
-                surface = pg.image.frombuffer(controller.bgra(words),(view.w,view.h),"BGRA")
+                surface = pg.image.frombuffer(metal.bgrx(words) if metal else controller.bgra(words),(view.w,view.h),"BGRA")
                 surface.set_alpha(None)
                 sw,sh = screen.get_size()
                 scale = min(sw/view.w,sh/view.h)
@@ -234,12 +239,12 @@ def play(args):
                     flipped = now()
                     if pg.display.get_driver() in ("dummy","offscreen"):
                         raise RuntimeError("Window backend required")
-                    profile.append(dict(model_ticks=tick,workers=view.info[4],begin=stamp,
+                    profile.append(dict(gpu_pack_ns=metal.gpu_ns.value if metal else None,model_ticks=tick,workers=view.info[4],begin=stamp,
                         raster_ns=raster_end-start,ui_pack_ns=before_flip-raster_end,
                         flip_ns=flipped-before_flip,total_ns=flipped-stamp,returned=flipped))
                     if len(profile)==args.frames:
                         intervals = sorted(b["returned"]-a["returned"] for a,b in zip(profile,profile[1:]))
-                        report = dict(sdk=RELEASE,host=platform.platform(),driver=pg.display.get_driver(),
+                        report = dict(packer="metal-mps" if metal else "blood-cpu",sdk=RELEASE,host=platform.platform(),driver=pg.display.get_driver(),
                             window=screen.get_size(),raster=[view.w,view.h],rows=profile,
                             lib_sha256=digest(next((ROOT/"lib").glob("libvloodx.*")).read_bytes()),
                             rate=(len(intervals)*1e9)/sum(intervals),
@@ -262,6 +267,7 @@ if __name__=="__main__":
     p.add_argument("--width",type=int,default=480)
     p.add_argument("--height",type=int,default=270)
     p.add_argument("--frames",type=int,default=60)
+    p.add_argument("--metal-pack",metavar="DYLIB",help="strict optional Metal color packing on macOS")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--trace")
     mode.add_argument("--snapshot")
@@ -269,4 +275,6 @@ if __name__=="__main__":
     args = p.parse_args()
     if not (96<=args.width<=1920 and 96<=args.height<=1080 and 4<=args.frames<=3600):
         p.error("Use 96..1920 × 96..1080, 4..3600 frames")
+    if args.trace and args.metal_pack:
+        p.error("--trace does not present frames")
     benchmark(args) if args.trace else play(args)

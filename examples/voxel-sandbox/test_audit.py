@@ -5,7 +5,7 @@ from traverse import audit
 
 
 class Oracle(unittest.TestCase):
-    @unittest.skipUnless(RELEASE=="v0.8.1","Apple Silicon SDK v0.8.0 lacks audit")
+    @unittest.skipUnless(RELEASE in ("v0.8.1","local-abi1"),"Apple Silicon SDK v0.8.0 lacks audit")
     def test_exhaustive_and_corrupted_repeat(self):
         with World(EXTENT) as w:
             author(w)

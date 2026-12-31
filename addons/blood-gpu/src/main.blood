@@ -1,0 +1,106 @@
+namespace blood_gpu
+
+@derive(Copy)
+@repr(transparent)
+priv struct Handle { priv raw:u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Offsets { a:u32,b:u32,c:u32,d:u32 }
+
+priv extern service Metal {
+    fn device()->Option<Handle> = "MTLCreateSystemDefaultDevice"
+    fn pool()->Handle = "objc_autoreleasePoolPush"
+    fn drain(pool:Handle) = "objc_autoreleasePoolPop"
+    @objc("newCommandQueue") fn queue(d:Handle)->Option<Handle>
+    @objc("release") fn release(h:Handle)
+    @objc("newBufferWithBytes:length:options:") fn upload(d:Handle,@ptr a:[u8],len:u64,flags:u64)->Option<Handle>
+    @objc("newBufferWithLength:options:") fn buffer(d:Handle,len:u64,flags:u64)->Option<Handle>
+    @objc("contents") fn contents(b:Handle)->Handle
+    @objc("commandBuffer") fn command(q:Handle)->Option<Handle>
+    @objc("commit") fn commit(c:Handle)
+    @objc("waitUntilCompleted") fn wait(c:Handle)
+    @objc("status") fn status(c:Handle)->u64
+    @objc("GPUStartTime") fn start(c:Handle)->f64
+    @objc("GPUEndTime") fn end(c:Handle)->f64
+    @objc_class("MPSMatrixDescriptor") fn descriptors()->Handle
+    @objc("matrixDescriptorWithRows:columns:rowBytes:dataType:") fn descriptor(h:Handle,rows:u64,cols:u64,stride:u64,dtype:u32)->Handle
+    @objc_class("MPSMatrix") fn matrices()->Handle
+    @objc("alloc") fn alloc(h:Handle)->Handle
+    @objc("initWithBuffer:descriptor:") fn matrix(h:Handle,buf:Handle,desc:Handle)->Handle
+    @objc_class("MPSMatrixCopyDescriptor") fn copies()->Handle
+    @objc("descriptorWithSourceMatrix:destinationMatrix:offsets:") fn copy(h:Handle,a:Handle,b:Handle,move offsets:Offsets)->Handle
+    @objc_class("MPSMatrixCopy") fn kernels()->Handle
+    @objc("initWithDevice:copyRows:copyColumns:sourcesAreTransposed:destinationsAreTransposed:") fn kernel(h:Handle,d:Handle,rows:u64,cols:u64,st:u8,dt:u8)->Handle
+    @objc("encodeToCommandBuffer:copyDescriptor:rowPermuteIndices:rowPermuteOffset:columnPermuteIndices:columnPermuteOffset:") fn encode(h:Handle,c:Handle,desc:Handle,row:Option<Handle>,ro:u64,col:Option<Handle>,co:u64)
+    fn read(@ptr mut out:[u8],src:Handle,len:u64)->Handle = "memcpy"
+}
+
+// The input is exactly five 64-bit words per pixel. Each matrix row
+// selects the low little-endian u32 in the first word. Upper byte is X.
+priv fn extract(data:[u8],mut packed:[u8],mut timing:[u64])->u8 needs {Metal} {
+    if !valid(data.len(),packed.len(),timing.len()) {return 4}
+    let pool=Metal.pool()
+    defer Metal.drain(pool)
+    let .Some(device)=Metal.device() else {return 1}
+    defer Metal.release(device)
+    let .Some(queue)=Metal.queue(device) else {return 2}
+    defer Metal.release(queue)
+    let n=data.len()/40
+    let .Some(a)=Metal.upload(device,data,data.len(),0) else {return 5}
+    defer Metal.release(a)
+    let .Some(b)=Metal.buffer(device,n*4,0) else {return 6}
+    defer Metal.release(b)
+    let left=Metal.matrix(Metal.alloc(Metal.matrices()),a,Metal.descriptor(Metal.descriptors(),n,1,40,32))
+    defer Metal.release(left)
+    let right=Metal.matrix(Metal.alloc(Metal.matrices()),b,Metal.descriptor(Metal.descriptors(),n,1,4,32))
+    defer Metal.release(right)
+    let desc=Metal.copy(Metal.copies(),left,right,Offsets{a:0,b:0,c:0,d:0})
+    let kernel=Metal.kernel(Metal.alloc(Metal.kernels()),device,n,1,0,0)
+    defer Metal.release(kernel)
+    let .Some(c)=Metal.command(queue) else {return 7}
+    Metal.encode(kernel,c,desc,.None,0,.None,0)
+    Metal.commit(c)
+    Metal.wait(c)
+    if Metal.status(c)!=4 {return 8}
+    let ns=(Metal.end(c)-Metal.start(c))*1000000000.0
+    if !(ns>0.0) || !std.f64.is_finite(ns) {return 11}
+    let _=Metal.read(mut packed,Metal.contents(b),n*4)
+    timing[0]=ns.to_u64()
+    0
+}
+
+priv fn valid(bytes:u64,out:u64,times:u64)->bool {
+    bytes>0 && bytes<=82944000 && bytes%40==0 && out==bytes/10 && times==1
+}
+
+@export("blood_gpu_bgrx")
+pub fn convert(data:[u8],mut packed:[u8],mut timing:[u64])->u8 {
+    provide {Metal} {extract(data,mut packed,mut timing)}
+}
+
+pub fn main()->u8 needs {std.sys.Stdio} {
+    let data=std.sys.Stdio.read_all_bytes(82944000) ?? {return 3}
+    let pixels=std.bytes.Bytes.zeroed(data.len()/10)
+    let timing:Vec<u64>=[0]
+    let status=convert(data,mut pixels.slice_mut(0,pixels.len()),mut timing)
+    if status!=0 {return status}
+    let n=data.len()/40
+    let original=data.view_of()
+    let packed=pixels.view_of()
+    for i in 0..n {
+        for j in 0..4 {
+            if original[i*40+j]!=packed[i*4+j] {return 9}
+        }
+    }
+    let ns=timing[0]
+    std.sys.Stdio.eprintln("matched $n GPU ns $ns")
+    std.sys.Stdio.write_out(packed) ?? {return 10}
+    0
+}
+
+test "one bounded BGRX destination per five-word SDK sample" {
+    assert valid(40,4,1) && valid(82944000,8294400,1)
+    assert !valid(0,0,1) && !valid(41,4,1) && !valid(80,4,1)
+    assert !valid(40,5,1) && !valid(40,4,0) && !valid(82944040,8294404,1)
+}
