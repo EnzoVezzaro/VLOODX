@@ -203,10 +203,47 @@ priv fn constraints(w:OrientedWorld)->Vec<WorldContact> {
     }
     move out
 }
-priv fn correct_positions(mut w:OrientedWorld) {
+// Pair axes and projected radii depend only on orientation and half extents.
+// Final positional projection translates bodies but cannot rotate or resize
+// them. Cache the exact tested prefix, lazily, for this one solver phase.
+// No cache survives a tick or enters the authoritative checkpoint.
+@derive(Copy)
+priv struct OrientedSatTerm {normal:vloodx.contact3d.Vec3,radius:f64,valid:bool}
+priv struct OrientedSatCache {terms:Vec<OrientedSatTerm>,lengths:Vec<u8>,n:u64}
+priv fn oriented_sat_cache(n:u64)->OrientedSatCache {
+    let pairs=if n>1 {n*(n-1)/2}else{0u64}
+    OrientedSatCache{terms:Vec.filled(pairs*15,OrientedSatTerm{normal:v(0.0,0.0,0.0),radius:0.0,valid:false}),lengths:Vec.filled(pairs,0u8),n}
+}
+priv fn oriented_sat_cached(a:RigidCuboid,b:RigidCuboid,i:u64,j:u64,mut cache:OrientedSatCache)->Option<BoxOverlap> {
+    let pair=i*(2*cache.n-i-1)/2+j-i-1
+    let d=sub(b.position,a.position)
+    let best:f64=1000000.0;let axis=v(1.0,0.0,0.0)
+    for k in 0..15 {
+        let index=pair*15+k
+        if k>=cache.lengths[pair].to_u64() {
+            let n=if k<3 {basis(a.orientation,k)}else if k<6 {basis(b.orientation,k-3)}else{cross(basis(a.orientation,(k-6)/3),basis(b.orientation,(k-6)%3))}
+            let length=norm(n)
+            if length<0.00000001 {cache.terms[index]=OrientedSatTerm{normal:n,radius:0.0,valid:false}}else{
+                n=mul(n,1.0/length)
+                cache.terms[index]=OrientedSatTerm{normal:n,radius:projected_radius(a,n)+projected_radius(b,n),valid:true}
+            }
+            cache.lengths[pair]=(k+1).to_u8()
+        }
+        let term=cache.terms[index]
+        if !term.valid {continue}
+        let n=term.normal;let center=dot(d,n);let depth=term.radius-std.f64.abs(center)
+        if depth< -0.000000001 {return .None}
+        if depth<best {best=depth;axis=if center<0.0 {mul(n,-1.0)}else{n}}
+    }
+    .Some(BoxOverlap{normal:axis,penetration_m:std.num.max(0.0,best)})
+}
+priv fn correct_positions(mut w:OrientedWorld,use_cache:bool) {
     // Separate bounded positional projection, not a velocity impulse.
     // Deep overlap is corrected progressively; no hidden kinetic boost.
-    for _ in 0..12 {correct_positions_pass(mut w)}
+    if use_cache && w.bodies.len()>1 {
+        let cache=oriented_sat_cache(w.bodies.len())
+        for _ in 0..12 {correct_positions_pass_cached(mut w,mut cache)}
+    }else{for _ in 0..12 {correct_positions_pass(mut w)}}
 }
 priv fn correct_positions_pass(mut w:OrientedWorld) {
     for i in 0..w.bodies.len() {
@@ -229,6 +266,27 @@ priv fn correct_positions_pass(mut w:OrientedWorld) {
         }
     }
 }
+priv fn correct_positions_pass_cached(mut w:OrientedWorld,mut cache:OrientedSatCache) {
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].fixed && w.bounds.is_some() {
+            let .Some(bounds)=w.bounds else {return}
+            correct_domain(mut w.bodies[i].body,bounds)
+        } else if w.floor && !w.bodies[i].fixed {
+            let d=minimum_plane_distance(w.bodies[i].body,v(0.0,0.0,1.0),0.0)
+            if d< -0.00000001 {w.bodies[i].body.position.z-=d}
+        }
+        for j in i+1..w.bodies.len() {
+            let ia=inv_mass(w.bodies[i])
+            let ib=inv_mass(w.bodies[j])
+            if ia+ib==0.0 {continue}
+            let .Some(g)=oriented_sat_cached(w.bodies[i].body,w.bodies[j].body,i,j,mut cache) else {continue}
+            let depth=std.num.max(0.0,g.penetration_m-0.000001)*0.8
+            let d=mul(g.normal,depth/(ia+ib))
+            w.bodies[i].body.position=sub(w.bodies[i].body.position,mul(d,ia))
+            w.bodies[j].body.position=add(w.bodies[j].body.position,mul(d,ib))
+        }
+    }
+}
 priv fn penetration(w:OrientedWorld)->f64 {
     let residual=0.0
     for i in 0..w.bodies.len() {
@@ -242,6 +300,9 @@ priv fn penetration(w:OrientedWorld)->f64 {
     residual
 }
 pub fn oriented_step(mut w:OrientedWorld)->bool {
+    oriented_step_sat_trial(mut w,w.bodies.len()>=16)
+}
+pub fn oriented_step_sat_trial(mut w:OrientedWorld,use_cache:bool)->bool {
     // Work on a detached candidate, committing only complete finite native
     // state. 120Hz model clock; no rendering/host delta enters the solver.
     if w.tick>=9223372036854775807 {return false}
@@ -282,7 +343,7 @@ pub fn oriented_step(mut w:OrientedWorld)->bool {
             contacts[i]=c
         }
     }
-    correct_positions(mut next)
+    correct_positions(mut next,use_cache)
     // The last pair separation can move a body into a wall. Prioritize
     // actual wall containment with one final positional-only projection;
     // the reported residual still includes any remaining pair overlap.
@@ -464,4 +525,46 @@ pub fn oriented_add_values(mut w:OrientedWorld,id:u64,values:[f64],fixed:bool)->
     let .Some(body)=create(v(values[0],values[1],values[2]),v(values[3],values[4],values[5]),v(values[6],values[7],values[8]),
         values[9],q,v(values[14],values[15],values[16])) else {return false}
     oriented_add(mut w,id,body,fixed,values[17],values[18])
+}
+
+test "native pair SAT prefix preserves exact geometry as fixed orientations translate" {
+    let zero=v(0.0,0.0,0.0)
+    for q in [identity(),axis_angle(v(0.3,1.0,0.5),0.31) ?? identity(),axis_angle(v(1.0,0.0,0.0),0.000000001) ?? identity()] {
+        let qb=axis_angle(v(-0.2,0.7,1.0),0.41) ?? identity()
+        let .Some(a)=create(zero,zero,v(0.5,0.2,0.15),2650.0,q,zero) else {assert false;return}
+        let cache=oriented_sat_cache(2)
+        for shift in [4.0f64,1.0,0.5,0.25,0.0,-0.25,-1.0,4.0] {
+            for offset in [0.0f64,0.2,0.44,0.8] {
+                let .Some(b)=create(v(shift,offset,-0.1),zero,v(0.4,0.18,0.12),2650.0,qb,zero) else {assert false;return}
+                let ref=overlap(a,b);let fast=oriented_sat_cached(a,b,0,1,mut cache)
+                assert ref.is_some()==fast.is_some()
+                if ref is .Some(g) {
+                    let .Some(h)=fast else {assert false;return}
+                    assert std.f64.to_bits(g.penetration_m)==std.f64.to_bits(h.penetration_m)
+                    assert std.f64.to_bits(g.normal.x)==std.f64.to_bits(h.normal.x) && std.f64.to_bits(g.normal.y)==std.f64.to_bits(h.normal.y) && std.f64.to_bits(g.normal.z)==std.f64.to_bits(h.normal.z)
+                }
+            }
+        }
+        assert cache.lengths[0]==15
+    }
+}
+
+test "native cached position projection exactly continues a 16-body ordinary stone stack" {
+    let zero=v(0.0,0.0,0.0)
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    for i in 0..16 {
+        let q=axis_angle(v(0.3,1.0,0.5),0.03*(i%6).to_f64()) ?? identity()
+        let .Some(body)=create(v((i%4).to_f64()*0.23,(i/4%2).to_f64()*0.23,0.13+(i/8).to_f64()*0.25),zero,v(0.11,0.10,0.12),2650.0,q,zero) else {assert false;return}
+        assert oriented_add(mut w,i+1,body,false,0.5,0.05)
+    }
+    let .Some(cp)=oriented_save_checkpoint(w) else {assert false;return}
+    let .Some(a)=oriented_load_checkpoint(cp) else {assert false;return}
+    let .Some(b)=oriented_load_checkpoint(cp) else {assert false;return}
+    let contact=false
+    for _ in 0..40 {
+        assert oriented_step_sat_trial(mut a,false) && oriented_step(mut b)
+        assert oriented_save_checkpoint(a)==oriented_save_checkpoint(b)
+        if oriented_report(a).contacts>0 {contact=true}
+    }
+    assert contact
 }
