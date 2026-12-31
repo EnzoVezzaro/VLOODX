@@ -1,0 +1,100 @@
+namespace vloodx.chunks
+
+// Derived geometry, never physics. A loaded empty neighbor exposes a face;
+// an unavailable neighbor is unresolved, not air. Domain edges are a third
+// category. A renderer may decide how to present an unresolved frontier,
+// but exact picking and world edits must still use the native Cell authority.
+@derive(Copy,std.Json,std.Eq)
+pub struct SeededSurfaceCell {
+    pub x:u64
+    pub y:u64
+    pub z:u64
+    pub id:u64
+    pub material:u8
+    pub exposed:u64
+    pub unresolved:u64
+    pub boundary:u64
+}
+@derive(std.Json)
+pub struct SeededSurface {
+    pub tick:u64
+    pub version:u64
+    pub cells:Vec<SeededSurfaceCell>
+}
+priv fn surface_neighbor(w:World,x:u64,y:u64,z:u64,face:u64)->u8 {
+    if (face==0 && x==0) || (face==1 && x+1==w.width) ||
+       (face==2 && y==0) || (face==3 && y+1==w.depth) ||
+       (face==4 && z==0) || (face==5 && z+1==w.height) {return 3}
+    let nx=if face==0 {x-1} else if face==1 {x+1} else {x}
+    let ny=if face==2 {y-1} else if face==3 {y+1} else {y}
+    let nz=if face==4 {z-1} else if face==5 {z+1} else {z}
+    let .Some(c)=get(w,nx,ny,nz) else {return 2}
+    if c.material==0 {1} else {0}
+}
+priv fn local_surface_neighbor(w:World,cells:Vec<Cell>,i:u64,x:u64,y:u64,z:u64,face:u64)->u8 {
+    // Only use direct indexing when both cells are inside the same physical
+    // chunk and world. Partial world-edge padding is not an empty cell.
+    if face==0 && i%16>0 {return if cells[i-1].material==0 {1} else {0}}
+    if face==1 && i%16<15 && x+1<w.width {return if cells[i+1].material==0 {1} else {0}}
+    if face==2 && i/16%16>0 {return if cells[i-16].material==0 {1} else {0}}
+    if face==3 && i/16%16<15 && y+1<w.depth {return if cells[i+16].material==0 {1} else {0}}
+    if face==4 && i/256>0 {return if cells[i-256].material==0 {1} else {0}}
+    if face==5 && i/256<15 && z+1<w.height {return if cells[i+256].material==0 {1} else {0}}
+    surface_neighbor(w,x,y,z,face)
+}
+priv fn seeded_surface_impl(s:SeededSession,direct:bool)->Option<SeededSurface> {
+    let keys=s.world.chunks.keys();keys.sort()
+    let cells:Vec<SeededSurfaceCell>=[]
+    for key in keys {
+        let .Some(chunk)=s.world.chunks.get_view(key) else {return .None}
+        for i in 0..CHUNK_CELLS {
+            let c=chunk.cells[i]
+            if c.material==0 {continue}
+            let (x,y,z)=local_coordinates(s.world,key,i)
+            let exposed=0u64;let unresolved=0u64;let boundary=0u64
+            for face in 0..6 {
+                let n=if direct {local_surface_neighbor(s.world,chunk.cells,i,x,y,z,face)} else {surface_neighbor(s.world,x,y,z,face)}
+                if n==1 {exposed|=1u64<<face}
+                if n==2 {unresolved|=1u64<<face}
+                if n==3 {boundary|=1u64<<face}
+            }
+            if exposed!=0 || unresolved!=0 || boundary!=0 {
+                cells.push(SeededSurfaceCell{x,y,z,id:c.id,material:c.material,exposed,unresolved,boundary})
+            }
+        }
+    }
+    .Some(SeededSurface{tick:s.world.tick,version:s.world.dirty_version,cells:move cells})
+}
+pub fn seeded_surface(s:SeededSession)->Option<SeededSurface> {seeded_surface_impl(s,true)}
+// Slow exact reference is used by the benchmark and parity tests, not the
+// normal client call.
+pub fn seeded_surface_reference(s:SeededSession)->Option<SeededSurface> {seeded_surface_impl(s,false)}
+
+test "seeded surface distinguishes actual cavities from unloaded edges" {
+    let r=TerrainRecipe{version:1,seed:7,width:33,depth:17,height:33}
+    let a=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,a,2) else {assert false;return}
+    assert seeded_session_erase(mut s,15,1,0)
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    let .Some(surface)=seeded_surface(s) else {assert false;return}
+    let .Some(reference)=seeded_surface_reference(s) else {assert false;return}
+    assert std.json.encode(surface)==std.json.encode(reference)
+    let hole=false;let frontier=false;let domain=false
+    for c in surface.cells {
+        if c.x==16 && c.y==1 && c.z==0 {hole=c.exposed&1!=0 && c.unresolved&1==0}
+        if c.x==31 && c.y==1 && c.z==0 {frontier=c.unresolved&2!=0 && c.exposed&2==0}
+        if c.x==0 && c.y==1 && c.z==0 {domain=c.boundary&1!=0 && c.unresolved&1==0}
+    }
+    assert hole && frontier && domain && seeded_session_save(s)==.Some(before)
+    let b=RegionBounds{x0:1,y0:0,z0:0,x1:2,y1:0,z1:0}
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    assert seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]).is_some()
+    let .Some(next)=seeded_surface(s) else {assert false;return}
+    let .Some(ref)=seeded_surface_reference(s) else {assert false;return}
+    assert std.json.encode(next)==std.json.encode(ref)
+    let partial=false
+    for c in next.cells {
+        if c.x==32 && c.y==1 && c.z==0 {partial=c.boundary&2!=0 && c.exposed&2==0 && c.unresolved&2==0}
+    }
+    assert partial
+}
