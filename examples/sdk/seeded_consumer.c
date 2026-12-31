@@ -200,6 +200,19 @@ int main(void) {
     }
     free(rgb);
     free(large);free(reference);
+    /* Full HD selects the coarser certified hierarchy in both output formats. */
+    const uint64_t fhd_pixels=1920*1080;
+    uint64_t *fhd=malloc(fhd_pixels*6*sizeof *fhd);
+    uint8_t *fhd_rgb=malloc(fhd_pixels*3);
+    assert(fhd && fhd_rgb);
+    assert(vloodx_seeded_perspective_render_quality_v2(c,1920,1080,camera,12,6,fhd,fhd_pixels*6,large_meta,6)==fhd_pixels*6);
+    assert(vloodx_seeded_perspective_rgb_v1(c,1920,1080,camera,12,6,fhd_rgb,fhd_pixels*3,rgb_meta,6)==fhd_pixels*3);
+    assert(memcmp(large_meta,rgb_meta,sizeof rgb_meta)==0);
+    for(uint64_t i=0;i<fhd_pixels;i++){
+        uint64_t color=fhd[i*6];
+        assert(fhd_rgb[i*3]==(uint8_t)(color>>16) && fhd_rgb[i*3+1]==(uint8_t)(color>>8) && fhd_rgb[i*3+2]==(uint8_t)color);
+    }
+    free(fhd);free(fhd_rgb);
     assert(vloodx_session_release(ctx,c));
     const uint64_t walker=vloodx_session_seeded_create(ctx,7,32,16,16,2,0,0,0,0,0,0);
     assert(walker);
