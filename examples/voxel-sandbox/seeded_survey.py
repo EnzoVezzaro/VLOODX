@@ -44,7 +44,14 @@ def play(args):
     try:
         with SeededWorld(args.folder,seed=args.seed) as world:
             position=resident_camera(world)
-            yaw,pitch=.65,-.28
+            # Choose a downhill opening outlook from the pure recipe.
+            # This affects only the initial camera, never physical terrain.
+            def outlook(angle):
+                x=max(0,min(world.size[0]-1,int(position[0]/PITCH+64*math.cos(angle))))
+                y=max(0,min(world.size[1]-1,int(position[1]/PITCH+64*math.sin(angle))))
+                return world.genesis_height(world.seed,*world.size,x,y)
+            yaw=min((i*math.pi/4 for i in range(8)),key=outlook)
+            pitch=-.14
             material=1
             pg.event.set_grab(True)
             pg.mouse.set_visible(False)
@@ -115,7 +122,7 @@ def play(args):
                 pg.draw.line(screen,(255,255,255),(sw//2-7,sh//2),(sw//2+7,sh//2),1)
                 pg.draw.line(screen,(255,255,255),(sw//2,sh//2-7),(sw//2,sh//2+7),1)
                 lines=("TIDEFALL / WORLD SURVEY",f"{position[0]:.1f}, {position[1]:.1f}, {position[2]:.1f} m  |  tick {meta[2]}  |  {elapsed:.1f} ms",
-                       f"Visible {meta[3]}  /  Unloaded {meta[4]}  |  pending ticks {debt//1_000_000_000}",
+                       f"Live {meta[3]}  /  Distant preview {meta[5]}  /  Unresolved {meta[4]}  |  pending ticks {debt//1_000_000_000}",
                        "WASD / Space / Ctrl   Fly    Mouse   Look    L/R click   Edit    F5   Save",notice)
                 y=12
                 for line in lines:

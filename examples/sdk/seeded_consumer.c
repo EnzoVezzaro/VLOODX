@@ -165,6 +165,14 @@ int main(void) {
     double frontier[12]={15.25,4.25,16.25,1,0,0,0,0,1,60,0,8};
     assert(vloodx_seeded_perspective_pick(c,1,1,frontier,12,0,0,hit,6,geometric,5));
     assert(hit[0]==2 && hit[1]==32 && hit[4]==0 && geometric[0]==0.75);
+    assert(vloodx_seeded_inspect(c,31,0,0,cell,3) && cell[0]);
+    assert(vloodx_seeded_erase(c,31,0,0,cell[0]));
+    double vista[12]={15.75,.25,.25,1,0,0,0,0,1,60,0,8};
+    uint64_t preview_words[6],preview_meta[6];
+    assert(vloodx_seeded_perspective_render_quality_v2(c,1,1,vista,12,6,preview_words,6,preview_meta,6)==6);
+    assert(preview_words[1]==3 && preview_words[2]==0 && preview_meta[5]==1);
+    assert(vloodx_seeded_perspective_pick(c,1,1,vista,12,0,0,hit,6,geometric,5));
+    assert(hit[0]==2 && hit[4]==0 && hit[1]==32);
     assert(vloodx_session_destroy(ctx));
     assert(!vloodx_seeded_inspect(a,16,0,0,cell,3));
     blood_thread_leave();

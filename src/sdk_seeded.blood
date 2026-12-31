@@ -139,34 +139,43 @@ pub fn seeded_surface_packet(handle:u64,mut output:[u64])->u64 {
 // Unknown frontier is explicit. Quality is an opt-in additive entrypoint.
 @export("vloodx_seeded_perspective_render")
 pub fn seeded_perspective_render(handle:u64,width:u32,height:u32,camera:[f64],mut output:[u64],mut metadata:[u64])->u64 {
-    provide {std.tasks.PoolTasks} {seeded_perspective_render_impl(handle,width,height,camera,0,mut output,mut metadata)}
+    provide {std.tasks.PoolTasks} {seeded_perspective_render_impl(handle,width,height,camera,0,false,mut output,mut metadata)}
 }
 // Explicit versioned optical quality: 0 simple, 2 SI-anchored surface
 // materials. Shadows remain unsupported (reject other values).
 @export("vloodx_seeded_perspective_render_quality_v1")
 pub fn seeded_perspective_render_quality_v1(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,mut output:[u64],mut metadata:[u64])->u64 {
-    provide {std.tasks.PoolTasks} {seeded_perspective_render_impl(handle,width,height,camera,flags,mut output,mut metadata)}
+    provide {std.tasks.PoolTasks} {seeded_perspective_render_impl(handle,width,height,camera,flags,false,mut output,mut metadata)}
 }
-priv fn seeded_perspective_render_impl(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,mut output:[u64],mut metadata:[u64])->u64 needs {std.tasks.Tasks} {
-    if flags!=0 && flags!=2 {return 0}
-    let .Some(v)=camera_view(width,height,camera,flags) else {return 0}
+// Preview is explicitly opt-in and versioned separately. Flags 0/2 are
+// simple/detailed, flag 4 adds visually provisional virgin genesis only.
+// Six metadata words include the number of provisional pixels.
+@export("vloodx_seeded_perspective_render_quality_v2")
+pub fn seeded_perspective_render_quality_v2(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,mut output:[u64],mut metadata:[u64])->u64 {
+    provide {std.tasks.PoolTasks} {seeded_perspective_render_impl(handle,width,height,camera,flags,true,mut output,mut metadata)}
+}
+priv fn seeded_perspective_render_impl(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,extended:bool,mut output:[u64],mut metadata:[u64])->u64 needs {std.tasks.Tasks} {
+    if (!extended && flags!=0 && flags!=2) || (extended && flags!=0 && flags!=2 && flags!=4 && flags!=6) {return 0}
+    let preview=extended && (flags&4)!=0
+    let .Some(v)=camera_view(width,height,camera,flags&2) else {return 0}
     let required=v.width*v.height*6
     let live=std.hot.try_with_box<vloodx.chunks.SeededSession,bool>(handle,|_| {true}) ?? false
     if !live {return 0}
     if output.len()<required {return required}
-    if metadata.len()<5 {return 0}
+    if metadata.len()<(if extended {6u64}else{5u64}) {return 0}
     let .Some(s)=std.hot.try_box_take<vloodx.chunks.SeededSession>(handle) else {return 0}
     if output.len()==required {
-        let result=vloodx.voxel.seeded_perspective_words_into_parallel(s,v,mut output)
+        let result=if preview {vloodx.voxel.seeded_perspective_preview_words(s,v,mut output)}else{vloodx.voxel.seeded_perspective_words_into_parallel(s,v,mut output)}
         if std.hot.try_box_put<vloodx.chunks.SeededSession>(handle,move s).is_some() {return 0}
         let .Some(receipt)=result else {return 0}
         metadata[0]=receipt.width;metadata[1]=receipt.height;metadata[2]=receipt.tick;metadata[3]=receipt.visible;metadata[4]=receipt.unresolved
+        if extended {metadata[5]=receipt.preview}
         return required
     }
-    let result=vloodx.voxel.seeded_perspective_parallel(s,v)
+    let result=if preview {vloodx.voxel.seeded_perspective_preview_frame(s,v)}else{vloodx.voxel.seeded_perspective_parallel(s,v)}
     if std.hot.try_box_put<vloodx.chunks.SeededSession>(handle,move s).is_some() {return 0}
     let .Some(frame)=result else {return 0}
-    let visible=0u64;let unknown=0u64
+    let visible=0u64;let unknown=0u64;let provisional=0u64
     for i in 0..frame.pixels.len() {
         let p=frame.pixels[i]
         let k=i*6
@@ -174,8 +183,10 @@ priv fn seeded_perspective_render_impl(handle:u64,width:u32,height:u32,camera:[f
         output[k+4]=std.f64.to_bits(p.depth_m);output[k+5]=std.f64.to_bits(p.distance_m)
         if p.kind==1 {visible+=1}
         if p.kind==2 {unknown+=1}
+        if p.kind==3 || p.kind==4 {provisional+=1}
     }
     metadata[0]=frame.width;metadata[1]=frame.height;metadata[2]=frame.tick;metadata[3]=visible;metadata[4]=unknown
+    if extended {metadata[5]=provisional}
     required
 }
 // Complete read-only classification. Metadata [kind,x,y,z,id,material],
