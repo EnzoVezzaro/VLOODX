@@ -1,0 +1,238 @@
+namespace vloodx.vof_coupled_projection
+
+// One vertically guided, initially resting-fluid impulse step. Pressure
+// and phase weights are iterated from the same initial phase; each inner
+// pressure solve enforces actual displacement consistency before volume
+// transport. Endpoint phase-density averaging is a temporal approximation,
+// not exact phase integration within the sweep.
+priv struct OctantSweepWeights {primal_fraction:Vec<f64>,rho:Vec<Vec<f64>>}
+priv fn octant_sweep_weights(n:u64,s:OctantPhaseState)->Option<OctantSweepWeights> {
+    if !s.precise || !octant_phase_state_valid(n,s) {return .None}
+    let f=s.lift.geometry
+    // Sum the actual refined endpoint volumes and phase, in the very
+    // same mapping as the transport authority. Avoid dividing a refined
+    // mass by a separately rounded coarse-cut geometry.
+    let count=n*n*(3*n/2)
+    let vo:Vec<f64>=Vec.filled(count,0.0);let vn:Vec<f64>=Vec.filled(count,0.0)
+    let wo:Vec<f64>=Vec.filled(count,0.0);let wn:Vec<f64>=Vec.filled(count,0.0)
+    for i in 0..f.old_volume_m3.len() {
+        let k=parent_cell(f,i,n,n)
+        vo[k]+=f.old_volume_m3[i];vn[k]+=f.new_volume_m3[i]
+        wo[k]+=s.old_water_m3[i];wn[k]+=s.phase.water_m3[i]
+    }
+    let fraction:Vec<f64>=[]
+    for i in 0..count {
+        let denom=vo[i]+vn[i]
+        let a=if denom>0.0 {(wo[i]+wn[i])/denom}else{-1.0}
+        if !finite(a) || a>1.0+1e-12 || a< -1.0 {return .None}
+        fraction.push(a)
+    }
+    let rho:Vec<Vec<f64>>=[]
+    for axis in 0..3 {
+        let .Some(d)=dual_space_time_geometry(n,f.old_cube,f.displacement_m,axis) else{return .None}
+        let len=d.local.old_volume_m3.len()
+        let ov:Vec<f64>=Vec.filled(len,0.0);let nv:Vec<f64>=Vec.filled(len,0.0)
+        let ow:Vec<f64>=Vec.filled(len,0.0);let nw:Vec<f64>=Vec.filled(len,0.0)
+        for i in 0..f.old_volume_m3.len() {
+            if dual_cell_for_octant(f,d.local,axis,i) is .Some(k) {
+                ov[k]+=f.old_volume_m3[i];nv[k]+=f.new_volume_m3[i]
+                ow[k]+=s.old_water_m3[i];nw[k]+=s.phase.water_m3[i]
+            }
+        }
+        let values:Vec<f64>=[]
+        for i in 0..len {
+            let denom=ov[i]+nv[i]
+            let mass=1000.0*ow[i]+1.2*(ov[i]-ow[i])+1000.0*nw[i]+1.2*(nv[i]-nw[i])
+            let density=if denom>0.0 {mass/denom}else{0.0}
+            if !finite(density) || density<0.0 || density>1000.0*(1.0+1e-12) || (density>0.0 && density<1.2*(1.0-1e-12)) {return .None}
+            values.push(density)
+        }
+        rho.push(move values)
+    }
+    .Some(OctantSweepWeights{primal_fraction:move fraction,rho:move rho})
+}
+priv struct WeightedSweepModel {model:Model,face_density:Vec<f64>,face_ids:Vec<u64>,fallback:u64,omitted_faces:u64,max_omitted_area_m2:f64}
+priv fn octant_weighted_swept_model(n:u64,g:SpaceTimeGeometry,solid_density:f64,height:f64,weights:OctantSweepWeights,mut e:Vec<f64>)->Option<WeightedSweepModel> {
+    e[0]=10.0
+    let .Some(m)=swept_model(g,solid_density) else{return .None}
+    e[0]=11.0
+    let diag:Vec<f64>=Vec.filled(m.rows.len(),0.0)
+    let dvolume:Vec<Vec<f64>>=[]
+    for axis in 0..3 {
+        let .Some(d)=dual_space_time_geometry(n,g.old_cube,g.displacement_m,axis) else{return .None}
+        dvolume.push(d.local.average_volume_m3.clone())
+    }
+    e[0]=12.0
+    let rho:Vec<f64>=[];let ids:Vec<u64>=[];let retained:Vec<Face>=[];let fallback=0u64;let omitted=0u64;let omitted_area=0.0
+    for i in 0..m.faces.len() {
+        let face=m.faces[i];let axis=face.axis
+        let nx=n-(if axis==0 {1}else{0});let ny=n-(if axis==1 {1}else{0})
+        let x=face.low%n;let y=(face.low/n)%n;let z=face.low/(n*n)
+        let idx=(z*ny+y)*nx+x
+        let vol=dvolume[axis][idx]
+        if vol<=0.0 && face.area<=1e-10*g.dx_m*g.dx_m {
+            omitted+=1;omitted_area=max(omitted_area,face.area);continue
+        }
+        let density=weights.rho[axis][idx]
+        // Provisional weights for a newly encountered dual cell only.
+        // No such fallback is allowed on the final converged state.
+        if density<=0.0 {
+            let center_z=(z.to_f64()+if axis==2 {1.0}else{0.5})*g.dx_m
+            density=if center_z<height {1000.0}else{1.2}
+            fallback+=1
+        }
+        let fm=density*vol
+        if !finite(fm) || fm<=0.0 {e[2]=axis.to_f64();e[3]=idx.to_f64();e[4]=face.area;e[5]=dvolume[axis][idx];e[6]=density;return .None}
+        retained.push(Face{low:face.low,high:face.high,axis:face.axis,area:face.area,mass:fm});ids.push(i);rho.push(density)
+        let coef=sq(face.area)/fm
+        diag[face.low]+=coef;diag[face.high]+=coef
+    }
+    e[0]=13.0
+    let water=0.0
+    for i in 0..m.rows.len() {
+        if m.volume[i]<=0.0 {m.water_cells[i]=0.0;continue}
+        diag[i]+=dot(m.rows[i].t,m.rows[i].t)/m.mass+dot(m.rows[i].r,m.rows[i].r)/m.inertia
+        if !finite(diag[i]) || diag[i]<=0.0 {return .None}
+        let frac=weights.primal_fraction[i]
+        if frac<0.0 {
+            // This is provisional pressure-model bookkeeping, never a
+            // transported phase seed and never the final authority.
+            let z=((i/(n*n)).to_f64()+0.5)*g.dx_m
+            frac=if z<height {1.0}else{0.0}
+        }
+        m.water_cells[i]=m.volume[i]*max(0.0,min(1.0,frac));water+=m.water_cells[i]
+    }
+    m.water=water;m.diagonal=move diag;m.faces=move retained
+    .Some(WeightedSweepModel{model:move m,face_density:move rho,face_ids:move ids,fallback,omitted_faces:omitted,max_omitted_area_m2:omitted_area})
+}
+priv struct OctantSweepAttempt {geom:SpaceTimeGeometry,p:Projection,face_density:Vec<f64>,face_ids:Vec<u64>,fallback:u64,omitted_faces:u64,max_omitted_area_m2:f64}
+priv fn octant_sweep_attempt(n:u64,cube:vloodx.vof_cube_cutcell.Cube,solid_density:f64,height:f64,weights:OctantSweepWeights,dz:f64,initial_velocity:f64,dt:f64,mut e:Vec<f64>)->Option<OctantSweepAttempt> {
+    e[1]=dz;e[0]=9.0;e[9]+=1.0
+    let .Some(g)=space_time_geometry(n,cube,dz) else{return .None}
+    let .Some(m)=octant_weighted_swept_model(n,g,solid_density,height,weights,mut e) else{return .None}
+    e[0]=14.0
+    let .Some(p)=project(m.model,Vec.filled(m.model.faces.len(),0.0),vloodx.vof_cube_cutcell.Generalized{translation:v(0.0,0.0,initial_velocity),rotation:zero()},dt) else{return .None}
+    .Some(OctantSweepAttempt{geom:move g,p:move p,face_density:move m.face_density,face_ids:move m.face_ids,fallback:m.fallback,omitted_faces:m.omitted_faces,max_omitted_area_m2:m.max_omitted_area_m2})
+}
+priv fn octant_sweep_root(n:u64,cube:vloodx.vof_cube_cutcell.Cube,solid_density:f64,height:f64,weights:OctantSweepWeights,initial_velocity:f64,dt:f64,secant:bool,mut e:Vec<f64>)->Option<OctantSweepAttempt> {
+    let lo=min(0.0,initial_velocity*dt);let hi=max(0.0,initial_velocity*dt)
+    let .Some(a)=octant_sweep_attempt(n,cube,solid_density,height,weights,lo,initial_velocity,dt,mut e) else{return .None}
+    let .Some(b)=octant_sweep_attempt(n,cube,solid_density,height,weights,hi,initial_velocity,dt,mut e) else{return .None}
+    let flo=lo-a.p.body.translation.z*dt;let fhi=hi-b.p.body.translation.z*dt
+    if !finite(flo) || !finite(fhi) || flo>0.0 || fhi<0.0 {e[0]=15.0;e[2]=flo;e[3]=fhi;return .None}
+    if abs(flo)<1e-14 {return .Some(move a)}
+    if abs(fhi)<1e-14 {return .Some(move b)}
+    for k in 0..64 {
+        let mid=0.5*(lo+hi)
+        let sec=lo-flo*(hi-lo)/(fhi-flo)
+        // Keep the sign bracket and force progress if interpolation stalls.
+        // No approximate or unconverged root is ever returned.
+        let trial=if !secant || k%4==3 || !finite(sec) || sec<=lo || sec>=hi {mid}else{sec}
+        let .Some(c)=octant_sweep_attempt(n,cube,solid_density,height,weights,trial,initial_velocity,dt,mut e) else{return .None}
+        let err=trial-c.p.body.translation.z*dt
+        if !finite(err) {return .None}
+        if abs(err)<1e-14 {return .Some(move c)}
+        if err<0.0 {lo=trial;flo=err}else{hi=trial;fhi=err}
+    }
+    e[0]=16.0
+    .None
+}
+@derive(std.Json)
+pub struct OctantCoupledMeasure {pub n:u64,pub up:bool,pub accepted:bool,pub iterations:u64,pub pressure_solves:u64,pub displacement_m:f64,pub displacement_residual_m:f64,pub density_relative_residual:f64,pub fallback_faces:u64,pub omitted_roundoff_faces:u64,pub max_omitted_area_m2:f64,pub final_body_z_ms:f64,pub density_min_kg_m3:f64,pub density_max_kg_m3:f64,pub pressure_divergence_s1:f64,pub pressure_energy_residual_j:f64,pub body_impulse_residual_kg_ms:f64,pub water_drift_m3:f64,pub air_drift_m3:f64}
+// Opaque accepted reference: keep the one actual transported phase and
+// corresponding projection, not just a numerical receipt. No JSON
+// decoding into this state and no unconverged result exposed to callers.
+pub struct OctantCoupledState {priv phase:OctantPhaseState,priv projection:Projection,priv flux_m3:Vec<f64>,priv face_ids:Vec<u64>,priv metrics:OctantCoupledMeasure}
+pub fn octant_coupled_reference(n:u64,up:bool)->Option<OctantCoupledState> {
+    let e:Vec<f64>=Vec.filled(10,0.0)
+    let .Some(r)=octant_coupled_candidate(n,up,true,mut e) else{return .None}
+    if !r.metrics.accepted {return .None}
+    .Some(move r)
+}
+pub fn octant_coupled_phase(s:OctantCoupledState)->OctantPhaseState {s.phase.clone()}
+pub fn octant_coupled_projection(s:OctantCoupledState)->Projection {s.projection.clone()}
+pub fn octant_coupled_flux(s:OctantCoupledState)->Vec<f64> {s.flux_m3.clone()}
+pub fn octant_coupled_face_ids(s:OctantCoupledState)->Vec<u64> {s.face_ids.clone()}
+pub fn octant_coupled_metrics(s:OctantCoupledState)->OctantCoupledMeasure {s.metrics}
+pub fn measure_octant_coupled(n:u64,up:bool)->Option<OctantCoupledMeasure> {
+    let .Some(r)=octant_coupled_reference(n,up) else{return .None}
+    .Some(r.metrics)
+}
+priv fn octant_coupled_candidate(n:u64,up:bool,secant:bool,mut e:Vec<f64>)->Option<OctantCoupledState> {
+    e[0]=1.0
+    if n<8 || n>24 || n%2!=0 {return .None}
+    let .Some(seed)=sweep_measure(n,up) else{return .None}
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,seed.old_center_z_m),edge_m:0.1}
+    e[0]=2.0
+    let .Some(g)=space_time_geometry(n,cube,seed.displacement_m) else{return .None}
+    let dt=1.0/120.0;let height=0.35
+    let initial=if up {0.3}else{-0.3}
+    let q:Vec<f64>=[]
+    for i in 0..g.faces.len() {q.push(g.faces[i].area_m2*seed.face_velocity_ms[i]*dt)}
+    e[0]=3.0
+    let .Some(state)=octant_flat_phase_precise_reference(n,cube,seed.displacement_m,q,height) else{return .None}
+    e[0]=4.0
+    let .Some(weights)=octant_sweep_weights(n,state) else{return .None}
+    let previous=seed.displacement_m
+    for k in 0..12 {
+        let .Some(a)=octant_sweep_root(n,cube,600.0,height,weights,initial,dt,secant,mut e) else{return .None}
+        let qnew:Vec<f64>=Vec.filled(a.geom.faces.len(),0.0)
+        for i in 0..a.face_ids.len() {let j=a.face_ids[i];qnew[j]=a.geom.faces[j].area_m2*a.p.face_velocity_ms[i]*dt}
+        e[0]=5.0;e[7]=(k+1).to_f64()
+        let .Some(s)=octant_flat_phase_precise_reference(n,cube,a.geom.displacement_m,qnew,height) else{return .None}
+        e[0]=6.0
+        let .Some(w)=octant_sweep_weights(n,s) else{return .None}
+        e[0]=7.0
+        let residual=0.0;let low_rho=1000.0;let high_rho=0.0
+        for i in 0..a.face_ids.len() {
+            let f=a.geom.faces[a.face_ids[i]];let axis=f.axis;let nx=n-(if axis==0 {1}else{0});let ny=n-(if axis==1 {1}else{0})
+            let x=f.low%n;let y=(f.low/n)%n;let z=f.low/(n*n);let idx=(z*ny+y)*nx+x
+            let density=w.rho[axis][idx]
+            if density<=0.0 {return .None}
+            residual=max(residual,abs(density-a.face_density[i])/density)
+            low_rho=min(low_rho,density);high_rho=max(high_rho,density)
+        }
+        let dz=a.geom.displacement_m;let err=abs(dz-a.p.body.translation.z*dt)
+        let wd=abs(s.phase.new_water_m3-s.phase.old_water_m3);let ad=abs(s.phase.new_air_m3-s.phase.old_air_m3)
+        let converged=finite(residual) && residual<1e-6 && err<1e-14 && abs(dz-previous)<1e-10 && a.fallback==0 &&
+            finite(a.p.divergence_max_s1) && a.p.divergence_max_s1<1e-7 &&
+            finite(a.p.energy_projection_error_j) && abs(a.p.energy_projection_error_j)<1e-10 &&
+            finite(a.p.impulse_error_kg_ms) && abs(a.p.impulse_error_kg_ms)<1e-10 &&
+            finite(wd) && wd<1e-11 && finite(ad) && ad<1e-11
+        if converged || k+1==12 {
+            e[0]=0.0;e[8]=residual
+            let metrics=OctantCoupledMeasure{n,up,accepted:converged,iterations:k+1,pressure_solves:e[9].to_u64(),displacement_m:dz,displacement_residual_m:err,density_relative_residual:residual,fallback_faces:a.fallback,omitted_roundoff_faces:a.omitted_faces,max_omitted_area_m2:a.max_omitted_area_m2,final_body_z_ms:a.p.body.translation.z,density_min_kg_m3:low_rho,density_max_kg_m3:high_rho,pressure_divergence_s1:a.p.divergence_max_s1,pressure_energy_residual_j:a.p.energy_projection_error_j,body_impulse_residual_kg_ms:a.p.impulse_error_kg_ms,water_drift_m3:abs(s.phase.new_water_m3-s.phase.old_water_m3),air_drift_m3:abs(s.phase.new_air_m3-s.phase.old_air_m3)}
+            return .Some(OctantCoupledState{phase:move s,projection:move a.p,flux_m3:move qnew,face_ids:move a.face_ids,metrics})
+        }
+        weights=move w;previous=dz
+    }
+    .None
+}
+
+@derive(std.Json)
+pub struct OctantCoupledDiagnostic {pub n:u64,pub up:bool,pub output:Option<OctantCoupledMeasure>,pub evidence:Vec<f64>}
+pub fn diagnose_octant_coupled(n:u64,up:bool,secant:bool)->OctantCoupledDiagnostic {
+    let e:Vec<f64>=Vec.filled(10,0.0)
+    let r:Option<OctantCoupledMeasure>=match octant_coupled_candidate(n,up,secant,mut e) {.Some(c)=>.Some(c.metrics),.None=>.None}
+    OctantCoupledDiagnostic{n,up,output:move r,evidence:move e}
+}
+
+
+test "coupled octant pressure advances one phase and returns the accepted state" {
+    let .Some(s)=octant_coupled_reference(8,true) else{assert false;return}
+    let m=octant_coupled_metrics(s);let phase=octant_coupled_phase(s)
+    let p=octant_coupled_projection(s)
+    assert m.accepted && m.fallback_faces==0 && m.density_relative_residual<1e-6
+    assert m.displacement_residual_m<1e-14 && m.pressure_divergence_s1<1e-7
+    assert m.pressure_energy_residual_j<1e-10 && m.body_impulse_residual_kg_ms<1e-10
+    assert m.water_drift_m3<1e-11 && m.air_drift_m3<1e-11
+    assert abs(p.body.translation.z/120.0-m.displacement_m)<1e-14
+    assert octant_phase_state_valid(8,phase)
+    let .Some(a)=aggregate_octant_primal_mass(8,phase) else{assert false;return}
+    assert a.max_mass_residual_kg<1e-9
+    let .Some(g)=space_time_geometry(8,phase.lift.geometry.old_cube,m.displacement_m) else{assert false;return}
+    let q=octant_coupled_flux(s);let ids=octant_coupled_face_ids(s)
+    assert q.len()==g.faces.len() && ids.len()==p.face_velocity_ms.len()
+    for i in 0..ids.len() {assert q[ids[i]]==g.faces[ids[i]].area_m2*p.face_velocity_ms[i]*(1.0/120.0)}
+    assert octant_coupled_reference(7,true).is_none()
+}
