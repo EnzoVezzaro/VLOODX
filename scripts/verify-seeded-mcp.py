@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Exercise actual native local MCP seeded authority, not a mock backend."""
+import argparse
+import ctypes as C
+import hashlib
+import json
+import pathlib
+import struct
+import queue
+import subprocess
+import threading
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+class Client:
+    def __init__(self, server):
+        self.process = subprocess.Popen(
+            [str(server)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, encoding="utf-8", bufsize=1,
+        )
+        self.lines = queue.Queue()
+        def read():
+            for line in self.process.stdout:
+                self.lines.put(line)
+            self.lines.put(None)
+        threading.Thread(target=read, daemon=True).start()
+        self.serial = 0
+        self.request("initialize", {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "seeded-native-test", "version": "1"},
+        })
+        self.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def write(self, msg):
+        self.process.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
+        self.process.stdin.flush()
+
+    def request(self, method, params=None):
+        self.serial += 1
+        self.write({"jsonrpc": "2.0", "id": self.serial, "method": method, "params": params or {}})
+        line = self.lines.get(timeout=30)
+        assert line is not None, "native MCP exited"
+        reply = json.loads(line)
+        assert reply["id"] == self.serial, reply
+        return reply["result"]
+
+    def tool(self, op, fail=False, **kwargs):
+        result = self.request("tools/call", {
+            "name": "vloodx_seeded", "arguments": {"op": op, **kwargs},
+        })
+        assert bool(result.get("isError")) == fail, (op, str(result)[:200])
+        return result.get("structuredContent")
+
+    def close(self):
+        self.process.stdin.close()
+        try:
+            assert self.process.wait(timeout=10) == 0
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            raise
+
+
+def digest(text):
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def export(c, operation, **kwargs):
+    manifest = c.tool(operation, **kwargs)
+    chunks = []
+    for offset in range(0, manifest["bytes"], manifest["chunk_bytes"]):
+        chunk = c.tool("export_chunk", transfer_id=manifest["transfer_id"], offset=offset)
+        assert chunk["offset"] == offset and chunk["next_offset"] == offset + len(chunk["text"])
+        chunks.append(chunk["text"])
+    text = "".join(chunks)
+    assert len(text) == manifest["bytes"] and digest(text) == manifest["sha256"]
+    c.tool("transfer_abort", transfer_id=manifest["transfer_id"])
+    return text
+
+
+def import_data(c, kind, text, fail=False, **extra):
+    m = c.tool(kind + "_import_begin", bytes=len(text), sha256=digest(text))
+    serial = m["transfer_id"]
+    c.tool(kind + "_import_commit", transfer_id=serial, fail=True, **extra)
+    c.tool("import_append", transfer_id=serial, offset=1, text="x", fail=True)
+    for off in range(0, len(text), m["chunk_bytes"]):
+        chunk = text[off:off + m["chunk_bytes"]]
+        r = c.tool("import_append", transfer_id=serial, offset=off, text=chunk)
+        assert r["offset"] == off + len(chunk)
+    return c.tool(kind + "_import_commit", transfer_id=serial, fail=fail, **extra)
+
+
+def region(c, bounds, packets, wrong_hash=False):
+    plan_text = export(c, "region_prepare", bounds=bounds)
+    plan = json.loads(plan_text)
+    assert len(plan["incoming"]) == len(packets)
+    request = {"schema_version": 1, "bounds": plan["bounds"], "world_version": plan["world_version"],
+               "tick": plan["tick"], "token": plan["token"], "packets": packets}
+    req = json.dumps(request, separators=(",", ":"), ensure_ascii=True)
+    if wrong_hash:
+        import_data(c, "region", req, fail=True, plan_sha256="0"*64)
+    return plan, import_data(c, "region", req, plan_sha256=digest(plan_text))
+
+
+def sdk_continue(path, packet):
+    """Read the MCP checkpoint via the actual managed C SDK; step once."""
+    lib = C.CDLL(str(path.resolve()))
+    U, N, P = C.c_uint64, C.c_size_t, C.POINTER(C.c_uint8)
+    def bind(name, restype, *argtypes):
+        f = getattr(lib,name)
+        f.restype, f.argtypes = restype, argtypes
+        return f
+    create=bind("vloodx_session_create", U, C.c_uint32,U)
+    load=bind("vloodx_session_seeded_load", U,U,P,N)
+    save=bind("vloodx_seeded_checkpoint", U,U,P,N)
+    step=bind("vloodx_seeded_step", C.c_uint32,U)
+    destroy=bind("vloodx_session_destroy", C.c_uint32,U)
+    ctx=create(1,262144)
+    assert ctx
+    try:
+        data=packet.encode("ascii")
+        h=load(ctx,(C.c_uint8*len(data)).from_buffer_copy(data),len(data))
+        assert h
+        def cp():
+            size=save(h,None,0)
+            assert 0<size<=50331648
+            buf=(C.c_uint8*size)()
+            assert save(h,buf,size)==size
+            return bytes(buf).decode("ascii")
+        assert cp()==packet
+        assert step(h)==1
+        return cp()
+    finally:
+        assert destroy(ctx)==1
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
+    p.add_argument("--sdk", type=pathlib.Path)
+    args = p.parse_args()
+    first = Client(args.server)
+    second = None
+    try:
+        names = {t["name"] for t in first.request("tools/list")["tools"]}
+        assert "vloodx_seeded" in names
+        caps = first.request("tools/call", {"name":"vloodx_capabilities","arguments":{}})["structuredContent"]
+        assert any(t["tool"] == "vloodx_seeded" for t in caps["tools"])
+        assert first.tool("status")["active"] is False
+        first.tool("status", fail=True, x=0)
+        first.tool("status", fail=True, path="/tmp/forbidden")
+        first.tool("inspect", fail=True, x=0, y=0, z=0)
+        a = dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        b = dict(x0=1,y0=0,z0=0,x1=1,y1=0,z1=0)
+        recipe = dict(version=2,seed=849,width=131072,depth=131072,height=512)
+        first.tool("create", fail=True, recipe=recipe, bounds=a, max_chunks=17)
+        state = first.tool("create", recipe=recipe, bounds=a, max_chunks=2)
+        assert state["recipe"] == recipe and state["stats"]["capacity"] == 131072*131072*512 and state["stats"]["max_chunks"] == 2 and state["pitch_m"] == .5
+        first.tool("create", fail=True, recipe=recipe,bounds=a)
+        original = first.tool("inspect", x=1,y=0,z=0)
+        removed = first.tool("inspect", x=0,y=0,z=0)
+        assert int(original["id"]) > 0 and int(removed["id"]) > 0
+        first.tool("erase", fail=True,x=0,y=0,z=0,id=original["id"])
+        first.tool("put", fail=True,x=0,y=0,z=0,material=1)
+        first.tool("erase",x=0,y=0,z=0,id=removed["id"])
+        assert first.tool("inspect",x=0,y=0,z=0)["id"] == "0"
+        first.tool("put",x=0,y=0,z=0,material=2)
+        new = first.tool("inspect",x=0,y=0,z=0)
+        assert new["id"] not in ("0",removed["id"],original["id"])
+        first.tool("erase",x=0,y=0,z=0,id=new["id"])
+        # Carve a small ordinary walking pocket. The caller controls the
+        # player pose; it must neither intersect solids nor advance the world.
+        for z in range(12,16):
+            for y in (4,5):
+                for x in (4,5):
+                    cell = first.tool("inspect", x=x,y=y,z=z)
+                    if cell["id"] != "0":
+                        first.tool("erase",x=x,y=y,z=z,id=cell["id"])
+        player = dict(x=2.5,y=2.5,z=6.0,vx=0.0,vy=0.0,vz=0.0,grounded=False,unavailable=False)
+        assert first.tool("player_probe",player=player)["mask"] == 0
+        first.tool("player_put",player=player,x=4,y=4,z=12,material=1,fail=True)
+        target=first.tool("inspect",x=3,y=3,z=15)
+        if target["id"]!="0":
+            first.tool("erase",x=3,y=3,z=15,id=target["id"])
+        first.tool("player_put",player=player,x=3,y=3,z=15,material=8)
+        assert first.tool("inspect",x=3,y=3,z=15)["material"]==8
+        pose=first.tool("player_step",player=player,dx=0.0,dy=0.0)
+        assert pose["grounded"] and abs(pose["z"]-6.0)<1e-8
+        floor=first.tool("inspect",x=4,y=4,z=11)
+        camera=dict(width=1,height=1,origin_x_m=2.25,origin_y_m=2.25,origin_z_m=7.75,
+                    forward_x=0.0,forward_y=0.0,forward_z=-1.0,up_x=0.0,up_y=1.0,up_z=0.0,
+                    vertical_fov_deg=60.0,near_m=0.05,far_m=6.0)
+        hit=first.tool("pick",perspective=camera,pixel={"x":0,"y":0})
+        assert hit["kind"] == 1 and hit["id"] == floor["id"] and hit["z"] == 11
+        frame=first.tool("frame",perspective=camera)
+        sample=frame["samples"][0]
+        assert frame["visible"]==1 and frame["tick"]=="0" and sample["owner_id"]==hit["id"]
+        assert int(sample["depth_bits"])==struct.unpack("<Q",struct.pack("<d",hit["depth_m"]))[0]
+        assert int(sample["distance_bits"])==struct.unpack("<Q",struct.pack("<d",hit["distance_m"]))[0]
+        large=first.tool("frame",perspective={**camera,"width":96,"height":64})
+        assert len(large["samples"])==96*64 and large["tick"]=="0"
+        first.tool("frame",perspective={**camera,"width":97},fail=True)
+        first.tool("frame",perspective=camera,pixel={"x":0,"y":0},fail=True)
+        outside={**camera,"origin_x_m":20.25}
+        unknown=first.tool("frame",perspective=outside)
+        assert unknown["unresolved"]==1 and unknown["samples"][0]["kind"]==2 and unknown["samples"][0]["owner_id"]=="0"
+
+        assert first.tool("status")["stats"]["tick"] == 0
+        first.tool("step")
+        before = export(first,"checkpoint_prepare")
+        assert first.tool("status")["stats"]["tick"] == 1
+        # Transfer locks mutations, and invalid close/readback is non-destructive.
+        exp = first.tool("checkpoint_prepare")
+        first.tool("step",fail=True)
+        first.tool("export_chunk",transfer_id=exp["transfer_id"],offset=1,fail=True)
+        first.tool("transfer_abort",transfer_id=exp["transfer_id"])
+        first.tool("close",sha256="0"*64,fail=True)
+        assert export(first,"checkpoint_prepare") == before
+        check=first.tool("region_import_begin",bytes=2,sha256="0"*64)
+        first.tool("import_append",transfer_id=check["transfer_id"],offset=0,text="{}")
+        first.tool("checkpoint_import_commit",transfer_id=check["transfer_id"],fail=True)
+        first.tool("region_import_commit",transfer_id=check["transfer_id"],plan_sha256="0"*64,fail=True)
+        assert export(first,"checkpoint_prepare") == before
+
+        forward, receipt = region(first,b,[],wrong_hash=True)
+        assert receipt["outgoing_pages"] == len(forward["outgoing"]) == 1
+        assert first.tool("availability",x=1,y=0,z=0) == {"inside_world":True,"available":False,"paged":True}
+        first.tool("inspect",x=1,y=0,z=0,fail=True)
+        first.tool("put",x=1,y=0,z=0,material=1,fail=True)
+        _,back = region(first,a,[forward["outgoing"][0]["packet"]])
+        assert back["outgoing_pages"] == 1
+        assert first.tool("inspect",x=1,y=0,z=0) == original
+        assert first.tool("inspect",x=0,y=0,z=0)["id"] == "0"
+        packet = export(first,"checkpoint_prepare")
+        # Fresh independently started MCP process loads the exact state,
+        # not generated history. Same native checkpoint and continuation.
+        second = Client(args.server)
+        import_data(second,"checkpoint",packet)
+        assert export(second,"checkpoint_prepare") == packet
+        assert second.tool("inspect",x=1,y=0,z=0) == original
+        first.tool("step")
+        second.tool("step")
+        final = export(first,"checkpoint_prepare")
+        assert export(second,"checkpoint_prepare") == final
+        if args.sdk:
+            assert sdk_continue(args.sdk,packet) == final
+            print("PASS exact managed C SDK checkpoint and continuation.")
+        first.tool("close",sha256=digest(final))
+        assert first.tool("status")["active"] is False
+        print("PASS native seeded MCP: real edits, stale rejection, cold page round-trip, chunked checkpoint, fresh process and deterministic continuation",digest(final))
+    finally:
+        if second:
+            second.close()
+        first.close()
+
+
+if __name__ == "__main__":
+    main()

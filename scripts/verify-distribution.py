@@ -110,8 +110,9 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     out=run([server],input="\n".join(map(json.dumps,request))+"\n")
     replies={r["id"]:r for r in map(json.loads,out.splitlines()) if "id" in r}
     assert replies[1]["result"]["serverInfo"]["version"]==version[1:]
-    expected_tools={"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks","vloodx_cuboid","vloodx_xpbd","vloodx_oriented","vloodx_stream","vloodx_regionized"}
+    expected_tools={"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks","vloodx_cuboid","vloodx_xpbd","vloodx_oriented","vloodx_stream","vloodx_regionized","vloodx_seeded"}
     assert {t["name"] for t in replies[2]["result"]["tools"]}==expected_tools
+    print(run([sys.executable,repo/"scripts/verify-seeded-mcp.py","--server",server,"--sdk",dest/"lib"/("libvloodx.so" if target=="linux-x64" else "libvloodx.dylib")]).strip())
     assert replies[6]["result"]["structuredContent"]=={"active":False}
     assert {t["tool"] for t in replies[7]["result"]["structuredContent"]["tools"]}==expected_tools
     assert all(not replies[i]["result"].get("isError") for i in (3,4,5,6,7,8,9,10))
