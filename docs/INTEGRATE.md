@@ -445,3 +445,6 @@ RGB bytes per pixel into a caller-owned buffer, with the same six aggregate
 metadata words and quality flags as the full frame. A short buffer returns
 the required byte count without writing. Use the original full geometry
 API for audit/depth/identity frames or the native pick call for selection.
+
+
+The experimental `vloodx_seeded_perspective_tiles_v1` C entry writes the same six-word geometry receipt and six aggregate metadata words as the ordinary audited frame (flags 0 or 2 only). It requires exact-sized output and a fully resident finite seeded world with certified empty near plane; it returns zero without output writes on unsupported geometry. A short buffer reports the required word count. The existing DDA and packed RGB routes remain the default and are the fallback for partial or preview worlds.

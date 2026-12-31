@@ -213,7 +213,33 @@ int main(void) {
         assert(fhd_rgb[i*3]==(uint8_t)(color>>16) && fhd_rgb[i*3+1]==(uint8_t)(color>>8) && fhd_rgb[i*3+2]==(uint8_t)color);
     }
     free(fhd);free(fhd_rgb);
+    double tilecam[12]={-8,8,12,1,0,-.35,0,0,1,65,.05,40};
+    uint64_t refused_words[54],refused_meta[6];
+    for(size_t i=0;i<54;i++) refused_words[i]=UINT64_C(0xabc);
+    for(size_t i=0;i<6;i++) refused_meta[i]=UINT64_C(0xdef);
+    assert(!vloodx_seeded_perspective_tiles_v1(c,3,3,tilecam,12,2,refused_words,54,refused_meta,6));
+    for(size_t i=0;i<54;i++) assert(refused_words[i]==UINT64_C(0xabc));
+    for(size_t i=0;i<6;i++) assert(refused_meta[i]==UINT64_C(0xdef));
     assert(vloodx_session_release(ctx,c));
+    const uint64_t finite=vloodx_session_seeded_create_versioned(ctx,2,849,32,32,32,8,0,0,0,1,1,1);
+    assert(finite);
+    uint64_t finite_before_n,finite_after_n;
+    char *finite_before=checkpoint(finite,&finite_before_n);
+    const size_t tile_n=97*61*6;
+    uint64_t *tile=malloc(tile_n*sizeof *tile),*tile_ref=malloc(tile_n*sizeof *tile_ref);
+    assert(tile && tile_ref);
+    assert(vloodx_seeded_perspective_tiles_v1(finite,97,61,tilecam,12,2,&guard,1,refused_meta,6)==tile_n);
+    assert(guard==UINT64_C(0x123456789abcdef0) && refused_meta[0]==UINT64_C(0xdef));
+    for(int i=0;i<2;i++){
+        if(i){tilecam[0]=8;tilecam[1]=8;tilecam[2]=15.5;tilecam[5]=-.45;}
+        assert(vloodx_seeded_perspective_tiles_v1(finite,97,61,tilecam,12,2,tile,tile_n,refused_meta,6)==tile_n);
+        assert(vloodx_seeded_perspective_render_quality_v2(finite,97,61,tilecam,12,2,tile_ref,tile_n,large_meta,6)==tile_n);
+        assert(memcmp(tile,tile_ref,tile_n*sizeof *tile)==0 && memcmp(refused_meta,large_meta,sizeof large_meta)==0);
+    }
+    char *finite_after=checkpoint(finite,&finite_after_n);
+    assert(finite_before_n==finite_after_n && memcmp(finite_before,finite_after,finite_before_n)==0);
+    free(tile);free(tile_ref);free(finite_before);free(finite_after);
+    assert(vloodx_session_release(ctx,finite));
     const uint64_t walker=vloodx_session_seeded_create(ctx,7,32,16,16,2,0,0,0,0,0,0);
     assert(walker);
     for (uint64_t z=1;z<16;z++) for(uint64_t y=0;y<16;y++) for(uint64_t x=0;x<16;x++) {

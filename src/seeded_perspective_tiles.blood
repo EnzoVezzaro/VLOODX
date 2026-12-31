@@ -1,0 +1,251 @@
+namespace vloodx.voxel
+
+// Experimental exact visibility tiles for a fully resident finite domain
+// from a camera whose near rectangle is certified empty. No unknown or
+// provisional space is accepted. The first solid is necessarily exposed. The ordinary DDA remains the full-world authority.
+priv const VIEW_TILE:u64=16
+@derive(Copy)
+priv struct ProjectedSeededCell {
+    cell:vloodx.chunks.SeededSurfaceCell
+    lo:vloodx.contact3d.Vec3
+    hi:vloodx.contact3d.Vec3
+    min_x:u64
+    max_x:u64
+    min_y:u64
+    max_y:u64
+    depth_key:u64
+}
+priv struct SeededTileIndex {
+    width:u64
+    height:u64
+    cells:Vec<ProjectedSeededCell>
+    bins:Vec<Vec<u64>>
+}
+priv fn near_rectangle_air(s:vloodx.chunks.SeededSession,v:PerspectiveView,b:PerspectiveBasis,stats:vloodx.chunks.Stats)->bool {
+    let low:[f64;3]=[1.0e300,1.0e300,1.0e300];let high:[f64;3]=[-1.0e300,-1.0e300,-1.0e300]
+    for sx in [-1.0f64,1.0] {for sy in [-1.0f64,1.0] {
+        let q=vloodx.contact3d.add(b.forward,vloodx.contact3d.add(vloodx.contact3d.mul(b.right,sx*b.half_x),vloodx.contact3d.mul(b.up,sy*b.half_y)))
+        let p=vloodx.contact3d.add(v.origin_m,vloodx.contact3d.mul(q,v.near_m))
+        for axis in 0..3 {
+            low[axis]=std.num.min(low[axis],component(p,axis))
+            high[axis]=std.num.max(high[axis],component(p,axis))
+        }
+    }}
+    let size=[stats.width.to_f64()*0.5,stats.depth.to_f64()*0.5,stats.height.to_f64()*0.5]
+    // Strict separation of the entire near rectangle; the margin keeps
+    // rounding near a boundary in the ordinary DDA path.
+    for axis in 0..3 {if high[axis]< -0.000001 || low[axis]>size[axis]+0.000001 {return true}}
+    let lo:[u64;3]=[0,0,0];let hi:[u64;3]=[0,0,0]
+    for axis in 0..3 {
+        lo[axis]=std.num.max(0.0,std.num.min(size[axis]*2.0,(low[axis]*2.0-0.000002).floor())).to_u64()
+        hi[axis]=std.num.max(0.0,std.num.min(size[axis]*2.0,(high[axis]*2.0+0.000002).ceil())).to_u64()
+    }
+    if (hi[0]-lo[0])*(hi[1]-lo[1])*(hi[2]-lo[2])>4096 {return false}
+    for z in lo[2]..hi[2] {for y in lo[1]..hi[1] {for x in lo[0]..hi[0] {
+        let .Some(c)=vloodx.chunks.seeded_session_get(s,x,y,z) else {return false}
+        if c.material!=0 {return false}
+    }}}
+    true
+}
+priv fn project_seeded_cell(c:vloodx.chunks.SeededSurfaceCell,v:PerspectiveView,b:PerspectiveBasis)->Option<ProjectedSeededCell> {
+    let lo=lattice_point(c.x.to_i64(),c.y.to_i64(),c.z.to_i64(),0.5,1)
+    let hi=lattice_point(c.x.to_i64()+1,c.y.to_i64()+1,c.z.to_i64()+1,0.5,1)
+    // Reciprocal basis preserves the true ray parametrization rather than
+    // assuming binary64 forward/right/up are perfectly orthogonal.
+    let f=vloodx.contact3d.cross(b.right,b.up)
+    let r=vloodx.contact3d.cross(b.up,b.forward)
+    let u=vloodx.contact3d.cross(b.forward,b.right)
+    let det=vloodx.contact3d.dot(b.forward,f)
+    if std.f64.abs(det)<0.5 {return .None}
+    let minx=1.0e300;let maxx=-1.0e300;let miny=1.0e300;let maxy=-1.0e300
+    let axial:[f64;8]=[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    let horizontal:[f64;8]=[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    let vertical:[f64;8]=[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    let clip=std.num.max(0.000001,v.near_m-0.000001)
+    let nearest=1.0e300;let front=0u64
+    for i in 0..8 {
+        let x=if i&1==0 {lo.x}else{hi.x}
+        let y=if i&2==0 {lo.y}else{hi.y}
+        let z=if i&4==0 {lo.z}else{hi.z}
+        let d=vloodx.contact3d.sub(vloodx.contact3d.v(x,y,z),v.origin_m)
+        axial[i]=vloodx.contact3d.dot(d,f)/det
+        horizontal[i]=vloodx.contact3d.dot(d,r)/det
+        vertical[i]=vloodx.contact3d.dot(d,u)/det
+        nearest=std.num.min(nearest,axial[i])
+        if axial[i]>=clip {
+            front+=1
+            let px=(1.0+horizontal[i]/axial[i]/b.half_x)*v.width.to_f64()*0.5
+            let py=(1.0-vertical[i]/axial[i]/b.half_y)*v.height.to_f64()*0.5
+            minx=std.num.min(minx,px);maxx=std.num.max(maxx,px)
+            miny=std.num.min(miny,py);maxy=std.num.max(maxy,py)
+        }
+    }
+    if front==0 {return .None}
+    let depth_key=(std.num.max(0.0,nearest-0.000001)*1024.0).floor().to_u64()
+    if depth_key.to_f64()/1024.0>v.far_m {return .None}
+    if front!=8 {
+        // Clipped AABB vertices consist of the retained corners plus
+        // intersections of its twelve edges with the positive near plane.
+        // Perspective extrema occur at these vertices of the clipped box.
+        for axis in 0..3 {for i in 0..8 {
+            let bit=1u64<<axis
+            if i&bit!=0 {continue}
+            let j=i|bit
+            if (axial[i]>=clip)==(axial[j]>=clip) {continue}
+            let t=(clip-axial[i])/(axial[j]-axial[i])
+            let rx=horizontal[i]+t*(horizontal[j]-horizontal[i])
+            let uy=vertical[i]+t*(vertical[j]-vertical[i])
+            let px=(1.0+rx/clip/b.half_x)*v.width.to_f64()*0.5
+            let py=(1.0-uy/clip/b.half_y)*v.height.to_f64()*0.5
+            minx=std.num.min(minx,px);maxx=std.num.max(maxx,px)
+            miny=std.num.min(miny,py);maxy=std.num.max(maxy,py)
+        }}
+    }
+    // Non-finite projection cannot provide a conservative finite bound.
+    // Associate the box with every tile instead of losing geometry.
+    if !std.f64.is_finite(minx) || !std.f64.is_finite(maxx) || !std.f64.is_finite(miny) || !std.f64.is_finite(maxy) {
+        return .Some(ProjectedSeededCell{cell:c,lo,hi,min_x:0,max_x:v.width-1,min_y:0,max_y:v.height-1,depth_key:0})
+    }
+    if maxx< -2.0 || maxy< -2.0 || minx>v.width.to_f64()+2.0 || miny>v.height.to_f64()+2.0 {return .None}
+    let x0=std.num.max(0.0,minx.floor()-2.0).to_u64()
+    let y0=std.num.max(0.0,miny.floor()-2.0).to_u64()
+    let x1=std.num.min(v.width.to_f64()-1.0,maxx.ceil()+2.0).to_u64()
+    let y1=std.num.min(v.height.to_f64()-1.0,maxy.ceil()+2.0).to_u64()
+    if x0>x1 || y0>y1 {return .None}
+    .Some(ProjectedSeededCell{cell:c,lo,hi,min_x:x0,max_x:x1,min_y:y0,max_y:y1,depth_key})
+}
+priv fn seeded_tile_index(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,b:PerspectiveBasis)->Option<SeededTileIndex> {
+    let stats=vloodx.chunks.seeded_session_stats(s)
+    if !near_rectangle_air(s,v,b,stats) {return .None}
+    let .Some(surface)=vloodx.chunks.seeded_surface_entire_domain(mut s) else {return .None}
+    let tw=(v.width+VIEW_TILE-1)/VIEW_TILE;let th=(v.height+VIEW_TILE-1)/VIEW_TILE
+    let bins:Vec<Vec<u64>>=[];let cells:Vec<ProjectedSeededCell>=[]
+    for _ in 0..tw*th {bins.push([])}
+    let refs=0u64
+    for c in surface.cells {
+        if c.unresolved!=0 {return .None}
+        if project_seeded_cell(c,v,b) is .Some(p) {
+            let i=cells.len()
+            for y in p.min_y/VIEW_TILE..p.max_y/VIEW_TILE+1 {for x in p.min_x/VIEW_TILE..p.max_x/VIEW_TILE+1 {
+                if refs>=4194304 {return .None}
+                bins[y*tw+x].push((p.depth_key<<32)|i)
+                refs+=1
+            }}
+            cells.push(p)
+        }
+    }
+    for i in 0..bins.len() {bins[i].sort()}
+    .Some(SeededTileIndex{width:tw,height:th,cells:move cells,bins:move bins})
+}
+priv fn seeded_tile_hit(index:SeededTileIndex,stats:vloodx.chunks.Stats,v:PerspectiveView,ray:PerspectiveRay,x:u64,y:u64)->SeededViewHit {
+    let best=seeded_view_miss()
+    let far=v.far_m
+    let q=ray.q
+    for key in index.bins[y/VIEW_TILE*index.width+x/VIEW_TILE] {
+        if (key>>32).to_f64()/1024.0>far {break}
+        let p=index.cells[key&0xffffffff]
+        if x<p.min_x || x>p.max_x || y<p.min_y || y>p.max_y {continue}
+        if ray_box_interval(v.origin_m,q,p.lo,p.hi,v.near_m,far) is .Some(hit) {
+            // Exclude closed-box tangencies that are not the cell entered
+            // by the canonical directional lattice rule.
+            if dda_entry_cell(v.origin_m.x,q.x,hit.enter,0.5,1,0,stats.width.to_i64()-1)!=p.cell.x.to_i64() ||
+                dda_entry_cell(v.origin_m.y,q.y,hit.enter,0.5,1,0,stats.depth.to_i64()-1)!=p.cell.y.to_i64() ||
+                dda_entry_cell(v.origin_m.z,q.z,hit.enter,0.5,1,0,stats.height.to_i64()-1)!=p.cell.z.to_i64() {continue}
+            if best.kind==0 || hit.enter<far {
+                far=hit.enter
+                best=SeededViewHit{kind:1,x:p.cell.x,y:p.cell.y,z:p.cell.z,id:p.cell.id,material:p.cell.material,depth_m:hit.enter,distance_m:hit.enter*ray.scale,nx:hit.normal.x,ny:hit.normal.y,nz:hit.normal.z}
+            }
+        }
+    }
+    best
+}
+pub fn seeded_perspective_words_tiles(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    if v.shadows || v.near_m<0.01 || output.len()!=v.width*v.height*6 ||
+        std.f64.abs(v.origin_m.x)>2048.0 || std.f64.abs(v.origin_m.y)>2048.0 || std.f64.abs(v.origin_m.z)>2048.0 {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    let .Some(index)=seeded_tile_index(mut s,v,b) else {return .None}
+    let stats=vloodx.chunks.seeded_session_stats(s)
+    let workers=std.num.min(v.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(v.height,workers*4))
+    let rows=(v.height+target-1)/target
+    let count=(v.height+rows-1)/rows
+    let visible:Vec<std.sync.Atomic<u64>>=[]
+    for _ in 0..count {visible.push(std.sync.Atomic.new(0u64))}
+    std.tasks.par_for_chunks_mut(mut output,v.width*rows*6,|i,mut strip|{
+        let vc=0u64
+        for k in 0..strip.len()/6 {
+            let x=k%v.width;let y=i*rows+k/v.width
+            let ray=perspective_ray(v,b,x,y)
+            let hit=seeded_tile_hit(index,stats,v,ray,x,y)
+            let p=seeded_hit_pixel(v,ray,hit)
+            let j=k*6
+            strip[j]=p.rgb;strip[j+1]=p.kind.to_u64();strip[j+2]=p.owner_id;strip[j+3]=p.material.to_u64()
+            strip[j+4]=std.f64.to_bits(p.depth_m);strip[j+5]=std.f64.to_bits(p.distance_m)
+            if p.kind==1 {vc+=1}
+        }
+        visible[i].store(vc,std.sync.Ordering.Relaxed)
+    })
+    let vc=0u64
+    for i in 0..count {vc+=visible[i].load(std.sync.Ordering.Relaxed)}
+    .Some(SeededViewReceipt{width:v.width,height:v.height,tick:stats.tick,visible:vc,unresolved:0,preview:0})
+}
+
+test "native seeded visibility tiles match exact finite resident outside camera" {
+    provide {std.tasks.PoolTasks} {
+        let r=vloodx.chunks.TerrainRecipe{version:2,seed:849,width:32,depth:32,height:32}
+        let b=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:1,z1:1}
+        let .Some(s)=vloodx.chunks.seeded_session_new(r,b,8) else {assert false;return}
+        let .Some(cp)=vloodx.chunks.seeded_session_save(s) else {assert false;return}
+        let v=PerspectiveView{width:97,height:61,origin_m:vloodx.contact3d.v(-8.0,8.0,12.0),forward:vloodx.contact3d.v(1.0,0.0,-0.35),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:65.0,near_m:0.05,far_m:40.0,surface_materials:true,shadows:false}
+        let a=Vec.filled(v.width*v.height*6,0u64);let c=Vec.filled(v.width*v.height*6,0u64)
+        for i in 0..4 {
+            v.origin_m.y=8.0+i.to_f64()*0.5
+            let .Some(reference)=seeded_perspective_words_into_parallel(s,v,mut a) else {assert false;return}
+            let .Some(candidate)=seeded_perspective_words_tiles(mut s,v,mut c) else {assert false;return}
+            assert reference.visible>0 && reference.visible==candidate.visible
+            assert a==c
+        }
+        assert vloodx.chunks.seeded_session_save(s)==.Some(cp)
+        v.origin_m=vloodx.contact3d.v(8.0,8.0,15.5)
+        v.forward=vloodx.contact3d.v(1.0,0.0,-0.45)
+        let .Some(ref)=seeded_perspective_words_into_parallel(s,v,mut a) else {assert false;return}
+        let .Some(candidate)=seeded_perspective_words_tiles(mut s,v,mut c) else {assert false;return}
+        assert a==c && ref.visible==candidate.visible
+        v.origin_m=vloodx.contact3d.v(8.0,8.0,0.25)
+        assert seeded_perspective_words_tiles(mut s,v,mut c).is_none()
+        let partial=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:1}
+        let .Some(other)=vloodx.chunks.seeded_session_new(r,partial,2) else {assert false;return}
+        v.origin_m=vloodx.contact3d.v(-8.0,8.0,12.0)
+        assert seeded_perspective_words_tiles(mut other,v,mut c).is_none()
+    }
+}
+
+
+test "native seeded visibility tiles preserve owner and depth across camera planes and edits" {
+    provide {std.tasks.PoolTasks} {
+        let r=vloodx.chunks.TerrainRecipe{version:2,seed:849,width:32,depth:32,height:32}
+        let b=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:1,z1:1}
+        let .Some(s)=vloodx.chunks.seeded_session_new(r,b,8) else {assert false;return}
+        let poses:[[f64;9];6]=[
+            [-8.0,0.0,0.25,1.0,0.0,0.0,0.0,0.0,1.0],
+            [24.0,8.0,15.5,-1.0,0.0,-0.4,0.0,0.0,1.0],
+            [8.0,-8.0,15.5,0.0,1.0,-0.4,0.0,0.0,1.0],
+            [8.0,24.0,15.5,0.0,-1.0,-0.4,0.0,0.0,1.0],
+            [8.0,8.0,24.0,0.0,0.0,-1.0,0.0,1.0,0.0],
+            [8.0,8.0,15.5,1.0,0.3,-0.7,0.0,0.0,1.0]]
+        let a=Vec.filled(41*33*6,0u64);let c=Vec.filled(41*33*6,0u64)
+        for pose in poses {for fov in [35.0f64,65.0,110.0] {
+            let v=PerspectiveView{width:41,height:33,origin_m:vloodx.contact3d.v(pose[0],pose[1],pose[2]),forward:vloodx.contact3d.v(pose[3],pose[4],pose[5]),up:vloodx.contact3d.v(pose[6],pose[7],pose[8]),vertical_fov_deg:fov,near_m:0.05,far_m:40.0,surface_materials:true,shadows:false}
+            let .Some(ref)=seeded_perspective_words_into_parallel(s,v,mut a) else {assert false;return}
+            let .Some(out)=seeded_perspective_words_tiles(mut s,v,mut c) else {assert false;return}
+            assert a==c && ref.visible==out.visible
+        }}
+        let v=PerspectiveView{width:41,height:33,origin_m:vloodx.contact3d.v(8.0,8.0,24.0),forward:vloodx.contact3d.v(0.0,0.0,-1.0),up:vloodx.contact3d.v(0.0,1.0,0.0),vertical_fov_deg:65.0,near_m:0.05,far_m:40.0,surface_materials:true,shadows:false}
+        let .Some(hit)=seeded_perspective_pick(s,v,20,16) else {assert false;return}
+        assert hit.kind==1 && vloodx.chunks.seeded_session_erase(mut s,hit.x,hit.y,hit.z)
+        let .Some(cp)=vloodx.chunks.seeded_session_save(s) else {assert false;return}
+        assert seeded_perspective_words_into_parallel(s,v,mut a).is_some()
+        assert seeded_perspective_words_tiles(mut s,v,mut c).is_some()
+        assert a==c && vloodx.chunks.seeded_session_save(s)==.Some(cp)
+    }
+}
