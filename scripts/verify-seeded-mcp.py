@@ -216,6 +216,20 @@ def sdk_rock_relax(path,packet,probe,x,y,z):
         assert destroy(ctx)==1
 
 
+def native_resident_cells(packet):
+    seeded=json.loads(json.loads(packet)["payload"])
+    world=json.loads(json.loads(seeded["world"])["payload"])
+    cx=(world["width"]+15)//16;cy=(world["depth"]+15)//16
+    cells={}
+    for chunk in world["chunks"]:
+        key=chunk["key"]
+        ox=(key%cx)*16;oy=(key//cx%cy)*16;oz=(key//(cx*cy))*16
+        for row in chunk["occupied"]:
+            i=row["index"]
+            cells[(ox+i%16,oy+i//16%16,oz+i//256)]=row["cell"]
+    return cells
+
+
 def sdk_rock_batch(path, packet, version, tick, receipt):
     lib=C.CDLL(str(path.resolve()))
     U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
@@ -470,6 +484,15 @@ def main():
         assert first.tool("inspect",x=65524,y=65524,z=388)["id"]==large_id
         assert first.tool("inspect",x=65521,y=65521,z=394)["id"]==small_id
         after_batch=export(first,"checkpoint_prepare")
+        old_cells=native_resident_cells(before_batch);new_cells=native_resident_cells(after_batch)
+        source=[(x,y,z) for z in range(389,397) for y in range(65524,65532) for x in range(65524,65532)]
+        source.extend([(65521,65521,395),(65521,65521,396)])
+        assert len({old_cells[p]["id"] for p in source})==514
+        for x,y,z in source:
+            before=old_cells[(x,y,z)];after=new_cells[(x,y,z-1)]
+            assert all(before[k]==after[k] for k in ("id","material","heat_mj","moisture_mg"))
+            assert after["moved_tick"]==int(receipt["tick"])
+        assert sorted(c["id"] for c in old_cells.values())==sorted(c["id"] for c in new_cells.values())
         if args.sdk:
             assert sdk_rock_batch(args.sdk,before_batch,int(ver),int(tick),receipt)==after_batch
         first.tool("close",sha256=digest(after_batch))
