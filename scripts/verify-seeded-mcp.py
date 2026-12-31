@@ -598,6 +598,54 @@ def verify_metric_soil(server,sdk):
         c.close()
 
 
+
+def verify_liquid_expansion(server,sdk):
+    c=Client(server)
+    try:
+        left=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        both=dict(left,x1=1)
+        c.tool("create",recipe=dict(version=1,seed=7,width=32,depth=16,height=16),bounds=both,max_chunks=2)
+        for x,y,z in [(15,7,12),(20,9,12)]:
+            pos=dict(x=x,y=y,z=z)
+            cell=c.tool("inspect",**pos)
+            if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+            c.tool("put",**pos,material=3)
+        assert c.tool("liquid_open",bounds=left)["mass_kg"]==125
+        packet=export(c,"checkpoint_prepare")
+        c.tool("liquid_expand",fail=True)
+        c.tool("liquid_expand",bounds=left,fail=True)
+        c.tool("liquid_expand",bounds=dict(both,x1=2),fail=True)
+        assert export(c,"checkpoint_prepare")==packet
+        got=c.tool("liquid_expand",bounds=both)
+        assert got["mass_kg"]==250 and got["roots"]==2 and got["parcels"]==16 and got["injected_roots"]==0
+        assert c.tool("inspect",x=20,y=9,z=12)["material"]==0
+        assert c.tool("liquid_step")["tick"]=="1"
+        after=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            expand=bind("vloodx_seeded_liquid_expand",C.c_uint32,U,U,U,U,U,U,U)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(2,262144)
+            assert ctx
+            try:
+                raw=packet.encode("ascii")
+                h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert expand(h,0,0,0,0,0,0)==0 and expand(h,0,0,0,2,0,0)==0
+                n=save(h,None,0);b=(C.c_uint8*n)();assert save(h,b,n)==n and bytes(b).decode("ascii")==packet
+                assert expand(h,0,0,0,1,0,0)==1 and step(h)==1
+                n=save(h,None,0);b=(C.c_uint8*n)();assert save(h,b,n)==n and bytes(b).decode("ascii")==after
+                print("PASS native C/MCP bounded liquid expansion, existing plus adjacent root, 250 kg, exact checkpoint continuation")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -605,6 +653,7 @@ def main():
     args = p.parse_args()
     verify_living_matter(args.server,args.sdk)
     verify_metric_soil(args.server,args.sdk)
+    verify_liquid_expansion(args.server,args.sdk)
     first = Client(args.server)
     second = None
     try:
