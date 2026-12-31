@@ -259,6 +259,18 @@ def main():
             assert exact["stats"]["tick"]=="9007199254740993"
             assert exact["stats"]["dirty_version"]=="9007199254740995"
             assert exact["stats"]["scanned"]=="3000" and exact["stats"]["last_moves"]=="2999"
+            # Every mutator returning the flat stats contract uses the same
+            # exact encoding, not just the enclosing status response.
+            stepped=first.tool("step")
+            assert stepped["tick"]=="9007199254740994"
+            assert stepped==first.tool("status")["stats"]
+            cell=first.tool("inspect",x=0,y=0,z=0);assert cell["id"]!="0"
+            changed=first.tool("erase",x=0,y=0,z=0,id=cell["id"])
+            assert changed["tick"]==stepped["tick"] and int(changed["dirty_version"])>int(stepped["dirty_version"])
+            assert changed==first.tool("status")["stats"]
+            changed=first.tool("put",x=0,y=0,z=0,material=1)
+            assert changed==first.tool("status")["stats"]
+            assert all(isinstance(changed[k],str) for k in ("tick","dirty_version","scanned","last_moves"))
             canon=export(first,"checkpoint_prepare")
             first.tool("close",sha256=digest(canon))
             assert first.tool("status")["active"] is False
