@@ -317,7 +317,7 @@ priv fn seeded_try_sky_range(r:vloodx.chunks.SeededPreviewSkyRange,stats:vloodx.
     vloodx.chunks.seeded_preview_certified_sky(r,x.to_u64(),y.to_u64(),z.to_u64(),mx.to_u64(),my.to_u64(),mz.to_u64()) &&
         vloodx.chunks.seeded_preview_certified_sky(r,mx.to_u64(),my.to_u64(),mz.to_u64(),a.to_u64(),b.to_u64(),c.to_u64())
 }
-priv fn seeded_window_continue(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stats,index:Option<vloodx.chunks.SeededViewIndex>,preview:Option<vloodx.chunks.SeededPreviewIndex>,v:PerspectiveView,ray:PerspectiveRay,w:vloodx.chunks.SeededResidentBounds,sky:Option<vloodx.chunks.SeededPreviewSkyRange>,split:bool,projected:Option<SeededTileIndex>,px:u64,py:u64)->SeededContinuation {
+priv fn seeded_window_continue(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stats,index:Option<vloodx.chunks.SeededViewIndex>,preview:Option<vloodx.chunks.SeededPreviewIndex>,v:PerspectiveView,ray:PerspectiveRay,w:vloodx.chunks.SeededResidentBounds,sky:Option<vloodx.chunks.SeededPreviewSkyRange>,split:bool,projected:Option<SeededTileIndex>,px:u64,py:u64,precomputed:Option<SeededViewHit>)->SeededContinuation {
     let q=ray.q;let origin=v.origin_m
     let lo=lattice_point(w.x0.to_i64(),w.y0.to_i64(),w.z0.to_i64(),0.5,1)
     let hi=lattice_point(w.x1.to_i64(),w.y1.to_i64(),w.z1.to_i64(),0.5,1)
@@ -339,7 +339,7 @@ priv fn seeded_window_continue(s:vloodx.chunks.SeededSession,stats:vloodx.chunks
     if hit.enter!=t {return plain_continuation(seeded_view_trace(s,stats,index,preview,64,v,ray))}
     if sky is .Some(r) {if seeded_try_sky_range(r,stats,v,ray,x,y,z,t,split) {return SeededContinuation{hit:seeded_view_end(true),certified:true,projected:false}}}
     if projected is .Some(tiles) {if sky is .Some(range) {
-        let candidate=seeded_tile_hit(tiles,stats,v,ray,px,py)
+        let candidate=if precomputed is .Some(h) {h}else{seeded_tile_hit(tiles,stats,v,ray,px,py)}
         // A monotone ray cannot leave the tested rectangle. A complete
         // virgin rectangle rules out any earlier unavailable frontier;
         // the first occupied cell must belong to the conservative surface.
@@ -384,7 +384,7 @@ priv fn seeded_hybrid_pixel(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.St
     let hit=seeded_tile_hit(data.tiles,stats,v,ray,x,y)
     let certified=false;let projected=false
     if hit.kind==0 {
-        let continuation=seeded_window_continue(s,stats,data.index,data.preview,v,ray,data.bounds,data.sky,data.split,data.projected,x,y)
+        let continuation=seeded_window_continue(s,stats,data.index,data.preview,v,ray,data.bounds,data.sky,data.split,data.projected,x,y,.None)
         hit=continuation.hit;certified=continuation.certified;projected=continuation.projected
     }
     SeededHybridPixel{pixel:seeded_hit_pixel(v,ray,hit),certified,projected}
@@ -663,6 +663,8 @@ test "native seeded window preview continuation preserves all actual and provisi
         }
         let .Some(projected_rgb)=seeded_perspective_preview_rgb_window_projected(mut s,v,mut rgb) else {assert false;return}
         assert projected_rgb.visible==ref.visible && projected_rgb.unresolved==ref.unresolved && projected_rgb.preview==ref.preview
+        let .Some(raster_rgb)=seeded_perspective_preview_rgb_window_raster_tiles(mut s,v,mut rgb) else {assert false;return}
+        assert raster_rgb.visible==ref.visible && raster_rgb.unresolved==ref.unresolved && raster_rgb.preview==ref.preview
         for k in 0..v.width*v.height {
             assert a[k*6]==(rgb[k*3].to_u64()<<16|rgb[k*3+1].to_u64()<<8|rgb[k*3+2].to_u64())
         }
@@ -720,8 +722,165 @@ test "native seeded projected virgin surfaces preserve directional depth at dive
             let .Some(out)=seeded_perspective_preview_words_window_projected(mut s,v,mut c) else {assert false;return}
             assert a==c && ref.preview==out.view.preview && ref.visible==out.view.visible && ref.unresolved==out.view.unresolved
             total+=out.projected
+            let .Some(raster)=seeded_perspective_preview_words_window_raster_tiles(mut s,v,mut c) else {assert false;return}
+            assert a==c && raster.view.visible==ref.visible && raster.view.unresolved==ref.unresolved && raster.view.preview==ref.preview
+            assert raster.projected==out.projected && raster.certified==out.certified
+
         }}
         assert total>1000
         assert vloodx.chunks.seeded_session_save(s)==.Some(cp)
     }
+}
+
+// Candidate-major exact visibility within one bounded screen tile. The
+// same sorted candidate order, canonical slab interval and directional
+// ownership are used, but a projected bound visits only its intersected
+// pixels rather than each pixel scanning every candidate in the bin.
+priv fn seeded_raster_tile_hits(index:SeededTileIndex,stats:vloodx.chunks.Stats,v:PerspectiveView,tx:u64,ty:u64,rays:[PerspectiveRay],active:[u8],mut hits:[SeededViewHit]) {
+    let ox=tx*VIEW_TILE;let oy=ty*VIEW_TILE
+    let end_x=std.num.min(v.width,ox+VIEW_TILE)-1
+    let end_y=std.num.min(v.height,oy+VIEW_TILE)-1
+    for key in index.bins[ty*index.width+tx] {
+        let projected=index.cells[key&0xffffffff]
+        let depth=(key>>32).to_f64()/1024.0
+        let x0=std.num.max(ox,projected.min_x);let x1=std.num.min(end_x,projected.max_x)
+        let y0=std.num.max(oy,projected.min_y);let y1=std.num.min(end_y,projected.max_y)
+        if x0>x1 || y0>y1 {continue}
+        for y in y0..y1+1 {for x in x0..x1+1 {
+            let k=(y-oy)*VIEW_TILE+x-ox
+            if active[k]==0 {continue}
+            let best=hits[k]
+            let far=if best.kind==0 {v.far_m}else{best.depth_m}
+            if depth>far {continue}
+            let ray=rays[k];let q=ray.q
+            if ray_box_interval(v.origin_m,q,projected.lo,projected.hi,v.near_m,far) is .Some(hit) {
+                if dda_entry_cell(v.origin_m.x,q.x,hit.enter,0.5,1,0,stats.width.to_i64()-1)!=projected.cell.x.to_i64() ||
+                    dda_entry_cell(v.origin_m.y,q.y,hit.enter,0.5,1,0,stats.depth.to_i64()-1)!=projected.cell.y.to_i64() ||
+                    dda_entry_cell(v.origin_m.z,q.z,hit.enter,0.5,1,0,stats.height.to_i64()-1)!=projected.cell.z.to_i64() {continue}
+                if best.kind==0 || hit.enter<far {
+                    hits[k]=SeededViewHit{kind:1,x:projected.cell.x,y:projected.cell.y,z:projected.cell.z,id:projected.cell.id,material:projected.cell.material,depth_m:hit.enter,distance_m:hit.enter*ray.scale,nx:hit.normal.x,ny:hit.normal.y,nz:hit.normal.z}
+                }
+            }
+        }}
+    }
+}
+pub fn seeded_perspective_preview_words_window_raster_tiles(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,mut output:[u64])->Option<SeededSkyViewReceipt> needs {std.tasks.Tasks} {
+    if v.shadows || v.near_m<0.01 || output.len()!=v.width*v.height*6 ||
+        std.f64.abs(v.origin_m.x)>1000000.0 || std.f64.abs(v.origin_m.y)>1000000.0 || std.f64.abs(v.origin_m.z)>1000000.0 {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    let stats=vloodx.chunks.seeded_session_stats(s)
+    let .Some(data)=seeded_window_preview_index(mut s,v,b,stats,3) else {return .None}
+    let workers=std.num.min(data.tiles.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(data.tiles.height,workers*4))
+    let tile_rows=(data.tiles.height+target-1)/target
+    let rows=tile_rows*VIEW_TILE
+    let count=(v.height+rows-1)/rows
+    let visible:Vec<std.sync.Atomic<u64>>=[];let unknown:Vec<std.sync.Atomic<u64>>=[];let provisional:Vec<std.sync.Atomic<u64>>=[];let proofs:Vec<std.sync.Atomic<u64>>=[];let projections:Vec<std.sync.Atomic<u64>>=[]
+    for _ in 0..count {visible.push(std.sync.Atomic.new(0u64));unknown.push(std.sync.Atomic.new(0u64));provisional.push(std.sync.Atomic.new(0u64));proofs.push(std.sync.Atomic.new(0u64));projections.push(std.sync.Atomic.new(0u64))}
+    std.tasks.par_for_chunks_mut(mut output,v.width*rows*6,|i,mut strip|{
+        let vc=0u64;let uc=0u64;let pc=0u64;let cert=0u64;let proj=0u64
+        // Scratch is bounded per worker strip and reused across every tile.
+        let rays=Vec.filled(VIEW_TILE*VIEW_TILE,PerspectiveRay{q:b.forward,scale:1.0})
+        let actual=Vec.filled(VIEW_TILE*VIEW_TILE,seeded_view_miss())
+        let optical=Vec.filled(VIEW_TILE*VIEW_TILE,seeded_view_miss())
+        let active=Vec.filled(VIEW_TILE*VIEW_TILE,0u8)
+        for ty in i*tile_rows..std.num.min(data.tiles.height,(i+1)*tile_rows) {for tx in 0..data.tiles.width {
+            let ox=tx*VIEW_TILE;let oy=ty*VIEW_TILE
+            let width=std.num.min(VIEW_TILE,v.width-ox);let height=std.num.min(VIEW_TILE,v.height-oy)
+            for y in 0..height {for x in 0..width {
+                let k=y*VIEW_TILE+x
+                rays[k]=perspective_ray(v,b,ox+x,oy+y);actual[k]=seeded_view_miss();optical[k]=seeded_view_miss();active[k]=1
+            }}
+            seeded_raster_tile_hits(data.tiles,stats,v,tx,ty,rays,active,mut actual)
+            if data.projected is .Some(tiles) {
+                let any=false
+                for y in 0..height {for x in 0..width {
+                    let k=y*VIEW_TILE+x
+                    active[k]=if actual[k].kind==0 {1u8}else{0u8}
+                    if active[k]!=0 {any=true}
+                }}
+                if any {seeded_raster_tile_hits(tiles,stats,v,tx,ty,rays,active,mut optical)}
+            }
+            for y in 0..height {for x in 0..width {
+                let k=y*VIEW_TILE+x;let ray=rays[k]
+                let hit=actual[k]
+                if hit.kind==0 {
+                    let continuation=seeded_window_continue(s,stats,data.index,data.preview,v,ray,data.bounds,data.sky,data.split,data.projected,ox+x,oy+y,.Some(optical[k]))
+                    hit=continuation.hit
+                    if continuation.certified {cert+=1}
+                    if continuation.projected {proj+=1}
+                }
+                let p=seeded_hit_pixel(v,ray,hit)
+                let j=((oy+y-i*rows)*v.width+ox+x)*6
+                strip[j]=p.rgb;strip[j+1]=p.kind.to_u64();strip[j+2]=p.owner_id;strip[j+3]=p.material.to_u64()
+                strip[j+4]=std.f64.to_bits(p.depth_m);strip[j+5]=std.f64.to_bits(p.distance_m)
+                if p.kind==1 {vc+=1}
+                if p.kind==2 {uc+=1}
+                if p.kind==3 || p.kind==4 {pc+=1}
+            }}
+        }}
+        visible[i].store(vc,std.sync.Ordering.Relaxed);unknown[i].store(uc,std.sync.Ordering.Relaxed);provisional[i].store(pc,std.sync.Ordering.Relaxed);proofs[i].store(cert,std.sync.Ordering.Relaxed);projections[i].store(proj,std.sync.Ordering.Relaxed)
+    })
+    let vc=0u64;let uc=0u64;let pc=0u64;let cert=0u64;let proj=0u64
+    for i in 0..count {vc+=visible[i].load(std.sync.Ordering.Relaxed);uc+=unknown[i].load(std.sync.Ordering.Relaxed);pc+=provisional[i].load(std.sync.Ordering.Relaxed);cert+=proofs[i].load(std.sync.Ordering.Relaxed);proj+=projections[i].load(std.sync.Ordering.Relaxed)}
+    .Some(SeededSkyViewReceipt{view:SeededViewReceipt{width:v.width,height:v.height,tick:stats.tick,visible:vc,unresolved:uc,preview:pc},certified:cert,projected:proj})
+}
+
+pub fn seeded_perspective_preview_rgb_window_raster_tiles(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,mut output:[u8])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    if v.shadows || v.near_m<0.01 || output.len()!=v.width*v.height*3 ||
+        std.f64.abs(v.origin_m.x)>1000000.0 || std.f64.abs(v.origin_m.y)>1000000.0 || std.f64.abs(v.origin_m.z)>1000000.0 {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    let stats=vloodx.chunks.seeded_session_stats(s)
+    let .Some(data)=seeded_window_preview_index(mut s,v,b,stats,3) else {return .None}
+    let workers=std.num.min(data.tiles.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(data.tiles.height,workers*4))
+    let tile_rows=(data.tiles.height+target-1)/target
+    let rows=tile_rows*VIEW_TILE
+    let count=(v.height+rows-1)/rows
+    let visible:Vec<std.sync.Atomic<u64>>=[];let unknown:Vec<std.sync.Atomic<u64>>=[];let provisional:Vec<std.sync.Atomic<u64>>=[]
+    for _ in 0..count {visible.push(std.sync.Atomic.new(0u64));unknown.push(std.sync.Atomic.new(0u64));provisional.push(std.sync.Atomic.new(0u64))}
+    std.tasks.par_for_chunks_mut(mut output,v.width*rows*3,|i,mut strip|{
+        let vc=0u64;let uc=0u64;let pc=0u64
+        // Scratch is bounded per worker strip and reused across every tile.
+        let rays=Vec.filled(VIEW_TILE*VIEW_TILE,PerspectiveRay{q:b.forward,scale:1.0})
+        let actual=Vec.filled(VIEW_TILE*VIEW_TILE,seeded_view_miss())
+        let optical=Vec.filled(VIEW_TILE*VIEW_TILE,seeded_view_miss())
+        let active=Vec.filled(VIEW_TILE*VIEW_TILE,0u8)
+        for ty in i*tile_rows..std.num.min(data.tiles.height,(i+1)*tile_rows) {for tx in 0..data.tiles.width {
+            let ox=tx*VIEW_TILE;let oy=ty*VIEW_TILE
+            let width=std.num.min(VIEW_TILE,v.width-ox);let height=std.num.min(VIEW_TILE,v.height-oy)
+            for y in 0..height {for x in 0..width {
+                let k=y*VIEW_TILE+x
+                rays[k]=perspective_ray(v,b,ox+x,oy+y);actual[k]=seeded_view_miss();optical[k]=seeded_view_miss();active[k]=1
+            }}
+            seeded_raster_tile_hits(data.tiles,stats,v,tx,ty,rays,active,mut actual)
+            if data.projected is .Some(tiles) {
+                let any=false
+                for y in 0..height {for x in 0..width {
+                    let k=y*VIEW_TILE+x
+                    active[k]=if actual[k].kind==0 {1u8}else{0u8}
+                    if active[k]!=0 {any=true}
+                }}
+                if any {seeded_raster_tile_hits(tiles,stats,v,tx,ty,rays,active,mut optical)}
+            }
+            for y in 0..height {for x in 0..width {
+                let k=y*VIEW_TILE+x;let ray=rays[k]
+                let hit=actual[k]
+                if hit.kind==0 {
+                    let continuation=seeded_window_continue(s,stats,data.index,data.preview,v,ray,data.bounds,data.sky,data.split,data.projected,ox+x,oy+y,.Some(optical[k]))
+                    hit=continuation.hit
+                }
+                let p=seeded_hit_pixel(v,ray,hit)
+                let j=((oy+y-i*rows)*v.width+ox+x)*3
+                strip[j]=(p.rgb>>16&255).to_u8();strip[j+1]=(p.rgb>>8&255).to_u8();strip[j+2]=(p.rgb&255).to_u8()
+                if p.kind==1 {vc+=1}
+                if p.kind==2 {uc+=1}
+                if p.kind==3 || p.kind==4 {pc+=1}
+            }}
+        }}
+        visible[i].store(vc,std.sync.Ordering.Relaxed);unknown[i].store(uc,std.sync.Ordering.Relaxed);provisional[i].store(pc,std.sync.Ordering.Relaxed)
+    })
+    let vc=0u64;let uc=0u64;let pc=0u64
+    for i in 0..count {vc+=visible[i].load(std.sync.Ordering.Relaxed);uc+=unknown[i].load(std.sync.Ordering.Relaxed);pc+=provisional[i].load(std.sync.Ordering.Relaxed)}
+    .Some(SeededViewReceipt{width:v.width,height:v.height,tick:stats.tick,visible:vc,unresolved:uc,preview:pc})
 }

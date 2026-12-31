@@ -1,0 +1,72 @@
+namespace vloodx.seeded_perspective_raster_tile_benchmark
+@derive(std.Json)
+priv struct Receipt {
+    width:u64
+    height:u64
+    baseline_ns:Vec<u64>
+    raster_tile_ns:Vec<u64>
+    repeat_ns:Vec<u64>
+    sky_pixels:u64
+    certified_pixels:u64
+    split_certified_pixels:u64
+    projected_hits:u64
+    frame_trace:str
+    checkpoint_sha256:str
+}
+@overflow(wrap)
+priv fn frame_hash(words:Vec<u64>,state:u64)->u64 {
+    let h=state
+    for w in words {h=(h^w)*1099511628211}
+    h
+}
+pub fn main()->u8 needs {std.sys.Stdio} {
+    provide {std.tasks.PoolTasks} {
+        let r=vloodx.chunks.TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+        let .Some(top)=vloodx.chunks.terrain_height(r,65536,65536) else {return 1}
+        let cz=(top+6)/16;let z0=std.num.max(2,cz)-2
+        let b=vloodx.chunks.RegionBounds{x0:4095,y0:4095,z0,x1:4096,y1:4096,z1:z0+3}
+        let .Some(s)=vloodx.chunks.seeded_session_new(r,b,16) else {return 2}
+        let .Some(cp)=vloodx.chunks.seeded_session_save(s) else {return 3}
+        let receipts:Vec<Receipt>=[]
+        for width in [320u64,640u64,1920u64] {
+            let height=width*9/16
+            let v=vloodx.voxel.PerspectiveView{width,height,origin_m:vloodx.contact3d.v(32768.0,32768.0,top.to_f64()*0.5+3.0),forward:vloodx.contact3d.v(0.764,-0.55,-0.140),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:65.0,near_m:0.05,far_m:45.0,surface_materials:true,shadows:false}
+            let a=Vec.filled(width*height*6,0u64);let c=Vec.filled(width*height*6,0u64)
+            let baseline:Vec<u64>=[];let fast:Vec<u64>=[];let split:Vec<u64>=[]
+            let trace=14695981039346656037u64
+            let projections=0u64;let certified=0u64;let certified_split=0u64;let skies=0u64
+            if vloodx.voxel.seeded_perspective_preview_words_window_raster_tiles(mut s,v,mut c).is_none() || vloodx.voxel.seeded_perspective_preview_words_window_projected(mut s,v,mut a).is_none() || a!=c {return 4}
+            for i in 0..6 {
+                v.origin_m.x=32768.0+i.to_f64()*0.12;v.origin_m.y=32768.0+i.to_f64()*0.06
+                // Rotate three variants; each camera renders identical
+                // native output with the same preallocated receipt.
+                if vloodx.voxel.seeded_perspective_preview_words_window_projected(mut s,v,mut a).is_none() {return 5}
+                for pass in 0..3 {
+                    let mode=(i+pass)%3
+                    let t=std.perf.now_ns()
+                    if mode==0 {
+                        let .Some(out)=vloodx.voxel.seeded_perspective_preview_words_window_projected(mut s,v,mut a) else {return 6}
+                        baseline.push(std.perf.now_ns()-t)
+                        if out.view.visible==0 || out.view.preview==0 {return 7}
+                    }else if mode==1 {
+                        let .Some(out)=vloodx.voxel.seeded_perspective_preview_words_window_raster_tiles(mut s,v,mut c) else {return 5}
+                        fast.push(std.perf.now_ns()-t);certified=out.certified;projections=out.projected
+                        if a!=c {return 8}
+                    }else{
+                        let .Some(out)=vloodx.voxel.seeded_perspective_preview_words_window_projected(mut s,v,mut c) else {return 5}
+                        split.push(std.perf.now_ns()-t);certified_split=out.certified
+                        if a!=c {return 8}
+                    }
+                }
+                skies=0
+                for k in 0..width*height {if a[k*6+1]==4 {skies+=1}}
+                if certified>skies || certified_split>skies || certified_split<certified {return 9}
+                trace=frame_hash(a,trace)
+            }
+            if vloodx.chunks.seeded_session_save(s)!=.Some(cp.clone()) {return 10}
+            receipts.push(Receipt{width,height,baseline_ns:move baseline,raster_tile_ns:move fast,repeat_ns:move split,sky_pixels:skies,certified_pixels:certified,split_certified_pixels:certified_split,projected_hits:projections,frame_trace:"${trace}",checkpoint_sha256:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(cp)))})
+        }
+        std.sys.Stdio.write_out("${std.json.encode(receipts)}\n") ?? ()
+        0
+    }
+}

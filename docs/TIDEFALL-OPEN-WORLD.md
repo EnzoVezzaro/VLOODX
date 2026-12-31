@@ -200,3 +200,12 @@ The native stone probe keeps the direct sparse path for small components and res
 Three native interleaved processes: exact 4,096-cell probe 0.987 → 0.465 ms (2.12×); 512-cell query 0.0610 → 0.0608 ms and 8-cell query 0.00099 → 0.00101 ms. Six matched relaxation pairs per process, 4,096 actual stone cells 16.72 → 11.92 ms (1.40×), 512 cells 1.51 → 1.32 ms. Every reference/optimized checkpoint matched and every translated cell retained its ID and material. Small components use the sparse path; uncertain or sand-containing cases keep ordinary native rules. This is a bounded discrete terrain transaction, not a continuous fracture or full-game benchmark. Raw receipts retained.
 
 The actual 512-cell high available rock fixture passed local MCP/C parity, including exact short/stale rejection and whole-component continuation: checkpoint SHA `2169001a26ff0f460f3dd2ca35ea5b1d2aad8e16c50c41337d60d8b719339858`.
+
+
+### Candidate-major RGB visibility raster
+
+The high-resolution preview RGB path now tries a native candidate-major tile raster before the previously qualified projected/DDA paths. It walks each candidate’s projected rectangle rather than scanning the entire tile bin for each pixel. Per-worker 16×16 scratch is reused. Actual hits precede preview hits; uncertain rays keep the exact DDA fallback. The six-word audit default and smaller RGB defaults are unchanged.
+
+24 diverse native camera/cold-region cases matched RGB plus the six geometry/ownership words. Three matched native processes at 1920×1080 measured 311.16→276.38 ms median (1.13×; two of three improved). Eight separate actual host runs (ABBA/BAAB, six moving frames each) gave 393.03→339.91 ms pooled median (1.16×; three of four paired process medians improved), with identical display traces, metadata and physical checkpoints. Cloud scheduling varied substantially: the unchanged 640×360 path measured 109.35→164.26 ms. These timings are scoped evidence, not a stable frame rate or a claim about Apple Silicon. Native check/lint, five external C consumers, all three host tests and existing MCP tests passed. A tile-cap alternative was held because its timing gain was not robust.
+
+Raw receipts: `benchmarks/results/cloud-tidefall-candidate-raster-2026-12-31.json` and `benchmarks/results/cloud-tidefall-candidate-raster-host-2026-12-31.json`.
