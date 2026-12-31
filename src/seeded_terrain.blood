@@ -299,3 +299,86 @@ test "seeded terrain version two limits local relief and materializes actual tre
     let .Some(restored)=seeded_session_load(saved.clone()) else {assert false;return}
     assert seeded_session_get(restored,ax,ay,ground)==.Some(tree) && seeded_session_save(restored)==.Some(saved)
 }
+
+// Batched rectangle construction reuses identical integer lattice hashes and
+// tree anchor decisions; each interpolation keeps the scalar rounding order.
+priv fn terrain_noise_accumulate_rect(r:TerrainRecipe,x0:u64,y0:u64,width:u64,depth:u64,scale:u64,salt:u64,weight:u64,mut out:Vec<u64>) {
+    let ix0=x0/scale;let iy0=y0/scale
+    let iw=(x0+width-1)/scale-ix0+2;let ih=(y0+depth-1)/scale-iy0+2
+    let lattice:Vec<u64>=Vec.with_capacity(iw*ih)
+    for iy in 0..ih {for ix in 0..iw {lattice.push(terrain_hash(r.seed,ix0+ix,iy0+iy,salt))}}
+    for y in 0..depth {
+        let gy=y+y0;let iy=gy/scale-iy0;let fy=gy%scale
+        for x in 0..width {
+            let gx=x+x0;let ix=gx/scale-ix0;let fx=gx%scale
+            let i=iy*iw+ix
+            let value=terrain_lerp(terrain_lerp(lattice[i],lattice[i+1],fx,scale),terrain_lerp(lattice[i+iw],lattice[i+iw+1],fx,scale),fy,scale)
+            out[y*width+x]+=value*weight
+        }
+    }
+}
+priv fn terrain_columns_rect(r:TerrainRecipe,x0:u64,y0:u64,width:u64,depth:u64)->Vec<u64> {
+    let columns:Vec<u64>=Vec.filled(width*depth,0u64)
+    if r.version==1 {
+        terrain_noise_accumulate_rect(r,x0,y0,width,depth,4096,1,5,mut columns)
+        terrain_noise_accumulate_rect(r,x0,y0,width,depth,256,2,3,mut columns)
+        terrain_noise_accumulate_rect(r,x0,y0,width,depth,32,3,2,mut columns)
+        for i in 0..columns.len() {columns[i]=(1+(r.height-1)*(columns[i]/10)/1024)|(3u64<<21)}
+        return move columns
+    }
+    terrain_noise_accumulate_rect(r,x0,y0,width,depth,2048,11,82,mut columns)
+    terrain_noise_accumulate_rect(r,x0,y0,width,depth,256,12,14,mut columns)
+    terrain_noise_accumulate_rect(r,x0,y0,width,depth,64,13,3,mut columns)
+    terrain_noise_accumulate_rect(r,x0,y0,width,depth,16,14,1,mut columns)
+    // Height weights sum to 100, so the low 32 bits never carry.
+    // Store the biome in the unused high 32 bits until packing final columns.
+    terrain_noise_accumulate_rect(r,x0,y0,width,depth,192,23,1u64<<32,mut columns)
+    for i in 0..columns.len() {
+        let h=1+(r.height-1)*((columns[i]&4294967295)/100)/1024
+        let n=columns[i]>>32
+        let soil=if h*100>r.height*78 || n<190 {0u64}else if n<420 {1u64}else if n<700 {2u64}else{3u64}
+        columns[i]=h|(soil<<21)
+    }
+    for ty in y0/16..(y0+depth-1)/16+1 {for tx in x0/16..(x0+width-1)/16+1 {
+        let chance=terrain_hash(r.seed,tx,ty,31)
+        if chance%3!=0 {continue}
+        let ax=tx*16+4+terrain_hash(r.seed,tx,ty,32)%8
+        let ay=ty*16+4+terrain_hash(r.seed,tx,ty,33)%8
+        if ax+2>=r.width || ay+2>=r.depth || ax+2<x0 || ay+2<y0 || ax-2>=x0+width || ay-2>=y0+depth {continue}
+        let ground=terrain_height_unchecked(r,ax,ay)
+        if terrain_soil_depth(r,ax,ay,ground)==0 || ground+7>=r.height {continue}
+        let gentle=true
+        for near in [terrain_height_unchecked(r,ax-2,ay),terrain_height_unchecked(r,ax+2,ay),terrain_height_unchecked(r,ax,ay-2),terrain_height_unchecked(r,ax,ay+2)] {
+            if near+2<ground || near>ground+2 {gentle=false;break}
+        }
+        if !gentle {continue}
+        let trunk=4+chance%2
+        for y in std.num.max(y0,ay-2)..std.num.min(y0+depth,ay+3) {for x in std.num.max(x0,ax-2)..std.num.min(x0+width,ax+3) {
+            let dx=if x>=ax {x-ax}else{ax-x}
+            let dy=if y>=ay {y-ay}else{ay-y}
+            if dx+dy>3 {continue}
+            let leaf_min=if dx+dy>=3 {trunk-1}else{trunk-2}
+            let leaf_max=if dx+dy>=3 {trunk+1}else if dx+dy<=1 {trunk+2}else{trunk+1}
+            let i=(y-y0)*width+x-x0
+            columns[i]=columns[i]|(ground<<23)|(trunk<<44)|(leaf_min<<47)|(leaf_max<<50)|(if dx==0 && dy==0 {1u64<<53}else{0})
+        }}
+    }}
+    move columns
+}
+
+test "batched terrain rectangle exactly reproduces scalar recipe columns" {
+    for version in [1u64,2u64] {for seed in [0u64,849u64,18446744073709551615u64] {
+        let r=TerrainRecipe{version,seed,width:131072,depth:131072,height:512}
+        for q in [[0u64,0u64,1u64,1u64],[9u64,11u64,35u64,28u64],[65511u64,65497u64,192u64,193u64],[130998u64,131025u64,74u64,47u64]] {
+            let values=terrain_columns_rect(r,q[0],q[1],q[2],q[3])
+            for y in 0..q[3] {for x in 0..q[2] {
+                assert values[y*q[2]+x]==terrain_column_unchecked(r,q[0]+x,q[1]+y)
+            }}
+        }
+    }}
+    for h in [1u64,7u64,32u64,1048576u64] {
+        let r=TerrainRecipe{version:2,seed:2147483648,width:19,depth:17,height:h}
+        let values=terrain_columns_rect(r,0,0,19,17)
+        for y in 0..17 {for x in 0..19 {assert values[y*19+x]==terrain_column_unchecked(r,x,y)}}
+    }
+}
