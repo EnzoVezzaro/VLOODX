@@ -99,5 +99,22 @@ class NativeSeededHost(unittest.TestCase):
                 assert w.stats()[6]==8796093022208
                 assert w.stats()[3]<=16 and w.recipe_version==2
 
+    @unittest.skipUnless(importlib.util.find_spec("pygame"), "pygame presentation dependency not installed")
+    def test_native_walking_snapshot_and_resume(self):
+        with TemporaryDirectory(prefix="tidefall-walking-") as tmp:
+            root=Path(tmp);shot=root/"walk.png"
+            subprocess.run([sys.executable,"seeded_survey.py","--folder",str(root/"world"),"--walk","--snapshot",str(shot)],
+                           cwd=Path(__file__).parent,env=dict(os.environ,SDL_VIDEODRIVER="dummy",SDL_AUDIODRIVER="dummy",PYTHONDONTWRITEBYTECODE="1"),
+                           check=True,timeout=45)
+            assert shot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+            with SeededWorld(root/"world") as w:
+                assert w.player_state is not None and w.player_probe(w.player_state[:3])==1
+                before=w.checkpoint()
+                native=w.player_step(0.0,0.0)
+                assert w.player_probe(native[:3])==1 and w.checkpoint()==before
+                w.save()
+            with SeededWorld(root/"world") as w:
+                assert w.player_state==native and w.checkpoint()==before
+
 if __name__=="__main__":
     unittest.main()

@@ -188,6 +188,27 @@ int main(void) {
     assert(vloodx_seeded_perspective_render_quality_v2(c,640,360,camera,12,6,reference,large_words+1,ref_meta,6)==large_words);
     assert(reference[large_words]==UINT64_C(0x123456789abcdef0) && memcmp(large,reference,large_words*sizeof *large)==0 && memcmp(large_meta,ref_meta,sizeof large_meta)==0);
     free(large);free(reference);
+    assert(vloodx_session_release(ctx,c));
+    const uint64_t walker=vloodx_session_seeded_create(ctx,7,32,16,16,2,0,0,0,0,0,0);
+    assert(walker);
+    for (uint64_t z=1;z<16;z++) for(uint64_t y=0;y<16;y++) for(uint64_t x=0;x<16;x++) {
+        assert(vloodx_seeded_inspect(walker,x,y,z,cell,3));
+        if(cell[0]) assert(vloodx_seeded_erase(walker,x,y,z,cell[0]));
+    }
+    double state[8]={1.25,2.25,1.5,0,0,0,0,0},next[8],short_state=71.0;
+    assert(vloodx_seeded_player_probe(walker,state[0],state[1],state[2])==1);
+    assert(!vloodx_seeded_player_step(walker,state,8,0,0,0,0,&short_state,1) && short_state==71.0);
+    uint64_t walk_size;
+    char *walk_before=checkpoint(walker,&walk_size);
+    for(int i=0;i<120;i++){
+        assert(vloodx_seeded_player_step(walker,state,8,0,0,0,0,next,8));
+        memcpy(state,next,sizeof state);
+    }
+    assert(state[6]==1.0 && state[2]>=.5 && state[2]<.500001);
+    assert(vloodx_seeded_player_step(walker,state,8,0,0,1,0,next,8) && next[2]>state[2] && next[5]>0.0);
+    char *walk_after=checkpoint(walker,&unchanged_n);
+    assert(unchanged_n==walk_size && memcmp(walk_before,walk_after,walk_size)==0);
+    free(walk_before);free(walk_after);
     assert(vloodx_session_destroy(ctx));
     assert(!vloodx_seeded_inspect(a,16,0,0,cell,3));
     blood_thread_leave();

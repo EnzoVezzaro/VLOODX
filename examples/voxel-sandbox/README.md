@@ -178,3 +178,16 @@ durable state if publication fails. The optional `--snapshot FILE.png`
 captures the presented view; the headless CI screenshot is a smoke test,
 not a display-performance benchmark. No changes to the pinned-release
 game or default launcher.
+
+### Experimental native walking mode
+
+Add `--walk` to `seeded_survey.py` to use a real native 0.56 × 0.56 ×
+1.8 m colliding player box with fixed 120 Hz acceleration, gravity and
+jump. WASD and Shift walk/sprint, Space jumps, left click excavates.
+Right-click placement is disabled in walking mode until the native
+player-overlap placement guard is added. F5 and normal exit persist
+the last native player state alongside the region checkpoint; free-flight
+survey remains available without `--walk`. Unknown frontiers stop travel
+without acting as real ground. The host preloads a window containing the
+entire player before attempting a boundary crossing. This is a bounded
+dry controller, not a fluid/swimming or rigid-body contact model.

@@ -3,6 +3,7 @@ import ctypes as c
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -84,6 +85,7 @@ class SeededWorld:
         self.recipe_version = recipe_version
         self.handle = self.context = 0
         self.page_index = {}
+        self.player_state = None
         self._words = (H * 0)()
         self._rgb = bytearray()
         self._entered = False
@@ -113,6 +115,8 @@ class SeededWorld:
         self.switch_native = bind("vloodx_seeded_region_switch", H, H, c.c_char_p, N, P(B), N)
         self.render_quality = bind("vloodx_seeded_perspective_render_quality_v2", H, H, U, U, P(D), N, U, P(H), N, P(H), N)
         self.render_native = bind("vloodx_seeded_perspective_render", H, H, U, U, P(D), N, P(H), N, P(H), N)
+        self.player_probe_native = bind("vloodx_seeded_player_probe", U, H, D, D, D)
+        self.player_step_native = bind("vloodx_seeded_player_step", U, H, P(D), N, D, D, U, U, P(D), N)
         self.pick_native = bind("vloodx_seeded_perspective_pick", U, H, U, U, P(D), N, U, U, P(H), N, P(D), N)
 
     def genesis_height(self, seed, width, depth, height, x, y):
@@ -189,7 +193,7 @@ class SeededWorld:
     def _commit_manifest(self, mapping):
         cp = self.checkpoint()
         self._validate_pages(cp, mapping)
-        durable_replace(self.manifest, encoded({"version": 1, "checkpoint": cp.decode("utf-8"), "pages": mapping}))
+        durable_replace(self.manifest, encoded({"version": 1, "checkpoint": cp.decode("utf-8"), "pages": mapping, "player": self.player_state}))
         self.page_index = mapping
 
     def __enter__(self):
@@ -223,6 +227,11 @@ class SeededWorld:
                 self.size = tuple(recipe[k] for k in ("width", "depth", "height"))
                 self.bounds = tuple(b[k] for k in ("x0", "y0", "z0", "x1", "y1", "z1"))
                 self.page_index = data["pages"]
+                player = data.get("player")
+                if player is not None:
+                    if not isinstance(player,list) or len(player)!=8 or not all(isinstance(v,(int,float)) and math.isfinite(v) for v in player) or player[6] not in (0,1) or player[7] not in (0,1):
+                        raise ValueError("Invalid saved native player state")
+                    self.player_state=tuple(player)
             else:
                 if self.bounds is None:
                     x, y = self.size[0] // 2, self.size[1] // 2
@@ -252,6 +261,21 @@ class SeededWorld:
             if self._lock_file is not None:
                 self._lock_file.close()
                 self._lock_file = None
+
+    def player_probe(self, point):
+        self._ensure_live()
+        return self.player_probe_native(self.handle,*point)
+
+    def player_step(self, dx, dy, jump=False, sprint=False):
+        self._ensure_live()
+        if self.player_state is None:
+            raise RuntimeError("Missing native player state")
+        state=(D*8)(*self.player_state)
+        out=(D*8)()
+        if not self.player_step_native(self.handle,state,8,dx,dy,int(jump),int(sprint),out,8):
+            raise RuntimeError("Native player step rejected")
+        self.player_state=tuple(out)
+        return self.player_state
 
     def stats(self):
         self._ensure_live()
