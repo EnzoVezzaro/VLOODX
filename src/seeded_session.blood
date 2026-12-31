@@ -50,14 +50,59 @@ pub fn seeded_session_virgin(s:SeededSession,b:RegionBounds)->Option<Vec<ChunkCo
     .Some(move result)
 }
 
-// Conservative transaction baseline. Clone the validated native checkpoint
-// before mutating it, so a missing/corrupt page, capacity error, or seed
-// generation failure cannot partially evict or create matter in the live
-// session. A later optimization may remove this copy after exact parity.
+// Stage the existing native authority without decoding its own serialized
+// checkpoint. Keep the checkpoint admission and rebuild canonical indexes,
+// exactly as the checkpoint loader does. No mutable cell storage is shared.
+priv fn seeded_stage_copy(w:World)->Option<World> {
+    if save_checkpoint(w).is_none() {return .None}
+    let .Some(copy)=new(w.width,w.depth,w.height,w.max_chunks) else {return .None}
+    copy.window=w.window
+    let keys=w.chunks.keys();keys.sort()
+    for key in keys {
+        let .Some(c)=w.chunks.get_view(key) else {return .None}
+        copy.chunks.insert(key,Chunk{cells:c.cells.clone(),occupied:c.occupied,dirty_version:c.dirty_version,state:c.state,last_active_tick:c.last_active_tick})
+        if c.state==1 {add_active(mut copy,key);copy.active_chunks+=1}
+    }
+    let active=w.active_cells.clone();active.sort()
+    for key in active {
+        let x=key%w.width
+        let y=key/w.width%w.depth
+        let z=key/(w.width*w.depth)
+        activate_cell(mut copy,x,y,z)
+        if !copy.active_cell_slots.contains(key) {return .None}
+    }
+    let pages=w.paged.keys();pages.sort()
+    for key in pages {
+        let .Some(p)=w.paged.get_view(key) else {return .None}
+        copy.paged.insert(key,PageMeta{sha256:p.sha256.clone(),occupied:p.occupied,heat_mj:p.heat_mj,moisture_mg:p.moisture_mg})
+    }
+    copy.paged_occupied=w.paged_occupied
+    copy.heat_resident_mj=w.heat_resident_mj
+    copy.heat_paged_mj=w.heat_paged_mj
+    copy.heat_input_mj=w.heat_input_mj
+    copy.heat_removed_mj=w.heat_removed_mj
+    copy.moisture_resident_mg=w.moisture_resident_mg
+    copy.moisture_paged_mg=w.moisture_paged_mg
+    copy.moisture_added_mg=w.moisture_added_mg
+    copy.moisture_removed_mg=w.moisture_removed_mg
+    copy.thermal_steps=w.thermal_steps
+    copy.thermal_pairs=w.thermal_pairs
+    copy.thermal_elapsed_ms=w.thermal_elapsed_ms
+    copy.occupied=w.occupied
+    copy.dirty_version=w.dirty_version
+    copy.tick=w.tick
+    copy.next_id=w.next_id
+    copy.last_moves=w.last_moves
+    copy.scanned=w.scanned
+    .Some(move copy)
+}
+
 pub fn seeded_session_switch(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>)->Option<RegionResult> {
     let .Some(virgin)=seeded_session_virgin(s,b) else {return .None}
-    let .Some(checkpoint)=save_checkpoint(s.world) else {return .None}
-    let .Some(candidate)=load_checkpoint(checkpoint) else {return .None}
+    let .Some(candidate)=if virgin.len()==0 {seeded_stage_copy(s.world)} else {
+        let .Some(checkpoint)=save_checkpoint(s.world) else {return .None}
+        load_checkpoint(checkpoint)
+    } else {return .None}
     let .Some(result)=switch_region(mut candidate,b,expected_version,expected_tick,token,packets) else {return .None}
     for c in virgin {
         let .Some(cells)=terrain_chunk(s.recipe,c) else {return .None}
@@ -171,4 +216,25 @@ test "seeded session preserves a completely erased chunk across travel and resta
     assert seeded_session_switch(mut copy,a,back.world_version,back.tick,back.token,[]).is_some()
     assert seeded_session_stats(copy).occupied==0
     for i in 0..CHUNK_CELLS {assert seeded_session_get(copy,i%16,i/16%16,i/256)==.Some(empty_cell())}
+}
+
+test "seeded session stage copy matches canonical checkpoint and isolates writes" {
+    let .Some(w)=new(64,16,32,4) else {assert false;return}
+    assert put(mut w,1,1,1,8) && put(mut w,17,1,16,2) && put(mut w,33,1,16,2)
+    assert add_heat(mut w,1,1,1,8000) && add_moisture(mut w,1,1,1,100)
+    let .Some(page)=evict_chunk(mut w,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    assert step_granular(mut w)
+    let .Some(saved)=save_checkpoint(w) else {assert false;return}
+    let .Some(reference)=load_checkpoint(saved) else {assert false;return}
+    let .Some(candidate)=seeded_stage_copy(w) else {assert false;return}
+    assert save_checkpoint(candidate)==.Some(saved.clone())
+    assert stats(candidate).active_cells==stats(reference).active_cells
+    assert stats(candidate).active_chunks==stats(reference).active_chunks
+    assert step_granular(mut candidate) && step_granular(mut reference)
+    assert save_checkpoint(candidate)==save_checkpoint(reference)
+    assert save_checkpoint(w)==.Some(saved.clone())
+    assert restore_chunk(mut candidate,page.clone()) && restore_chunk(mut reference,page.clone())
+    assert step_heat(mut candidate,100) && step_heat(mut reference,100)
+    assert save_checkpoint(candidate)==save_checkpoint(reference)
+    assert save_checkpoint(w)==.Some(saved)
 }
