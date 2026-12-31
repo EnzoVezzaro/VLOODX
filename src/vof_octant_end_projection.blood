@@ -1,0 +1,156 @@
+namespace vloodx.vof_coupled_projection
+
+// Fixed end-geometry pressure stage consuming the transported common
+// phase and component momentum. No independent density or water field,
+// no additional pressure-driven displacement in this reference.
+priv struct OctantComponentEnd {mass:OctantDualMass,transport:DualMomentumTransport,nx:u64,ny:u64,nz:u64}
+@derive(std.Json)
+pub struct OctantEndProjection {pub projection:Projection,pub water_volume_m3:f64,pub available_volume_m3:f64,pub transported_mass_kg:f64,pub max_primal_geometry_error_m3:f64,pub max_dual_mass_residual_kg:f64,pub max_advection_momentum_residual_kg_ms:f64,pub mapped_faces:u64,pub unmapped_component_mass_kg:f64,pub unmapped_component_kinetic_j:f64}
+priv fn octant_end_model(n:u64,state:OctantPhaseState,solid_density:f64,guide:bool,components:Vec<OctantComponentEnd>)->Option<(Model,Vec<f64>,f64,f64,f64,f64)> {
+    if !state.precise || !octant_phase_state_valid(n,state) || components.len()!=3 || !finite(solid_density) || solid_density<10.0 || solid_density>20000.0 {return .None}
+    let f=state.lift.geometry;let cube=f.new_cube;let dx=0.4/n.to_f64();let nz=3*n/2;let count=n*n*nz
+    let .Some(geo)=vloodx.vof_cube_cutcell.build(n,n,nz,dx,cube) else{return .None}
+    let exact=geometry_volume(geo)
+    let volume:Vec<f64>=Vec.filled(count,0.0);let water_cells:Vec<f64>=Vec.filled(count,0.0)
+    for i in 0..f.new_volume_m3.len() {
+        let k=parent_cell(f,i,n,n)
+        volume[k]+=f.new_volume_m3[i];water_cells[k]+=state.phase.water_m3[i]
+    }
+    let geom_error=0.0;let water=0.0;let available=0.0;let active=0u64
+    let cell_volume=dx*dx*dx
+    for i in 0..count {
+        let a=volume[i];let w=water_cells[i]
+        if !finite(a) || !finite(w) || a<0.0 || w<0.0 || w>a || (a==0.0)!=(exact[i]==0.0) {return .None}
+        geom_error=max(geom_error,abs(a-exact[i]))
+        if a>0.0 {
+            if a<1e-8*cell_volume {return .None}
+            active+=1;available+=a;water+=w
+        }
+    }
+    if geom_error>1e-12*cell_volume || !finite(available) || !finite(water) || abs(water-state.phase.new_water_m3)>1e-10*cell_volume*count.to_f64() {return .None}
+    let rows:Vec<Row>=Vec.filled(count,.{t:zero(),r:zero()})
+    let closed:Vec<vloodx.vof_cube_cutcell.FaceAreas>=Vec.filled(count,.{xm:0.0,xp:0.0,ym:0.0,yp:0.0,zm:0.0,zp:0.0})
+    for c in geo.cells {
+        let full=row(geo,c)
+        rows[c.index]=if guide {.{t:v(0.0,0.0,full.t.z),r:zero()}}else{full}
+        closed[c.index]=c.closed_area_m2
+        if volume[c.index]==0.0 && c.patches.len()>0 {return .None}
+    }
+    let mass=solid_density*cube.edge_m*cube.edge_m*cube.edge_m
+    let inertia=mass*cube.edge_m*cube.edge_m/6.0
+    if !finite(mass) || !finite(inertia) || mass<=0.0 || inertia<=0.0 {return .None}
+    let faces:Vec<Face>=[];let predicted:Vec<f64>=[]
+    let diagonal:Vec<f64>=Vec.filled(count,0.0)
+    let used:Vec<Vec<bool>>=[]
+    for axis in 0..3 {
+        let c=components[axis]
+        if c.mass.axis!=axis || c.nx!=n-(if axis==0 {1}else{0}) || c.ny!=n-(if axis==1 {1}else{0}) || c.nz!=nz-(if axis==2 {1}else{0}) || c.mass.new_mass_kg.len()!=c.nx*c.ny*c.nz || c.transport.transport_velocity_ms.len()!=c.mass.new_mass_kg.len() {return .None}
+        used.push(Vec.filled(c.mass.new_mass_kg.len(),false))
+    }
+    let area=dx*dx
+    for i in 0..count {
+        if volume[i]<=0.0 {continue}
+        let x=i%n;let y=(i/n)%n;let z=i/(n*n)
+        for axis in 0..3 {
+            if (axis==0 && x+1>=n) || (axis==1 && y+1>=n) || (axis==2 && z+1>=nz) {continue}
+            let j=i+(if axis==0 {1u64}else if axis==1 {n}else{n*n})
+            if volume[j]<=0.0 {continue}
+            let open=area-(if axis==0 {closed[i].xp}else if axis==1 {closed[i].yp}else{closed[i].zp})
+            if open<=0.0 {continue}
+            let c=components[axis];let idx=(z*c.ny+y)*c.nx+x
+            let fm=c.mass.new_mass_kg[idx];let u=c.transport.transport_velocity_ms[idx]
+            if !finite(fm) || fm<=0.0 || !finite(u) {return .None}
+            used[axis][idx]=true
+            faces.push(Face{low:i,high:j,axis,area:open,mass:fm})
+            predicted.push(u)
+            let a=sq(open)/fm
+            diagonal[i]+=a;diagonal[j]+=a
+        }
+    }
+    for i in 0..count {
+        if volume[i]<=0.0 {continue}
+        diagonal[i]+=dot(rows[i].t,rows[i].t)/mass+dot(rows[i].r,rows[i].r)/inertia
+        if !finite(diagonal[i]) || diagonal[i]<=0.0 {return .None}
+    }
+    // A retained dual volume may not correspond to an open normal face
+    // at the end geometry. Report its carried component mass/energy,
+    // rather than silently claiming a whole advection+pressure ledger.
+    let unused_mass=0.0;let unused_energy=0.0
+    for axis in 0..3 {
+        let c=components[axis]
+        for i in 0..c.mass.new_mass_kg.len() {
+            if !used[axis][i] {
+                let a=c.mass.new_mass_kg[i];let u=c.transport.transport_velocity_ms[i]
+                unused_mass+=a;unused_energy+=0.5*a*sq(u)
+            }
+        }
+    }
+    if !finite(unused_mass) || !finite(unused_energy) {return .None}
+    let model=Model{geo:move geo,volume:move volume,rows:move rows,faces:move faces,diagonal:move diagonal,mass,inertia,water,water_cells:move water_cells,vertical_guide:guide,swept_jz:[],active}
+    .Some((move model,move predicted,geom_error,available,unused_mass,unused_energy))
+}
+pub fn octant_transport_project_reference(n:u64,state:OctantPhaseState,solid_density:f64,body:vloodx.vof_cube_cutcell.Generalized,old_velocity:Vec<Vec<f64>>,boundary_velocity:Vec<Vec<f64>>,dt:f64,guide:bool)->Option<OctantEndProjection> {
+    if !state.precise || !finite(solid_density) || solid_density<10.0 || solid_density>20000.0 || old_velocity.len()!=3 || boundary_velocity.len()!=3 || !finite(dt) || dt<=0.0 || dt>0.02 || !valid(body.translation) || !valid(body.rotation) {return .None}
+    if guide && (body.translation.x!=0.0 || body.translation.y!=0.0 || norm(body.rotation)!=0.0) {return .None}
+    let f=state.lift.geometry
+    let components:Vec<OctantComponentEnd>=[]
+    let mass_error=0.0;let advection_error=0.0
+    for axis in 0..3 {
+        let .Some(a)=aggregate_octant_dual_mass(n,state,axis) else{return .None}
+        let .Some(d)=dual_space_time_geometry(n,f.old_cube,f.displacement_m,axis) else{return .None}
+        let g=d.local
+        let .Some(u)=dual_mass_momentum_transport(g,a.old_mass_kg,a.new_mass_kg,a.mass_face_flux_kg,a.boundary_mass_in_kg,1000.0,old_velocity[axis],boundary_velocity[axis]) else{return .None}
+        mass_error=max(mass_error,a.max_mass_residual_kg)
+        advection_error=max(advection_error,u.global_momentum_residual_kg_ms)
+        components.push(OctantComponentEnd{mass:move a,transport:move u,nx:g.nx,ny:g.ny,nz:g.nz})
+    }
+    let .Some((m,predicted,geometric,available,unused_mass,unused_energy))=octant_end_model(n,state,solid_density,guide,components) else{return .None}
+    let water=m.water;let count=m.faces.len()
+    let .Some(p)=project(m,predicted,body,dt) else{return .None}
+    let actual_mass=1000.0*water+1.2*(available-water)
+    if !finite(actual_mass) {return .None}
+    .Some(OctantEndProjection{projection:move p,water_volume_m3:water,available_volume_m3:available,transported_mass_kg:actual_mass,max_primal_geometry_error_m3:geometric,max_dual_mass_residual_kg:mass_error,max_advection_momentum_residual_kg_ms:advection_error,mapped_faces:count,unmapped_component_mass_kg:unused_mass,unmapped_component_kinetic_j:unused_energy})
+}
+@derive(std.Json)
+pub struct OctantEndMeasure {pub n:u64,pub up:bool,pub uniform:bool,pub accepted:bool,pub mapped_faces:u64,pub water_volume_error_m3:f64,pub geometry_error_m3:f64,pub dual_mass_residual_kg:f64,pub advection_momentum_residual_kg_ms:f64,pub pressure_divergence_before_s1:f64,pub pressure_divergence_after_s1:f64,pub pressure_energy_error_j:f64,pub pressure_body_impulse_error:f64,pub final_body_z_ms:f64,pub unmapped_component_mass_kg:f64,pub unmapped_component_kinetic_j:f64}
+pub fn measure_octant_end(n:u64,up:bool)->Option<Vec<OctantEndMeasure>> {
+    let .Some(c)=sweep_measure(n,up) else{return .None}
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,c.old_center_z_m),edge_m:0.1}
+    let .Some(g)=space_time_geometry(n,cube,c.displacement_m) else{return .None}
+    let q:Vec<f64>=[]
+    for i in 0..g.faces.len() {q.push(g.faces[i].area_m2*c.face_velocity_ms[i]*(1.0/120.0))}
+    let .Some(state)=octant_flat_phase_precise_reference(n,cube,c.displacement_m,q,0.35) else{return .None}
+    let rows:Vec<OctantEndMeasure>=[]
+    for uniform in [true,false] {
+        let old:Vec<Vec<f64>>=[];let boundary:Vec<Vec<f64>>=[]
+        for axis in 0..3 {
+            let .Some(d)=dual_space_time_geometry(n,cube,c.displacement_m,axis) else{return .None}
+            let a:Vec<f64>=[];let b:Vec<f64>=[]
+            for i in 0..d.local.old_volume_m3.len() {
+                a.push(if uniform {0.02*(axis+1).to_f64()}else{0.01*(i%7).to_f64()-0.03})
+                b.push(if uniform {0.02*(axis+1).to_f64()}else{0.015})
+            }
+            old.push(move a);boundary.push(move b)
+        }
+        let body=vloodx.vof_cube_cutcell.Generalized{translation:v(0.0,0.0,c.final_z_ms),rotation:zero()}
+        match octant_transport_project_reference(n,state,600.0,body,old,boundary,1.0/120.0,true) {
+            .Some(r)=>rows.push(OctantEndMeasure{n,up,uniform,accepted:true,mapped_faces:r.mapped_faces,water_volume_error_m3:abs(r.water_volume_m3-state.phase.new_water_m3),geometry_error_m3:r.max_primal_geometry_error_m3,dual_mass_residual_kg:r.max_dual_mass_residual_kg,advection_momentum_residual_kg_ms:r.max_advection_momentum_residual_kg_ms,pressure_divergence_before_s1:r.projection.divergence_before_s1,pressure_divergence_after_s1:r.projection.divergence_max_s1,pressure_energy_error_j:r.projection.energy_projection_error_j,pressure_body_impulse_error:r.projection.impulse_error_kg_ms,final_body_z_ms:r.projection.body.translation.z,unmapped_component_mass_kg:r.unmapped_component_mass_kg,unmapped_component_kinetic_j:r.unmapped_component_kinetic_j}),
+            .None=>rows.push(OctantEndMeasure{n,up,uniform,accepted:false,mapped_faces:0,water_volume_error_m3:0.0,geometry_error_m3:0.0,dual_mass_residual_kg:0.0,advection_momentum_residual_kg_ms:0.0,pressure_divergence_before_s1:0.0,pressure_divergence_after_s1:0.0,pressure_energy_error_j:0.0,pressure_body_impulse_error:0.0,final_body_z_ms:0.0,unmapped_component_mass_kg:0.0,unmapped_component_kinetic_j:0.0})
+        }
+    }
+    .Some(move rows)
+}
+
+test "end geometry pressure uses the actual transported phase and component momentum" {
+    for up in [true,false] {
+        let .Some(rows)=measure_octant_end(8,up) else {assert false;return}
+        assert rows.len()==2
+        for r in rows {
+            assert r.accepted && r.mapped_faces>0 && r.water_volume_error_m3<1e-11 && r.geometry_error_m3<1e-12
+            assert r.dual_mass_residual_kg<1e-9 && r.advection_momentum_residual_kg_ms<1e-8
+            assert r.pressure_divergence_before_s1>0.01 && r.pressure_divergence_after_s1<1e-8
+            assert r.pressure_energy_error_j<1e-9 && r.pressure_body_impulse_error<1e-10
+            assert r.unmapped_component_mass_kg>=0.0 && r.unmapped_component_kinetic_j>=0.0
+        }
+    }
+}
