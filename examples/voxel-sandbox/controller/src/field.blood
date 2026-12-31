@@ -1,0 +1,115 @@
+namespace tidefall
+
+// Caller keeps one bag per traveller. Entries 1..12 are grid material
+// counts, entry 0 is the permanent quarry tool. Work is measured in
+// controller ticks on one stable owner, never wall frames.
+@export("tide_work")
+pub fn work(material:u32,tool:u32)->u32 {
+    if material==25 {return 30}
+    if material<1 || material>12 || material==3 || tool>1 {return 0}
+    let ticks:u32=if material==11 {12} else if material==2 || material==8 {24}
+        else if material==6 || material==9 {36} else if material==12 {54} else {84}
+    if tool==1 && material!=11 {ticks/2} else {ticks}
+}
+
+// Compute a candidate bag. The client publishes it only on successful
+// native world edits. 1 harvest, 2 build, 3 craft a stone hand tool.
+@export("tide_bag")
+pub fn bag(mut slots:[u32],action:u32,mat:u32)->u32 {
+    if slots.len()!=14 || slots[13]>3 || slots[0]>1 || slots[3]!=0 {return 0}
+    for i in 1..13 {if slots[i]>99 {return 0}}
+    // Quartz specimens cannot be placed or harvested twice. The third
+    // unlocks the quarry tool even without the early crafting shortcut.
+    if mat==25 {
+        if action!=1 || slots[13]>=3 {return 0}
+        slots[13]+=1
+        if slots[13]==3 {slots[0]=1}
+        return 1
+    }
+    if action==3 && mat==0 {
+        if slots[0]!=0 || slots[1]<2 || slots[12]<1 {return 0}
+        slots[1]-=2
+        slots[12]-=1
+        slots[0]=1
+        return 1
+    }
+    if work(mat,slots[0])==0 {return 0}
+    let i=mat.to_u64()
+    if action==1 && slots[i]<99 {slots[i]+=1;return 1}
+    if action==2 && slots[i]>0 {slots[i]-=1;return 1}
+    0
+}
+
+test "quarry costs once and failed operations leave counts untouched" {
+    let a:[u32;14]=[0;14]
+    assert bag(mut a,2,1)==0 && bag(mut a,1,3)==0
+    assert bag(mut a,1,1)==1 && bag(mut a,1,12)==1
+    assert bag(mut a,3,0)==0 && a[1]==1 && a[12]==1
+    assert bag(mut a,1,1)==1 && bag(mut a,3,0)==1
+    assert a[1]==0 && a[12]==0 && work(1,a[0])*2==work(1,0)
+    a[12]=99
+    assert bag(mut a,1,12)==0 && a[12]==99
+    assert bag(mut a,2,12)==1 && a[12]==98
+    a[1]=2
+    assert bag(mut a,3,0)==0 && a[1]==2
+}
+
+// Exact overlap with occupied 0.5 m water parcels. One-way immersion
+// coupling for the player only. The SDK remains the sole fluid owner.
+priv fn span(a:f64,b:f64,i:u64)->f64 {
+    let lo=i.to_f64()*0.5
+    std.num.max(0.0,std.num.min(b,lo+0.5)-std.num.max(a,lo))
+}
+priv fn immersion(grid:[u8],x:f64,y:f64,z:f64)->f64 {
+    let volume=0.0
+    for k in (z*2.0).floor().to_u64()..std.num.min(18u64,((z+1.8)*2.0).ceil().to_u64()) {
+        for j in ((y-0.28)*2.0).floor().to_u64()..std.num.min(36u64,((y+0.28)*2.0).ceil().to_u64()) {
+            for i in ((x-0.28)*2.0).floor().to_u64()..std.num.min(48u64,((x+0.28)*2.0).ceil().to_u64()) {
+                if grid[(k*36+j)*48+i]==3 {
+                    volume+=span(x-0.28,x+0.28,i)*span(y-0.28,y+0.28,j)*span(z,z+1.8,k)
+                }
+            }
+        }
+    }
+    std.num.min(1.0,volume/(0.56*0.56*1.8))
+}
+
+test "immersion scales with actual water height and conserves the grid" {
+    let grid=Vec.filled(31104,0u8)
+    for i in 0..1728 {grid[i]=3}
+    assert std.f64.abs(immersion(grid,1.1,1.6,0.25)-0.25/1.8)<1e-10
+    assert immersion(grid,1.1,1.6,0.5)==0.0
+    for i in 0..10368 {grid[i]=3}
+    let a:[f64;7]=[1.1,1.6,0.25,0.0,0.0,0.0,0.0]
+    assert step(grid,mut a,0.0,0.0,0)==1 && a[5]>0.0 && grid[0]==3
+    for _ in 0..2400 {assert step(grid,mut a,0.0,0.0,0)==1}
+    assert std.f64.abs(a[2]-(3.0-1.8*0.96))<0.002 && std.f64.abs(a[5])<0.002
+}
+
+test "three distinct removals unlock the quarry tool without spends or overflow" {
+    let a:[u32;14]=[0;14]
+    assert bag(mut a,2,25)==0
+    for _ in 0..3 {assert bag(mut a,1,25)==1}
+    assert a[0]==1 && a[13]==3 && bag(mut a,1,25)==0
+}
+
+// Short original, non-musical contact cues. Signed mono PCM at 24 kHz.
+@export("tide_contact_sound")
+pub fn contact_sound(kind:u32,mut samples:[i16])->u32 {
+    if kind>3 || samples.len()!=2880 {return 0}
+    let seed=17u64+kind.to_u64()
+    let low=0.0
+    let cutoff=if kind==0 {0.075} else if kind==1 {0.35} else {0.17}
+    for i in 0..samples.len() {
+        seed=(seed*48271)%2147483647
+        let noise=seed.to_f64()/1073741824.0-1.0
+        low+=cutoff*(noise-low)
+        let t=i.to_f64()/2880.0
+        let decay=(1.0-t)*(1.0-t)*(1.0-t)
+        let wave=if kind==3 {std.f64.sin(6.2831853*t*(105.0+45.0*t))*0.22}
+            else if kind==2 {std.f64.sin(6.2831853*t*(20.0-8.0*t))*0.33}
+            else {0.0}
+        samples[i]=((low+wave)*decay*9000.0).to_i64().to_i16()
+    }
+    1
+}

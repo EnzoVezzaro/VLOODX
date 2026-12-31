@@ -22,6 +22,9 @@ class Controller:
             f = getattr(self.lib,name)
             f.argtypes,f.restype = args,U
             return f
+        self.bag = bind("tide_bag",c.POINTER(U),c.c_size_t,U,U)
+        self.work = bind("tide_work",U,U)
+        self.travel = bind("tide_travel",c.POINTER(B),c.c_size_t,c.POINTER(D),c.c_size_t,D,D,U,U)
         self.step = bind("tide_step",c.POINTER(B),c.c_size_t,c.POINTER(D),c.c_size_t,D,D,U)
         self.clear = bind("tide_clear",c.POINTER(B),c.c_size_t,D,D,D)
         self.pack = bind("tide_rgb",c.POINTER(H),c.c_size_t,c.POINTER(B),c.c_size_t)
@@ -176,8 +179,8 @@ class Journey:
         self.loads += 1
         return True
 
-    def move(self,dx,dy,jump):
-        if not self.native.step(self.grid,len(self.grid),self.body,7,dx,dy,int(jump)):
+    def move(self,dx,dy,jump,sprint=False):
+        if not self.native.travel(self.grid,len(self.grid),self.body,7,dx,dy,int(jump),int(sprint)):
             # A moving solid can occupy the previous box. Stop instead of
             # allowing a character to phase through the obstacle.
             return False

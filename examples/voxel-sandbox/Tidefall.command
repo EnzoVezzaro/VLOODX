@@ -7,7 +7,7 @@ case "$(uname -s)" in
     Linux) lib=libtide.so ;;
     *) exit 2 ;;
 esac
-if [ ! -f "$lib" ] || [ controller/src/main.blood -nt "$lib" ]; then
+if [ ! -f "$lib" ] || [ controller/src/main.blood -nt "$lib" ] || [ controller/src/field.blood -nt "$lib" ]; then
     ./build-controller.sh
 fi
 # Optional preinstalled SDK and pygame-ce. Otherwise bootstrap from pinned versions.

@@ -25,10 +25,43 @@ is absent. For offline use set TIDE_SDK to the trusted extracted package and
 install pygame-ce beforehand. The source archive includes no third-party
 binaries, assets or game maps.
 
-Click to look around. WASD walks, Space jumps. Left click digs and right
-click places the selected block against the targeted face. Select 1–6 or
-scroll. Reach is six metres. P pauses the world and player. Tab releases the
-mouse. Esc exits. Supplies are unlimited. Edits last until you quit.
+### Expedition
+
+Choose **Play expedition** with Enter, the mouse or the A button. Recover
+the three purple quartz blocks around the striped market, pier and headland.
+The compass points to the nearest specimen in your current district.
+Collecting all three unlocks the quarry tool. For instant building with
+unlimited materials including water, choose **Creative coast**.
+
+| Action | Keyboard and mouse | SDL gamepad |
+|---|---|---|
+| Move / sprint | WASD / hold Shift | Left stick / hold L3 |
+| Look | Mouse or arrows | Right stick |
+| Jump | Space | A |
+| Gather or dig | Left click or E | Right trigger |
+| Build | Right click or F | Left trigger |
+| Select | 1–6, wheel, Q changes page | Bumpers |
+| Craft tool | C | X |
+| Pause and release cursor | Esc, Tab or P | Start |
+| Save | K, F5 or pause menu | Pause menu |
+| Menu selection | Up / down and Enter | D-pad and A |
+
+Tap to work on one block. Holding continues to the next block. Changing
+targets cancels partial work. Stay within six metres. Water and the base
+layer cannot be harvested in Expedition. Gathered material is selected
+automatically. A failed edit never spends or awards an item. Each stack
+holds up to 99. You can craft the quarry tool early with two stone and one
+wood. It halves gathering time on standard blocks except leaves. F3 toggles
+diagnostics. The controller synthesizes short contact sounds in Blood.
+Menu and gamepad input use pygame-ce 2.5.9. No physical gamepad is required.
+
+Choose Save journey in the pause menu or press K to write a local save.
+By default, saves live under `~/.local/share/tidefall`. Use
+`./Tidefall.command --save coral.tide` to select a path. Continue journey
+resumes the selected archive. Choosing a fresh start with a save present
+uses a separate timestamped path. No autosave on quit. Load trusted local
+archives with the same SDK. Format 2 includes district checkpoints, camera,
+player, inventory, crystals and model clock phase. Partial work is transient.
 
 Follow the cross streets at local y = 13.75 m or x = 15.75 m to change
 district. The HUD shows the current district and the session tick count.
@@ -44,16 +77,19 @@ construction. Approach within 3 m to stage up to 512 placements per call
 on the owning thread. On eviction a compressed native checkpoint is written
 to a private session directory before releasing the handle. Storage grows
 with exploration. A write needs 128 MiB of free space beyond its payload.
-Checkpoint or allocation failure raises an error. There is no durable save.
+Checkpoint or allocation failure raises an error. Without --save, districts last only for the session.
 
 Player contact uses an upright 0.56 × 0.56 × 1.8 m box, axis order XYZ,
-4 m/s walking, 24 m/s² acceleration, 4.8 m/s initial jump, 9.81 m/s²
+4 m/s walking, 6 m/s sprinting, 24 m/s² acceleration, 4.8 m/s initial jump, 9.81 m/s²
 gravity and 20 m/s terminal speed. Four 120 Hz substeps per 30 Hz SDK tick
 use the latest material plane. The loop keeps elapsed-time debt and limits
-catch-up to 32 substeps per display iteration. Contact is one-way. Water
-is passable. There is no swimming, player displacement of matter or body
-reaction. A falling block can immobilize the player until cleared. The small
-inventory and MCP fixtures are separate tests.
+catch-up to 32 substeps per display iteration. Contact is one-way. The Blood
+controller integrates buoyancy from the exact fraction of its box overlapping
+whole water cells. Effective player and water densities are 960 and 1000
+kg/m³. Linear damping scales with immersion up to 4/s. These are gameplay
+parameters. There is no reciprocal fluid displacement or swimming stroke.
+A falling block can immobilize the player until cleared. Crafting is a game
+inventory rule and does not represent an engine material conversion.
 
 ## Benchmark
 
