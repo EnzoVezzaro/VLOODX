@@ -79,16 +79,17 @@ def export(c, operation, **kwargs):
     return text
 
 
-def import_data(c, kind, text, fail=False, **extra):
+def import_data(c, kind, text, fail=False, commit_op=None, **extra):
+    commit_op = commit_op or kind + "_import_commit"
     m = c.tool(kind + "_import_begin", bytes=len(text), sha256=digest(text))
     serial = m["transfer_id"]
-    c.tool(kind + "_import_commit", transfer_id=serial, fail=True, **extra)
+    c.tool(commit_op, transfer_id=serial, fail=True, **extra)
     c.tool("import_append", transfer_id=serial, offset=1, text="x", fail=True)
     for off in range(0, len(text), m["chunk_bytes"]):
         chunk = text[off:off + m["chunk_bytes"]]
         r = c.tool("import_append", transfer_id=serial, offset=off, text=chunk)
         assert r["offset"] == off + len(chunk)
-    return c.tool(kind + "_import_commit", transfer_id=serial, fail=fail, **extra)
+    return c.tool(commit_op, transfer_id=serial, fail=fail, **extra)
 
 
 def region(c, bounds, packets, wrong_hash=False):
@@ -646,6 +647,62 @@ def verify_liquid_expansion(server,sdk):
     finally:
         c.close()
 
+
+def verify_liquid_reframe(server,sdk):
+    c=Client(server); direct=Client(server)
+    try:
+        both=dict(x0=0,y0=0,z0=0,x1=1,y1=0,z1=0)
+        right=dict(both,x0=1); left=dict(both,x1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=32,depth=16,height=16),bounds=both,max_chunks=2)
+        pos=dict(x=20,y=9,z=12);cell=c.tool("inspect",**pos)
+        if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+        c.tool("put",**pos,material=3)
+        assert c.tool("liquid_open",bounds=both)["mass_kg"]==125
+        original=export(c,"checkpoint_prepare")
+        import_data(direct,"checkpoint",original)
+        direct.tool("liquid_reframe",bounds=left,fail=True)
+        assert export(direct,"checkpoint_prepare")==original
+        assert direct.tool("liquid_reframe",bounds=right)["mass_kg"]==125
+        direct_after=export(direct,"checkpoint_prepare")
+        assert json.loads(json.loads(direct_after)["payload"])["version"]==7
+        plan_text=export(c,"region_prepare",bounds=right);plan=json.loads(plan_text)
+        request=json.dumps(dict(schema_version=1,bounds=right,world_version=plan["world_version"],tick=plan["tick"],token=plan["token"],packets=[]),separators=(",",":"))
+        import_data(c,"region",request,commit_op="region_import_commit_live",plan_sha256=digest(plan_text))
+        assert c.tool("liquid_stats")["resident"] and c.tool("liquid_step")["tick"]=="1"
+        live_after=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(live_after)["payload"])["version"]==7
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            reframe=bind("vloodx_seeded_liquid_reframe",C.c_uint32,U,U,U,U,U,U,U)
+            switch=bind("vloodx_seeded_region_switch_live",U,U,P,N,P,N)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(2,524288);assert ctx
+            try:
+                raw=original.encode("ascii");buf=(C.c_uint8*len(raw)).from_buffer_copy(raw)
+                h=load(ctx,buf,len(raw));other=load(ctx,buf,len(raw));assert h and other
+                def state(handle):
+                    n=save(handle,None,0);data=(C.c_uint8*n)();assert save(handle,data,n)==n
+                    return bytes(data).decode("ascii")
+                assert reframe(h,0,0,0,0,0,0)==0 and state(h)==original
+                assert reframe(h,1,0,0,1,0,0)==1 and state(h)==direct_after
+                data=request.encode("ascii");inp=(C.c_uint8*len(data)).from_buffer_copy(data)
+                n=switch(other,inp,len(data),None,0);assert n>0 and state(other)==original
+                short=(C.c_uint8*4)(9,9,9,9)
+                assert switch(other,inp,len(data),short,4)==n and bytes(short)==b"\x09"*4 and state(other)==original
+                out=(C.c_uint8*n)();assert switch(other,inp,len(data),out,n)>0
+                assert step(other)==1 and state(other)==live_after
+                print("PASS resident water V7 reframe and atomic live stream C/MCP exact checkpoint, short-buffer refusal, 125 kg active after paging")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        direct.close();c.close()
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -654,6 +711,7 @@ def main():
     verify_living_matter(args.server,args.sdk)
     verify_metric_soil(args.server,args.sdk)
     verify_liquid_expansion(args.server,args.sdk)
+    verify_liquid_reframe(args.server,args.sdk)
     first = Client(args.server)
     second = None
     try:

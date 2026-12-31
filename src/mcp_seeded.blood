@@ -240,7 +240,7 @@ priv fn seeded_transfer_op(mut state:AgentWorld,a:SeededArgs)->mcp.Tool.Result {
         return transfer_manifest(state.seeded_transfer)
     }
     let kind=state.seeded_import_kind
-    if (a.op!="checkpoint_import_commit" || kind!=1) && (a.op!="region_import_commit" || kind!=2) {return mcp.Tool.Result.error("seeded import kind mismatch")}
+    if (a.op!="checkpoint_import_commit" || kind!=1) && ((a.op!="region_import_commit" && a.op!="region_import_commit_live") || kind!=2) {return mcp.Tool.Result.error("seeded import kind mismatch")}
     if state.seeded_transfer.offset!=state.seeded_transfer.size {return mcp.Tool.Result.error("incomplete seeded import")}
     let packet=std.bytes.Bytes.into_str(move state.seeded_transfer.buffer) ?? ""
     state.seeded_transfer.buffer=std.bytes.Bytes.with_capacity(0)
@@ -258,17 +258,17 @@ priv fn seeded_transfer_op(mut state:AgentWorld,a:SeededArgs)->mcp.Tool.Result {
     let .Ok(request)=try std.json.decode<vloodx.chunks.RegionRequest>(packet) else {return mcp.Tool.Result.error("invalid seeded region request")}
     let .Some(w)=move state.seeded else {state.seeded=.None;return mcp.Tool.Result.error("seeded world not active")}
     state.seeded=.None
-    let result=seeded_region_commit(mut w,request,a.plan_sha256)
+    let result=seeded_region_commit(mut w,request,a.plan_sha256,a.op=="region_import_commit_live")
     state.seeded=.Some(move w)
     result
 }
-priv fn seeded_region_commit(mut w:vloodx.chunks.SeededSession,request:vloodx.chunks.RegionRequest,plan_sha256:str)->mcp.Tool.Result {
+priv fn seeded_region_commit(mut w:vloodx.chunks.SeededSession,request:vloodx.chunks.RegionRequest,plan_sha256:str,live:bool)->mcp.Tool.Result {
     let .Some(p)=vloodx.chunks.seeded_session_prepare_transport(w,request.bounds) else {return mcp.Tool.Result.error("native seeded region plan rejected")}
     // Caller acknowledges the exact exported plan (including outgoing
     // packet bytes) before committing. Native token and incoming packet
     // validation still guard the authoritative transaction.
     if transfer_digest(std.json.encode(p))!=plan_sha256 {return mcp.Tool.Result.error("stale or missing region plan readback; world unchanged")}
-    let .Some(r)=vloodx.chunks.seeded_session_switch_transport(mut w,request) else {return mcp.Tool.Result.error("native region switch rejected; world unchanged")}
+    let .Some(r)=if live {vloodx.chunks.seeded_session_switch_live_transport(mut w,request)}else{vloodx.chunks.seeded_session_switch_transport(mut w,request)} else {return mcp.Tool.Result.error("native region switch rejected; world unchanged")}
     mcp.Tool.Result.structured(SeededMcpRegionCommit{bounds:r.bounds,tick:"${r.tick}",world_version:"${r.world_version}",outgoing_pages:r.outgoing.len(),state:r.state}) ?? mcp.Tool.Result.error("seeded region receipt encoding failed")
 }
 priv fn seeded_active_op(mut w:vloodx.chunks.SeededSession,a:SeededArgs)->mcp.Tool.Result needs {std.tasks.Tasks} {
@@ -306,6 +306,11 @@ priv fn seeded_active_op(mut w:vloodx.chunks.SeededSession,a:SeededArgs)->mcp.To
         "liquid_expand"=>{
             let .Some(b)=a.bounds else {return mcp.Tool.Result.error("explicit liquid expansion bounds required")}
             if !vloodx.chunks.seeded_liquid_patch_expand(mut w,b) {return mcp.Tool.Result.error("native resident water expansion rejected")}
+            return seeded_mcp_liquid(w)
+        },
+        "liquid_reframe"=>{
+            let .Some(b)=a.bounds else {return mcp.Tool.Result.error("explicit liquid reframe bounds required")}
+            if !vloodx.chunks.seeded_liquid_patch_reframe(mut w,b) {return mcp.Tool.Result.error("native resident water reframe rejected")}
             return seeded_mcp_liquid(w)
         },
         "liquid_inject"=>{
@@ -430,7 +435,7 @@ pub fn execute_seeded(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result 
     // before dispatch. Each operation documents exactly what it consumes.
     let allowed:Vec<str>=match a.op {
         "status"|"step"|"gravity_get"|"fragment_stats"|"fragment_step"|"liquid_stats"|"liquid_step"=>[],
-        "liquid_open"|"liquid_expand"=>["bounds"],
+        "liquid_open"|"liquid_expand"|"liquid_reframe"=>["bounds"],
         "atom_region"=>["x","y","z","atom_level"],
         "gravity_set"=>["gravity_m_s2"],
         "fragment_break"=>["x","y","z","id","normal"],
@@ -459,7 +464,7 @@ pub fn execute_seeded(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result 
         "export_chunk"=>["transfer_id","offset"],
         "import_append"=>["transfer_id","offset","text"],
         "checkpoint_import_commit"|"transfer_abort"=>["transfer_id"],
-        "region_import_commit"=>["transfer_id","plan_sha256"],
+        "region_import_commit"|"region_import_commit_live"=>["transfer_id","plan_sha256"],
         _=>return mcp.Tool.Result.error("unknown seeded operation"),
     }
     for key in ["recipe","bounds","max_chunks","x","y","z","material","atom_level","id","max_cells","max_moves","max_boxes","queries","world_version","tick","perspective","pixel","player","dx","dy","jump","sprint","gravity_m_s2","normal","dt_ms","conductivity_um_s","transfer_id","offset","bytes","sha256","plan_sha256","text"] {
@@ -477,7 +482,7 @@ pub fn execute_seeded(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result 
     if (a.op=="rock_shape" || a.op=="rock_overlap") && (raw.get("max_cells").is_none() || raw.get("max_boxes").is_none() || (a.op=="rock_overlap" && raw.get("queries").is_none())) {return mcp.Tool.Result.error("explicit cell, box and query bounds required")}
     if a.op=="rock_batch_step" && (raw.get("max_cells").is_none() || raw.get("max_moves").is_none() || raw.get("world_version").is_none() || raw.get("tick").is_none()) {return mcp.Tool.Result.error("explicit component/move bounds and observed version/tick required")}
     if a.op=="status" {return seeded_mcp_status(state)}
-    if a.op=="checkpoint_prepare"||a.op=="region_prepare"||a.op=="checkpoint_import_begin"||a.op=="region_import_begin"||a.op=="export_chunk"||a.op=="import_append"||a.op=="checkpoint_import_commit"||a.op=="region_import_commit"||a.op=="transfer_abort" {return seeded_transfer_op(mut state,a)}
+    if a.op=="checkpoint_prepare"||a.op=="region_prepare"||a.op=="checkpoint_import_begin"||a.op=="region_import_begin"||a.op=="export_chunk"||a.op=="import_append"||a.op=="checkpoint_import_commit"||a.op=="region_import_commit"||a.op=="region_import_commit_live"||a.op=="transfer_abort" {return seeded_transfer_op(mut state,a)}
     if state.seeded_transfer.mode!=0 {return mcp.Tool.Result.error("seeded transfer active; finish or abort before another operation")}
     if a.op=="create" {
         if state.seeded.is_some() || a.max_chunks<1 || a.max_chunks>16 {return mcp.Tool.Result.error("one seeded world with 1..16 resident chunks allowed")}

@@ -94,6 +94,24 @@ priv struct SeededSessionSaveV6 {
     credits:Vec<SeededWetCredit>
     wet_tick:u64
 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SeededSessionSaveV7 {
+    version:u64
+    recipe:TerrainRecipe
+    visited:Vec<u64>
+    world:str
+    fragments:SeededFragmentState
+    ecology:EcologyState
+    gravity_m_s2:f64
+    liquid:SeededLiquidSave
+    injected_roots:u64
+    active:Vec<SeededWaterIdentity>
+    retained:Vec<SeededRetainedWater>
+    credits:Vec<SeededWetCredit>
+    wet_tick:u64
+    reframes:u64
+}
 pub fn seeded_session_gravity(s:SeededSession)->f64 {s.gravity_m_s2}
 priv fn seeded_gravity_valid(g:f64)->bool {std.f64.is_finite(g) && g>=0.0 && g<=100.0}
 pub fn seeded_session_set_gravity(mut s:SeededSession,g:f64)->bool {
@@ -239,6 +257,18 @@ pub fn seeded_checkpoint_stage_size_bound(s:SeededSession)->Option<u64> {
     checkpoint_size_bound(p)
 }
 pub fn seeded_session_switch_stage_mode(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>,mode:u8)->Option<RegionResult> {
+    seeded_session_switch_impl(mut s,b,expected_version,expected_tick,token,packets,mode,0u8)
+}
+// Opt-in streaming contract. When all physical water fits inside the
+// intersection, stage the smaller resident patch in the same transaction.
+// If not, preserve the original dormant fluid state exactly.
+pub fn seeded_session_switch_live(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>)->Option<RegionResult> {
+    seeded_session_switch_impl(mut s,b,expected_version,expected_tick,token,packets,if s.world.occupied<CHUNK_CELLS {4u8}else{3u8},1u8)
+}
+pub fn seeded_session_switch_live_reference(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>)->Option<RegionResult> {
+    seeded_session_switch_impl(mut s,b,expected_version,expected_tick,token,packets,if s.world.occupied<CHUNK_CELLS {4u8}else{3u8},2u8)
+}
+priv fn seeded_session_switch_impl(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>,mode:u8,live_mode:u8)->Option<RegionResult> {
     if mode>4 {return .None}
     let .Some(virgin)=seeded_session_virgin(s,b) else {return .None}
     let .Some(candidate)=if virgin.len()==0 {seeded_stage_copy(s.world)} else if mode!=0 && s.world.occupied>=CHUNK_CELLS {checkpoint_stage_local_trial(s.world,mode>=2)} else {
@@ -259,11 +289,23 @@ pub fn seeded_session_switch_stage_mode(mut s:SeededSession,b:RegionBounds,expec
     for key in s.visited.keys() {visited.insert(key,true)}
     for c in virgin {visited.insert(chunk_key(candidate,c.x*16,c.y*16,c.z*16),true)}
     let staged=SeededSession{recipe:s.recipe,gravity_m_s2:s.gravity_m_s2,world:move candidate,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_copy(s.fragments),liquid:liquid_copy(s.liquid),ecology:ecology_copy(s.ecology)}
-    if ((staged.fragments.next>1 || staged.liquid.is_some()) && staged.world.next_id>FRAGMENT_BASE) || (s.liquid.is_some() && staged.liquid.is_none()) || !liquid_patch_valid(staged) || !fragment_state_valid(staged) || !ecology_validate(staged,staged.ecology) || !seeded_checkpoint_admit(staged,mode>=3 && virgin.len()!=0 && s.world.occupied>=CHUNK_CELLS) {return .None}
+    let reframed=false
+    if live_mode!=0 {
+        if staged.liquid is .Some(p) {
+            if !liquid_resident(staged,p.bounds) {
+                let old=p.bounds
+                let fit=RegionBounds{x0:std.num.max(old.x0,b.x0),y0:std.num.max(old.y0,b.y0),z0:std.num.max(old.z0,b.z0),
+                    x1:std.num.min(old.x1,b.x1),y1:std.num.min(old.y1,b.y1),z1:std.num.min(old.z1,b.z1)}
+                if valid_region(staged.world,fit) {reframed=liquid_reframe_resident_subset(mut staged,fit,live_mode==1)}
+            }
+        }
+    }
+    if ((staged.fragments.next>1 || staged.liquid.is_some()) && staged.world.next_id>FRAGMENT_BASE) || (s.liquid.is_some() && staged.liquid.is_none()) || !liquid_patch_valid(staged) || !fragment_state_valid(staged) || !ecology_validate(staged,staged.ecology) || ((!reframed || live_mode!=1) && !seeded_checkpoint_admit(staged,mode>=3 && virgin.len()!=0 && s.world.occupied>=CHUNK_CELLS)) {return .None}
     result.world_version=staged.world.dirty_version
     result.state=stream_stats(staged.world)
     s.world=move staged.world
     s.visited=move staged.visited
+    if reframed {s.liquid=move staged.liquid}
     s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
     .Some(move result)
 }
@@ -297,7 +339,9 @@ pub fn seeded_session_save(s:SeededSession)->Option<str> {
     let .Some(world)=save_checkpoint(s.world) else {return .None}
     let keys=s.visited.keys();keys.sort()
     let payload=if s.liquid is .Some(p) {
-        if !liquid_canonical(p) {std.json.encode(SeededSessionSaveV6{version:6,recipe:s.recipe,visited:move keys,world:move world,
+        if p.reframes>0 {std.json.encode(SeededSessionSaveV7{version:7,recipe:s.recipe,visited:move keys,world:move world,
+            fragments:fragment_copy(s.fragments),ecology:ecology_copy(s.ecology),gravity_m_s2:s.gravity_m_s2,liquid:liquid_save(p),injected_roots:p.injected_roots,active:p.active.clone(),retained:p.retained.clone(),credits:p.credits.clone(),wet_tick:p.wet_tick,reframes:p.reframes})}
+        else if !liquid_canonical(p) {std.json.encode(SeededSessionSaveV6{version:6,recipe:s.recipe,visited:move keys,world:move world,
             fragments:fragment_copy(s.fragments),ecology:ecology_copy(s.ecology),gravity_m_s2:s.gravity_m_s2,liquid:liquid_save(p),injected_roots:p.injected_roots,active:p.active.clone(),retained:p.retained.clone(),credits:p.credits.clone(),wet_tick:p.wet_tick})}
         else if p.injected_roots>0 {std.json.encode(SeededSessionSaveV5{version:5,recipe:s.recipe,visited:move keys,world:move world,
             fragments:fragment_copy(s.fragments),ecology:ecology_copy(s.ecology),gravity_m_s2:s.gravity_m_s2,liquid:liquid_save(p),injected_roots:p.injected_roots})}
@@ -324,7 +368,13 @@ pub fn seeded_session_load(text:str)->Option<SeededSession> {
             let v3=try {std.json.decode<SeededSessionSaveV3>(env.payload)?} catch {std.json.Bad{..}=>{
                 let v4=try {std.json.decode<SeededSessionSaveV4>(env.payload)?} catch {std.json.Bad{..}=>{
                     let v5=try {std.json.decode<SeededSessionSaveV5>(env.payload)?} catch {std.json.Bad{..}=>{
-                        let v6=try {std.json.decode<SeededSessionSaveV6>(env.payload)?} catch {std.json.Bad{..}=>return .None}
+                        let v6=try {std.json.decode<SeededSessionSaveV6>(env.payload)?} catch {std.json.Bad{..}=>{
+                            let v7=try {std.json.decode<SeededSessionSaveV7>(env.payload)?} catch {std.json.Bad{..}=>return .None}
+                            if v7.version!=7 || v7.reframes==0 || !seeded_gravity_valid(v7.gravity_m_s2) {return .None}
+                            let .Some(liquid)=liquid_load(v7.liquid) else {return .None}
+                            liquid.injected_roots=v7.injected_roots;liquid.active=move v7.active;liquid.retained=move v7.retained;liquid.credits=move v7.credits;liquid.wet_tick=v7.wet_tick;liquid.reframes=v7.reframes
+                            return seeded_session_restore(SeededSessionSave{version:1,recipe:v7.recipe,visited:move v7.visited,world:move v7.world},move v7.fragments,move v7.ecology,v7.gravity_m_s2,.Some(move liquid))
+                        }}
                         if v6.version!=6 || !seeded_gravity_valid(v6.gravity_m_s2) {return .None}
                         let .Some(liquid)=liquid_load(v6.liquid) else {return .None}
                         liquid.injected_roots=v6.injected_roots;liquid.active=move v6.active;liquid.retained=move v6.retained;liquid.credits=move v6.credits;liquid.wet_tick=v6.wet_tick
@@ -467,6 +517,10 @@ pub fn seeded_session_request_bound(s:SeededSession,r:RegionRequest)->u64 {
 pub fn seeded_session_switch_transport(mut s:SeededSession,r:RegionRequest)->Option<RegionResult> {
     if seeded_session_request_bound(s,r)==0 {return .None}
     seeded_session_switch(mut s,r.bounds,r.world_version,r.tick,r.token,r.packets)
+}
+pub fn seeded_session_switch_live_transport(mut s:SeededSession,r:RegionRequest)->Option<RegionResult> {
+    if seeded_session_request_bound(s,r)==0 {return .None}
+    seeded_session_switch_live(mut s,r.bounds,r.world_version,r.tick,r.token,r.packets)
 }
 
 
