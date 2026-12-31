@@ -1,0 +1,365 @@
+namespace vloodx.mcp_server
+
+// One bounded native seeded world per local MCP process. Cold packets and
+// checkpoints remain caller-owned. All transport is bounded ASCII JSON;
+// this adapter accepts neither file paths nor execution commands.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SeededArgs {
+    op:str
+    recipe:Option<vloodx.chunks.TerrainRecipe>=.None
+    bounds:Option<vloodx.chunks.RegionBounds>=.None
+    max_chunks:u64=16
+    x:u64=0
+    y:u64=0
+    z:u64=0
+    material:u8=0
+    id:str=""
+    max_cells:u64=4096
+    world_version:str=""
+    tick:str=""
+    perspective:Option<vloodx.voxel.PerspectiveRequest>=.None
+    pixel:Option<vloodx.voxel.PerspectivePixelRequest>=.None
+    player:Option<vloodx.chunks.SeededPlayerState>=.None
+    dx:f64=0.0
+    dy:f64=0.0
+    jump:bool=false
+    sprint:bool=false
+    transfer_id:u64=0
+    offset:u64=0
+    bytes:u64=0
+    sha256:str=""
+    plan_sha256:str=""
+    text:str=""
+}
+// Keep native u64 counters exact even in clients with binary64 JSON numbers.
+@derive(std.Json)
+priv struct SeededMcpStats {
+    width:u64
+    depth:u64
+    height:u64
+    allocated_chunks:u64
+    active_chunks:u64
+    occupied:u64
+    capacity:u64
+    dirty_version:str
+    tick:str
+    max_chunks:u64
+    active_cells:u64
+    scanned:str
+    last_moves:str
+}
+@derive(std.Json)
+priv struct SeededMcpStatus {
+    active:bool
+    recipe:Option<vloodx.chunks.TerrainRecipe>
+    stats:Option<SeededMcpStats>
+    bounds:Option<vloodx.chunks.SeededResidentBounds>
+    pitch_m:f64
+    transfer_mode:u8
+}
+@derive(std.Json)
+priv struct SeededMcpCell {
+    id:str
+    material:u8
+    moved_tick:str
+    heat_mj:i64
+    moisture_mg:u32
+}
+@derive(std.Json)
+priv struct SeededMcpPick {
+    kind:u8
+    x:u64
+    y:u64
+    z:u64
+    id:str
+    material:u8
+    depth_m:f64
+    distance_m:f64
+    nx:f64
+    ny:f64
+    nz:f64
+}
+@derive(std.Json)
+priv struct SeededMcpFrameSample {
+    rgb:u64
+    kind:u8
+    owner_id:str
+    material:u8
+    depth_bits:str
+    distance_bits:str
+}
+@derive(std.Json)
+priv struct SeededMcpFrame {
+    width:u64
+    height:u64
+    tick:str
+    visible:u64
+    unresolved:u64
+    samples:Vec<SeededMcpFrameSample>
+}
+@derive(std.Json)
+priv struct SeededMcpRockCell {x:u64,y:u64,z:u64,id:str}
+@derive(std.Json)
+priv struct SeededMcpRockProbe {
+    world_version:str
+    tick:str
+    seed_id:str
+    cells:Vec<SeededMcpRockCell>
+    floor:bool
+    blocked_below:bool
+    unresolved:bool
+    can_relax:bool
+}
+@derive(std.Json)
+priv struct SeededMcpRockRelax {
+    tick:str
+    world_version:str
+    moved:u64
+    translation_z_m:f64
+    seed_id:str
+}
+@derive(std.Json)
+priv struct SeededMcpProbe {mask:u8}
+@derive(std.Json)
+priv struct SeededMcpRegionCommit {
+    bounds:vloodx.chunks.RegionBounds
+    tick:str
+    world_version:str
+    outgoing_pages:u64
+    state:vloodx.chunks.PageStats
+}
+priv fn seeded_mcp_stats(w:vloodx.chunks.SeededSession)->SeededMcpStats {
+    let q=vloodx.chunks.seeded_session_stats(w)
+    SeededMcpStats{width:q.width,depth:q.depth,height:q.height,allocated_chunks:q.allocated_chunks,
+        active_chunks:q.active_chunks,occupied:q.occupied,capacity:q.capacity,dirty_version:"${q.dirty_version}",tick:"${q.tick}",
+        max_chunks:q.max_chunks,active_cells:q.active_cells,scanned:"${q.scanned}",last_moves:"${q.last_moves}"}
+}
+priv fn seeded_mcp_status(state:AgentWorld)->mcp.Tool.Result {
+    let out=SeededMcpStatus{active:state.seeded.is_some(),recipe:.None,stats:.None,bounds:.None,pitch_m:0.5,transfer_mode:state.seeded_transfer.mode}
+    if state.seeded is .Some(w) {
+        out.recipe=.Some(vloodx.chunks.seeded_session_recipe(w))
+        out.stats=.Some(seeded_mcp_stats(w))
+        out.bounds=vloodx.chunks.seeded_resident_bounds(w)
+    }
+    mcp.Tool.Result.structured(out) ?? mcp.Tool.Result.error("seeded status encoding failed")
+}
+priv fn seeded_begin_export(mut t:CheckpointTransfer,move text:str)->mcp.Tool.Result {
+    let size=std.bytes.of_str(text).len()
+    if size==0 || size>vloodx.chunks.CHECKPOINT_BYTES*3 {return mcp.Tool.Result.error("seeded export exceeds native transport quota")}
+    t.size=size;t.sha256=transfer_digest(text);t.text=move text;t.mode=1
+    t.serial+=1;t.offset=0
+    transfer_manifest(t)
+}
+priv fn seeded_transfer_op(mut state:AgentWorld,a:SeededArgs)->mcp.Tool.Result {
+    if a.op=="checkpoint_prepare" || a.op=="region_prepare" || a.op=="checkpoint_import_begin" || a.op=="region_import_begin" {
+        if state.seeded_transfer.mode!=0 || state.seeded_transfer.serial>=9007199254740990 {return mcp.Tool.Result.error("seeded transfer already active; finish or abort first")}
+        if a.op=="checkpoint_prepare" || a.op=="region_prepare" {
+            let .Some(w)=state.seeded else {return mcp.Tool.Result.error("seeded world not active")}
+            let exported:Option<str>=if a.op=="checkpoint_prepare" {vloodx.chunks.seeded_session_save(w)}else{
+                let .Some(b)=a.bounds else {return mcp.Tool.Result.error("region bounds required")}
+                let .Some(p)=vloodx.chunks.seeded_session_prepare_transport(w,b) else {return mcp.Tool.Result.error("native region plan rejected")}
+                .Some(std.json.encode(p))
+            }
+            let .Some(text)=move exported else {return mcp.Tool.Result.error("seeded checkpoint unavailable")}
+            return seeded_begin_export(mut state.seeded_transfer,move text)
+        }
+        if a.op=="checkpoint_import_begin" && state.seeded.is_some() {return mcp.Tool.Result.error("close the current world with verified checkpoint readback before importing")}
+        if a.op=="region_import_begin" && state.seeded.is_none() {return mcp.Tool.Result.error("seeded world not active")}
+        let limit=if a.op=="region_import_begin" {vloodx.chunks.REGION_API_BYTES}else{vloodx.chunks.CHECKPOINT_BYTES*3}
+        if a.bytes<1 || a.bytes>limit || std.bytes.of_str(a.sha256).len()!=64 || !std.enc.is_lower_hex(a.sha256) {return mcp.Tool.Result.error("invalid seeded transfer manifest")}
+        state.seeded_transfer.size=a.bytes;state.seeded_transfer.sha256=a.sha256.clone()
+        state.seeded_transfer.buffer=std.bytes.Bytes.with_capacity(a.bytes)
+        state.seeded_transfer.mode=2;state.seeded_transfer.serial+=1;state.seeded_transfer.offset=0
+        state.seeded_import_kind=if a.op=="region_import_begin" {2u8}else{1u8}
+        return transfer_manifest(state.seeded_transfer)
+    }
+    if state.seeded_transfer.mode==0 || a.transfer_id!=state.seeded_transfer.serial {return mcp.Tool.Result.error("stale or absent seeded transfer")}
+    if a.op=="transfer_abort" {
+        clear_transfer(mut state.seeded_transfer);state.seeded_import_kind=0
+        return transfer_manifest(state.seeded_transfer)
+    }
+    if a.op=="export_chunk" {
+        if state.seeded_transfer.mode!=1 || a.offset>=state.seeded_transfer.size || a.offset%TRANSFER_CHUNK_BYTES!=0 {return mcp.Tool.Result.error("invalid seeded export offset")}
+        let end=std.num.min(state.seeded_transfer.size,a.offset+TRANSFER_CHUNK_BYTES)
+        let source=std.bytes.of_str(state.seeded_transfer.text)
+        let raw=std.bytes.Bytes.with_capacity(end-a.offset)
+        for i in a.offset..end {raw.push_byte(source[i])}
+        let text=std.bytes.Bytes.into_str(move raw) ?? ""
+        return mcp.Tool.Result.structured(TransferChunk{transfer_id:state.seeded_transfer.serial,offset:a.offset,next_offset:end,text:move text}) ?? mcp.Tool.Result.error("seeded export encoding failed")
+    }
+    if state.seeded_transfer.mode!=2 {return mcp.Tool.Result.error("seeded import not active")}
+    if a.op=="import_append" {
+        let source=std.bytes.of_str(a.text)
+        let expected=std.num.min(TRANSFER_CHUNK_BYTES,state.seeded_transfer.size-state.seeded_transfer.offset)
+        if a.offset!=state.seeded_transfer.offset || expected==0 || source.len()!=expected {return mcp.Tool.Result.error("invalid or out-of-order seeded import")}
+        for b in source {if b<32 || b>126 {return mcp.Tool.Result.error("seeded import requires ASCII JSON")}}
+        for b in source {state.seeded_transfer.buffer.push_byte(b)}
+        state.seeded_transfer.offset+=source.len()
+        return transfer_manifest(state.seeded_transfer)
+    }
+    let kind=state.seeded_import_kind
+    if (a.op!="checkpoint_import_commit" || kind!=1) && (a.op!="region_import_commit" || kind!=2) {return mcp.Tool.Result.error("seeded import kind mismatch")}
+    if state.seeded_transfer.offset!=state.seeded_transfer.size {return mcp.Tool.Result.error("incomplete seeded import")}
+    let packet=std.bytes.Bytes.into_str(move state.seeded_transfer.buffer) ?? ""
+    state.seeded_transfer.buffer=std.bytes.Bytes.with_capacity(0)
+    let expected=state.seeded_transfer.sha256.clone()
+    clear_transfer(mut state.seeded_transfer);state.seeded_import_kind=0
+    if transfer_digest(packet)!=expected {return mcp.Tool.Result.error("seeded import checksum mismatch; world unchanged")}
+    if kind==1 {
+        if state.seeded.is_some() {return mcp.Tool.Result.error("active seeded world unchanged")}
+        let .Some(w)=vloodx.chunks.seeded_session_load(packet) else {return mcp.Tool.Result.error("native seeded checkpoint rejected")}
+        if vloodx.chunks.seeded_session_stats(w).max_chunks>16 {return mcp.Tool.Result.error("seeded resident quota exceeds 16")}
+        if vloodx.chunks.seeded_session_recipe(w).seed>9007199254740991 {return mcp.Tool.Result.error("MCP seed must be an exact JSON safe integer; checkpoint not imported")}
+        state.seeded=.Some(move w)
+        return seeded_mcp_status(state)
+    }
+    let .Ok(request)=try std.json.decode<vloodx.chunks.RegionRequest>(packet) else {return mcp.Tool.Result.error("invalid seeded region request")}
+    let .Some(w)=move state.seeded else {state.seeded=.None;return mcp.Tool.Result.error("seeded world not active")}
+    state.seeded=.None
+    let result=seeded_region_commit(mut w,request,a.plan_sha256)
+    state.seeded=.Some(move w)
+    result
+}
+priv fn seeded_region_commit(mut w:vloodx.chunks.SeededSession,request:vloodx.chunks.RegionRequest,plan_sha256:str)->mcp.Tool.Result {
+    let .Some(p)=vloodx.chunks.seeded_session_prepare_transport(w,request.bounds) else {return mcp.Tool.Result.error("native seeded region plan rejected")}
+    // Caller acknowledges the exact exported plan (including outgoing
+    // packet bytes) before committing. Native token and incoming packet
+    // validation still guard the authoritative transaction.
+    if transfer_digest(std.json.encode(p))!=plan_sha256 {return mcp.Tool.Result.error("stale or missing region plan readback; world unchanged")}
+    let .Some(r)=vloodx.chunks.seeded_session_switch_transport(mut w,request) else {return mcp.Tool.Result.error("native region switch rejected; world unchanged")}
+    mcp.Tool.Result.structured(SeededMcpRegionCommit{bounds:r.bounds,tick:"${r.tick}",world_version:"${r.world_version}",outgoing_pages:r.outgoing.len(),state:r.state}) ?? mcp.Tool.Result.error("seeded region receipt encoding failed")
+}
+priv fn seeded_active_op(mut w:vloodx.chunks.SeededSession,a:SeededArgs)->mcp.Tool.Result needs {std.tasks.Tasks} {
+    match a.op {
+        "availability"=>{return mcp.Tool.Result.structured(vloodx.chunks.seeded_session_availability(w,a.x,a.y,a.z)) ?? mcp.Tool.Result.error("availability encoding failed")},
+        "inspect"=>{
+            let .Some(c)=vloodx.chunks.seeded_session_get(w,a.x,a.y,a.z) else {return mcp.Tool.Result.error("cell unavailable; not air")}
+            return mcp.Tool.Result.structured(SeededMcpCell{id:"${c.id}",material:c.material,moved_tick:"${c.moved_tick}",heat_mj:c.heat_mj,moisture_mg:c.moisture_mg}) ?? mcp.Tool.Result.error("cell encoding failed")
+        },
+        "put"=>{
+            let .Some(c)=vloodx.chunks.seeded_session_get(w,a.x,a.y,a.z) else {return mcp.Tool.Result.error("cell unavailable")}
+            if a.material<1 || a.material>12 || c.id!=0 || c.material!=0 || !vloodx.chunks.seeded_session_put(mut w,a.x,a.y,a.z,a.material) {return mcp.Tool.Result.error("native empty-cell insertion rejected")}
+        },
+        "erase"=>{
+            let .Some(c)=vloodx.chunks.seeded_session_get(w,a.x,a.y,a.z) else {return mcp.Tool.Result.error("cell unavailable")}
+            let id=std.num.parse_u64(a.id) ?? 0
+            if id==0 || c.id!=id || a.id!="${id}" || !vloodx.chunks.seeded_session_erase(mut w,a.x,a.y,a.z) {return mcp.Tool.Result.error("stale or invalid cell identity")}
+        },
+        "step"=>{if !vloodx.chunks.seeded_session_step_granular(mut w) {return mcp.Tool.Result.error("native granular step rejected")}},
+        "rock_probe"=>{
+            let id=std.num.parse_u64(a.id) ?? 0
+            if id==0 || a.id!="${id}" {return mcp.Tool.Result.error("exact native stone ID required")}
+            let .Some(p)=vloodx.chunks.seeded_rock_probe(w,a.x,a.y,a.z,id,a.max_cells) else {return mcp.Tool.Result.error("stone component unavailable or exceeds explicit bound")}
+            let cells:Vec<SeededMcpRockCell>=Vec.with_capacity(p.cells.len())
+            for c in p.cells {cells.push(SeededMcpRockCell{x:c.x,y:c.y,z:c.z,id:"${c.id}"})}
+            return mcp.Tool.Result.structured(SeededMcpRockProbe{world_version:"${p.world_version}",tick:"${p.tick}",seed_id:"${p.seed_id}",cells:move cells,floor:p.floor,blocked_below:p.blocked_below,unresolved:p.unresolved,can_relax:p.can_relax}) ?? mcp.Tool.Result.error("stone probe encoding failed")
+        },
+        "rock_relax"=>{
+            let id=std.num.parse_u64(a.id) ?? 0
+            let version=std.num.parse_u64(a.world_version) ?? std.u64.MAX
+            let tick=std.num.parse_u64(a.tick) ?? std.u64.MAX
+            if id==0 || a.id!="${id}" || a.world_version!="${version}" || a.tick!="${tick}" {return mcp.Tool.Result.error("exact stone ID and probe version/tick required")}
+            let .Some(p)=vloodx.chunks.seeded_rock_relax(mut w,a.x,a.y,a.z,id,version,tick,a.max_cells) else {return mcp.Tool.Result.error("stone relaxation refused; native world unchanged")}
+            return mcp.Tool.Result.structured(SeededMcpRockRelax{tick:"${p.tick}",world_version:"${p.world_version}",moved:p.moved,translation_z_m:p.translation_z_m,seed_id:"${p.seed_id}"}) ?? mcp.Tool.Result.error("stone relaxation encoding failed")
+        },
+        "frame"=>{
+            let .Some(camera)=a.perspective else {return mcp.Tool.Result.error("explicit camera required")}
+            let v=vloodx.voxel.perspective_host_view(camera)
+            if !vloodx.voxel.perspective_host_json_valid(v) || v.width>96 || v.height>64 {return mcp.Tool.Result.error("seeded JSON frame limited to 96x64")}
+            let words=Vec.filled(v.width*v.height*6,0u64)
+            let .Some(r)=vloodx.voxel.seeded_perspective_words_into_parallel(w,v,mut words) else {return mcp.Tool.Result.error("native seeded frame rejected")}
+            let samples:Vec<SeededMcpFrameSample>=Vec.with_capacity(v.width*v.height)
+            for i in 0..v.width*v.height {
+                let k=i*6
+                samples.push(SeededMcpFrameSample{rgb:words[k],kind:words[k+1].to_u8(),owner_id:"${words[k+2]}",material:words[k+3].to_u8(),depth_bits:"${words[k+4]}",distance_bits:"${words[k+5]}"})
+            }
+            return mcp.Tool.Result.structured(SeededMcpFrame{width:r.width,height:r.height,tick:"${r.tick}",visible:r.visible,unresolved:r.unresolved,samples:move samples}) ?? mcp.Tool.Result.error("seeded frame encoding failed")
+        },
+        "pick"=>{
+            let .Some(camera)=a.perspective else {return mcp.Tool.Result.error("explicit camera required")}
+            let .Some(p)=a.pixel else {return mcp.Tool.Result.error("explicit pixel required")}
+            let v=vloodx.voxel.perspective_host_view(camera)
+            if !vloodx.voxel.perspective_host_json_valid(v) {return mcp.Tool.Result.error("invalid bounded native camera")}
+            let .Some(h)=vloodx.voxel.seeded_perspective_pick(w,v,p.x,p.y) else {return mcp.Tool.Result.error("native pick rejected")}
+            return mcp.Tool.Result.structured(SeededMcpPick{kind:h.kind,x:h.x,y:h.y,z:h.z,id:"${h.id}",material:h.material,depth_m:h.depth_m,distance_m:h.distance_m,nx:h.nx,ny:h.ny,nz:h.nz}) ?? mcp.Tool.Result.error("pick encoding failed")
+        },
+        "player_probe"=>{
+            let .Some(p)=a.player else {return mcp.Tool.Result.error("explicit caller-owned player state required")}
+            return mcp.Tool.Result.structured(SeededMcpProbe{mask:vloodx.chunks.seeded_player_overlap(w,p.x,p.y,p.z)}) ?? mcp.Tool.Result.error("player probe encoding failed")
+        },
+        "player_step"=>{
+            let .Some(p)=a.player else {return mcp.Tool.Result.error("explicit caller-owned player state required")}
+            let .Some(out)=vloodx.chunks.seeded_player_step(w,p,a.dx,a.dy,a.jump,a.sprint) else {return mcp.Tool.Result.error("native player step rejected")}
+            return mcp.Tool.Result.structured(out) ?? mcp.Tool.Result.error("player encoding failed")
+        },
+        "player_put"=>{
+            let .Some(p)=a.player else {return mcp.Tool.Result.error("explicit caller-owned player state required")}
+            if a.material<1 || a.material>12 || !vloodx.chunks.seeded_player_put(mut w,p.x,p.y,p.z,a.x,a.y,a.z,a.material) {return mcp.Tool.Result.error("native player-safe placement rejected")}
+        },
+        _=>return mcp.Tool.Result.error("unknown seeded operation"),
+    }
+    mcp.Tool.Result.structured(seeded_mcp_stats(w)) ?? mcp.Tool.Result.error("seeded stats encoding failed")
+}
+pub fn execute_seeded(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result needs {std.tasks.Tasks} {
+    let .Ok(a)=try call.decode<SeededArgs>() else {return mcp.Tool.Result.error("invalid_seeded_arguments")}
+    let .Ok(doc)=try std.json.Doc.parse_bytes(call.arguments_raw) else {return mcp.Tool.Result.error("invalid_seeded_arguments")}
+    let raw=doc.root()
+    // Reject irrelevant known fields as well as unknown properties/null
+    // before dispatch. Each operation documents exactly what it consumes.
+    let allowed:Vec<str>=match a.op {
+        "status"|"step"=>[],
+        "create"=>["recipe","bounds","max_chunks"],
+        "close"=>["sha256"],
+        "availability"|"inspect"=>["x","y","z"],
+        "put"=>["x","y","z","material"],
+        "erase"=>["x","y","z","id"],
+        "rock_probe"=>["x","y","z","id","max_cells"],
+        "rock_relax"=>["x","y","z","id","max_cells","world_version","tick"],
+        "frame"=>["perspective"],
+        "pick"=>["perspective","pixel"],
+        "player_probe"=>["player"],
+        "player_step"=>["player","dx","dy","jump","sprint"],
+        "player_put"=>["player","x","y","z","material"],
+        "checkpoint_prepare"=>[],
+        "region_prepare"=>["bounds"],
+        "checkpoint_import_begin"|"region_import_begin"=>["bytes","sha256"],
+        "export_chunk"=>["transfer_id","offset"],
+        "import_append"=>["transfer_id","offset","text"],
+        "checkpoint_import_commit"|"transfer_abort"=>["transfer_id"],
+        "region_import_commit"=>["transfer_id","plan_sha256"],
+        _=>return mcp.Tool.Result.error("unknown seeded operation"),
+    }
+    for key in ["recipe","bounds","max_chunks","x","y","z","material","id","max_cells","world_version","tick","perspective","pixel","player","dx","dy","jump","sprint","transfer_id","offset","bytes","sha256","plan_sha256","text"] {
+        if raw.get(key).is_some() {
+            let accept=false
+            for name in allowed {if name==key {accept=true}}
+            if !accept {return mcp.Tool.Result.error("irrelevant seeded argument")}
+        }
+    }
+    if a.op=="availability" || a.op=="inspect" || a.op=="put" || a.op=="erase" || a.op=="player_put" || a.op=="rock_probe" || a.op=="rock_relax" {
+        if raw.get("x").is_none() || raw.get("y").is_none() || raw.get("z").is_none() {return mcp.Tool.Result.error("explicit world cell coordinates required")}
+    }
+    if a.op=="status" {return seeded_mcp_status(state)}
+    if a.op=="checkpoint_prepare"||a.op=="region_prepare"||a.op=="checkpoint_import_begin"||a.op=="region_import_begin"||a.op=="export_chunk"||a.op=="import_append"||a.op=="checkpoint_import_commit"||a.op=="region_import_commit"||a.op=="transfer_abort" {return seeded_transfer_op(mut state,a)}
+    if state.seeded_transfer.mode!=0 {return mcp.Tool.Result.error("seeded transfer active; finish or abort before another operation")}
+    if a.op=="create" {
+        if state.seeded.is_some() || a.max_chunks<1 || a.max_chunks>16 {return mcp.Tool.Result.error("one seeded world with 1..16 resident chunks allowed")}
+        let .Some(r)=a.recipe else {return mcp.Tool.Result.error("explicit terrain recipe required")}
+        if r.seed>9007199254740991 {return mcp.Tool.Result.error("MCP seed must be an exact JSON safe integer")}
+        let .Some(b)=a.bounds else {return mcp.Tool.Result.error("explicit resident bounds required")}
+        let .Some(w)=vloodx.chunks.seeded_session_new(r,b,a.max_chunks) else {return mcp.Tool.Result.error("native seeded world rejected")}
+        state.seeded=.Some(move w);return seeded_mcp_status(state)
+    }
+    if a.op=="close" {
+        let .Some(w)=state.seeded else {return mcp.Tool.Result.error("seeded world not active")}
+        let .Some(packet)=vloodx.chunks.seeded_session_save(w) else {return mcp.Tool.Result.error("native checkpoint unavailable")}
+        if transfer_digest(packet)!=a.sha256 {return mcp.Tool.Result.error("live checkpoint readback mismatch; world retained")}
+        state.seeded=.None;return seeded_mcp_status(state)
+    }
+    let .Some(w)=move state.seeded else {state.seeded=.None;return mcp.Tool.Result.error("seeded world not active")}
+    state.seeded=.None
+    let result=seeded_active_op(mut w,a)
+    state.seeded=.Some(move w)
+    result
+}

@@ -1,0 +1,291 @@
+namespace vloodx.chunks
+
+// One native sparse authority with a separate, bounded provenance ledger.
+// A visited chunk is not regenerated, even if edits made it empty. Cold
+// occupied pages remain ordinary caller-owned checkpoint packets.
+// IDs remain stable after first materialization; first-visit order still
+// controls the ordinary allocator. Global coordinate-derived IDs are not
+// part of this version.
+pub struct SeededSession {
+    priv recipe:TerrainRecipe
+    priv world:World
+    priv visited:Map<u64,bool>
+    priv surface_cache:Map<u64,SurfaceCacheEntry>
+    priv preview_cache:Option<SeededPreviewCache>
+    priv rgb_hint:Option<SeededRgbCacheKey>
+    priv rgb_cache:Option<SeededRgbCache>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SeededSessionSave {
+    version:u64
+    recipe:TerrainRecipe
+    visited:Vec<u64>
+    world:str
+}
+
+pub fn seeded_session_new(r:TerrainRecipe,b:RegionBounds,max_chunks:u64)->Option<SeededSession> {
+    if max_chunks<1 || max_chunks>16 {return .None}
+    let .Some(w)=terrain_initial_window(r,b,max_chunks) else {return .None}
+    let visited:Map<u64,bool>=Map.new()
+    for z in b.z0..b.z1+1 {for y in b.y0..b.y1+1 {for x in b.x0..b.x1+1 {
+        visited.insert(chunk_key(w,x*16,y*16,z*16),true)
+    }}}
+    .Some(SeededSession{recipe:r,world:move w,visited:move visited,surface_cache:Map.new(),preview_cache:.None,rgb_hint:.None,rgb_cache:.None})
+}
+
+pub fn seeded_session_get(s:SeededSession,x:u64,y:u64,z:u64)->Option<Cell> {get(s.world,x,y,z)}
+pub fn seeded_session_put(mut s:SeededSession,x:u64,y:u64,z:u64,material:u8)->bool {put(mut s.world,x,y,z,material)}
+pub fn seeded_session_erase(mut s:SeededSession,x:u64,y:u64,z:u64)->bool {erase(mut s.world,x,y,z)}
+pub fn seeded_session_stats(s:SeededSession)->Stats {stats(s.world)}
+pub fn seeded_session_recipe(s:SeededSession)->TerrainRecipe {s.recipe}
+// Only the existing sparse granular solver is admitted, not general fluid physics.
+pub fn seeded_session_step_granular(mut s:SeededSession)->bool {step_granular(mut s.world)}
+pub fn seeded_session_prepare(s:SeededSession,b:RegionBounds)->Option<RegionPlan> {prepare_region(s.world,b)}
+
+pub fn seeded_session_virgin(s:SeededSession,b:RegionBounds)->Option<Vec<ChunkCoord>> {
+    if !valid_region(s.world,b) || (b.x1-b.x0+1)*(b.y1-b.y0+1)*(b.z1-b.z0+1)>CHECKPOINT_CELLS/CHUNK_CELLS {return .None}
+    let result:Vec<ChunkCoord>=[]
+    for z in b.z0..b.z1+1 {for y in b.y0..b.y1+1 {for x in b.x0..b.x1+1 {
+        let c=ChunkCoord{x,y,z}
+        let key=chunk_key(s.world,x*16,y*16,z*16)
+        if !s.visited.contains(key) {result.push(c)}
+    }}}
+    if s.visited.len()+result.len()>MAX_PAGES {return .None}
+    .Some(move result)
+}
+
+// Stage the existing native authority without decoding its own serialized
+// checkpoint. Keep the checkpoint admission and rebuild canonical indexes,
+// exactly as the checkpoint loader does. No mutable cell storage is shared.
+priv fn seeded_stage_copy(w:World)->Option<World> {
+    if save_checkpoint(w).is_none() {return .None}
+    let .Some(copy)=new(w.width,w.depth,w.height,w.max_chunks) else {return .None}
+    copy.window=w.window
+    let keys=w.chunks.keys();keys.sort()
+    for key in keys {
+        let .Some(c)=w.chunks.get_view(key) else {return .None}
+        copy.chunks.insert(key,Chunk{cells:c.cells.clone(),occupied:c.occupied,dirty_version:c.dirty_version,state:c.state,last_active_tick:c.last_active_tick})
+        if c.state==1 {add_active(mut copy,key);copy.active_chunks+=1}
+    }
+    let active=w.active_cells.clone();active.sort()
+    for key in active {
+        let x=key%w.width
+        let y=key/w.width%w.depth
+        let z=key/(w.width*w.depth)
+        activate_cell(mut copy,x,y,z)
+        if !copy.active_cell_slots.contains(key) {return .None}
+    }
+    let pages=w.paged.keys();pages.sort()
+    for key in pages {
+        let .Some(p)=w.paged.get_view(key) else {return .None}
+        copy.paged.insert(key,PageMeta{sha256:p.sha256.clone(),occupied:p.occupied,heat_mj:p.heat_mj,moisture_mg:p.moisture_mg})
+    }
+    copy.paged_occupied=w.paged_occupied
+    copy.heat_resident_mj=w.heat_resident_mj
+    copy.heat_paged_mj=w.heat_paged_mj
+    copy.heat_input_mj=w.heat_input_mj
+    copy.heat_removed_mj=w.heat_removed_mj
+    copy.moisture_resident_mg=w.moisture_resident_mg
+    copy.moisture_paged_mg=w.moisture_paged_mg
+    copy.moisture_added_mg=w.moisture_added_mg
+    copy.moisture_removed_mg=w.moisture_removed_mg
+    copy.thermal_steps=w.thermal_steps
+    copy.thermal_pairs=w.thermal_pairs
+    copy.thermal_elapsed_ms=w.thermal_elapsed_ms
+    copy.occupied=w.occupied
+    copy.dirty_version=w.dirty_version
+    copy.tick=w.tick
+    copy.next_id=w.next_id
+    copy.last_moves=w.last_moves
+    copy.scanned=w.scanned
+    .Some(move copy)
+}
+
+pub fn seeded_session_switch(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>)->Option<RegionResult> {
+    let .Some(virgin)=seeded_session_virgin(s,b) else {return .None}
+    let .Some(candidate)=if virgin.len()==0 {seeded_stage_copy(s.world)} else {
+        let .Some(checkpoint)=save_checkpoint(s.world) else {return .None}
+        load_checkpoint(checkpoint)
+    } else {return .None}
+    let .Some(result)=switch_region(mut candidate,b,expected_version,expected_tick,token,packets) else {return .None}
+    for c in virgin {
+        let .Some(cells)=terrain_chunk(s.recipe,c) else {return .None}
+        for i in 0..CHUNK_CELLS {
+            let m=cells[i]
+            if m==0 {continue}
+            if !put(mut candidate,c.x*16+i%16,c.y*16+i/16%16,c.z*16+i/256,m) {return .None}
+        }
+    }
+    // Respect the existing bounded checkpoint admission before commit.
+    let visited:Map<u64,bool>=Map.new()
+    for key in s.visited.keys() {visited.insert(key,true)}
+    for c in virgin {visited.insert(chunk_key(candidate,c.x*16,c.y*16,c.z*16),true)}
+    let staged=SeededSession{recipe:s.recipe,world:move candidate,visited:move visited,surface_cache:Map.new(),preview_cache:.None,rgb_hint:.None,rgb_cache:.None}
+    if seeded_session_save(staged).is_none() {return .None}
+    result.world_version=staged.world.dirty_version
+    result.state=stream_stats(staged.world)
+    s.world=move staged.world
+    s.visited=move staged.visited
+    s.rgb_hint=.None;s.rgb_cache=.None
+    .Some(move result)
+}
+
+pub fn seeded_session_save(s:SeededSession)->Option<str> {
+    let .Some(world)=save_checkpoint(s.world) else {return .None}
+    let keys=s.visited.keys();keys.sort()
+    let payload=std.json.encode(SeededSessionSave{version:1,recipe:s.recipe,visited:move keys,world:move world})
+    let result=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
+    if std.bytes.of_str(result).len()>CHECKPOINT_BYTES*3 {return .None}
+    .Some(move result)
+}
+
+pub fn seeded_session_load(text:str)->Option<SeededSession> {
+    if std.bytes.of_str(text).len()>CHECKPOINT_BYTES*3 {return .None}
+    let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if env.sha256!=checkpoint_digest(env.payload) {return .None}
+    let p=try {std.json.decode<SeededSessionSave>(env.payload)?} catch {std.json.Bad{..}=>return .None}
+    if p.version!=1 || !valid_terrain_recipe(p.recipe) || p.visited.len()>MAX_PAGES {return .None}
+    let .Some(w)=load_checkpoint_for_seeded(p.world,.Some(p.recipe)) else {return .None}
+    if w.width!=p.recipe.width || w.depth!=p.recipe.depth || w.height!=p.recipe.height {return .None}
+    let .Some(b)=w.window else {return .None}
+    if (b.x1-b.x0+1)*(b.y1-b.y0+1)*(b.z1-b.z0+1)>CHECKPOINT_CELLS/CHUNK_CELLS {return .None}
+    let visited:Map<u64,bool>=Map.new()
+    let last=0u64;let first=true
+    for key in p.visited {
+        if key>=w.chunks_x*w.chunks_y*w.chunks_z || (!first && key<=last) {return .None}
+        first=false;last=key;visited.insert(key,true)
+    }
+    for key in w.chunks.keys() {if !visited.contains(key) {return .None}}
+    for key in w.paged.keys() {if !visited.contains(key) {return .None}}
+    for z in b.z0..b.z1+1 {for y in b.y0..b.y1+1 {for x in b.x0..b.x1+1 {
+        if !visited.contains(chunk_key(w,x*16,y*16,z*16)) {return .None}
+    }}}
+    .Some(SeededSession{recipe:p.recipe,world:move w,visited:move visited,surface_cache:Map.new(),preview_cache:.None,rgb_hint:.None,rgb_cache:.None})
+}
+
+test "seeded session generates virgin region and restores edited physical identities" {
+    let r=TerrainRecipe{version:1,seed:7,width:131072,depth:131072,height:512}
+    let a=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    let b=RegionBounds{x0:1,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,a,2) else {assert false;return}
+    let .Some(neighbor)=seeded_session_get(s,1,0,0) else {assert false;return}
+    assert neighbor.id!=0 && seeded_session_erase(mut s,0,0,0)
+    let .Some(stale)=seeded_session_prepare(s,b) else {assert false;return}
+    assert seeded_session_step_granular(mut s) && seeded_session_stats(s).tick==1
+    assert seeded_session_switch(mut s,b,stale.world_version,stale.tick,stale.token,[]).is_none()
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    let .Some(v)=seeded_session_virgin(s,b) else {assert false;return}
+    assert v.len()==1 && v[0].x==1 && plan.incoming.len()==0 && plan.outgoing.len()==1
+    assert seeded_session_switch(mut s,b,plan.world_version,plan.tick,"wrong",[]).is_none()
+    assert seeded_session_save(s)==.Some(before)
+    let .Some(switched)=seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]) else {assert false;return}
+    assert seeded_session_get(s,0,0,0).is_none()
+    let .Some(new_cell)=seeded_session_get(s,16,0,0) else {assert false;return}
+    assert new_cell.id!=0 && new_cell.id!=neighbor.id
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(restored)=seeded_session_load(saved) else {assert false;return}
+    assert seeded_session_save(restored)==.Some(saved) && seeded_session_stats(restored).tick==1
+    assert seeded_session_step_granular(mut restored) && seeded_session_stats(restored).tick==2
+    let .Some(return_plan)=seeded_session_prepare(restored,a) else {assert false;return}
+    let .Some(seen)=seeded_session_virgin(restored,a) else {assert false;return}
+    assert seen.len()==0 && return_plan.incoming.len()==1
+    let .Some(result)=seeded_session_switch(mut restored,a,return_plan.world_version,return_plan.tick,return_plan.token,[switched.outgoing[0].packet.clone()]) else {assert false;return}
+    assert seeded_session_get(restored,0,0,0)==.Some(empty_cell())
+    assert seeded_session_get(restored,1,0,0)==.Some(neighbor)
+    let .Some(again)=seeded_session_prepare(restored,b) else {assert false;return}
+    assert seeded_session_switch(mut restored,b,again.world_version,again.tick,again.token,[result.outgoing[0].packet.clone()]).is_some()
+    assert seeded_session_get(restored,16,0,0)==.Some(new_cell) && seeded_session_stats(restored).tick==2
+}
+
+
+test "seeded session preserves a completely erased chunk across travel and restart" {
+    let r=TerrainRecipe{version:1,seed:99,width:131072,depth:131072,height:512}
+    let a=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    let b=RegionBounds{x0:1,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,a,2) else {assert false;return}
+    for i in 0..CHUNK_CELLS {
+        let .Some(cell)=seeded_session_get(s,i%16,i/16%16,i/256) else {assert false;return}
+        if cell.material!=0 {assert seeded_session_erase(mut s,i%16,i/16%16,i/256)}
+    }
+    assert seeded_session_stats(s).occupied==0 && seeded_session_stats(s).allocated_chunks==0
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    assert plan.outgoing.len()==0
+    let .Some(switched)=seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]) else {assert false;return}
+    assert switched.outgoing.len()==0
+    let .Some(packet)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(packet) else {assert false;return}
+    let .Some(virgin)=seeded_session_virgin(copy,a) else {assert false;return}
+    let .Some(back)=seeded_session_prepare(copy,a) else {assert false;return}
+    assert virgin.len()==0 && back.incoming.len()==0
+    assert seeded_session_switch(mut copy,a,back.world_version,back.tick,back.token,[]).is_some()
+    assert seeded_session_stats(copy).occupied==0
+    for i in 0..CHUNK_CELLS {assert seeded_session_get(copy,i%16,i/16%16,i/256)==.Some(empty_cell())}
+}
+
+test "seeded session stage copy matches canonical checkpoint and isolates writes" {
+    let .Some(w)=new(64,16,32,4) else {assert false;return}
+    assert put(mut w,1,1,1,8) && put(mut w,17,1,16,2) && put(mut w,33,1,16,2)
+    assert add_heat(mut w,1,1,1,8000) && add_moisture(mut w,1,1,1,100)
+    let .Some(page)=evict_chunk(mut w,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    assert step_granular(mut w)
+    let .Some(saved)=save_checkpoint(w) else {assert false;return}
+    let .Some(reference)=load_checkpoint(saved) else {assert false;return}
+    let .Some(candidate)=seeded_stage_copy(w) else {assert false;return}
+    assert save_checkpoint(candidate)==.Some(saved.clone())
+    assert stats(candidate).active_cells==stats(reference).active_cells
+    assert stats(candidate).active_chunks==stats(reference).active_chunks
+    assert step_granular(mut candidate) && step_granular(mut reference)
+    assert save_checkpoint(candidate)==save_checkpoint(reference)
+    assert save_checkpoint(w)==.Some(saved.clone())
+    assert restore_chunk(mut candidate,page.clone()) && restore_chunk(mut reference,page.clone())
+    assert step_heat(mut candidate,100) && step_heat(mut reference,100)
+    assert save_checkpoint(candidate)==save_checkpoint(reference)
+    assert save_checkpoint(w)==.Some(saved)
+}
+
+// Public transport helpers retain the native sparse transaction semantics.
+// Region preview and short-buffer preflight never change authority.
+pub fn seeded_session_availability(s:SeededSession,x:u64,y:u64,z:u64)->RegionAvailability {
+    region_availability(s.world,x,y,z)
+}
+pub fn seeded_session_prepare_transport(s:SeededSession,b:RegionBounds)->Option<RegionPlan> {
+    if seeded_session_virgin(s,b).is_none() {return .None}
+    prepare_region_transport(s.world,b)
+}
+pub fn seeded_session_request_bound(s:SeededSession,r:RegionRequest)->u64 {
+    if seeded_session_virgin(s,r.bounds).is_none() {return 0}
+    region_request_bound(s.world,r)
+}
+pub fn seeded_session_switch_transport(mut s:SeededSession,r:RegionRequest)->Option<RegionResult> {
+    if seeded_session_request_bound(s,r)==0 {return .None}
+    seeded_session_switch(mut s,r.bounds,r.world_version,r.tick,r.token,r.packets)
+}
+
+
+test "seeded checkpoint resident quota is admitted before dense chunk allocation" {
+    let r=TerrainRecipe{version:1,seed:7,width:4096,depth:16,height:16}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:255,y1:0,z1:0}
+    // A sparse generic checkpoint can contain 256 allocated chunks even
+    // with one occupied cell each. It is valid for the generic loader and
+    // must not enter the seeded constructor or allocate that world on load.
+    let .Some(w)=new(r.width,r.depth,r.height,256) else {assert false;return}
+    for x in 0..256 {assert put(mut w,x*16,0,0,1)}
+    w.window=.Some(b)
+    let .Some(packet)=save_checkpoint(w) else {assert false;return}
+    let .Some(generic)=load_checkpoint(packet) else {assert false;return}
+    assert stats(generic).allocated_chunks==256
+    assert load_checkpoint_for_seeded(packet,.Some(r)).is_none()
+    let visited:Vec<u64>=[]
+    for k in 0..256 {visited.push(k)}
+    let payload=std.json.encode(SeededSessionSave{version:1,recipe:r,visited:move visited,world:move packet})
+    let cp=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
+    assert seeded_session_load(cp).is_none()
+    let small=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_new(r,small,17).is_none()
+    let .Some(valid)=seeded_session_new(r,small,16) else {assert false;return}
+    let .Some(saved)=seeded_session_save(valid) else {assert false;return}
+    assert seeded_session_load(saved).is_some()
+}

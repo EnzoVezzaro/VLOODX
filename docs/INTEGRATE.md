@@ -37,7 +37,7 @@ vloodx-agent setup claude
 ```
 
 For other MCP-capable clients, use the emitted command path and the bundled `agent/skills/vloodx-integrate/SKILL.md`. The setup helper only modifies the selected agent's configuration when explicitly invoked; it refuses an existing registration and preserves an existing skill. The helper records only a fingerprint of the registration it created. `vloodx-agent teardown codex|claude` removes only that unchanged local user-scope registration; edited, unrelated, missing or previous-version registrations are refused. Skills and installed runtime remain intact. Use the originating version’s helper to remove its registration before registering another version. Do not delete whole client configuration files.
-Current development source declares sixteen native MCP tools and 93 possible operations in `vloodx_world`; actual availability is per-world and input-specific. The versioned public release may expose fewer: use `tools/list` and `vloodx_capabilities` to discover the actual installed engine.
+Current development source declares seventeen native MCP tools and 93 possible operations in `vloodx_world`; actual availability is per-world and input-specific. The versioned public release may expose fewer: use `tools/list` and `vloodx_capabilities` to discover the actual installed engine.
 - `vloodx_simulate`: isolated deterministic 2D CPU scenario (12–128 per side, 0–600 steps).
 - `vloodx_world`: one isolated 3D scratch world per process. Create (1–64 per axis), put/erase one valid voxel, inspect, snapshot, step 1–5 ticks, configure an empty metric grid, start or stop ordinary weather, or request a bounded native framebuffer (`frame` up to 320×240, opt-in `frame_full` up to 1920×1080); also load ordinary scenario fixtures, move grid cells by stable ID, resize supported independent dry bodies or eligible bounded ordinary wet/mixed matter, inspect/move actual supported metric centers, and configure ordinary water/temperature. It calls the same native voxel core. Direct checkpoint/restore is available for supported dense, dry, mixed and owning oriented world state without prior history. No project file writes or arbitrary shell execution.
 - `vloodx_journal`: separate deterministic native GRID session with ordinary edits and steps, caller-owned save/restore JSON, and explicit publish of a reconstructed copy into the active world. It does not capture arbitrary existing scenarios/cube states.
@@ -427,3 +427,35 @@ or production frame-time claim. Native ordinary lattice water is
 occupied cube geometry, not arbitrary continuous water optics.
 
 See [native perspective geometry and indexed-render measurements](evidence/benchmarks/2026-12-29-native-perspective/README.md). The indexed renderer builds fresh material occupancy each admitted frame, preserves exact native hit samples, and does not retain stale rendered state. The [independent corrected qualification](evidence/benchmarks/2026-12-29-native-perspective/independent-qualification.md) records the preceding numeric contract; earlier indexed timings predate corrected numerical selection. The separate [current axial native direct-output measurements](evidence/benchmarks/2026-12-29-native-perspective/reusable-output-qualification.md#requalification-on-exact-axial-parameter-camera-parent) compare exact-size versus oversized C caller-owned buffers, not old indexed render speed or delivered FPS. Neither is a Full-HD frame-time guarantee, presented FPS, or global engine throughput claim.
+
+### Seeded sparse worlds (experimental)
+
+The native seeded-world SDK creates a bounded resident window in a much
+larger deterministic world. It exposes stable physical cell IDs, persistent
+edits, caller-owned cold pages and cached surface geometry. The initial
+implementation supports the existing sparse granular solver, not continuous
+mixed-material physics or an unlimited active world. See
+[Tidefall open-world integration](TIDEFALL-OPEN-WORLD.md#native-seeded-host)
+and the [external C consumer](../examples/sdk/seeded_consumer.c).
+
+The seeded C SDK also exposes `vloodx_seeded_player_put`: provide the current caller-owned feet pose and target cell; one native session operation rejects occupied, unavailable or player-overlapping placement. Rejected edits leave the checkpoint unchanged. Moving granular matter does not yet have reciprocal player contact.
+
+For display only, `vloodx_seeded_perspective_rgb_v1` writes exactly three
+RGB bytes per pixel into a caller-owned buffer, with the same six aggregate
+metadata words and quality flags as the full frame. A short buffer returns
+the required byte count without writing. Use the original full geometry
+API for audit/depth/identity frames or the native pick call for selection.
+
+
+The experimental `vloodx_seeded_perspective_tiles_v1` C entry writes the same six-word geometry receipt and six aggregate metadata words as the ordinary audited frame (flags 0 or 2 only). It requires exact-sized output and a fully resident finite seeded world with certified empty near plane; it returns zero without output writes on unsupported geometry. A short buffer reports the required word count. The existing DDA and packed RGB routes remain the default and are the fallback for partial or preview worlds.
+
+
+`vloodx_seeded_perspective_window_tiles_v1` exposes the native streamed-window path with flags 0/2 (actual frontier) or 4/6 (virgin preview). Same six-word audited frame and metadata; requires a fully available rectangular resident window with actual-air near rectangle and exact-sized output. A refused state returns zero without writes. The existing full-HD preview audit and RGB24 entrypoints automatically select the guarded hybrid when admissible, otherwise retain ordinary DDA. Unknown and historic cold storage retain their original meaning; this changes no world state.
+
+### Native seeded-world tool
+
+Development source exposes `vloodx_seeded` for one independent native 0.5 m seeded sparse authority (16 resident chunks), actual edits, ordinary granular stepping, player probe/step/placement, bounded diagnostic frames and exact real picks. Region and checkpoint bytes are transferred by the same native local MCP; the caller owns the page/checkpoint files and their durability. See the [seeded MCP contract](../agent/mcp/README.md#seeded-open-world-mcp-development-source) and [open-world qualification](TIDEFALL-OPEN-WORLD.md). The published v0.8.1 package does not yet contain this addition. Seeded loads reject resident quota/record counts above 16 before dense chunk allocation. MCP seed inputs and checkpoint import use JSON-safe integers; the status clock, version and movement counters use exact decimal strings. Native checkpoint and region packet text preserve full integer tokens.
+
+The seeded tool additionally exposes explicit bounded stone connectivity and whole-component 0.5 m lattice relaxation with the ordinary granular tick. The two additive C SDK functions are `vloodx_seeded_rock_probe_v1` and `vloodx_seeded_rock_relax_v1`; see the [seeded stone contract](../agent/mcp/README.md#bounded-native-stone-connectivity-and-lattice-relaxation). These are coarse terrain operations, not continuous rigid fracture or subvoxel disaggregation.
+
+For an unchanged Full HD display only, the additive `vloodx_seeded_perspective_rgb_memoized_v1` endpoint admits a bounded native RGB buffer after two identical successful requests. The native world version, residency and camera validate every reuse. Tick metadata remains current and the ordinary RGB endpoint is uncached. See [unchanged display memoization](TIDEFALL-OPEN-WORLD.md#exact-unchanged-display-memoization); no repeated pixels are counted as fresh simulation frames.

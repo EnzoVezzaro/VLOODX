@@ -1,0 +1,263 @@
+namespace vloodx.chunks
+
+// A bounded native 120 Hz walking controller over actual sparse cells.
+// Feet are the bottom-centre of a 0.56 x 0.56 x 1.8 m box. The caller
+// owns the returned player state; the controller never edits or steps
+// the voxel world. No swimming or rotating rigid-body claim.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SeededPlayerState {
+    pub x:f64
+    pub y:f64
+    pub z:f64
+    pub vx:f64
+    pub vy:f64
+    pub vz:f64
+    pub grounded:bool
+    pub unavailable:bool
+}
+priv fn player_position_valid(x:f64,y:f64,z:f64)->bool {
+    std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z) &&
+        std.f64.abs(x)<=1000000.0 && std.f64.abs(y)<=1000000.0 && std.f64.abs(z)<=1000000.0
+}
+// Bit 0 = real occupied cell, bit 1 = unavailable or out-of-world.
+// A frontier can stop travel, but it is not physical support or air.
+pub fn seeded_player_overlap(s:SeededSession,x:f64,y:f64,z:f64)->u8 {
+    if !player_position_valid(x,y,z) {return 2}
+    let w=s.world.width.to_f64()*0.5
+    let d=s.world.depth.to_f64()*0.5
+    let h=s.world.height.to_f64()*0.5
+    if x-0.28<0.0 || x+0.28>w || y-0.28<0.0 || y+0.28>d || z<0.0 || z+1.8>h {return 2}
+    let x0=((x-0.28)*2.0).floor().to_u64();let x1=((x+0.28)*2.0).ceil().to_u64()
+    let y0=((y-0.28)*2.0).floor().to_u64();let y1=((y+0.28)*2.0).ceil().to_u64()
+    let z0=(z*2.0).floor().to_u64();let z1=((z+1.8)*2.0).ceil().to_u64()
+    let mask=0u8
+    for k in z0..z1 {for j in y0..y1 {for i in x0..x1 {
+        if get(s.world,i,j,k) is .Some(c) {
+            if c.material!=0 {mask|=1}
+        }else{mask|=2}
+    }}}
+    mask
+}
+// Guard the actual caller-owned current body and target within one native
+// mutable session operation. Touching faces are allowed; positive overlap
+// is not. This does not claim dynamic world bodies collide with the player.
+pub fn seeded_player_put(mut s:SeededSession,px:f64,py:f64,pz:f64,x:u64,y:u64,z:u64,material:u8)->bool {
+    if material<1 || material>12 || seeded_player_overlap(s,px,py,pz)!=0 {return false}
+    let .Some(cell)=seeded_session_get(s,x,y,z) else {return false}
+    if cell.material!=0 {return false}
+    let a=x.to_f64()*0.5;let b=y.to_f64()*0.5;let c=z.to_f64()*0.5
+    if px-0.28<a+0.5 && px+0.28>a && py-0.28<b+0.5 && py+0.28>b && pz<c+0.5 && pz+1.8>c {return false}
+    seeded_session_put(mut s,x,y,z,material)
+}
+priv fn player_approach(a:f64,b:f64)->f64 {a+std.num.max(-0.2,std.num.min(0.2,b-a))}
+// The box moves less than one lattice cell along each axis. A clear start
+// and blocked endpoint can add exactly one new layer on that axis. Within
+// the fixed orthogonal footprint, that layer is either wholly clear for
+// the player or obstructed. The reference bisection therefore changes its
+// answer at the same floor/ceil transition as the original overlap query.
+// Keep the exact bisection arithmetic and fallback for other geometries.
+priv fn player_leading_index(value:f64,axis:u64,positive:bool)->f64 {
+    if positive {((value+if axis==2 {1.8}else{0.28})*2.0).ceil()}
+    else {((value-if axis==2 {0.0}else{0.28})*2.0).floor()}
+}
+pub fn seeded_player_step(s:SeededSession,state:SeededPlayerState,dx:f64,dy:f64,jump:bool,sprint:bool)->Option<SeededPlayerState> {
+    player_step_impl(s,state,dx,dy,jump,sprint,true)
+}
+pub fn seeded_player_step_reference(s:SeededSession,state:SeededPlayerState,dx:f64,dy:f64,jump:bool,sprint:bool)->Option<SeededPlayerState> {
+    player_step_impl(s,state,dx,dy,jump,sprint,false)
+}
+priv fn player_step_impl(s:SeededSession,state:SeededPlayerState,dx:f64,dy:f64,jump:bool,sprint:bool,fast:bool)->Option<SeededPlayerState> {
+    if !player_position_valid(state.x,state.y,state.z) || !std.f64.is_finite(dx) || !std.f64.is_finite(dy) || dx*dx+dy*dy>1.000001 ||
+        !std.f64.is_finite(state.vx) || !std.f64.is_finite(state.vy) || !std.f64.is_finite(state.vz) ||
+        std.f64.abs(state.vx)>6.0 || std.f64.abs(state.vy)>6.0 || std.f64.abs(state.vz)>20.0 {return .None}
+    if seeded_player_overlap(s,state.x,state.y,state.z)!=0 {return .None}
+    let pos:[f64;3]=[state.x,state.y,state.z]
+    let support=seeded_player_overlap(s,pos[0],pos[1],pos[2]-0.000001)
+    let pace=if sprint {6.0}else{4.0}
+    let vel:[f64;3]=[player_approach(state.vx,std.num.max(-1.0,std.num.min(1.0,dx))*pace),player_approach(state.vy,std.num.max(-1.0,std.num.min(1.0,dy))*pace),state.vz]
+    if jump && support&1!=0 && vel[2]<=0.0 {vel[2]=4.8}
+    let prior_z=vel[2]
+    vel[2]=std.num.max(-20.0,vel[2]-9.81/120.0)
+    let grounded=false;let unavailable=false
+    // The bounded step (<=0.167m on each axis) is shorter than a half-cell,
+    // so a solid cell cannot be traversed between two clear endpoints.
+    // Resolve X/Y/Z in fixed order, binary-searching the earliest contact.
+    for axis in 0..3 {
+        let start=pos[axis]
+        let delta=if axis==2 {(vel[axis]+prior_z)/240.0}else{vel[axis]/120.0}
+        pos[axis]=start+delta
+        let hit=seeded_player_overlap(s,pos[0],pos[1],pos[2])
+        if hit!=0 {
+            let lo=0.0;let hi=1.0
+            let start_layer=player_leading_index(start,axis,delta>0.0)
+            let end_layer=player_leading_index(pos[axis],axis,delta>0.0)
+            let one_layer=fast && delta!=0.0 && std.f64.abs(delta)<0.5 &&
+                end_layer-start_layer==(if delta>0.0 {1.0}else{-1.0})
+            for _ in 0..24 {
+                let mid=(lo+hi)*0.5
+                pos[axis]=start+delta*mid
+                let clear=if one_layer {player_leading_index(pos[axis],axis,delta>0.0)==start_layer}
+                    else {seeded_player_overlap(s,pos[0],pos[1],pos[2])==0}
+                if clear {lo=mid}else{hi=mid}
+            }
+            pos[axis]=start+delta*lo
+            vel[axis]=0.0
+            if hit&2!=0 {unavailable=true}
+            if axis==2 && delta<0.0 {
+                grounded=seeded_player_overlap(s,pos[0],pos[1],pos[2]-0.000001)&1!=0
+            }
+        }
+    }
+    if seeded_player_overlap(s,pos[0],pos[1],pos[2])!=0 {return .None}
+    .Some(SeededPlayerState{x:pos[0],y:pos[1],z:pos[2],vx:vel[0],vy:vel[1],vz:vel[2],grounded,unavailable})
+}
+
+priv fn player_fixture()->Option<SeededSession> {
+    let r=TerrainRecipe{version:1,seed:7,width:32,depth:16,height:16}
+    let a=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,a,2) else {return .None}
+    for z in 1..16 {for y in 0..16 {for x in 0..16 {
+        let .Some(c)=seeded_session_get(s,x,y,z) else {return .None}
+        if c.material!=0 && !seeded_session_erase(mut s,x,y,z) {return .None}
+    }}}
+    .Some(move s)
+}
+test "native seeded player falls, walks against an actual wall, jumps and responds to edits" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    for z in 1..7 {for y in 0..12 {assert seeded_session_put(mut s,5,y,z,1)}}
+    let p=SeededPlayerState{x:1.25,y:2.25,z:1.5,vx:0.0,vy:0.0,vz:0.0,grounded:false,unavailable:false}
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    for _ in 0..120 {
+        let .Some(next)=seeded_player_step(s,p,0.0,0.0,false,false) else {assert false;return}
+        p=next
+    }
+    assert p.grounded && std.f64.abs(p.z-0.5)<0.000001 && p.vz==0.0
+    for _ in 0..120 {
+        let .Some(next)=seeded_player_step(s,p,1.0,0.0,false,false) else {assert false;return}
+        p=next
+    }
+    assert p.grounded && p.vx==0.0 && std.f64.abs(p.x-2.22)<0.000001 && !p.unavailable
+    assert seeded_session_save(s)==.Some(before)
+    for z in 1..7 {for y in 0..12 {assert seeded_session_erase(mut s,5,y,z)}}
+    for _ in 0..48 {
+        let .Some(next)=seeded_player_step(s,p,1.0,0.0,false,false) else {assert false;return}
+        p=next
+    }
+    assert p.x>2.8
+    let .Some(jumped)=seeded_player_step(s,p,0.0,0.0,true,false) else {assert false;return}
+    assert jumped.z>p.z && jumped.vz>0.0 && !jumped.grounded
+    p=jumped
+    for _ in 0..160 {
+        let .Some(next)=seeded_player_step(s,p,0.0,0.0,false,false) else {assert false;return}
+        p=next
+    }
+    assert p.grounded && std.f64.abs(p.z-0.5)<0.000001
+}
+test "native seeded player distinguishes an unavailable frontier from a real floor" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let p=SeededPlayerState{x:7.6,y:2.25,z:0.5,vx:0.0,vy:0.0,vz:0.0,grounded:false,unavailable:false}
+    for _ in 0..120 {
+        let .Some(next)=seeded_player_step(s,p,1.0,0.0,false,false) else {assert false;return}
+        p=next
+    }
+    assert p.grounded && p.unavailable && std.f64.abs(p.x-7.72)<0.000001
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    assert seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]).is_some()
+    // The newly materialized region is not necessarily empty. Clear an
+    // ordinary passage before expecting the player to move beyond it.
+    for z in 1..8 {for y in 3..7 {for x in 16..21 {
+        let .Some(c)=seeded_session_get(s,x,y,z) else {assert false;return}
+        if c.material!=0 {assert seeded_session_erase(mut s,x,y,z)}
+    }}}
+    for _ in 0..30 {
+        let .Some(next)=seeded_player_step(s,p,1.0,0.0,false,false) else {assert false;return}
+        p=next
+    }
+    assert p.x>8.0 && !p.unavailable
+    // A removed floor cell cannot be restored by the controller.
+    let cx=(p.x*2.0).floor().to_u64()
+    for x in cx-1..cx+2 {for y in 3..7 {
+        if seeded_session_get(s,x,y,0) is .Some(c) {if c.material!=0 {assert seeded_session_erase(mut s,x,y,0)}}
+    }}
+    let .Some(fall)=seeded_player_step(s,p,0.0,0.0,false,false) else {assert false;return}
+    assert fall.z<p.z && !fall.grounded
+}
+
+
+test "native seeded player placement rejects body overlap and unavailable cells atomically" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_player_put(mut s,1.25,2.25,0.5,2,4,1,1)
+    assert !seeded_player_put(mut s,1.25,2.25,0.5,3,4,2,1)
+    assert !seeded_player_put(mut s,1.25,2.25,0.5,16,4,1,1)
+    assert !seeded_player_put(mut s,1.25,2.25,0.5,2,4,0,1)
+    assert !seeded_player_put(mut s,-1.0,2.25,0.5,4,4,1,1)
+    assert seeded_session_save(s)==.Some(before)
+    assert seeded_player_put(mut s,1.25,2.25,0.5,4,4,1,1)
+    assert seeded_player_overlap(s,1.25,2.25,0.5)==0
+    let .Some(cell)=seeded_session_get(s,4,4,1) else {assert false;return}
+    assert cell.material==1 && cell.id!=0
+    // At z=3.5 the feet may exactly touch the top of a placed cell.
+    assert seeded_player_put(mut s,2.25,3.25,3.5,4,6,6,1)
+    assert seeded_player_overlap(s,2.25,3.25,3.5)==0
+}
+
+
+pub fn seeded_player_state_equal(a:SeededPlayerState,b:SeededPlayerState)->bool {
+    std.f64.to_bits(a.x)==std.f64.to_bits(b.x) && std.f64.to_bits(a.y)==std.f64.to_bits(b.y) &&
+    std.f64.to_bits(a.z)==std.f64.to_bits(b.z) && std.f64.to_bits(a.vx)==std.f64.to_bits(b.vx) &&
+    std.f64.to_bits(a.vy)==std.f64.to_bits(b.vy) && std.f64.to_bits(a.vz)==std.f64.to_bits(b.vz) &&
+    a.grounded==b.grounded && a.unavailable==b.unavailable
+}
+test "native seeded player single-layer contact matches every reference bit" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    for z in 1..6 {for y in 0..16 {
+        assert seeded_session_put(mut s,5,y,z,1)
+    }}
+    for z in 1..5 {for x in 7..14 {assert seeded_session_put(mut s,x,8,z,1)}}
+    // Ceiling and one ordinary obstacle test the opposite vertical plane.
+    for y in 1..6 {for x in 1..4 {assert seeded_session_put(mut s,x,y,6,1)}}
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    let origins:[[f64;3];6]=[[1.25,2.25,0.5],[3.75,2.25,0.5],[7.6,2.25,0.5],[1.25,2.25,1.0],[0.3,0.3,0.5],[5.0,7.7,0.5]]
+    for origin in origins {
+        let p=SeededPlayerState{x:origin[0],y:origin[1],z:origin[2],vx:0.0,vy:0.0,vz:0.0,grounded:false,unavailable:false}
+        for i in 0..1200 {
+            let dirs:[[f64;2];6]=[[1.0,0.0],[0.0,1.0],[-1.0,0.0],[0.0,-1.0],[0.0,0.0],[0.6,0.8]]
+            let d=dirs[i/100%6]
+            let jump=i%120==0
+            let sprint=i%240<120
+            let .Some(a)=seeded_player_step_reference(s,p,d[0],d[1],jump,sprint) else {assert false;return}
+            let .Some(b)=seeded_player_step(s,p,d[0],d[1],jump,sprint) else {assert false;return}
+            assert seeded_player_state_equal(a,b)
+            p=b
+        }
+    }
+    assert seeded_session_save(s)==.Some(before)
+}
+
+test "native seeded player certified contact agrees near exact lattice planes" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    for z in 1..6 {for y in 0..16 {assert seeded_session_put(mut s,5,y,z,1)}}
+    for x in 7..15 {for y in 0..16 {assert seeded_session_put(mut s,x,y,6,1)}}
+    let positions:[f64;9]=[0.28,0.280000000001,1.22,1.25,2.219999999999,2.22,3.280000000001,7.719999999999,7.72]
+    let heights:[f64;6]=[0.5,0.500000000001,1.199999999999,1.2,1.200000000001,3.5]
+    let directions:[[f64;2];5]=[[1.0,0.0],[-1.0,0.0],[0.0,1.0],[0.0,-1.0],[0.6,0.8]]
+    let vzs:[f64;3]=[-20.0,0.0,20.0]
+    let checked=0u64
+    for x in positions {for y in positions {for z in heights {
+        if seeded_player_overlap(s,x,y,z)!=0 {continue}
+        for d in directions {for vz in vzs {
+            let p=SeededPlayerState{x,y,z,vx:d[0]*6.0,vy:d[1]*6.0,vz,grounded:false,unavailable:false}
+            let a=seeded_player_step_reference(s,p,d[0],d[1],false,true)
+            let b=seeded_player_step(s,p,d[0],d[1],false,true)
+            if a is .Some(ref) {
+                let .Some(actual)=b else {assert false;return}
+                assert seeded_player_state_equal(ref,actual)
+            }else{assert b.is_none()}
+            checked+=1
+        }}
+    }}}
+    assert checked>2000
+}

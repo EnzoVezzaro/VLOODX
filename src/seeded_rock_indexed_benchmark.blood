@@ -1,0 +1,76 @@
+namespace vloodx.seeded_rock_indexed_benchmark
+@derive(std.Json)
+priv struct Receipt {
+    cells:u64
+    sparse_ns:Vec<u64>
+    indexed_ns:Vec<u64>
+    adaptive_ns:Vec<u64>
+    relax_ns:u64
+    relax_ref_ns:Vec<u64>
+    relax_fast_ns:Vec<u64>
+    pre_checkpoint_sha256:str
+    post_checkpoint_sha256:str
+}
+pub fn main()->u8 needs {std.sys.Stdio} {
+    let recipe=vloodx.chunks.TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+    let .Some(top)=vloodx.chunks.terrain_height(recipe,65536,65536) else {return 1}
+    // High, fully available window of actual empty cells well above terrain.
+    let z0=(top/16)+4
+    let b=vloodx.chunks.RegionBounds{x0:4095,y0:4095,z0,x1:4096,y1:4096,z1:z0+3}
+    let receipts:Vec<Receipt>=[]
+    for dims in [[2u64,2,2],[8u64,8,8],[16u64,16,16]] {
+        let .Some(s)=vloodx.chunks.seeded_session_new(recipe,b,16) else {return 2}
+        let x0=65527u64;let y0=65527u64;let zz=z0*16+3
+        for z in zz..zz+dims[2] {for y in y0..y0+dims[1] {for x in x0..x0+dims[0] {
+            if !vloodx.chunks.seeded_session_put(mut s,x,y,z,1) {return 3}
+        }}}
+        let .Some(first)=vloodx.chunks.seeded_session_get(s,x0,y0,zz) else {return 4}
+        let .Some(cp)=vloodx.chunks.seeded_session_save(s) else {return 5}
+        let .Some(probe)=vloodx.chunks.seeded_rock_probe(s,x0,y0,zz,first.id,4096) else {return 6}
+        if !probe.can_relax || probe.cells.len()!=dims[0]*dims[1]*dims[2] {return 7}
+        let baseline=std.json.encode(probe)
+        let sparse:Vec<u64>=[];let indexed:Vec<u64>=[];let adaptive:Vec<u64>=[]
+        for i in 0..24 {
+            for k in 0..3 {
+                let mode=(i+k)%3
+                let t=std.perf.now_ns()
+                let .Some(out)=if mode==1 {vloodx.chunks.seeded_rock_probe_indexed(s,x0,y0,zz,first.id,4096)}else if mode==2 {vloodx.chunks.seeded_rock_probe(s,x0,y0,zz,first.id,4096)}else{vloodx.chunks.seeded_rock_probe_sparse(s,x0,y0,zz,first.id,4096)} else {return 8}
+                let dt=std.perf.now_ns()-t
+                if mode==1 {indexed.push(dt)}else if mode==2 {adaptive.push(dt)}else{sparse.push(dt)}
+                if std.json.encode(out)!=baseline {return 9}
+            }
+        }
+        if vloodx.chunks.seeded_session_save(s)!=.Some(cp.clone()) {return 10}
+        let relax_ref_ns:Vec<u64>=[];let relax_fast_ns:Vec<u64>=[]
+        for i in 0..6 {
+            let .Some(reference)=vloodx.chunks.seeded_session_load(cp) else {return 16}
+            let .Some(fast)=vloodx.chunks.seeded_session_load(cp) else {return 16}
+            for k in 0..2 {
+                if (i+k)%2==0 {
+                    let t=std.perf.now_ns()
+                    let .Some(out)=vloodx.chunks.seeded_rock_relax_reference(mut reference,x0,y0,zz,first.id,probe.world_version,probe.tick,4096) else {return 17}
+                    relax_ref_ns.push(std.perf.now_ns()-t)
+                    if out.moved!=probe.cells.len() {return 18}
+                }else{
+                    let t=std.perf.now_ns()
+                    let .Some(out)=vloodx.chunks.seeded_rock_relax(mut fast,x0,y0,zz,first.id,probe.world_version,probe.tick,4096) else {return 19}
+                    relax_fast_ns.push(std.perf.now_ns()-t)
+                    if out.moved!=probe.cells.len() {return 20}
+                }
+            }
+            if vloodx.chunks.seeded_session_save(reference)!=vloodx.chunks.seeded_session_save(fast) {return 21}
+        }
+        let t=std.perf.now_ns()
+        let .Some(r)=vloodx.chunks.seeded_rock_relax(mut s,x0,y0,zz,first.id,probe.world_version,probe.tick,4096) else {return 11}
+        let relax=std.perf.now_ns()-t
+        if r.moved!=probe.cells.len() {return 12}
+        for c in probe.cells {
+            let .Some(new)=vloodx.chunks.seeded_session_get(s,c.x,c.y,c.z-1) else {return 13}
+            if new.id!=c.id || new.material!=1 {return 14}
+        }
+        let .Some(after)=vloodx.chunks.seeded_session_save(s) else {return 15}
+        receipts.push(Receipt{cells:r.moved,sparse_ns:move sparse,indexed_ns:move indexed,adaptive_ns:move adaptive,relax_ns:relax,relax_ref_ns:move relax_ref_ns,relax_fast_ns:move relax_fast_ns,pre_checkpoint_sha256:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(cp))),post_checkpoint_sha256:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(after)))})
+    }
+    std.sys.Stdio.write_out("${std.json.encode(receipts)}\n") ?? ()
+    0
+}
