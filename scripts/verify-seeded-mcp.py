@@ -376,11 +376,70 @@ def sdk_idle_rock_steps(path,packet,version,tick,receipts,max_cells,max_moves):
         assert destroy(ctx)==1
 
 
+def verify_living_matter(server, sdk):
+    c = Client(server)
+    try:
+        b = dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create", recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        assert c.tool("gravity_get")["gravity_m_s2"] == 9.81
+        c.tool("gravity_set",fail=True)
+        c.tool("gravity_set",fail=True,gravity_m_s2=-1)
+        assert c.tool("gravity_set",gravity_m_s2=0)["gravity_m_s2"] == 0
+        xyz=dict(x=7,y=7,z=12)
+        old=c.tool("inspect",**xyz)
+        if old["material"]: c.tool("erase",**xyz,id=old["id"])
+        c.tool("put",**xyz,material=1)
+        native=c.tool("inspect",**xyz)
+        c.tool("fragment_break",fail=True,**xyz,id=native["id"],normal=[0,0,0])
+        stats=c.tool("fragment_break",**xyz,id=native["id"],normal=[1,0,0])
+        assert stats["pieces"]==8 and stats["volume_units"]==512 and stats["ticks"]=="0"
+        assert c.tool("inspect",**xyz)["material"]==0
+        assert c.tool("fragment_step")["ticks"]=="1"
+        assert c.tool("fragment_stats")["volume_units"]==512
+        packet=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()))
+            U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            grav=bind("vloodx_seeded_gravity_get",C.c_uint32,U,C.POINTER(C.c_double),N)
+            setgrav=bind("vloodx_seeded_gravity_set",C.c_uint32,U,C.c_double)
+            inspect=bind("vloodx_seeded_fragment_stats",U,U,C.POINTER(U),N)
+            step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144)
+            assert ctx
+            try:
+                raw=packet.encode("ascii")
+                h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw))
+                assert h
+                out=(C.c_double*1)()
+                assert grav(h,out,1)==1 and out[0]==0
+                assert setgrav(h,-1)==0
+                assert setgrav(h,1.62)==1 and grav(h,out,1)==1 and out[0]==1.62
+                assert c.tool("gravity_set",gravity_m_s2=1.62)["gravity_m_s2"]==1.62
+                receipt=(U*4)()
+                assert inspect(h,receipt,4)==4 and tuple(receipt)==(1,8,512,1)
+                assert step(h)==1 and c.tool("fragment_step")["ticks"]=="2"
+                n=save(h,None,0)
+                data=(C.c_uint8*n)()
+                assert save(h,data,n)==n
+                assert bytes(data).decode("ascii")==export(c,"checkpoint_prepare")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
     p.add_argument("--sdk", type=pathlib.Path)
     args = p.parse_args()
+    verify_living_matter(args.server,args.sdk)
     first = Client(args.server)
     second = None
     try:

@@ -12,11 +12,38 @@ pub struct SeededViewIndex {
     priv height:u64
     priv material:Vec<u8>
     priv ids:Vec<u64>
+    priv moisture:Vec<u32>
+    priv ecology:Vec<u32>
     priv brick_width:u64
     priv brick_depth:u64
     priv empty_bricks:Vec<u8>
     priv empty_chunks:Vec<u8>
+    priv fragments:Vec<SeededViewFragment>
+    priv fragment_bounds:Option<SeededViewFragmentBounds>
 }
+@derive(Copy)
+pub struct SeededViewFragment {
+    pub piece:SeededFragment
+    pub resident:bool
+    pub lo:vloodx.contact3d.Vec3
+    pub hi:vloodx.contact3d.Vec3
+}
+@derive(Copy)
+pub struct SeededViewFragmentBounds {
+    pub lo:vloodx.contact3d.Vec3
+    pub hi:vloodx.contact3d.Vec3
+}
+pub fn seeded_view_fragment(s:SeededSession,i:u64)->Option<SeededViewFragment> {
+    let .Some(f)=seeded_fragment(s,i) else {return .None}
+    let edge=seeded_fragment_edge(f)
+    .Some(SeededViewFragment{piece:f,resident:seeded_fragment_visible(s,i).is_some(),
+        lo:vloodx.contact3d.v(f.x,f.y,f.z),hi:vloodx.contact3d.v(f.x+edge,f.y+edge,f.z+edge)})
+}
+pub fn seeded_view_fragment_at(index:SeededViewIndex,i:u64)->Option<SeededViewFragment> {
+    if i>=index.fragments.len() {return .None}
+    .Some(index.fragments[i])
+}
+pub fn seeded_view_fragment_bounds(index:SeededViewIndex)->Option<SeededViewFragmentBounds> {index.fragment_bounds}
 @derive(Copy)
 pub struct SeededViewCell {pub material:u8,pub id:u64}
 pub fn seeded_view_index(s:SeededSession)->Option<SeededViewIndex> {seeded_view_index_with_bricks(s,false)}
@@ -31,6 +58,8 @@ pub fn seeded_view_index_with_hierarchy(s:SeededSession,certify:bool,coarse:bool
     if count==0 || count>CHECKPOINT_CELLS {return .None}
     let material:Vec<u8>=Vec.filled(count,255u8)
     let ids:Vec<u64>=Vec.filled(count,0u64)
+    let moisture:Vec<u32>=Vec.filled(count,0u32)
+    let ecology:Vec<u32>=Vec.filled(count,0u32)
     for cz in b.z0..b.z1+1 {for cy in b.y0..b.y1+1 {for cx in b.x0..b.x1+1 {
         let key=(cz*s.world.chunks_y+cy)*s.world.chunks_x+cx
         if s.world.paged.contains(key) {continue}
@@ -45,6 +74,7 @@ pub fn seeded_view_index_with_hierarchy(s:SeededSession,certify:bool,coarse:bool
                 for lx in 0..nx {
                     material[start+lx]=c.cells[source+lx].material
                     ids[start+lx]=c.cells[source+lx].id
+                    moisture[start+lx]=c.cells[source+lx].moisture_mg
                 }
             }}
         } else {
@@ -75,7 +105,24 @@ pub fn seeded_view_index_with_hierarchy(s:SeededSession,certify:bool,coarse:bool
             empty_chunks.push(if clear {1u8}else{0u8})
         }}}
     }
-    .Some(SeededViewIndex{x0,y0,z0,width,depth,height,material:move material,ids:move ids,brick_width:bw,brick_depth:bd,empty_bricks:move empty_bricks,empty_chunks:move empty_chunks})
+    for e in s.ecology.records {
+        if e.detached || e.x<x0 || e.y<y0 || e.z<z0 || e.x>=x0+width || e.y>=y0+depth || e.z>=z0+height {continue}
+        let i=((e.z-z0)*depth+e.y-y0)*width+e.x-x0
+        if material[i]!=8 || ids[i]!=e.id {continue}
+        ecology[i]=e.depression_um.to_u32()|(if e.burning {65536u32}else{0u32})|(if e.char_mg>0 {131072u32}else{0u32})
+    }
+    let fragments:Vec<SeededViewFragment>=[]
+    let fragment_bounds:Option<SeededViewFragmentBounds>=.None
+    for i in 0..seeded_fragment_count(s) {
+        let .Some(f)=seeded_view_fragment(s,i) else {return .None}
+        if fragment_bounds is .Some(b) {
+            fragment_bounds=.Some(SeededViewFragmentBounds{
+                lo:vloodx.contact3d.v(std.num.min(b.lo.x,f.lo.x),std.num.min(b.lo.y,f.lo.y),std.num.min(b.lo.z,f.lo.z)),
+                hi:vloodx.contact3d.v(std.num.max(b.hi.x,f.hi.x),std.num.max(b.hi.y,f.hi.y),std.num.max(b.hi.z,f.hi.z))})
+        }else{fragment_bounds=.Some(SeededViewFragmentBounds{lo:f.lo,hi:f.hi})}
+        fragments.push(f)
+    }
+    .Some(SeededViewIndex{x0,y0,z0,width,depth,height,material:move material,ids:move ids,moisture:move moisture,ecology:move ecology,brick_width:bw,brick_depth:bd,empty_bricks:move empty_bricks,empty_chunks:move empty_chunks,fragments:move fragments,fragment_bounds})
 }
 pub fn seeded_view_cell(index:SeededViewIndex,x:u64,y:u64,z:u64)->Option<SeededViewCell> {
     if x<index.x0 || y<index.y0 || z<index.z0 || x>=index.x0+index.width || y>=index.y0+index.depth || z>=index.z0+index.height {return .None}
@@ -178,4 +225,14 @@ test "native seeded optical shell includes every diagonal entry without modifyin
         assert ids.contains(c.id)==exposed
     }}}
     assert seeded_session_save(s)==.Some(before)
+}
+
+@derive(Copy)
+pub struct SeededViewSurface {pub moisture_mg:u32,pub depression_m:f64,pub burning:bool,pub charred:bool}
+pub fn seeded_view_surface(index:SeededViewIndex,x:u64,y:u64,z:u64,id:u64)->Option<SeededViewSurface> {
+    if x<index.x0 || y<index.y0 || z<index.z0 || x>=index.x0+index.width || y>=index.y0+index.depth || z>=index.z0+index.height {return .None}
+    let i=((z-index.z0)*index.depth+y-index.y0)*index.width+x-index.x0
+    if index.material[i]!=8 || index.ids[i]!=id {return .None}
+    let e=index.ecology[i]
+    .Some(SeededViewSurface{moisture_mg:index.moisture[i],depression_m:(e&65535).to_f64()/1000000.0,burning:e&65536!=0,charred:e&131072!=0})
 }

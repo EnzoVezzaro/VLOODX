@@ -8,6 +8,7 @@ namespace vloodx.chunks
 // part of this version.
 pub struct SeededSession {
     priv recipe:TerrainRecipe
+    priv gravity_m_s2:f64
     priv world:World
     priv visited:Map<u64,bool>
     priv surface_cache:Map<u64,SurfaceCacheEntry>
@@ -39,11 +40,32 @@ priv struct SeededSessionSaveV2 {
     fragments:SeededFragmentState
     ecology:EcologyState
 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SeededSessionSaveV3 {
+    version:u64
+    recipe:TerrainRecipe
+    visited:Vec<u64>
+    world:str
+    fragments:SeededFragmentState
+    ecology:EcologyState
+    gravity_m_s2:f64
+}
+pub fn seeded_session_gravity(s:SeededSession)->f64 {s.gravity_m_s2}
+priv fn seeded_gravity_valid(g:f64)->bool {std.f64.is_finite(g) && g>=0.0 && g<=100.0}
+pub fn seeded_session_set_gravity(mut s:SeededSession,g:f64)->bool {
+    if !seeded_gravity_valid(g) {return false}
+    let value=if g==0.0 {0.0}else{g}
+    if value==s.gravity_m_s2 {return true}
+    if s.world.dirty_version>=9223372036854775807 {return false}
+    s.gravity_m_s2=value;s.world.dirty_version+=1;s.rock_idle=.None
+    true
+}
 priv fn ecology_copy(e:EcologyState)->EcologyState {
     EcologyState{revision:e.revision,records:e.records.clone(),infiltrated_water_mg:e.infiltrated_water_mg,
         water_parcels:e.water_parcels,soil_heat_mj:e.soil_heat_mj,environment_heat_mj:e.environment_heat_mj}
 }
-priv fn seeded_extended(s:SeededSession)->bool {s.fragments.next>1 || s.ecology.revision>0}
+priv fn seeded_extended(s:SeededSession)->bool {s.fragments.next>1 || s.ecology.revision>0 || s.gravity_m_s2!=9.81}
 
 pub fn seeded_session_new(r:TerrainRecipe,b:RegionBounds,max_chunks:u64)->Option<SeededSession> {
     if max_chunks<1 || max_chunks>16 {return .None}
@@ -52,7 +74,7 @@ pub fn seeded_session_new(r:TerrainRecipe,b:RegionBounds,max_chunks:u64)->Option
     for z in b.z0..b.z1+1 {for y in b.y0..b.y1+1 {for x in b.x0..b.x1+1 {
         visited.insert(chunk_key(w,x*16,y*16,z*16),true)
     }}}
-    .Some(SeededSession{recipe:r,world:move w,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_empty(),ecology:ecology_new()})
+    .Some(SeededSession{recipe:r,gravity_m_s2:9.81,world:move w,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_empty(),ecology:ecology_new()})
 }
 
 pub fn seeded_session_get(s:SeededSession,x:u64,y:u64,z:u64)->Option<Cell> {get(s.world,x,y,z)}
@@ -65,6 +87,11 @@ pub fn seeded_session_stats(s:SeededSession)->Stats {stats(s.world)}
 pub fn seeded_session_recipe(s:SeededSession)->TerrainRecipe {s.recipe}
 // Only the existing sparse granular solver is admitted, not general fluid physics.
 pub fn seeded_session_step_granular(mut s:SeededSession)->bool {
+    if s.gravity_m_s2==0.0 {
+        if !advance_tick(mut s.world) {return false}
+        s.world.last_moves=0;s.world.scanned=0
+        return true
+    }
     if s.fragments.pieces.len()==0 {return step_granular(mut s.world)}
     let blocked:Vec<u64>=[]
     for f in s.fragments.pieces {
@@ -173,7 +200,7 @@ pub fn seeded_session_switch_stage_mode(mut s:SeededSession,b:RegionBounds,expec
     let visited:Map<u64,bool>=Map.new()
     for key in s.visited.keys() {visited.insert(key,true)}
     for c in virgin {visited.insert(chunk_key(candidate,c.x*16,c.y*16,c.z*16),true)}
-    let staged=SeededSession{recipe:s.recipe,world:move candidate,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_copy(s.fragments),ecology:ecology_copy(s.ecology)}
+    let staged=SeededSession{recipe:s.recipe,gravity_m_s2:s.gravity_m_s2,world:move candidate,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_copy(s.fragments),ecology:ecology_copy(s.ecology)}
     if !fragment_state_valid(staged) || !ecology_validate(staged,staged.ecology) || !seeded_checkpoint_admit(staged,mode>=3 && virgin.len()!=0 && s.world.occupied>=CHUNK_CELLS) {return .None}
     result.world_version=staged.world.dirty_version
     result.state=stream_stats(staged.world)
@@ -210,7 +237,10 @@ pub fn seeded_checkpoint_envelope_bound(s:SeededSession)->Option<u64> {seeded_ch
 pub fn seeded_session_save(s:SeededSession)->Option<str> {
     let .Some(world)=save_checkpoint(s.world) else {return .None}
     let keys=s.visited.keys();keys.sort()
-    let payload=if seeded_extended(s) {
+    let payload=if s.gravity_m_s2!=9.81 {
+        std.json.encode(SeededSessionSaveV3{version:3,recipe:s.recipe,visited:move keys,world:move world,
+            fragments:fragment_copy(s.fragments),ecology:ecology_copy(s.ecology),gravity_m_s2:s.gravity_m_s2})
+    }else if seeded_extended(s) {
         std.json.encode(SeededSessionSaveV2{version:2,recipe:s.recipe,visited:move keys,world:move world,
             fragments:fragment_copy(s.fragments),ecology:ecology_copy(s.ecology)})
     }else{std.json.encode(SeededSessionSave{version:1,recipe:s.recipe,visited:move keys,world:move world})}
@@ -224,14 +254,18 @@ pub fn seeded_session_load(text:str)->Option<SeededSession> {
     let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
     if env.sha256!=checkpoint_digest(env.payload) {return .None}
     let p=try {std.json.decode<SeededSessionSave>(env.payload)?} catch {std.json.Bad{..}=>{
-        let ext=try {std.json.decode<SeededSessionSaveV2>(env.payload)?} catch {std.json.Bad{..}=>return .None}
+        let ext=try {std.json.decode<SeededSessionSaveV2>(env.payload)?} catch {std.json.Bad{..}=>{
+            let v3=try {std.json.decode<SeededSessionSaveV3>(env.payload)?} catch {std.json.Bad{..}=>return .None}
+            if v3.version!=3 || !seeded_gravity_valid(v3.gravity_m_s2) {return .None}
+            return seeded_session_restore(SeededSessionSave{version:1,recipe:v3.recipe,visited:move v3.visited,world:move v3.world},move v3.fragments,move v3.ecology,v3.gravity_m_s2)
+        }}
         if ext.version!=2 {return .None}
-        return seeded_session_restore(SeededSessionSave{version:1,recipe:ext.recipe,visited:move ext.visited,world:move ext.world},move ext.fragments,move ext.ecology)
+        return seeded_session_restore(SeededSessionSave{version:1,recipe:ext.recipe,visited:move ext.visited,world:move ext.world},move ext.fragments,move ext.ecology,9.81)
     }}
-    seeded_session_restore(move p,fragment_empty(),ecology_new())
+    seeded_session_restore(move p,fragment_empty(),ecology_new(),9.81)
 }
-priv fn seeded_session_restore(move p:SeededSessionSave,move fragments:SeededFragmentState,move ecology:EcologyState)->Option<SeededSession> {
-    if p.version!=1 || !valid_terrain_recipe(p.recipe) || p.visited.len()>MAX_PAGES {return .None}
+priv fn seeded_session_restore(move p:SeededSessionSave,move fragments:SeededFragmentState,move ecology:EcologyState,gravity_m_s2:f64)->Option<SeededSession> {
+    if !seeded_gravity_valid(gravity_m_s2) || p.version!=1 || !valid_terrain_recipe(p.recipe) || p.visited.len()>MAX_PAGES {return .None}
     let .Some(w)=load_checkpoint_for_seeded(p.world,.Some(p.recipe)) else {return .None}
     if w.width!=p.recipe.width || w.depth!=p.recipe.depth || w.height!=p.recipe.height {return .None}
     let .Some(b)=w.window else {return .None}
@@ -247,7 +281,7 @@ priv fn seeded_session_restore(move p:SeededSessionSave,move fragments:SeededFra
     for z in b.z0..b.z1+1 {for y in b.y0..b.y1+1 {for x in b.x0..b.x1+1 {
         if !visited.contains(chunk_key(w,x*16,y*16,z*16)) {return .None}
     }}}
-    let s=SeededSession{recipe:p.recipe,world:move w,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:move fragments,ecology:move ecology}
+    let s=SeededSession{recipe:p.recipe,gravity_m_s2,world:move w,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:move fragments,ecology:move ecology}
     if !fragment_state_valid(s) || !ecology_validate(s,s.ecology) {return .None}
     .Some(move s)
 }

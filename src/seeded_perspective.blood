@@ -48,16 +48,22 @@ priv fn seeded_view_trace(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stat
     let count=vloodx.chunks.seeded_fragment_count(s)
     if count==0 {return hit}
     let limit=if hit.depth_m>=0.0 {hit.depth_m}else{view.far_m}
+    if index is .Some(ix) {
+        if vloodx.chunks.seeded_view_fragment_bounds(ix) is .Some(b) {
+            if ray_box_interval(view.origin_m,ray.q,b.lo,b.hi,view.near_m,limit).is_none() {return hit}
+        }
+    }
     for i in 0..count {
-        let .Some(f)=vloodx.chunks.seeded_fragment_visible(s,i) else {continue}
-        let edge=vloodx.chunks.seeded_fragment_edge(f)
-        let lo=vloodx.contact3d.v(f.x,f.y,f.z)
-        let hi=vloodx.contact3d.v(f.x+edge,f.y+edge,f.z+edge)
-        let .Some(part)=ray_box_interval(view.origin_m,ray.q,lo,hi,view.near_m,limit) else {continue}
+        let .Some(box)=if index is .Some(ix) {vloodx.chunks.seeded_view_fragment_at(ix,i)}else{vloodx.chunks.seeded_view_fragment(s,i)} else {continue}
+        // A cold fragment remains optical matter, not a selectable body.
+        // Unknown storage still occludes it until the journal resolves it.
+        if !box.resident && preview.is_none() {continue}
+        let f=box.piece
+        let .Some(part)=ray_box_interval(view.origin_m,ray.q,box.lo,box.hi,view.near_m,limit) else {continue}
         if part.enter<limit || (part.enter==limit && hit.kind==0) {
             limit=part.enter
-            hit=SeededViewHit{kind:1,x:(f.x*2.0).floor().to_u64(),y:(f.y*2.0).floor().to_u64(),z:(f.z*2.0).floor().to_u64(),
-                id:f.id,material:f.material,depth_m:part.enter,distance_m:part.enter*ray.scale,nx:part.normal.x,ny:part.normal.y,nz:part.normal.z}
+            hit=SeededViewHit{kind:if box.resident {1u8}else{3u8},x:(f.x*2.0).floor().to_u64(),y:(f.y*2.0).floor().to_u64(),z:(f.z*2.0).floor().to_u64(),
+                id:if box.resident {f.id}else{0u64},material:f.material,depth_m:part.enter,distance_m:part.enter*ray.scale,nx:part.normal.x,ny:part.normal.y,nz:part.normal.z}
         }
     }
     hit
@@ -175,7 +181,9 @@ priv fn seeded_view_trace_from(s:vloodx.chunks.SeededSession,stats:vloodx.chunks
             let lo=lattice_point(x,y,z,pitch,1)
             let hi=lattice_point(x+1,y+1,z+1,pitch,1)
             if kind==1 && material==8 {
-                hi.z-=vloodx.chunks.seeded_session_depression(s,x.to_u64(),y.to_u64(),z.to_u64())
+                if index is .Some(ix) {
+                    if vloodx.chunks.seeded_view_surface(ix,x.to_u64(),y.to_u64(),z.to_u64(),id) is .Some(e) {hi.z-=e.depression_m}
+                }else{hi.z-=vloodx.chunks.seeded_session_depression(s,x.to_u64(),y.to_u64(),z.to_u64())}
             }
             if ray_box_interval(origin,q,lo,hi,view.near_m,view.far_m) is .Some(hit) {
                 return SeededViewHit{kind,x:x.to_u64(),y:y.to_u64(),z:z.to_u64(),id,material,depth_m:hit.enter,distance_m:hit.enter*ray.scale,nx:hit.normal.x,ny:hit.normal.y,nz:hit.normal.z}
@@ -202,6 +210,15 @@ priv fn seeded_view_pixel(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stat
     let hit=seeded_view_trace(s,stats,index,preview,skip_size,view,ray)
     let pixel=seeded_hit_pixel(view,ray,hit)
     if hit.kind==1 && hit.material==8 {
+        if index is .Some(ix) {
+            if vloodx.chunks.seeded_view_surface(ix,hit.x,hit.y,hit.z,hit.id) is .Some(e) {
+                if e.moisture_mg>0 {pixel.rgb=tint(pixel.rgb,256-std.num.min(76u64,e.moisture_mg.to_u64()/4))}
+                if e.burning {pixel.rgb=0xd25c17}
+                else if e.charred {pixel.rgb=tint(pixel.rgb,80)}
+                else if e.depression_m>0.0 {pixel.rgb=tint(pixel.rgb,210)}
+            }
+            return pixel
+        }
         if vloodx.chunks.seeded_session_get(s,hit.x,hit.y,hit.z) is .Some(c) {
             if c.id==hit.id && c.moisture_mg>0 {
                 pixel.rgb=tint(pixel.rgb,256-std.num.min(76u64,c.moisture_mg.to_u64()/4))
@@ -426,7 +443,7 @@ pub fn seeded_perspective_rgb(mut s:vloodx.chunks.SeededSession,view:Perspective
     // Full-HD only: actual and provisional optical tiles with exact fallback when the
     // certified near rectangle lies inside the current known-empty window.
     // Unsupported views fall through to the original macro DDA.
-    if show_preview && view.width*view.height>=2073600 && vloodx.chunks.seeded_fragment_count(s)==0 && !vloodx.chunks.seeded_session_has_ecology(s) {
+    if show_preview && view.width*view.height>=2073600 && vloodx.chunks.seeded_fragment_count(s)==0 && !vloodx.chunks.seeded_session_has_visual_ecology(s) {
         if seeded_perspective_preview_rgb_window_raster_tiles(mut s,view,mut output) is .Some(receipt) {return .Some(receipt)}
         if seeded_perspective_preview_rgb_window_projected(mut s,view,mut output) is .Some(receipt) {return .Some(receipt)}
     }
@@ -652,5 +669,34 @@ test "native seeded RGB24 is exact display transport without geometry copies" {
             }
         }
         assert vloodx.chunks.seeded_session_save(s)==.Some(cp)
+    }
+}
+
+test "native fragment optical index matches scalar and preserves dormant fragments on return" {
+    provide {std.tasks.PoolTasks} {
+        let r=vloodx.chunks.TerrainRecipe{version:1,seed:7,width:32,depth:16,height:16}
+        let both=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+        let a=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+        let .Some(s)=vloodx.chunks.seeded_session_new(r,both,2) else {assert false;return}
+        for x in 15..20 {for y in 6..9 {for z in 5..8 {
+            if vloodx.chunks.seeded_session_get(s,x,y,z) is .Some(c) {if c.material!=0 {assert vloodx.chunks.seeded_session_erase(mut s,x,y,z)}}
+        }}}
+        assert vloodx.chunks.seeded_session_put(mut s,17,7,6,1)
+        let .Some(rock)=vloodx.chunks.seeded_session_get(s,17,7,6) else {assert false;return}
+        assert vloodx.chunks.seeded_fragment_break(mut s,17,7,6,rock.id,-1.0,0.0,0.0)
+        let v=PerspectiveView{width:31,height:21,origin_m:vloodx.contact3d.v(7.75,3.625,3.125),forward:vloodx.contact3d.v(1.0,0.0,0.0),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:50.0,near_m:0.0,far_m:6.0,surface_materials:true,shadows:false}
+        let .Some(base)=seeded_perspective_reference(s,v) else {assert false;return}
+        let .Some(indexed)=seeded_perspective_parallel(s,v) else {assert false;return}
+        for i in 0..base.pixels.len() {assert seeded_pixel_equal(base.pixels[i],indexed.pixels[i])}
+        let center=10u64*31+15
+        let hit=base.pixels[center]
+        assert hit.kind==1 && hit.owner_id>=vloodx.chunks.FRAGMENT_BASE && hit.depth_m==0.75
+        let .Some(plan)=vloodx.chunks.seeded_session_prepare(s,a) else {assert false;return}
+        let .Some(eviction)=vloodx.chunks.seeded_session_switch(mut s,a,plan.world_version,plan.tick,plan.token,[]) else {assert false;return}
+        let words=Vec.filled(v.width*v.height*6,0u64)
+        assert seeded_perspective_preview_words_journal(mut s,v,eviction.outgoing,mut words).is_some()
+        assert words[center*6+1]==3 && words[center*6+2]==0 && words[center*6+3]==1 && words[center*6+4]==std.f64.to_bits(hit.depth_m)
+        let .Some(pick)=seeded_perspective_pick(s,v,15,10) else {assert false;return}
+        assert pick.kind==2 && pick.id==0
     }
 }

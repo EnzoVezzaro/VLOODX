@@ -49,3 +49,30 @@ Eight matched, interleaved runs (20 look frames and 20 frames after a round-trip
 ![Native Tidefall after a round-trip region switch and camera motion](screenshots/tidefall/native-returned-valley.png)
 
 These captures are from the native headless replay, not concept artwork and not proof of macOS display timing. The captured view contains actual terrain/material IDs and the live game's HUD.
+
+### Fragment visibility acceleration
+
+In eight interleaved runs of the native 480 × 270 fragment view benchmark (128 real fragments, 12 camera frames each), a frame-local immutable AABB index and conservative aggregate bounds reduced median-of-median render time from 115.84 ms to 19.39 ms (5.98×). Median nearest-rank p95 was 180.45 → 38.31 ms. Every frame's six-word pixel receipt, physical checkpoint hash and visible fragment pixel count matched the scalar baseline. This measures fragment-heavy rendering, not all scenes or external 60/120 FPS presentation. The bounds and fragment snapshots are derived, never persisted or used to change physics. A newly added regression also verifies that cold fragment matter remains visible without granting a selectable physical ID.
+
+Raw receipts: [benchmark JSON](../benchmarks/results/cloud-tidefall-fragment-optics-2026-12-31.json).
+
+### Native gravity and agent access
+
+The seeded session now persists a configurable downward gravity magnitude in SI units. Default Earth checkpoints retain the existing formats; nondefault gravity uses a new versioned envelope. Player and fragment acceleration use the same field. Zero gravity preserves free inertial motion and stops the discrete granular gravity step without stopping the clock. The negative-input, zero-field, Moon/Earth acceleration and exact save/load tests pass. This is not yet a vector field with arbitrary celestial bodies or a calibrated variable-gravity granular solver.
+
+The additive C SDK and local `vloodx_seeded` MCP operations expose gravity get/set, mineral/wood fragmentation and its 120 Hz step, footfall, vegetation heat, water infiltration and the bounded ecology step. A managed C client loaded the exact MCP checkpoint, changed gravity, advanced fragments, and returned the identical subsequent checkpoint. The existing seeded MCP and five SDK consumer paths passed. The explicit fragment and ecology steps have different time domains; a unified physical scheduler is still required.
+
+### Gameplay interaction captures
+
+The portable replay passed all 20 native game/controller tests and exported actual interaction framebuffers.
+
+![Controlled stone before mining](screenshots/tidefall/mining-before.png)
+![The same stone after fragmentation and ten game ticks](screenshots/tidefall/mining-after.png)
+
+The second frame contains 4,364 visible fragment-owned pixels at native resolution; eight fragments remain in the session. This is a controlled gameplay fixture, not a realistic angular rockfall claim.
+
+![Footsteps on soil](screenshots/tidefall/grass-footsteps.png)
+![Vegetation heated](screenshots/tidefall/grass-heated.png)
+![Soil after the water pour](screenshots/tidefall/grass-wet.png)
+
+The orange surface indicates native burning state, not a volumetric flame solver. The wet target records 345 mg from a representative water parcel and is no longer burning. Forty camera frames during normal and returned-region views reported zero unresolved pixels. The exact timings and native evidence counters are recorded in [the replay log](../benchmarks/results/cloud-tidefall-native-replay-2026-12-31.log).

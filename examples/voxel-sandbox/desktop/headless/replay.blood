@@ -5,6 +5,11 @@ priv fn save_frame(p:[u32],name:str)->bool needs {std.sys.Fs} {
     for rgb in p {bytes.push(((rgb>>16)&255).to_u8());bytes.push(((rgb>>8)&255).to_u8());bytes.push((rgb&255).to_u8())}
     try {std.sys.Fs.write(name,bytes)?;true} catch {std.sys.IoError{..}=>false}
 }
+priv fn unresolved_pixels(g:Game)->u64 {
+    let count=0u64
+    for i in 0..129600 {if g.wild.pixels[i*6+1]==2 {count+=1}}
+    count
+}
 priv fn replay()->u8 needs {std.tasks.Tasks,std.sys.Stdio,std.sys.Fs} {
     let .Some(g)=begin() else {return 1}
     let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
@@ -18,7 +23,8 @@ priv fn replay()->u8 needs {std.tasks.Tasks,std.sys.Stdio,std.sys.Fs} {
         let start=std.perf.now_ns()
         if !draw(mut g,mut words,mut pixels) {return 4}
         let elapsed=std.perf.now_ns()-start
-        std.sys.Stdio.write_out("frame=$i phase=look step_ns=$step draw_ns=$elapsed\n") ?? ()
+        let unresolved=unresolved_pixels(g)
+        std.sys.Stdio.write_out("frame=$i phase=look step_ns=$step draw_ns=$elapsed unresolved=$unresolved\n") ?? ()
     }
     let original=g.wild.bounds
     if !stream(mut g.wild,window(original.x0+2,original.y0,original.z0)) || !stream(mut g.wild,original) {return 5}
@@ -27,10 +33,77 @@ priv fn replay()->u8 needs {std.tasks.Tasks,std.sys.Stdio,std.sys.Fs} {
         let start=std.perf.now_ns()
         if !draw(mut g,mut words,mut pixels) {return 6}
         let elapsed=std.perf.now_ns()-start
-        std.sys.Stdio.write_out("frame=$i phase=cold draw_ns=$elapsed\n") ?? ()
+        let unresolved=unresolved_pixels(g)
+        std.sys.Stdio.write_out("frame=$i phase=cold draw_ns=$elapsed unresolved=$unresolved\n") ?? ()
     }
     if !save_frame(pixels,"world-cold-native.ppm") {return 7}
+    if !matter_replay() || !grass_replay() {return 8}
     0
+}
+// Controlled native gameplay fixture. The same real ray, mining input,
+ // physical tick and draw functions as the Mac client produce the frames.
+priv fn matter_replay()->bool needs {std.tasks.Tasks,std.sys.Stdio,std.sys.Fs} {
+    let .Some(g)=begin() else {return false}
+    g.yaw=0.0;g.pitch=0.0;g.wild.body.x+=0.25;g.wild.body.y+=0.25
+    let p=g.wild.body
+    let x=((p.x+2.0)*2.0).floor().to_u64()
+    let y=(p.y*2.0).floor().to_u64()
+    let z=((p.z+1.6)*2.0).floor().to_u64()
+    for a in (p.x*2.0).floor().to_u64()+1..x+1 {
+        if vloodx.chunks.seeded_session_get(g.wild.session,a,y,z) is .Some(c) {
+            if c.material!=0 {if !vloodx.chunks.seeded_session_erase(mut g.wild.session,a,y,z) {return false}}
+        }
+    }
+    if !vloodx.chunks.seeded_session_put(mut g.wild.session,x,y,z,1) {return false}
+    let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+    if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"mining-before.ppm") {return false}
+    for _ in 0..tidefall.work(1,0).to_u64() {let _=edit(mut g,false)}
+    if !g.harvested || vloodx.chunks.seeded_fragment_count(g.wild.session)!=8 {return false}
+    let keys:[bool;128]=[false;128]
+    for _ in 0..10 {if !tick(mut g,keys,false) {return false}}
+    g.pitch= -0.17
+    if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"mining-after.ppm") {return false}
+    let count=0u64
+    for i in 0..129600 {if words[i*5+1]>=vloodx.chunks.FRAGMENT_BASE {count+=1}}
+    std.sys.Stdio.write_out("mining visible_fragment_pixels=$count
+") ?? ()
+    count>0
+}
+priv fn grass_replay()->bool needs {std.tasks.Tasks,std.sys.Stdio,std.sys.Fs} {
+    let .Some(g)=begin() else {return false}
+    g.yaw=0.0;g.pitch= -0.7
+    let p=g.wild.body
+    let x=(p.x*2.0).floor().to_u64()
+    let y=(p.y*2.0).floor().to_u64()
+    let z=((p.z-0.025)*2.0).floor().to_u64()
+    for j in y-2..y+3 {for i in x-2..x+7 {
+        for k in z..z+7 {
+            if vloodx.chunks.seeded_session_get(g.wild.session,i,j,k) is .Some(c) {
+                if c.material!=0 {if !vloodx.chunks.seeded_session_erase(mut g.wild.session,i,j,k) {return false}}
+            }
+        }
+        if !vloodx.chunks.seeded_session_put(mut g.wild.session,i,j,z,8) {return false}
+    }}
+    g.wild.body.x=x.to_f64()*0.5+0.25
+    g.wild.body.y=y.to_f64()*0.5+0.25
+    g.wild.body.z=(z+1).to_f64()*0.5
+    let keys:[bool;128]=[false;128];keys[13]=true
+    for _ in 0..20 {if !tick(mut g,keys,false) {return false}}
+    let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+    if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"grass-footsteps.ppm") {return false}
+    let .Some(hit)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
+    if hit.kind!=1 || hit.material!=8 || !ecology_action(mut g,false) {return false}
+    if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"grass-heated.ppm") {return false}
+    if !ecology_action(mut g,true) {return false}
+    let keys2:[bool;128]=[false;128]
+    for _ in 0..12 {if !tick(mut g,keys2,false) {return false}}
+    let .Some(wet)=vloodx.chunks.seeded_session_ecology_surface(g.wild.session,hit.x,hit.y,hit.z) else {return false}
+    if wet.burning {return false}
+    if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"grass-wet.ppm") {return false}
+    let .Some(soil)=vloodx.chunks.seeded_session_get(g.wild.session,hit.x,hit.y,hit.z) else {return false}
+    std.sys.Stdio.write_out("grass wet_mg=${soil.moisture_mg} burning=${wet.burning}
+") ?? ()
+    soil.moisture_mg>0
 }
 pub fn main()->u8 needs {std.sys.Stdio,std.sys.Fs} {
     provide {std.tasks.PoolTasks} {replay()}

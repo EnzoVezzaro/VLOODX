@@ -26,6 +26,9 @@ priv struct SeededArgs {
     player:Option<vloodx.chunks.SeededPlayerState>=.None
     dx:f64=0.0
     dy:f64=0.0
+    gravity_m_s2:Option<f64>=.None
+    normal:Vec<f64>=[]
+    dt_ms:u64=0
     jump:bool=false
     sprint:bool=false
     transfer_id:u64=0
@@ -60,6 +63,16 @@ priv struct SeededMcpStatus {
     bounds:Option<vloodx.chunks.SeededResidentBounds>
     pitch_m:f64
     transfer_mode:u8
+}
+@derive(std.Json)
+priv struct SeededMcpGravity {gravity_m_s2:f64}
+@derive(std.Json)
+priv struct SeededMcpWater {absorbed_mg:u64}
+@derive(std.Json)
+priv struct SeededMcpFragmentStats {roots:u64,pieces:u64,volume_units:u64,volume_m3:f64,mass_kg:f64,ticks:str}
+priv fn seeded_mcp_fragment_stats(w:vloodx.chunks.SeededSession)->mcp.Tool.Result {
+    let p=vloodx.chunks.seeded_fragment_stats(w)
+    mcp.Tool.Result.structured(SeededMcpFragmentStats{roots:p.roots,pieces:p.pieces,volume_units:p.volume_units,volume_m3:p.volume_m3,mass_kg:p.mass_kg,ticks:"${p.ticks}"}) ?? mcp.Tool.Result.error("fragment stats encoding failed")
 }
 @derive(std.Json)
 priv struct SeededMcpCell {
@@ -263,6 +276,28 @@ priv fn seeded_active_op(mut w:vloodx.chunks.SeededSession,a:SeededArgs)->mcp.To
             if id==0 || c.id!=id || a.id!="${id}" || !vloodx.chunks.seeded_session_erase(mut w,a.x,a.y,a.z) {return mcp.Tool.Result.error("stale or invalid cell identity")}
         },
         "step"=>{if !vloodx.chunks.seeded_session_step_granular(mut w) {return mcp.Tool.Result.error("native granular step rejected")}},
+        "gravity_get"|"gravity_set"=>{
+            if a.op=="gravity_set" {
+                let .Some(g)=a.gravity_m_s2 else {return mcp.Tool.Result.error("explicit gravity required")}
+                if !vloodx.chunks.seeded_session_set_gravity(mut w,g) {return mcp.Tool.Result.error("native gravity rejected")}
+            }
+            return mcp.Tool.Result.structured(SeededMcpGravity{gravity_m_s2:vloodx.chunks.seeded_session_gravity(w)}) ?? mcp.Tool.Result.error("gravity encoding failed")
+        },
+        "fragment_stats"=>{return seeded_mcp_fragment_stats(w)},
+        "fragment_break"=>{
+            let id=std.num.parse_u64(a.id) ?? 0
+            if id==0 || a.id!="$id" || a.normal.len()!=3 || !vloodx.chunks.seeded_fragment_break(mut w,a.x,a.y,a.z,id,a.normal[0],a.normal[1],a.normal[2]) {return mcp.Tool.Result.error("native fragment split rejected")}
+            return seeded_mcp_fragment_stats(w)
+        },
+        "fragment_step"=>{
+            if !vloodx.chunks.seeded_fragment_step(mut w,.None) {return mcp.Tool.Result.error("native fragment step rejected")}
+            return seeded_mcp_fragment_stats(w)
+        },
+        "footfall"=>{if !vloodx.chunks.seeded_session_footfall(mut w,a.x,a.y,a.z) {return mcp.Tool.Result.error("native soil footfall rejected")}},
+        "vegetation_heat"=>{if !vloodx.chunks.seeded_session_ignite(mut w,a.x,a.y,a.z) {return mcp.Tool.Result.error("native vegetation heat rejected")}},
+        "water_infiltrate"=>{return mcp.Tool.Result.structured(SeededMcpWater{absorbed_mg:vloodx.chunks.seeded_session_infiltrate(mut w,a.x,a.y,a.z)}) ?? mcp.Tool.Result.error("infiltration encoding failed")},
+        "ecology_step"=>{if a.dt_ms<1 || a.dt_ms>1000 || !vloodx.chunks.seeded_session_ecology_step(mut w,a.dt_ms) {return mcp.Tool.Result.error("native ecology step rejected")}},
+
         "rock_probe"=>{
             let id=std.num.parse_u64(a.id) ?? 0
             if id==0 || a.id!="${id}" {return mcp.Tool.Result.error("exact native stone ID required")}
@@ -342,7 +377,11 @@ pub fn execute_seeded(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result 
     // Reject irrelevant known fields as well as unknown properties/null
     // before dispatch. Each operation documents exactly what it consumes.
     let allowed:Vec<str>=match a.op {
-        "status"|"step"=>[],
+        "status"|"step"|"gravity_get"|"fragment_stats"|"fragment_step"=>[],
+        "gravity_set"=>["gravity_m_s2"],
+        "fragment_break"=>["x","y","z","id","normal"],
+        "footfall"|"vegetation_heat"|"water_infiltrate"=>["x","y","z"],
+        "ecology_step"=>["dt_ms"],
         "create"=>["recipe","bounds","max_chunks"],
         "close"=>["sha256"],
         "availability"|"inspect"=>["x","y","z"],
@@ -367,14 +406,14 @@ pub fn execute_seeded(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result 
         "region_import_commit"=>["transfer_id","plan_sha256"],
         _=>return mcp.Tool.Result.error("unknown seeded operation"),
     }
-    for key in ["recipe","bounds","max_chunks","x","y","z","material","id","max_cells","max_moves","max_boxes","queries","world_version","tick","perspective","pixel","player","dx","dy","jump","sprint","transfer_id","offset","bytes","sha256","plan_sha256","text"] {
+    for key in ["recipe","bounds","max_chunks","x","y","z","material","id","max_cells","max_moves","max_boxes","queries","world_version","tick","perspective","pixel","player","dx","dy","jump","sprint","gravity_m_s2","normal","dt_ms","transfer_id","offset","bytes","sha256","plan_sha256","text"] {
         if raw.get(key).is_some() {
             let accept=false
             for name in allowed {if name==key {accept=true}}
             if !accept {return mcp.Tool.Result.error("irrelevant seeded argument")}
         }
     }
-    if a.op=="availability" || a.op=="inspect" || a.op=="put" || a.op=="erase" || a.op=="player_put" || a.op=="rock_probe" || a.op=="rock_relax" || a.op=="rock_shape" || a.op=="rock_overlap" {
+    if a.op=="footfall" || a.op=="vegetation_heat" || a.op=="water_infiltrate" || a.op=="fragment_break" || a.op=="availability" || a.op=="inspect" || a.op=="put" || a.op=="erase" || a.op=="player_put" || a.op=="rock_probe" || a.op=="rock_relax" || a.op=="rock_shape" || a.op=="rock_overlap" {
         if raw.get("x").is_none() || raw.get("y").is_none() || raw.get("z").is_none() {return mcp.Tool.Result.error("explicit world cell coordinates required")}
     }
     if (a.op=="rock_shape" || a.op=="rock_overlap") && (raw.get("max_cells").is_none() || raw.get("max_boxes").is_none() || (a.op=="rock_overlap" && raw.get("queries").is_none())) {return mcp.Tool.Result.error("explicit cell, box and query bounds required")}
