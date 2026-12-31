@@ -18,6 +18,13 @@ priv fn octant_lift(g:SpaceTimeGeometry,fluxes:Vec<f64>)->Option<OctantLift> {
     let n=g.nx;let ny=g.ny;let nz=g.nz
     if n>24 || abs(g.displacement_m)>g.dx_m*0.5 || fluxes.len()!=g.faces.len() {return .None}
     let .Some(f)=space_time_geometry_dims(n*2,ny*2,nz*2,g.dx_m*0.5,g.old_cube,g.displacement_m) else{return .None}
+    octant_lift_geometry(g,move f,fluxes)
+}
+// Only native geometry constructors or the immutable fixed-world cache
+// supply these two geometries. All original flux and balance checks stay.
+priv fn octant_lift_geometry(g:SpaceTimeGeometry,move f:SpaceTimeGeometry,fluxes:Vec<f64>)->Option<OctantLift> {
+    let n=g.nx;let ny=g.ny;let nz=g.nz
+    if n>24 || abs(g.displacement_m)>g.dx_m*0.5 || fluxes.len()!=g.faces.len() || f.nx!=2*n || f.ny!=2*ny || f.nz!=2*nz || f.dx_m!=g.dx_m*0.5 || f.displacement_m!=g.displacement_m {return .None}
     let count=n*ny*nz;let finecount=f.old_volume_m3.len()
     let cf:Vec<f64>=Vec.filled(count*3,0.0);let ca:Vec<f64>=Vec.filled(count*3,0.0)
     let area:Vec<f64>=Vec.filled(count*3,0.0);let last:Vec<u64>=Vec.filled(count*3,0)
@@ -245,8 +252,11 @@ pub fn octant_phase_transport(n:u64,cube:vloodx.vof_cube_cutcell.Cube,dz:f64,flu
 pub fn octant_phase_precise_transport(n:u64,cube:vloodx.vof_cube_cutcell.Cube,dz:f64,fluxes:Vec<f64>,old_water:Vec<f64>)->Option<OctantPhaseState> {
     let .Some(g)=space_time_geometry(n,cube,dz) else{return .None}
     let .Some(lift)=octant_lift(g,fluxes) else{return .None}
+    octant_phase_precise_from_lift(n,move lift,old_water,false)
+}
+priv fn octant_phase_precise_from_lift(n:u64,move lift:OctantLift,old_water:Vec<f64>,compact:bool)->Option<OctantPhaseState> {
     if !octant_phase_input_valid(n,lift,old_water) {return .None}
-    let .Some(p)=swept_phase_precision(lift.geometry,old_water,lift.flux_m3,true) else{return .None}
+    let .Some(p)=swept_phase_precision_impl(lift.geometry,old_water,lift.flux_m3,true,compact) else{return .None}
     let state=OctantPhaseState{lift:move lift,old_water_m3:old_water.clone(),phase:move p,precise:true}
     if !octant_phase_state_valid(n,state) {return .None}
     .Some(move state)
@@ -263,11 +273,23 @@ priv fn dual_cell_for_octant(f:SpaceTimeGeometry,d:SpaceTimeGeometry,axis:u64,i:
 @derive(std.Json)
 pub struct OctantDualMass {pub axis:u64,pub old_water_m3:Vec<f64>,pub new_water_m3:Vec<f64>,pub old_mass_kg:Vec<f64>,pub new_mass_kg:Vec<f64>,pub volume_face_flux_m3:Vec<f64>,pub water_face_flux_m3:Vec<f64>,pub mass_face_flux_kg:Vec<f64>,pub boundary_volume_in_m3:Vec<f64>,pub boundary_water_in_m3:Vec<f64>,pub boundary_mass_in_kg:Vec<f64>,pub max_volume_residual_m3:f64,pub max_water_residual_m3:f64,pub max_air_residual_m3:f64,pub max_mass_residual_kg:f64,pub max_geometry_error_m3:f64,pub max_closed_face_mass_kg:f64,pub global_mass_residual_kg:f64}
 pub fn aggregate_octant_dual_mass(n:u64,state:OctantPhaseState,axis:u64)->Option<OctantDualMass> {
+    if axis>2 || n<4 || n>24 || n%2!=0 {return .None}
+    let f=state.lift.geometry
+    let .Some(geo)=dual_space_time_geometry(n,f.old_cube,f.displacement_m,axis) else{return .None}
+    aggregate_octant_dual_mass_geometry(n,state,axis,geo.local)
+}
+priv fn aggregate_octant_dual_mass_geometry(n:u64,state:OctantPhaseState,axis:u64,d:SpaceTimeGeometry)->Option<OctantDualMass> {
     if axis>2 || !octant_phase_state_valid(n,state) {return .None}
+    aggregate_octant_dual_mass_validated(n,state,axis,d)
+}
+// Only the validated native constructor path or checked public wrapper
+// enters this helper. Finite/local/global transport checks stay below.
+priv fn aggregate_octant_dual_mass_validated(n:u64,state:OctantPhaseState,axis:u64,d:SpaceTimeGeometry)->Option<OctantDualMass> {
+    if axis>2 || n<4 || n>24 || n%2!=0 {return .None}
     let f=state.lift.geometry
     if f.nx!=2*n || f.ny!=2*n || f.nz!=3*n || state.old_water_m3.len()!=f.old_volume_m3.len() || state.phase.water_m3.len()!=f.new_volume_m3.len() || state.lift.flux_m3.len()!=f.faces.len() || state.phase.water_face_flux_m3.len()!=f.faces.len() || state.phase.mass_face_flux_kg.len()!=f.faces.len() {return .None}
-    let .Some(geo)=dual_space_time_geometry(n,f.old_cube,f.displacement_m,axis) else{return .None}
-    let d=geo.local;let count=d.old_volume_m3.len()
+    if d.nx!=n-(if axis==0 {1}else{0}) || d.ny!=n-(if axis==1 {1}else{0}) || d.nz!=3*n/2-(if axis==2 {1}else{0}) || d.displacement_m!=f.displacement_m || d.dx_m!=2.0*f.dx_m {return .None}
+    let count=d.old_volume_m3.len()
     let ids:Vec<u64>=[]
     let ov:Vec<f64>=Vec.filled(count,0.0);let nv:Vec<f64>=Vec.filled(count,0.0)
     let ow:Vec<f64>=Vec.filled(count,0.0);let nw:Vec<f64>=Vec.filled(count,0.0)
@@ -360,10 +382,19 @@ pub fn measure_octant_authority(n:u64,up:bool)->Option<Vec<OctantAuthorityMeasur
 @derive(std.Json)
 pub struct OctantPrimalMass {pub old_water_m3:Vec<f64>,pub new_water_m3:Vec<f64>,pub old_mass_kg:Vec<f64>,pub new_mass_kg:Vec<f64>,pub water_face_flux_m3:Vec<f64>,pub mass_face_flux_kg:Vec<f64>,pub max_volume_residual_m3:f64,pub max_water_residual_m3:f64,pub max_air_residual_m3:f64,pub max_mass_residual_kg:f64,pub max_geometry_error_m3:f64,pub global_mass_residual_kg:f64}
 pub fn aggregate_octant_primal_mass(n:u64,state:OctantPhaseState)->Option<OctantPrimalMass> {
-    if !octant_phase_state_valid(n,state) {return .None}
+    if n<4 || n>24 || n%2!=0 {return .None}
     let f=state.lift.geometry
-    if f.nx!=2*n || f.ny!=2*n || f.nz!=3*n {return .None}
     let .Some(g)=space_time_geometry(n,f.old_cube,f.displacement_m) else{return .None}
+    aggregate_octant_primal_mass_geometry(n,state,g)
+}
+priv fn aggregate_octant_primal_mass_geometry(n:u64,state:OctantPhaseState,g:SpaceTimeGeometry)->Option<OctantPrimalMass> {
+    if !octant_phase_state_valid(n,state) {return .None}
+    aggregate_octant_primal_mass_validated(n,state,g)
+}
+priv fn aggregate_octant_primal_mass_validated(n:u64,state:OctantPhaseState,g:SpaceTimeGeometry)->Option<OctantPrimalMass> {
+    if n<4 || n>24 || n%2!=0 {return .None}
+    let f=state.lift.geometry
+    if f.nx!=2*n || f.ny!=2*n || f.nz!=3*n || g.nx!=n || g.ny!=n || g.nz!=3*n/2 || g.dx_m!=2.0*f.dx_m || g.displacement_m!=f.displacement_m {return .None}
     let count=g.old_volume_m3.len()
     let ov:Vec<f64>=Vec.filled(count,0.0);let nv:Vec<f64>=Vec.filled(count,0.0)
     let ow:Vec<f64>=Vec.filled(count,0.0);let nw:Vec<f64>=Vec.filled(count,0.0)
