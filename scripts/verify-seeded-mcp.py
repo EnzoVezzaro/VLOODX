@@ -703,6 +703,69 @@ def verify_liquid_reframe(server,sdk):
     finally:
         direct.close();c.close()
 
+
+def verify_liquid_thermal(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(6,10):
+            for x in range(6,10):
+                for z in range(4,9):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=1)
+        c.tool("put",x=7,y=7,z=5,material=3)
+        assert c.tool("liquid_open",bounds=b)["mass_kg"]==125
+        pid=13835058055282163713;heat=2615000000
+        original=export(c,"checkpoint_prepare")
+        c.tool("liquid_heat",id=str(pid),fail=True)
+        c.tool("liquid_heat",id=str(pid),delta_mj=6537500000,fail=True)
+        c.tool("liquid_heat",id="0",delta_mj=1,fail=True)
+        assert export(c,"checkpoint_prepare")==original
+        hot=c.tool("liquid_heat",id=str(pid),delta_mj=heat)
+        assert hot["temperature_mc"]==60000 and hot["energy_mj"]==heat
+        t=c.tool("liquid_thermal_step",dt_ms=100)
+        assert t["contacts"]=="0" and t["total_energy_mj"]==heat
+        for _ in range(12): c.tool("liquid_step")
+        t=c.tool("liquid_thermal_step",dt_ms=100)
+        assert int(t["contacts"])>0 and t["residual_mj"]==0 and t["total_energy_mj"]==heat
+        cold=c.tool("liquid_temperature",id=str(pid));assert cold["energy_mj"]<heat
+        final=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(final)["payload"])["version"]==8
+        assert c.tool("liquid_thermal_step",dt_ms=100)==t and export(c,"checkpoint_prepare")==final
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            add=bind("vloodx_seeded_liquid_heat",C.c_uint32,U,U,C.c_int64)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            temp=bind("vloodx_seeded_liquid_temperature",U,U,U,P,N)
+            stats=bind("vloodx_seeded_liquid_thermal_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=original.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert add(h,pid,6537500000)==0 and add(h,pid,heat)==1
+                n=(U*1)();assert thermal(h,100,n,1)==1 and n[0]==0
+                for _ in range(12): assert step(h)==1
+                assert thermal(h,100,n,1)==1 and n[0]>0
+                def receipt(fn,*args):
+                    length=fn(h,*args,None,0);buf=(C.c_uint8*length)()
+                    assert fn(h,*args,buf,length)==length
+                    return json.loads(bytes(buf))
+                assert receipt(temp,pid)==cold and receipt(stats)==t
+                length=save(h,None,0);buf=(C.c_uint8*length)();assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS native liquid V8 metric heat diffusion C/MCP exact conserved input and checkpoint bytes")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -712,6 +775,7 @@ def main():
     verify_metric_soil(args.server,args.sdk)
     verify_liquid_expansion(args.server,args.sdk)
     verify_liquid_reframe(args.server,args.sdk)
+    verify_liquid_thermal(args.server,args.sdk)
     first = Client(args.server)
     second = None
     try:
