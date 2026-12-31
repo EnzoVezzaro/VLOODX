@@ -1,0 +1,145 @@
+namespace vloodx.voxel
+
+// The Tidefall prototype uses one half-metre lattice cell. Rendering never
+// changes the sparse model's coordinates, tick, size or occupancy. We reuse
+// the ordinary native camera basis and exact directional lattice ownership.
+pub const SEEDED_VIEW_PITCH_DMM:u64=5000
+@derive(Copy,std.Json)
+pub struct SeededViewHit {
+    pub kind:u8 // 0 miss, 1 real cell, 2 unresolved unavailable cell
+    pub x:u64
+    pub y:u64
+    pub z:u64
+    pub id:u64
+    pub material:u8
+    pub depth_m:f64
+    pub distance_m:f64
+    pub nx:f64
+    pub ny:f64
+    pub nz:f64
+}
+@derive(Copy)
+pub struct SeededViewPixel {
+    pub rgb:u64
+    pub kind:u8
+    pub owner_id:u64
+    pub material:u8
+    pub depth_m:f64
+    pub distance_m:f64
+}
+pub struct SeededViewFrame {
+    pub width:u64
+    pub height:u64
+    pub tick:u64
+    pub pixels:Vec<SeededViewPixel>
+}
+priv fn seeded_view_miss()->SeededViewHit {
+    SeededViewHit{kind:0,x:0,y:0,z:0,id:0,material:0,depth_m:-1.0,distance_m:-1.0,nx:0.0,ny:0.0,nz:0.0}
+}
+priv fn seeded_view_trace(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stats,index:Option<vloodx.chunks.SeededViewIndex>,view:PerspectiveView,ray:PerspectiveRay)->SeededViewHit {
+    let pitch=SEEDED_VIEW_PITCH_DMM.to_f64()/10000.0
+    let origin=view.origin_m
+    let q=ray.q
+    let extent=lattice_point(stats.width.to_i64(),stats.depth.to_i64(),stats.height.to_i64(),pitch,1)
+    let .Some(domain)=ray_box_interval(origin,q,vloodx.contact3d.v(0.0,0.0,0.0),extent,view.near_m,view.far_m) else {return seeded_view_miss()}
+    let x=dda_entry_cell(origin.x,q.x,domain.enter,pitch,1,0,stats.width.to_i64()-1)
+    let y=dda_entry_cell(origin.y,q.y,domain.enter,pitch,1,0,stats.depth.to_i64()-1)
+    let z=dda_entry_cell(origin.z,q.z,domain.enter,pitch,1,0,stats.height.to_i64()-1)
+    let tx=boundary_time(origin.x,q.x,x,pitch,1)
+    let ty=boundary_time(origin.y,q.y,y,pitch,1)
+    let tz=boundary_time(origin.z,q.z,z,pitch,1)
+    // A bounded camera ray traverses at most 3*2000+3 half-metre cells.
+    // This does not scan the full logical world.
+    for _ in 0..6003 {
+        if x<0 || y<0 || z<0 || x>=stats.width.to_i64() || y>=stats.depth.to_i64() || z>=stats.height.to_i64() {return seeded_view_miss()}
+        let id=0u64;let material=0u8;let kind=2u8
+        if index is .Some(cache) {
+            if vloodx.chunks.seeded_view_cell(cache,x.to_u64(),y.to_u64(),z.to_u64()) is .Some(cell) {
+                id=cell.id;material=cell.material
+                kind=if material==0 {0u8}else{1u8}
+            }
+        } else {
+            if vloodx.chunks.seeded_session_get(s,x.to_u64(),y.to_u64(),z.to_u64()) is .Some(cell) {
+                id=cell.id;material=cell.material
+                kind=if material==0 {0u8}else{1u8}
+            }
+        }
+        if kind!=0 {
+            let lo=lattice_point(x,y,z,pitch,1)
+            let hi=lattice_point(x+1,y+1,z+1,pitch,1)
+            if ray_box_interval(origin,q,lo,hi,view.near_m,view.far_m) is .Some(hit) {
+                return SeededViewHit{kind,x:x.to_u64(),y:y.to_u64(),z:z.to_u64(),id,material,depth_m:hit.enter,distance_m:hit.enter*ray.scale,nx:hit.normal.x,ny:hit.normal.y,nz:hit.normal.z}
+            }
+        }
+        let next=std.num.min(tx,std.num.min(ty,tz))
+        if next>domain.leave {return seeded_view_miss()}
+        if tx==next {x+=if q.x>0.0 {1}else{-1};tx=boundary_time(origin.x,q.x,x,pitch,1)}
+        if ty==next {y+=if q.y>0.0 {1}else{-1};ty=boundary_time(origin.y,q.y,y,pitch,1)}
+        if tz==next {z+=if q.z>0.0 {1}else{-1};tz=boundary_time(origin.z,q.z,z,pitch,1)}
+    }
+    seeded_view_miss()
+}
+
+pub fn seeded_perspective_pick(s:vloodx.chunks.SeededSession,view:PerspectiveView,x:u64,y:u64)->Option<SeededViewHit> {
+    if x>=view.width || y>=view.height || view.shadows || view.surface_materials {return .None}
+    let .Some(b)=perspective_basis(view) else {return .None}
+    let ray=perspective_ray(view,b,x,y)
+    .Some(seeded_view_trace(s,vloodx.chunks.seeded_session_stats(s),.None,view,ray))
+}
+
+priv fn seeded_view_pixel(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stats,index:Option<vloodx.chunks.SeededViewIndex>,view:PerspectiveView,b:PerspectiveBasis,x:u64,y:u64)->SeededViewPixel {
+    let ray=perspective_ray(view,b,x,y)
+    let hit=seeded_view_trace(s,stats,index,view,ray)
+    let rgb=if hit.kind==0 {perspective_sky(vloodx.contact3d.mul(ray.q,1.0/ray.scale))} else if hit.kind==2 {
+        // Explicit neutral frontier, never a fabricated physical cell.
+        0x66717au64
+    } else {
+        let c=empty();c.material=hit.material
+        let normal=vloodx.contact3d.v(hit.nx,hit.ny,hit.nz)
+        let sunlight=vloodx.contact3d.v(-0.58,-0.36,0.730616178)
+        let diffuse=std.num.max(0.0,vloodx.contact3d.dot(normal,sunlight))
+        tint(pigment(c),164+(92.0*diffuse).to_u64())
+    }
+    SeededViewPixel{rgb,kind:hit.kind,owner_id:hit.id,material:hit.material,depth_m:hit.depth_m,distance_m:hit.distance_m}
+}
+
+// The first scalar native path is the geometry/ownership oracle. No
+// shadows or detailed materials are silently accepted at this milestone.
+priv fn seeded_perspective_frame_impl(s:vloodx.chunks.SeededSession,view:PerspectiveView,indexed:bool)->Option<SeededViewFrame> {
+    if view.shadows || view.surface_materials {return .None}
+    let .Some(b)=perspective_basis(view) else {return .None}
+    let stats=vloodx.chunks.seeded_session_stats(s)
+    let index:Option<vloodx.chunks.SeededViewIndex>=if indexed {
+        let .Some(idx)=vloodx.chunks.seeded_view_index(s) else {return .None}
+        .Some(move idx)
+    } else {.None}
+    let pixels:Vec<SeededViewPixel>=Vec.with_capacity(view.width*view.height)
+    for y in 0..view.height {for x in 0..view.width {pixels.push(seeded_view_pixel(s,stats,index,view,b,x,y))}}
+    .Some(SeededViewFrame{width:view.width,height:view.height,tick:stats.tick,pixels:move pixels})
+}
+
+pub fn seeded_perspective_frame(s:vloodx.chunks.SeededSession,view:PerspectiveView)->Option<SeededViewFrame> {seeded_perspective_frame_impl(s,view,true)}
+pub fn seeded_perspective_reference(s:vloodx.chunks.SeededSession,view:PerspectiveView)->Option<SeededViewFrame> {seeded_perspective_frame_impl(s,view,false)}
+
+test "native seeded perspective selection and frame share the authoritative frontier" {
+    let r=vloodx.chunks.TerrainRecipe{version:1,seed:849,width:48,depth:32,height:33}
+    let a=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:1,z1:2}
+    let .Some(s)=vloodx.chunks.seeded_session_new(r,a,12) else {assert false;return}
+    let .Some(before)=vloodx.chunks.seeded_session_save(s) else {assert false;return}
+    let view=PerspectiveView{width:3,height:3,origin_m:vloodx.contact3d.v(4.25,4.25,16.25),forward:vloodx.contact3d.v(0.0,0.0,-1.0),up:vloodx.contact3d.v(0.0,1.0,0.0),vertical_fov_deg:60.0,near_m:0.0,far_m:16.25,surface_materials:false,shadows:false}
+    let .Some(pick)=seeded_perspective_pick(s,view,1,1) else {assert false;return}
+    let .Some(frame)=seeded_perspective_frame(s,view) else {assert false;return}
+    let .Some(actual)=vloodx.chunks.seeded_session_get(s,pick.x,pick.y,pick.z) else {assert false;return}
+    assert pick.kind==1 && pick.id!=0 && pick.id==actual.id && frame.pixels[4].owner_id==pick.id
+    assert frame.pixels[4].depth_m==pick.depth_m && pick.nz==1.0
+    assert vloodx.chunks.seeded_session_save(s)==.Some(before)
+    // An edit changes the actual visible identity at the same pixel.
+    assert vloodx.chunks.seeded_session_erase(mut s,pick.x,pick.y,pick.z)
+    let .Some(next)=seeded_perspective_pick(s,view,1,1) else {assert false;return}
+    assert next.kind==1 && next.id!=pick.id && next.depth_m==pick.depth_m+0.5
+    let frontier=PerspectiveView{width:1,height:1,origin_m:vloodx.contact3d.v(15.25,4.25,16.25),forward:vloodx.contact3d.v(1.0,0.0,0.0),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:60.0,near_m:0.0,far_m:8.0,surface_materials:false,shadows:false}
+    let .Some(f)=seeded_perspective_pick(s,frontier,0,0) else {assert false;return}
+    assert f.kind==2 && f.id==0 && f.x==32 && f.depth_m==0.75
+    let .Some(ff)=seeded_perspective_frame(s,frontier) else {assert false;return}
+    assert ff.pixels[0].kind==2 && ff.pixels[0].owner_id==0
+}

@@ -142,9 +142,24 @@ int main(void) {
     free(unchanged);free(saved);
     assert(vloodx_session_release(ctx,b));
     assert(!vloodx_seeded_inspect(b,1,0,0,cell,3));
+    const uint64_t c=vloodx_session_seeded_create(ctx,849,48,32,33,12,0,0,0,1,1,2);
+    assert(c);
+    double camera[12]={4.25,4.25,16.25,0,0,-1,0,1,0,60,0,16.25};
+    uint64_t pixels[54],meta[5],hit[6],guard=UINT64_C(0x123456789abcdef0);
+    double geometric[5],depth;
+    assert(vloodx_seeded_perspective_render(c,3,3,camera,12,&guard,1,meta,5)==54);
+    assert(guard==UINT64_C(0x123456789abcdef0));
+    assert(vloodx_seeded_perspective_render(c,3,3,camera,12,pixels,54,meta,5)==54);
+    assert(vloodx_seeded_perspective_pick(c,3,3,camera,12,1,1,hit,6,geometric,5));
+    memcpy(&depth,&pixels[28],sizeof depth);
+    assert(hit[0]==1 && pixels[25]==1 && pixels[26]==hit[4] && depth==geometric[0]);
+    assert(vloodx_seeded_inspect(c,hit[1],hit[2],hit[3],cell,3) && cell[0]==hit[4]);
+    double frontier[12]={15.25,4.25,16.25,1,0,0,0,0,1,60,0,8};
+    assert(vloodx_seeded_perspective_pick(c,1,1,frontier,12,0,0,hit,6,geometric,5));
+    assert(hit[0]==2 && hit[1]==32 && hit[4]==0 && geometric[0]==0.75);
     assert(vloodx_session_destroy(ctx));
     assert(!vloodx_seeded_inspect(a,16,0,0,cell,3));
     blood_thread_leave();
-    puts("PASS external C seeded world: durable travel, stable IDs, exact surfaces, atomic short output and managed ownership.");
+    puts("PASS external C seeded world: durable travel, stable IDs, exact surfaces and camera ownership, atomic short output and managed ownership.");
     return 0;
 }
