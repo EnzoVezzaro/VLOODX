@@ -139,16 +139,22 @@ pub fn swept_phase(g:SpaceTimeGeometry,old_water:Vec<f64>,fluxes:Vec<f64>)->Opti
     swept_phase_precision(g,old_water,fluxes,false)
 }
 priv fn swept_phase_precision(g:SpaceTimeGeometry,old_water:Vec<f64>,fluxes:Vec<f64>,precise:bool)->Option<SweptPhase> {
+    swept_phase_precision_impl(g,old_water,fluxes,precise,false)
+}
+// A flat, stable row graph for a validated phase. Preserve original
+// per-row face order and all floating point arithmetic.
+priv fn swept_phase_precision_impl(g:SpaceTimeGeometry,old_water:Vec<f64>,fluxes:Vec<f64>,precise:bool,compact:bool)->Option<SweptPhase> {
     let count=g.old_volume_m3.len()
     if old_water.len()!=count || fluxes.len()!=g.faces.len() || g.new_volume_m3.len()!=count { return .None }
     let out:Vec<f64>=Vec.filled(count,0.0)
     let net:Vec<f64>=Vec.filled(count,0.0)
     let incoming:Vec<Vec<Incoming>>=[]
+    let offsets:Vec<u64>=if compact {Vec.filled(count+1,0)}else{[]}
     let alpha:Vec<f64>=Vec.filled(count,0.0)
     let oldw:f64=0.0
     let olda:f64=0.0
     for i in 0..count {
-        incoming.push([])
+        if !compact {incoming.push([])}
         if !finite(old_water[i]) || old_water[i]<0.0 || old_water[i]>g.old_volume_m3[i] { return .None }
         oldw+=old_water[i]
         olda+=g.old_volume_m3[i]-old_water[i]
@@ -165,7 +171,19 @@ priv fn swept_phase_precision(g:SpaceTimeGeometry,old_water:Vec<f64>,fluxes:Vec<
         out[donor]+=amount
         net[donor]-=amount
         net[recv]+=amount
-        incoming[recv].push(.{ donor,volume:amount })
+        if compact {offsets[recv+1]+=1}else{incoming[recv].push(.{ donor,volume:amount })}
+    }
+    let entries:Vec<Incoming>=[]
+    if compact {
+        for i in 0..count {offsets[i+1]+=offsets[i]}
+        entries=Vec.filled(offsets[count],.{donor:0,volume:0.0})
+        let cursor=offsets.clone()
+        for j in 0..g.faces.len() {
+            let f=g.faces[j];let q=fluxes[j];let amount=abs(q)
+            if amount==0.0 {continue}
+            let donor=if q>=0.0 {f.low}else{f.high};let recv=if q>=0.0 {f.high}else{f.low}
+            entries[cursor[recv]]=.{donor,volume:amount};cursor[recv]+=1
+        }
     }
     let geo:f64=0.0
     let cfl:f64=0.0
@@ -178,7 +196,7 @@ priv fn swept_phase_precision(g:SpaceTimeGeometry,old_water:Vec<f64>,fluxes:Vec<
         if g.old_volume_m3[i]>0.0 { cfl=max(cfl,out[i]/g.old_volume_m3[i]) }
         diag[i]=g.new_volume_m3[i]+out[i]
         if precise {allowance[i]=max(1e-14*diag[i],1.1*abs(d)+7.2e-15*diag[i])}
-        if diag[i]==0.0 && (old_water[i]!=0.0 || incoming[i].len()!=0) { return .None }
+        if diag[i]==0.0 && (old_water[i]!=0.0 || (if compact {offsets[i+1]!=offsets[i]}else{incoming[i].len()!=0})) { return .None }
     }
     if geo>tol { return .None }
     let iterations:u64=0
@@ -188,7 +206,7 @@ priv fn swept_phase_precision(g:SpaceTimeGeometry,old_water:Vec<f64>,fluxes:Vec<
         for i in 0..count {
             if diag[i]==0.0 { continue }
             let source=old_water[i]
-            for f in incoming[i] { source+=f.volume*alpha[f.donor] }
+            if compact {for j in offsets[i]..offsets[i+1] {let f=entries[j];source+=f.volume*alpha[f.donor]}}else{for f in incoming[i] { source+=f.volume*alpha[f.donor] }}
             let ratio=source/diag[i]
             if !finite(ratio) || ratio<0.0 || ratio>1.0+1e-8 { return .None }
             alpha[i]=min(1.0,ratio)
@@ -197,7 +215,7 @@ priv fn swept_phase_precision(g:SpaceTimeGeometry,old_water:Vec<f64>,fluxes:Vec<
         for i in 0..count {
             if precise && diag[i]==0.0 {continue}
             let actual=diag[i]*alpha[i]-old_water[i]
-            for f in incoming[i] { actual-=f.volume*alpha[f.donor] }
+            if compact {for j in offsets[i]..offsets[i+1] {let f=entries[j];actual-=f.volume*alpha[f.donor]}}else{for f in incoming[i] { actual-=f.volume*alpha[f.donor] }}
             let r=if precise {abs(actual)/allowance[i]}else{abs(actual)}
             if !finite(r) {return .None}
             residual=max(residual,r)

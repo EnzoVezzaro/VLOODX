@@ -6,10 +6,10 @@ namespace vloodx.vof_coupled_projection
 // response, gravity, viscosity, surface tension or production-world edit.
 priv struct StationaryComponent {mass:OctantDualMass,u:Vec<f64>,nx:u64,ny:u64,nz:u64}
 priv struct StationaryProjection {p:Projection,velocity:Vec<Vec<f64>>,flux_m3:Vec<f64>,energy_before_j:f64,energy_after_j:f64,pressure_ledger_j:f64,unmapped_mass_kg:f64,constraint_force_n:f64,constraint_torque_nm:f64}
-priv fn stationary_pressure(n:u64,g:SpaceTimeGeometry,phase:OctantPhaseState,components:Vec<StationaryComponent>,dt:f64)->Option<StationaryProjection> {
+priv fn stationary_pressure(n:u64,g:SpaceTimeGeometry,phase:OctantPhaseState,components:Vec<StationaryComponent>,dt:f64,optimized:bool)->Option<StationaryProjection> {
     if !phase.precise || !octant_phase_state_valid(n,phase) || components.len()!=3 || g.displacement_m!=0.0 || !finite(dt) || dt<=0.0 || dt>0.02 {return .None}
     let .Some(m)=swept_model(g,600.0) else{return .None}
-    let .Some(primal)=aggregate_octant_primal_mass(n,phase) else{return .None}
+    let .Some(primal)=if optimized {aggregate_octant_primal_mass_validated(n,phase,g)}else{aggregate_octant_primal_mass(n,phase)} else{return .None}
     let diagonal:Vec<f64>=Vec.filled(m.rows.len(),0.0)
     let rows:Vec<Row>=Vec.filled(m.rows.len(),.{t:zero(),r:zero()})
     let faces:Vec<Face>=[];let predicted:Vec<f64>=[];let ids:Vec<u64>=[];let indices:Vec<u64>=[]
@@ -74,9 +74,10 @@ pub struct StationaryTrajectoryStep {pub tick:u64,pub water_drift_m3:f64,pub air
 pub struct StationaryTrajectoryReceipt {pub n:u64,pub requested_steps:u64,pub accepted_steps:u64,pub failure_stage:u64,pub initial_kinetic_j:f64,pub rows:Vec<StationaryTrajectoryStep>}
 // The phase and velocity are owned together. Advance borrows the previous
 // state and publishes a replacement only after all physics checks pass.
-pub struct StationaryOctantWorld {priv n:u64,priv cube:vloodx.vof_cube_cutcell.Cube,priv geometry:SpaceTimeGeometry,priv phase:OctantPhaseState,priv current:StationaryProjection,priv initial_phase:Vec<f64>,priv initial_water:f64,priv initial_air:f64,priv initial_kinetic:f64,priv boundary_sum:f64,priv advection_dissipation_sum:f64,priv pressure_dissipation_sum:f64,priv tick:u64}
+pub struct StationaryOctantWorld {priv n:u64,priv cube:vloodx.vof_cube_cutcell.Cube,priv geometry:SpaceTimeGeometry,priv phase:OctantPhaseState,priv current:StationaryProjection,priv initial_phase:Vec<f64>,priv initial_water:f64,priv initial_air:f64,priv initial_kinetic:f64,priv boundary_sum:f64,priv advection_dissipation_sum:f64,priv pressure_dissipation_sum:f64,priv tick:u64,priv optimized:bool}
 pub struct StationaryOctantAdvance {pub world:StationaryOctantWorld,pub step:StationaryTrajectoryStep}
-pub fn stationary_octant_begin(n:u64)->Option<StationaryOctantWorld> {
+pub fn stationary_octant_begin(n:u64)->Option<StationaryOctantWorld> {stationary_octant_begin_mode(n,true)}
+priv fn stationary_octant_begin_mode(n:u64,optimized:bool)->Option<StationaryOctantWorld> {
     if n<8 || n>24 || n%2!=0 {return .None}
     let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.351),edge_m:0.1}
     let dt=1.0/120.0;let .Some(g)=space_time_geometry(n,cube,0.0) else{return .None}
@@ -86,7 +87,7 @@ pub fn stationary_octant_begin(n:u64)->Option<StationaryOctantWorld> {
     let components:Vec<StationaryComponent>=[]
     for axis in 0..3 {
         let .Some(d)=dual_space_time_geometry(n,cube,0.0,axis) else{return .None}
-        let .Some(mass)=aggregate_octant_dual_mass(n,phase,axis) else{return .None}
+        let .Some(mass)=if optimized {aggregate_octant_dual_mass_validated(n,phase,axis,d.local)}else{aggregate_octant_dual_mass(n,phase,axis)} else{return .None}
         let u:Vec<f64>=[]
         for i in 0..mass.new_mass_kg.len() {
             // Bounded smooth initial circulation, subsequently projected.
@@ -97,9 +98,9 @@ pub fn stationary_octant_begin(n:u64)->Option<StationaryOctantWorld> {
         }
         components.push(StationaryComponent{mass:move mass,u:move u,nx:d.local.nx,ny:d.local.ny,nz:d.local.nz})
     }
-    let .Some(current)=stationary_pressure(n,g,phase,components,dt) else{return .None}
+    let .Some(current)=stationary_pressure(n,g,phase,components,dt,optimized) else{return .None}
     let initial_kinetic=current.energy_after_j
-    .Some(StationaryOctantWorld{n,cube,geometry:move g,phase:move phase,current:move current,initial_phase:move initial_phase,initial_water,initial_air,initial_kinetic,boundary_sum:0.0,advection_dissipation_sum:0.0,pressure_dissipation_sum:0.0,tick:0})
+    .Some(StationaryOctantWorld{n,cube,geometry:move g,phase:move phase,current:move current,initial_phase:move initial_phase,initial_water,initial_air,initial_kinetic,boundary_sum:0.0,advection_dissipation_sum:0.0,pressure_dissipation_sum:0.0,tick:0,optimized})
 }
 pub fn stationary_octant_tick(w:StationaryOctantWorld)->u64 {w.tick}
 pub fn stationary_octant_water(w:StationaryOctantWorld)->Vec<f64> {octant_phase_water(w.phase)}
@@ -109,23 +110,27 @@ pub fn stationary_octant_advance(w:StationaryOctantWorld)->Result<StationaryOcta
     let n=w.n;let cube=w.cube;let dt=1.0/120.0;let tick=w.tick+1
     let g=w.geometry;let phase=w.phase;let current=w.current
     let initial_phase=w.initial_phase;let initial_water=w.initial_water;let initial_air=w.initial_air
-        let next=octant_phase_precise_transport(n,cube,0.0,current.flux_m3,octant_phase_water(phase))
+        let next=if w.optimized {
+            let .Some(lift)=octant_lift_geometry(g,move phase.lift.geometry.clone(),current.flux_m3) else{return .Err(1)}
+            octant_phase_precise_from_lift(n,move lift,octant_phase_water(phase),true)
+        }else{octant_phase_precise_transport(n,cube,0.0,current.flux_m3,octant_phase_water(phase))}
         let .Some(next_phase)=next else{return .Err(1)}
         let next_components:Vec<StationaryComponent>=[]
         let mass_error=0.0;let momentum_error=0.0;let adv_error=0.0;let boundary_energy=0.0;let dissipated=0.0;let energy_before=0.0
         for axis in 0..3 {
-            let .Some(d)=dual_space_time_geometry(n,cube,0.0,axis) else{return .Err(2)}
-            let .Some(mass)=aggregate_octant_dual_mass(n,next_phase,axis) else{return .Err(3)}
+            let .Some(geo)=dual_space_time_geometry(n,cube,0.0,axis) else{return .Err(2)}
+            let d=geo.local
+            let .Some(mass)=if w.optimized {aggregate_octant_dual_mass_validated(n,next_phase,axis,d)}else{aggregate_octant_dual_mass(n,next_phase,axis)} else{return .Err(3)}
             let old=current.velocity[axis]
             // Trimmed dual boundary uses local previous component velocity
             // as donor reconstruction. Its exchange is explicitly ledgered.
-            let .Some(adv)=dual_mass_momentum_transport(d.local,mass.old_mass_kg,mass.new_mass_kg,mass.mass_face_flux_kg,mass.boundary_mass_in_kg,1000.0,old,old) else{return .Err(4)}
+            let .Some(adv)=dual_mass_momentum_transport(d,mass.old_mass_kg,mass.new_mass_kg,mass.mass_face_flux_kg,mass.boundary_mass_in_kg,1000.0,old,old) else{return .Err(4)}
             mass_error=max(mass_error,adv.max_mass_residual_kg);momentum_error=max(momentum_error,adv.global_momentum_residual_kg_ms);adv_error=max(adv_error,adv.energy_identity_residual_j)
             boundary_energy+=adv.boundary_energy_j;energy_before+=adv.kinetic_before_j
             dissipated+=adv.time_dissipation_j+adv.face_dissipation_j+adv.boundary_dissipation_j
-            next_components.push(StationaryComponent{mass:move mass,u:move adv.transport_velocity_ms,nx:d.local.nx,ny:d.local.ny,nz:d.local.nz})
+            next_components.push(StationaryComponent{mass:move mass,u:move adv.transport_velocity_ms,nx:d.nx,ny:d.ny,nz:d.nz})
         }
-        let .Some(projected)=stationary_pressure(n,g,next_phase,next_components,dt) else{return .Err(5)}
+        let .Some(projected)=stationary_pressure(n,g,next_phase,next_components,dt,w.optimized) else{return .Err(5)}
         let continuity=abs(energy_before-current.energy_after_j)
         let pressure_diss=projected.p.kinetic_before_j-projected.p.kinetic_after_j
         let combined=abs(projected.energy_after_j-current.energy_after_j-boundary_energy+dissipated+pressure_diss)
@@ -139,12 +144,13 @@ pub fn stationary_octant_advance(w:StationaryOctantWorld)->Result<StationaryOcta
         let water=abs(next_phase.phase.new_water_m3-initial_water);let air=abs(next_phase.phase.new_air_m3-initial_air)
         if !finite(combined) || combined>1e-9 || !finite(water) || water>1e-10 || !finite(air) || air>1e-10 || !finite(change) {return .Err(6)}
         let step=StationaryTrajectoryStep{tick,water_drift_m3:water,air_drift_m3:air,max_mass_residual_kg:mass_error,max_momentum_residual_kg_ms:momentum_error,max_advection_energy_residual_j:adv_error,pressure_energy_residual_j:projected.pressure_ledger_j,combined_energy_residual_j:combined,divergence_s1:projected.p.divergence_max_s1,kinetic_j:projected.energy_after_j,boundary_energy_j:boundary_energy,phase_changed_m3:change,unmapped_component_mass_kg:projected.unmapped_mass_kg,constraint_pressure_force_n:projected.constraint_force_n,constraint_pressure_torque_nm:projected.constraint_torque_nm,pressure_projection_residual_j:projected.p.energy_projection_error_j,kinetic_continuity_j:continuity,advection_dissipation_j:dissipated,pressure_dissipation_j:pressure_diss,cumulative_energy_residual_j:cumulative}
-    let world=StationaryOctantWorld{n,cube,geometry:g.clone(),phase:move next_phase,current:move projected,initial_phase:initial_phase.clone(),initial_water,initial_air,initial_kinetic:w.initial_kinetic,boundary_sum,advection_dissipation_sum:adv_sum,pressure_dissipation_sum:pressure_sum,tick}
+    let world=StationaryOctantWorld{n,cube,geometry:g.clone(),phase:move next_phase,current:move projected,initial_phase:initial_phase.clone(),initial_water,initial_air,initial_kinetic:w.initial_kinetic,boundary_sum,advection_dissipation_sum:adv_sum,pressure_dissipation_sum:pressure_sum,tick,optimized:w.optimized}
     .Ok(StationaryOctantAdvance{world:move world,step})
 }
-pub fn measure_stationary_octant_trajectory(n:u64,steps:u64)->Option<StationaryTrajectoryReceipt> {
+pub fn measure_stationary_octant_trajectory(n:u64,steps:u64)->Option<StationaryTrajectoryReceipt> {measure_stationary_octant_trajectory_mode(n,steps,true)}
+pub fn measure_stationary_octant_trajectory_mode(n:u64,steps:u64,optimized:bool)->Option<StationaryTrajectoryReceipt> {
     if steps==0 || steps>120 {return .None}
-    let .Some(w)=stationary_octant_begin(n) else{return .None}
+    let .Some(w)=stationary_octant_begin_mode(n,optimized) else{return .None}
     let initial_kinetic=w.initial_kinetic
     let out:Vec<StationaryTrajectoryStep>=[];let failure=0u64
     for tick in 0..steps {
@@ -171,4 +177,22 @@ test "stationary octant trajectory retains the same phase and momentum across na
     assert stationary_octant_begin(7).is_none()
     w.tick=120
     assert stationary_octant_advance(w).is_err() && stationary_octant_tick(w)==120 && stationary_octant_water(w)==initial
+}
+
+
+test "stationary cached compact trajectory agrees exactly with original rows and states" {
+    for n in [8u64,12u64] {
+        let .Some(a)=stationary_octant_begin_mode(n,false) else{assert false;return}
+        let .Some(b)=stationary_octant_begin(n) else{assert false;return}
+        assert stationary_octant_water(a)==stationary_octant_water(b)
+        assert stationary_octant_velocity(a)==stationary_octant_velocity(b)
+        for i in 0..3 {
+            let .Ok(x)=stationary_octant_advance(a) else{assert false;return}
+            let .Ok(y)=stationary_octant_advance(b) else{assert false;return}
+            assert std.json.encode(x.step)==std.json.encode(y.step)
+            assert stationary_octant_water(x.world)==stationary_octant_water(y.world)
+            assert stationary_octant_velocity(x.world)==stationary_octant_velocity(y.world)
+            a=move x.world;b=move y.world
+        }
+    }
 }
