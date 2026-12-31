@@ -427,3 +427,13 @@ or production frame-time claim. Native ordinary lattice water is
 occupied cube geometry, not arbitrary continuous water optics.
 
 See [native perspective geometry and indexed-render measurements](evidence/benchmarks/2026-12-29-native-perspective/README.md). The indexed renderer builds fresh material occupancy each admitted frame, preserves exact native hit samples, and does not retain stale rendered state. The [independent corrected qualification](evidence/benchmarks/2026-12-29-native-perspective/independent-qualification.md) records the preceding numeric contract; earlier indexed timings predate corrected numerical selection. The separate [current axial native direct-output measurements](evidence/benchmarks/2026-12-29-native-perspective/reusable-output-qualification.md#requalification-on-exact-axial-parameter-camera-parent) compare exact-size versus oversized C caller-owned buffers, not old indexed render speed or delivered FPS. Neither is a Full-HD frame-time guarantee, presented FPS, or global engine throughput claim.
+
+### Seeded sparse worlds (experimental)
+
+The native seeded-world SDK creates a bounded resident window in a much
+larger deterministic world. It exposes stable physical cell IDs, persistent
+edits, caller-owned cold pages and cached surface geometry. The initial
+implementation supports the existing sparse granular solver, not continuous
+mixed-material physics or an unlimited active world. See
+[Tidefall open-world integration](TIDEFALL-OPEN-WORLD.md#native-seeded-host)
+and the [external C consumer](../examples/sdk/seeded_consumer.c).

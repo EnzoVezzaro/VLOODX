@@ -1,0 +1,134 @@
+namespace vloodx.sdk
+
+// New additive ABI-1 surface. A managed context reserves native seeded
+// resident/ledger/cache capacity before creating or loading a child.
+// Reservation units are a conservative resource policy, not bytes.
+priv const SEEDED_UNITS:u64=262144
+
+@export("vloodx_session_seeded_create")
+pub fn session_seeded_create(context:u64,seed:u64,width:u64,depth:u64,height:u64,max_chunks:u64,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64)->u64 {
+    if max_chunks<1 || max_chunks>16 {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let child=0u64
+    if admit(s,SEEDED_UNITS) {
+        let r=vloodx.chunks.TerrainRecipe{version:1,seed,width,depth,height}
+        let b=vloodx.chunks.RegionBounds{x0,y0,z0,x1,y1,z1}
+        if vloodx.chunks.seeded_session_new(r,b,max_chunks) is .Some(w) {
+            if std.hot.try_box_new<vloodx.chunks.SeededSession>(move w) is .Ok(h) {child=h}
+        }
+    }
+    finish_create(context,move s,8,SEEDED_UNITS,child)
+}
+@export("vloodx_session_seeded_load")
+pub fn session_seeded_load(context:u64,input:[u8])->u64 {
+    if input.len()==0 || input.len()>vloodx.chunks.CHECKPOINT_BYTES*3 {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let child=0u64
+    if admit(s,SEEDED_UNITS) {
+        if read_stream_text(input) is .Some(cp) {
+            if vloodx.chunks.seeded_session_load(cp) is .Some(w) {
+                if vloodx.chunks.seeded_session_stats(w).max_chunks<=16 {
+                    if std.hot.try_box_new<vloodx.chunks.SeededSession>(move w) is .Ok(h) {child=h}
+                }
+            }
+        }
+    }
+    finish_create(context,move s,8,SEEDED_UNITS,child)
+}
+@export("vloodx_seeded_inspect")
+pub fn seeded_inspect(handle:u64,x:u64,y:u64,z:u64,mut output:[u64])->u32 {
+    if output.len()<3 {return 0}
+    std.hot.try_with_box<vloodx.chunks.SeededSession,u32>(handle,|s| {
+        let .Some(c)=vloodx.chunks.seeded_session_get(s,x,y,z) else {return 0u32}
+        output[0]=c.id;output[1]=c.material.to_u64();output[2]=c.moved_tick
+        1u32
+    }) ?? 0
+}
+@export("vloodx_seeded_availability")
+pub fn seeded_availability(handle:u64,x:u64,y:u64,z:u64)->u32 {
+    std.hot.try_with_box<vloodx.chunks.SeededSession,u32>(handle,|s| {
+        let a=vloodx.chunks.seeded_session_availability(s,x,y,z)
+        (if a.inside_world {1u32}else{0u32})|(if a.available {2u32}else{0u32})|(if a.paged {4u32}else{0u32})
+    }) ?? 0
+}
+@export("vloodx_seeded_put")
+pub fn seeded_put(handle:u64,x:u64,y:u64,z:u64,material:u32)->u32 {
+    if material<1 || material>12 {return 0}
+    std.hot.try_with_box_mut<vloodx.chunks.SeededSession,u32>(handle,|mut s| {
+        if vloodx.chunks.seeded_session_put(mut s,x,y,z,material.to_u8()) {1u32}else{0u32}
+    }) ?? 0
+}
+@export("vloodx_seeded_erase")
+pub fn seeded_erase(handle:u64,x:u64,y:u64,z:u64,id:u64)->u32 {
+    std.hot.try_with_box_mut<vloodx.chunks.SeededSession,u32>(handle,|mut s| {
+        let .Some(c)=vloodx.chunks.seeded_session_get(s,x,y,z) else {return 0u32}
+        if id!=0 && c.id==id && vloodx.chunks.seeded_session_erase(mut s,x,y,z) {1u32}else{0u32}
+    }) ?? 0
+}
+@export("vloodx_seeded_step")
+pub fn seeded_step(handle:u64)->u32 {
+    std.hot.try_with_box_mut<vloodx.chunks.SeededSession,u32>(handle,|mut s| {
+        if vloodx.chunks.seeded_session_step_granular(mut s) {1u32}else{0u32}
+    }) ?? 0
+}
+@export("vloodx_seeded_stats")
+pub fn seeded_stats(handle:u64,mut output:[u64])->u64 {
+    std.hot.try_with_box<vloodx.chunks.SeededSession,u64>(handle,|s| {
+        let w=vloodx.chunks.seeded_session_stats(s)
+        if output.len()<12 {return 12u64}
+        let fields:[u64;12]=[w.width,w.depth,w.height,w.allocated_chunks,w.active_chunks,w.occupied,w.capacity,w.dirty_version,w.tick,w.max_chunks,w.active_cells,w.last_moves]
+        for i in 0..12 {output[i]=fields[i]}
+        12u64
+    }) ?? 0
+}
+@export("vloodx_seeded_checkpoint")
+pub fn seeded_checkpoint(handle:u64,mut output:[u8])->u64 {
+    let cp=std.hot.try_with_box<vloodx.chunks.SeededSession,str>(handle,|s| {vloodx.chunks.seeded_session_save(s) ?? ""}) ?? ""
+    write_text(cp,mut output)
+}
+@export("vloodx_seeded_region_plan")
+pub fn seeded_region_plan(handle:u64,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64,mut output:[u8])->u64 {
+    let b=vloodx.chunks.RegionBounds{x0,y0,z0,x1,y1,z1}
+    let text=std.hot.try_with_box<vloodx.chunks.SeededSession,str>(handle,|s| {
+        let .Some(p)=vloodx.chunks.seeded_session_prepare_transport(s,b) else {return ""}
+        std.json.encode(p)
+    }) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_seeded_region_switch")
+pub fn seeded_region_switch(handle:u64,input:[u8],mut output:[u8])->u64 {
+    if input.len()>vloodx.chunks.REGION_API_BYTES {return 0}
+    let .Some(text)=read_text(input) else {return 0}
+    let r=try {std.json.decode<vloodx.chunks.RegionRequest>(text)?} catch {std.json.Bad{..}=>return 0}
+    let capacity=output.len()
+    let reply=std.hot.try_with_box_mut<vloodx.chunks.SeededSession,RegionReply>(handle,|mut s| {
+        let bound=vloodx.chunks.seeded_session_request_bound(s,r)
+        if bound==0 || capacity<bound {return RegionReply{needed:bound,text:""}}
+        let .Some(result)=vloodx.chunks.seeded_session_switch_transport(mut s,r) else {return RegionReply{needed:0,text:""}}
+        let encoded=std.json.encode(result)
+        assert std.bytes.of_str(encoded).len()<=bound
+        RegionReply{needed:bound,text:move encoded}
+    }) ?? RegionReply{needed:0,text:""}
+    if reply.text=="" {return reply.needed}
+    write_text(reply.text,mut output)
+}
+
+// Packed integer surface packet: [schema=1,tick,version,count], then
+// [x,y,z,id,material,exposed,unresolved,boundary] per physical surface cell.
+// Short output writes nothing; cache warming has no physical state effect.
+@export("vloodx_seeded_surface")
+pub fn seeded_surface_packet(handle:u64,mut output:[u64])->u64 {
+    std.hot.try_with_box_mut<vloodx.chunks.SeededSession,u64>(handle,|mut s| {
+        let .Some(p)=vloodx.chunks.seeded_surface_cached(mut s) else {return 0u64}
+        let needed=4+8*p.surface.cells.len()
+        if output.len()<needed {return needed}
+        output[0]=1;output[1]=p.surface.tick;output[2]=p.surface.version;output[3]=p.surface.cells.len()
+        let k=4u64
+        for c in p.surface.cells {
+            output[k]=c.x;output[k+1]=c.y;output[k+2]=c.z;output[k+3]=c.id
+            output[k+4]=c.material.to_u64();output[k+5]=c.exposed;output[k+6]=c.unresolved;output[k+7]=c.boundary
+            k+=8
+        }
+        needed
+    }) ?? 0
+}

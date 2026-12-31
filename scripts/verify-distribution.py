@@ -160,6 +160,9 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     perspective_consumer=dest/"smoke-native-perspective"
     run([os.environ.get("CC","cc"),"-std=c11","-I"+str(dest/"include"),dest/"examples/sdk/perspective_consumer.c","-L"+str(dest/"lib"),"-lvloodx","-Wl,-rpath,"+rpath,"-o",perspective_consumer])
     run([perspective_consumer])
+    seeded_consumer=dest/"smoke-native-seeded"
+    run([os.environ.get("CC","cc"),"-std=c11","-I"+str(dest/"include"),dest/"examples/sdk/seeded_consumer.c","-L"+str(dest/"lib"),"-lvloodx","-Wl,-rpath,"+rpath,"-o",seeded_consumer])
+    run([seeded_consumer])
     # Re-running for the active version is an idempotent no-op that leaves it untouched.
     before=sorted(str(p.relative_to(dest)) for p in dest.rglob("*"))
     assert "already installed" in run(["bash",repo/"scripts/install.sh"])

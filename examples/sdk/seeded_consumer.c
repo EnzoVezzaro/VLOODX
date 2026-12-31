@@ -1,0 +1,150 @@
+/* Native seeded-world consumer; the host owns page packets, not physics. */
+#include "vloodx-sdk.h"
+#include <assert.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char *checkpoint(uint64_t h, uint64_t *n) {
+    *n=vloodx_seeded_checkpoint(h,NULL,0);
+    assert(*n && *n<=50331648);
+    char *p=malloc((size_t)*n+1);
+    assert(p && vloodx_seeded_checkpoint(h,(uint8_t *)p,*n)==*n);
+    p[*n]=0;
+    return p;
+}
+
+static char *plan(uint64_t h,uint64_t cx) {
+    uint64_t n=vloodx_seeded_region_plan(h,cx,0,0,cx,0,0,NULL,0);
+    assert(n && n<16777216);
+    char *p=malloc((size_t)n+1);
+    assert(p && vloodx_seeded_region_plan(h,cx,0,0,cx,0,0,(uint8_t*)p,n)==n);
+    p[n]=0;
+    return p;
+}
+
+/* Copy a quoted JSON string verbatim, including escapes. This fixture
+   intentionally handles only the SDK-produced plan's named string fields. */
+static char *quoted(const char *json,const char *key) {
+    const char *p=strstr(json,key);
+    assert(p);
+    p+=strlen(key);
+    assert(*p=='"');
+    const char *end=p+1;
+    while (*end && *end!='"') {
+        if (*end=='\\') { ++end; assert(*end); }
+        ++end;
+    }
+    assert(*end=='"');
+    size_t n=(size_t)(end-p)+1;
+    char *out=malloc(n+1);
+    assert(out);
+    memcpy(out,p,n);
+    out[n]=0;
+    return out;
+}
+static char *request(uint64_t h,uint64_t cx,const char *p,const char *packet) {
+    uint64_t stats[12];
+    assert(vloodx_seeded_stats(h,stats,12)==12);
+    char *token=quoted(p,"\"token\":");
+    size_t capacity=strlen(token)+strlen(packet)+512;
+    char *out=malloc(capacity);
+    assert(out);
+    int n=snprintf(out,capacity,
+        "{\"schema_version\":1,\"bounds\":{\"x0\":%" PRIu64 ",\"y0\":0,\"z0\":0,\"x1\":%" PRIu64 ",\"y1\":0,\"z1\":0},"
+        "\"world_version\":%" PRIu64 ",\"tick\":%" PRIu64 ",\"token\":%s,\"packets\":[%s]}",
+        cx,cx,stats[7],stats[8],token,packet);
+    assert(n>0 && (size_t)n<capacity);
+    free(token);
+    return out;
+}
+
+static void travel(uint64_t h,const char *r) {
+    uint64_t before_n,after_n;
+    char *before=checkpoint(h,&before_n);
+    uint8_t sentinel=0x9c;
+    uint64_t need=vloodx_seeded_region_switch(h,(const uint8_t*)r,strlen(r),&sentinel,1);
+    assert(need>1 && sentinel==0x9c);
+    char *after=checkpoint(h,&after_n);
+    assert(before_n==after_n && memcmp(before,after,before_n)==0);
+    free(before);free(after);
+    uint8_t *result=malloc((size_t)need);
+    assert(result);
+    uint64_t actual=vloodx_seeded_region_switch(h,(const uint8_t*)r,strlen(r),result,need);
+    assert(actual && actual<=need);
+    free(result);
+}
+
+static uint64_t *surface(uint64_t h,uint64_t *n) {
+    uint64_t sentinel=UINT64_C(0x123456789abcdef0);
+    *n=vloodx_seeded_surface(h,&sentinel,1);
+    assert(*n>=4 && sentinel==UINT64_C(0x123456789abcdef0));
+    uint64_t *p=malloc((size_t)*n*sizeof *p);
+    assert(p && vloodx_seeded_surface(h,p,*n)==*n);
+    assert(p[0]==1 && *n==4+8*p[3]);
+    return p;
+}
+
+int main(void) {
+    assert(blood_thread_enter()==0);
+    const uint64_t ctx=vloodx_session_create(2,524288);
+    assert(ctx);
+    const uint64_t a=vloodx_session_seeded_create(ctx,7,131072,131072,512,2,0,0,0,0,0,0);
+    assert(a);
+    uint64_t stats[12],cell[3],other[3];
+    assert(vloodx_seeded_stats(a,stats,12)==12 && stats[6]==UINT64_C(8796093022208));
+    assert(vloodx_seeded_availability(a,16,0,0)==1);
+    assert(!vloodx_sparse_inspect(a,0,0,0,other,3));
+    assert(vloodx_seeded_inspect(a,0,0,0,cell,3) && cell[0]);
+    assert(vloodx_seeded_inspect(a,1,0,0,other,3) && other[0]);
+    assert(!vloodx_seeded_erase(a,0,0,0,cell[0]+1));
+    assert(vloodx_seeded_erase(a,0,0,0,cell[0]));
+    assert(vloodx_seeded_step(a));
+    char *p=plan(a,1);
+    char *page_a=quoted(p,"\"packet\":");
+    char *r=request(a,1,p,"");
+    travel(a,r);
+    free(p);free(r);
+    assert(vloodx_seeded_availability(a,0,0,0)==5);
+    assert(!vloodx_seeded_inspect(a,0,0,0,cell,3));
+    assert(vloodx_seeded_inspect(a,16,0,0,cell,3) && cell[0] && cell[0]!=other[0]);
+
+    uint64_t n,words;
+    char *saved=checkpoint(a,&n);
+    const uint64_t b=vloodx_session_seeded_load(ctx,(const uint8_t*)saved,n);
+    assert(b && a!=b);
+    uint64_t *pa=surface(a,&words),words_b;
+    uint64_t *pb=surface(b,&words_b);
+    assert(words==words_b && memcmp(pa,pb,words*sizeof *pa)==0);
+    free(pa);free(pb);
+    assert(!vloodx_session_seeded_create(ctx,7,32,32,32,1,0,0,0,0,0,0));
+    p=plan(b,0);
+    r=request(b,0,p,"\"bad\"");
+    const uint64_t cap=vloodx_seeded_region_switch(b,(const uint8_t*)r,strlen(r),NULL,0);
+    assert(cap && cap<16777216);
+    uint8_t *buf=malloc((size_t)cap);
+    assert(buf && !vloodx_seeded_region_switch(b,(const uint8_t*)r,strlen(r),buf,cap));
+    free(buf);free(r);
+    uint64_t unchanged_n;
+    char *unchanged=checkpoint(b,&unchanged_n);
+    assert(unchanged_n==n && memcmp(saved,unchanged,n)==0);
+    free(unchanged);
+    r=request(b,0,p,page_a);
+    travel(b,r);
+    free(r);free(p);free(page_a);
+    assert(vloodx_seeded_inspect(b,0,0,0,cell,3) && cell[0]==0 && cell[1]==0);
+    assert(vloodx_seeded_inspect(b,1,0,0,cell,3) && memcmp(cell,other,sizeof cell)==0);
+    assert(vloodx_seeded_availability(a,0,0,0)==5);
+    unchanged=checkpoint(a,&unchanged_n);
+    assert(unchanged_n==n && memcmp(saved,unchanged,n)==0);
+    free(unchanged);free(saved);
+    assert(vloodx_session_release(ctx,b));
+    assert(!vloodx_seeded_inspect(b,1,0,0,cell,3));
+    assert(vloodx_session_destroy(ctx));
+    assert(!vloodx_seeded_inspect(a,16,0,0,cell,3));
+    blood_thread_leave();
+    puts("PASS external C seeded world: durable travel, stable IDs, exact surfaces, atomic short output and managed ownership.");
+    return 0;
+}
