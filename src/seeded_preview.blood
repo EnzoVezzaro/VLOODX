@@ -456,3 +456,151 @@ test "native genesis sky range tables match brute conservative partial rectangle
     }}
     assert checks>100 && clear>0 && blocked>0
 }
+
+// Experimental optical candidates. All identities remain provisional;
+// this never creates a live Cell or edits a session. Surface coverage is
+// conservative: hidden candidates at material/availability interfaces are
+// permitted, but an exposed virgin cell must never be omitted.
+@derive(Copy,std.Json)
+pub struct SeededPreviewSurfaceCell {
+    pub x:u64
+    pub y:u64
+    pub z:u64
+    pub material:u8
+}
+priv fn preview_surface_mark(mut mask:[u64],base:u64,lo:u64,hi:u64) {
+    if hi<=lo {return}
+    let a=lo-base;let b=hi-base
+    for word in a/64..(b-1)/64+1 {
+        let start=std.num.max(a,word*64)-word*64
+        let end=std.num.min(b,(word+1)*64)-word*64
+        let left=0xffffffffffffffffu64<<start
+        let right=if end==64 {0xffffffffffffffffu64}else{(1u64<<end)-1}
+        mask[word]|=left&right
+    }
+}
+priv fn preview_surface_virgin(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->bool {
+    if x<p.x0 || y<p.y0 || z<p.z0 || x>=p.x0+p.width || y>=p.y0+p.depth || z>=p.z0+p.height {return false}
+    let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
+    p.virgin[(cz*p.chunk_depth+cy)*p.chunk_width+cx]!=0
+}
+pub fn seeded_preview_surface_candidates(p:SeededPreviewIndex,max_cells:u64)->Option<Vec<SeededPreviewSurfaceCell>> {
+    seeded_preview_surface_candidates_bounds(p,max_cells,p.x0,p.y0,p.z0,p.x0+p.width,p.y0+p.depth,p.z0+p.height)
+}
+pub fn seeded_preview_surface_candidates_bounds(p:SeededPreviewIndex,max_cells:u64,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64)->Option<Vec<SeededPreviewSurfaceCell>> {
+    if max_cells<1 || max_cells>1048576 || p.height>448 {return .None}
+    let cells:Vec<SeededPreviewSurfaceCell>=[]
+    let end_z=p.z0+p.height
+    if std.num.max(x0,p.x0)>=std.num.min(x1,p.x0+p.width) || std.num.max(y0,p.y0)>=std.num.min(y1,p.y0+p.depth) || z0>=z1 {return .Some(move cells)}
+    for y in std.num.max(y0,p.y0)..std.num.min(y1,p.y0+p.depth) {for x in std.num.max(x0,p.x0)..std.num.min(x1,p.x0+p.width) {
+        let column=p.heights[(y-p.y0)*p.width+x-p.x0]
+        let ground=column&TERRAIN_COL_MASK
+        let lo=p.z0;let hi=std.num.min(ground,end_z)
+        let mask:[u64;7]=[0,0,0,0,0,0,0]
+        if hi>lo {
+            // Top and bottom of the clipped ground interval. The latter
+            // handles a preview/world boundary without declaring its
+            // neighbor empty.
+            preview_surface_mark(mut mask,lo,lo,lo+1)
+            preview_surface_mark(mut mask,lo,hi-1,hi)
+            // Include diagonal predecessors as well: exact DDA may cross
+            // two or three axes at the same plane parameter.
+            for dy in -1i64..2 {for dx in -1i64..2 {
+                if dx==0 && dy==0 {continue}
+                let nx=x.to_i64()+dx;let ny=y.to_i64()+dy
+                if nx<p.x0.to_i64() || ny<p.y0.to_i64() || nx>=(p.x0+p.width).to_i64() || ny>=(p.y0+p.depth).to_i64() {
+                    preview_surface_mark(mut mask,lo,lo,hi)
+                    continue
+                }
+                let ux=nx.to_u64();let uy=ny.to_u64()
+                let neighbor=p.heights[(uy-p.y0)*p.width+ux-p.x0]&TERRAIN_COL_MASK
+                let threshold=if neighbor==0 {0u64}else{neighbor-1}
+                preview_surface_mark(mut mask,lo,std.num.max(lo,threshold),hi)
+                if x/16!=ux/16 || y/16!=uy/16 {
+                    for cz in lo/16..(hi-1)/16+1 {
+                        let a=std.num.max(lo,cz*16);let b=std.num.min(hi,(cz+1)*16)
+                        if !preview_surface_virgin(p,ux,uy,a) {preview_surface_mark(mut mask,lo,a,b)}
+                        if a==0 || !preview_surface_virgin(p,ux,uy,a-1) {preview_surface_mark(mut mask,lo,a,a+1)}
+                        if !preview_surface_virgin(p,ux,uy,b) {preview_surface_mark(mut mask,lo,b-1,b)}
+                    }
+                }
+            }}
+            for cz in lo/16..(hi-1)/16+1 {
+                let a=std.num.max(lo,cz*16);let b=std.num.min(hi,(cz+1)*16)
+                if a==0 || !preview_surface_virgin(p,x,y,a-1) {preview_surface_mark(mut mask,lo,a,a+1)}
+                if !preview_surface_virgin(p,x,y,b) {preview_surface_mark(mut mask,lo,b-1,b)}
+            }
+        }
+        // Vegetation has a bounded vertical packed interval; include its
+        // whole nonempty canopy/trunk, not just guessed visible sides.
+        let base=column>>23&TERRAIN_COL_MASK
+        let extent=std.num.max(column>>44&7,column>>50&7)
+        if column>>44&7!=0 {
+            preview_surface_mark(mut mask,lo,std.num.max(lo,std.num.max(base,ground)),std.num.min(end_z,base+extent))
+        }
+        for word in 0..7 {
+            let bits=mask[word]
+            while bits!=0 {
+                let z=lo+word*64+bits.trailing_zeros()
+                bits&=bits-1
+                if z<z0 || z>=z1 || z>=end_z || !preview_surface_virgin(p,x,y,z) {continue}
+                let material=terrain_column_material(column,z)
+                if material==0 {continue}
+                if cells.len()>=max_cells {return .None}
+                cells.push(SeededPreviewSurfaceCell{x,y,z,material})
+            }
+        }
+    }}
+    .Some(move cells)
+}
+
+test "native genesis projected surface candidates cover all exposed virgin cells" {
+    let r=TerrainRecipe{version:2,seed:849,width:48,depth:35,height:48}
+    let b=RegionBounds{x0:1,y0:1,z0:1,x1:1,y1:1,z1:1}
+    let .Some(s)=seeded_session_new(r,b,2) else {assert false;return}
+    let .Some(p)=seeded_preview_index(s,22,20,24,26) else {assert false;return}
+    let .Some(candidates)=seeded_preview_surface_candidates(p,1048576) else {assert false;return}
+    let ids:Map<u64,bool>=Map.new()
+    for c in candidates {
+        assert seeded_preview_cell(p,c.x,c.y,c.z)==.Some(c.material) && c.material!=0
+        let key=((c.z-p.z0)*p.depth+c.y-p.y0)*p.width+c.x-p.x0
+        assert !ids.contains(key)
+        ids.insert(key,true)
+    }
+    let exposed=0u64;let occupied=0u64
+    for z in p.z0..p.z0+p.height {for y in p.y0..p.y0+p.depth {for x in p.x0..p.x0+p.width {
+        let .Some(m)=seeded_preview_cell(p,x,y,z) else {continue}
+        if m==0 {continue}
+        occupied+=1
+        let edge=false
+        for dz in -1i64..2 {for dy in -1i64..2 {for dx in -1i64..2 {
+            if dx==0 && dy==0 && dz==0 {continue}
+            let nx=x.to_i64()+dx;let ny=y.to_i64()+dy;let nz=z.to_i64()+dz
+            if nx<0 || ny<0 || nz<0 {edge=true;continue}
+            if seeded_preview_cell(p,nx.to_u64(),ny.to_u64(),nz.to_u64()) is .Some(other) {
+                if other==0 {edge=true}
+            }else{edge=true}
+        }}}
+        if edge {
+            exposed+=1
+            assert ids.contains(((z-p.z0)*p.depth+y-p.y0)*p.width+x-p.x0)
+        }
+    }}}
+    assert exposed>0 && ids.len()>=exposed && ids.len()<occupied
+}
+
+// Continuation before a projected optical hit is admissible only if its
+// entire conservative cell rectangle is inside never-visited storage.
+pub fn seeded_preview_virgin_rectangle(r:SeededPreviewSkyRange,ax:u64,ay:u64,az:u64,bx:u64,by:u64,bz:u64)->bool {
+    let x0=std.num.min(ax,bx);let x1=std.num.max(ax,bx)
+    let y0=std.num.min(ay,by);let y1=std.num.max(ay,by)
+    let z0=std.num.min(az,bz);let z1=std.num.max(az,bz)
+    if x0<r.x0 || y0<r.y0 || z0<r.z0 || x1>=r.x1 || y1>=r.y1 || z1>=r.z1 {return false}
+    let pw=r.cw+1;let pd=r.cd+1
+    let a=x0/16-r.cx0;let b=x1/16-r.cx0+1
+    let c=y0/16-r.cy0;let d=y1/16-r.cy0+1
+    let e=z0/16-r.cz0;let f=z1/16-r.cz0+1
+    let positive=r.nonvirgin[sky_prefix_index(b,d,f,pw,pd)]+r.nonvirgin[sky_prefix_index(a,c,f,pw,pd)]+r.nonvirgin[sky_prefix_index(a,d,e,pw,pd)]+r.nonvirgin[sky_prefix_index(b,c,e,pw,pd)]
+    let negative=r.nonvirgin[sky_prefix_index(a,d,f,pw,pd)]+r.nonvirgin[sky_prefix_index(b,c,f,pw,pd)]+r.nonvirgin[sky_prefix_index(b,d,e,pw,pd)]+r.nonvirgin[sky_prefix_index(a,c,e,pw,pd)]
+    positive==negative
+}
