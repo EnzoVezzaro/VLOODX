@@ -4,6 +4,42 @@ namespace vloodx.chunks
 // chunk has never been materialized in this session. Previously visited
 // chunks, including completely erased or cold pages, are unconditionally
 // unresolved. This index neither allocates matter nor grants an identity.
+priv struct PreviewMacroLevel {
+    x0:u64
+    y0:u64
+    z0:u64
+    width:u64
+    depth:u64
+    height:u64
+    clear:Vec<u8>
+}
+priv fn preview_macro_level(virgin:[u8],top:[u64],cx0:u64,cy0:u64,cz0:u64,cw:u64,cd:u64,ch:u64,span:u64)->PreviewMacroLevel {
+    let mx0=cx0/span;let my0=cy0/span;let mz0=cz0/span
+    let mw=(cx0+cw-1)/span-mx0+1;let md=(cy0+cd-1)/span-my0+1;let mh=(cz0+ch-1)/span-mz0+1
+    let clear:Vec<u8>=Vec.filled(mw*md*mh,0u8)
+    for mz in 0..mh {for my in 0..md {for mx in 0..mw {
+        let x=(mx0+mx)*span;let y=(my0+my)*span;let z=(mz0+mz)*span
+        if x<cx0 || x+span>cx0+cw || y<cy0 || y+span>cy0+cd || z<cz0 || z+span>cz0+ch {continue}
+        let certified=true
+        for j in y-cy0..y-cy0+span {for i in x-cx0..x-cx0+span {
+            if top[j*cw+i]>z*16 {certified=false}
+            for k in z-cz0..z-cz0+span {
+                if virgin[(k*cd+j)*cw+i]==0 {certified=false}
+            }
+        }}
+        if certified {clear[(mz*md+my)*mw+mx]=1}
+    }}}
+    PreviewMacroLevel{x0:mx0,y0:my0,z0:mz0,width:mw,depth:md,height:mh,clear:move clear}
+}
+priv fn preview_macro_clear(m:PreviewMacroLevel,x:u64,y:u64,z:u64,span:u64)->bool {
+    let ax=x/span;let ay=y/span;let az=z/span
+    if ax<m.x0 || ay<m.y0 || az<m.z0 || ax>=m.x0+m.width || ay>=m.y0+m.depth || az>=m.z0+m.height {return false}
+    m.clear[((az-m.z0)*m.depth+ay-m.y0)*m.width+ax-m.x0]!=0
+}
+priv fn preview_full_block(x:u64,y:u64,z:u64,edge:u64,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64)->bool {
+    let bx=x/edge*edge;let by=y/edge*edge;let bz=z/edge*edge
+    bx>=x0 && bx+edge<=x1 && by>=y0 && by+edge<=y1 && bz>=z0 && bz+edge<=z1
+}
 pub struct SeededPreviewIndex {
     priv x0:u64
     priv y0:u64
@@ -25,6 +61,7 @@ pub struct SeededPreviewIndex {
     priv brick_depth:u64
     priv brick_top:Vec<u64>
     priv chunk_top:Vec<u64>
+    priv largest_empty:Vec<u8>
 }
 pub fn seeded_preview_index(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64)->Option<SeededPreviewIndex> {
     if radius<1 || radius>192 {return .None}
@@ -66,7 +103,19 @@ pub fn seeded_preview_index(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64)->Op
         let i=((by+by0)/4-cy0)*cw+(bx+bx0)/4-cx0
         chunk_top[i]=std.num.max(chunk_top[i],brick_top[by*bw+bx])
     }}
-    .Some(SeededPreviewIndex{x0,y0,z0,width,depth,height,cx0,cy0,cz0,chunk_width:cw,chunk_depth:cd,chunk_height:ch,heights:move heights,virgin:move virgin,brick_x0:bx0,brick_y0:by0,brick_width:bw,brick_depth:bd,brick_top:move brick_top,chunk_top:move chunk_top})
+    let macro32=preview_macro_level(virgin,chunk_top,cx0,cy0,cz0,cw,cd,ch,2)
+    let macro64=preview_macro_level(virgin,chunk_top,cx0,cy0,cz0,cw,cd,ch,4)
+    let largest_empty:Vec<u8>=Vec.filled(cw*cd*ch,0u8)
+    for z in 0..ch {for y in 0..cd {for x in 0..cw {
+        let i=(z*cd+y)*cw+x
+        let gx=x+cx0;let gy=y+cy0;let gz=z+cz0
+        let px=gx*16;let py=gy*16;let pz=gz*16
+        if virgin[i]==0 || chunk_top[y*cw+x]>pz || !preview_full_block(px,py,pz,16,x0,y0,z0,x1+1,y1+1,z1+1) {continue}
+        largest_empty[i]=16
+        if preview_full_block(px,py,pz,32,x0,y0,z0,x1+1,y1+1,z1+1) && preview_macro_clear(macro32,gx,gy,gz,2) {largest_empty[i]=32}
+        if preview_full_block(px,py,pz,64,x0,y0,z0,x1+1,y1+1,z1+1) && preview_macro_clear(macro64,gx,gy,gz,4) {largest_empty[i]=64}
+    }}}
+    .Some(SeededPreviewIndex{x0,y0,z0,width,depth,height,cx0,cy0,cz0,chunk_width:cw,chunk_depth:cd,chunk_height:ch,heights:move heights,virgin:move virgin,brick_x0:bx0,brick_y0:by0,brick_width:bw,brick_depth:bd,brick_top:move brick_top,chunk_top:move chunk_top,largest_empty:move largest_empty})
 }
 pub fn seeded_preview_cell(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Option<u8> {
     if x<p.x0 || x>=p.x0+p.width || y<p.y0 || y>=p.y0+p.depth || z<p.z0 || z>=p.z0+p.height {return .None}
@@ -93,6 +142,31 @@ pub fn seeded_preview_empty_chunk(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->bool 
     bz>=p.chunk_top[cy*p.chunk_width+cx]
 }
 
+// Fused classification and largest certified empty-block receipt. No
+// per-ray macro-level object copies or repeated provenance lookups.
+@derive(Copy)
+pub struct SeededPreviewCell {
+    pub material:u8
+    pub empty_edge:u8
+}
+pub fn seeded_preview_cell_with_edge(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Option<SeededPreviewCell> {
+    if x<p.x0 || x>=p.x0+p.width || y<p.y0 || y>=p.y0+p.depth || z<p.z0 || z>=p.z0+p.height {return .None}
+    let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
+    if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height {return .None}
+    let i=(cz*p.chunk_depth+cy)*p.chunk_width+cx
+    if p.virgin[i]==0 {return .None}
+    let m=terrain_column_material(p.heights[(y-p.y0)*p.width+x-p.x0],z)
+    let edge=0u8
+    if m==0 {
+        edge=p.largest_empty[i]
+        if edge==0 && preview_full_block(x,y,z,4,p.x0,p.y0,p.z0,p.x0+p.width,p.y0+p.depth,p.z0+p.height) {
+            let ix=x/4-p.brick_x0;let iy=y/4-p.brick_y0
+            if ix<p.brick_width && iy<p.brick_depth && z/4*4>=p.brick_top[iy*p.brick_width+ix] {edge=4}
+        }
+    }
+    .Some(SeededPreviewCell{material:m,empty_edge:edge})
+}
+
 // Cache only optical recipe heights/provenance. The visited set can only
 // grow in one live session; load creates a cold cache. A quantized center
 // carries enough padding for every actual camera position in its 16-cell
@@ -108,7 +182,7 @@ priv struct SeededPreviewCache {
 priv fn copy_preview(p:SeededPreviewIndex)->SeededPreviewIndex {
     SeededPreviewIndex{x0:p.x0,y0:p.y0,z0:p.z0,width:p.width,depth:p.depth,height:p.height,
         cx0:p.cx0,cy0:p.cy0,cz0:p.cz0,chunk_width:p.chunk_width,chunk_depth:p.chunk_depth,chunk_height:p.chunk_height,
-        heights:p.heights.clone(),virgin:p.virgin.clone(),brick_x0:p.brick_x0,brick_y0:p.brick_y0,brick_width:p.brick_width,brick_depth:p.brick_depth,brick_top:p.brick_top.clone(),chunk_top:p.chunk_top.clone()}
+        heights:p.heights.clone(),virgin:p.virgin.clone(),brick_x0:p.brick_x0,brick_y0:p.brick_y0,brick_width:p.brick_width,brick_depth:p.brick_depth,brick_top:p.brick_top.clone(),chunk_top:p.chunk_top.clone(),largest_empty:p.largest_empty.clone()}
 }
 priv fn preview_tile_center(x:i64)->i64 {
     (x.to_f64()/16.0).floor().to_i64()*16+8
@@ -209,4 +283,36 @@ test "native genesis preview hierarchy refuses visited, partial and occupied chu
     assert certified
     let .Some(partial)=seeded_preview_index(s,20,15,56,10) else {assert false;return}
     assert !seeded_preview_empty_chunk(partial,16,0,48)
+}
+
+test "native genesis preview fused macro certificate rejects a newly visited child" {
+    let r=TerrainRecipe{version:2,seed:7,width:256,depth:256,height:256}
+    let a=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,a,2) else {assert false;return}
+    let .Some(p)=seeded_preview_index_cached(mut s,128,128,128,128) else {assert false;return}
+    let found:Option<[u64;3]>=.None
+    for z in 0..4 {for y in 0..4 {for x in 0..4 {
+        if found.is_none() {
+            if seeded_preview_cell_with_edge(p,x*64,y*64,z*64) is .Some(c) {
+                if c.empty_edge==64 {found=.Some([x*64,y*64,z*64])}
+            }
+        }
+    }}}
+    let .Some(g)=found else {assert false;return}
+    for z in 0..4 {for y in 0..4 {for x in 0..4 {
+        let px=g[0]+x*16;let py=g[1]+y*16;let pz=g[2]+z*16
+        assert seeded_preview_empty_chunk(p,px,py,pz)
+        let .Some(c)=seeded_preview_cell_with_edge(p,px,py,pz) else {assert false;return}
+        assert c.material==0 && c.empty_edge==64
+    }}}
+    let .Some(partial)=seeded_preview_index(s,(g[0]+16).to_i64(),(g[1]+16).to_i64(),(g[2]+16).to_i64(),20) else {assert false;return}
+    let .Some(small)=seeded_preview_cell_with_edge(partial,g[0]+16,g[1]+16,g[2]+16) else {assert false;return}
+    assert small.empty_edge<64
+    let b=RegionBounds{x0:g[0]/16,y0:g[1]/16,z0:g[2]/16,x1:g[0]/16,y1:g[1]/16,z1:g[2]/16}
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    assert seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]).is_some()
+    let .Some(next)=seeded_preview_index_cached(mut s,128,128,128,128) else {assert false;return}
+    assert seeded_preview_cell_with_edge(next,g[0],g[1],g[2]).is_none()
+    let .Some(other)=seeded_preview_cell_with_edge(next,g[0]+16,g[1],g[2]) else {assert false;return}
+    assert other.material==0 && other.empty_edge<64
 }
