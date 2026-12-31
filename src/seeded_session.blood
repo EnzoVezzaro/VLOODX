@@ -26,6 +26,7 @@ priv struct SeededSessionSave {
 }
 
 pub fn seeded_session_new(r:TerrainRecipe,b:RegionBounds,max_chunks:u64)->Option<SeededSession> {
+    if max_chunks<1 || max_chunks>16 {return .None}
     let .Some(w)=terrain_initial_window(r,b,max_chunks) else {return .None}
     let visited:Map<u64,bool>=Map.new()
     for z in b.z0..b.z1+1 {for y in b.y0..b.y1+1 {for x in b.x0..b.x1+1 {
@@ -146,7 +147,7 @@ pub fn seeded_session_load(text:str)->Option<SeededSession> {
     if env.sha256!=checkpoint_digest(env.payload) {return .None}
     let p=try {std.json.decode<SeededSessionSave>(env.payload)?} catch {std.json.Bad{..}=>return .None}
     if p.version!=1 || !valid_terrain_recipe(p.recipe) || p.visited.len()>MAX_PAGES {return .None}
-    let .Some(w)=load_checkpoint(p.world) else {return .None}
+    let .Some(w)=load_checkpoint_for_seeded(p.world,.Some(p.recipe)) else {return .None}
     if w.width!=p.recipe.width || w.depth!=p.recipe.depth || w.height!=p.recipe.height {return .None}
     let .Some(b)=w.window else {return .None}
     if (b.x1-b.x0+1)*(b.y1-b.y0+1)*(b.z1-b.z0+1)>CHECKPOINT_CELLS/CHUNK_CELLS {return .None}
@@ -261,4 +262,30 @@ pub fn seeded_session_request_bound(s:SeededSession,r:RegionRequest)->u64 {
 pub fn seeded_session_switch_transport(mut s:SeededSession,r:RegionRequest)->Option<RegionResult> {
     if seeded_session_request_bound(s,r)==0 {return .None}
     seeded_session_switch(mut s,r.bounds,r.world_version,r.tick,r.token,r.packets)
+}
+
+
+test "seeded checkpoint resident quota is admitted before dense chunk allocation" {
+    let r=TerrainRecipe{version:1,seed:7,width:4096,depth:16,height:16}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:255,y1:0,z1:0}
+    // A sparse generic checkpoint can contain 256 allocated chunks even
+    // with one occupied cell each. It is valid for the generic loader and
+    // must not enter the seeded constructor or allocate that world on load.
+    let .Some(w)=new(r.width,r.depth,r.height,256) else {assert false;return}
+    for x in 0..256 {assert put(mut w,x*16,0,0,1)}
+    w.window=.Some(b)
+    let .Some(packet)=save_checkpoint(w) else {assert false;return}
+    let .Some(generic)=load_checkpoint(packet) else {assert false;return}
+    assert stats(generic).allocated_chunks==256
+    assert load_checkpoint_for_seeded(packet,.Some(r)).is_none()
+    let visited:Vec<u64>=[]
+    for k in 0..256 {visited.push(k)}
+    let payload=std.json.encode(SeededSessionSave{version:1,recipe:r,visited:move visited,world:move packet})
+    let cp=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
+    assert seeded_session_load(cp).is_none()
+    let small=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_new(r,small,17).is_none()
+    let .Some(valid)=seeded_session_new(r,small,16) else {assert false;return}
+    let .Some(saved)=seeded_session_save(valid) else {assert false;return}
+    assert seeded_session_load(saved).is_some()
 }

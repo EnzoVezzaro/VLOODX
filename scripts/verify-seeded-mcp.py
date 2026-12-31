@@ -135,6 +135,53 @@ def sdk_continue(path, packet):
         assert destroy(ctx)==1
 
 
+def sdk_seed_checkpoint(path, seed):
+    """Create a valid full-u64 recipe through the actual C ABI, not forged JSON."""
+    lib=C.CDLL(str(path.resolve()))
+    U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+    def bind(name,result,*args):
+        fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+    create=bind("vloodx_session_create",U,C.c_uint32,U)
+    seeded=bind("vloodx_session_seeded_create_versioned",U,*([U]*13))
+    save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+    destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+    ctx=create(1,262144);assert ctx
+    try:
+        h=seeded(ctx,2,seed,16,16,16,1,0,0,0,0,0,0);assert h
+        n=save(h,None,0);assert 0<n<=50331648
+        out=(C.c_uint8*n)();assert save(h,out,n)==n
+        text=bytes(out).decode("ascii")
+        assert json.loads(json.loads(text)["payload"])["recipe"]["seed"]==seed
+        return text
+    finally:
+        assert destroy(ctx)==1
+
+
+def sdk_reject_seeded_checkpoint(path, bad, good):
+    lib=C.CDLL(str(path.resolve()))
+    U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+    def bind(name,result,*args):
+        fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+    create=bind("vloodx_session_create",U,C.c_uint32,U)
+    load=bind("vloodx_session_seeded_load",U,U,P,N)
+    destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+    ctx=create(1,262144);assert ctx
+    def read(cp):
+        data=cp.encode("ascii")
+        return load(ctx,(C.c_uint8*len(data)).from_buffer_copy(data),len(data))
+    try:
+        assert read(bad)==0
+        assert read(good) # Failed load did not consume admission reservation.
+        return True
+    finally:
+        assert destroy(ctx)==1
+
+
+def envelope(payload):
+    text=json.dumps(payload,separators=(",",":"),ensure_ascii=True)
+    return json.dumps({"payload":text,"sha256":digest(text)},separators=(",",":"),ensure_ascii=True)
+
+
 def sdk_rock_relax(path,packet,probe,x,y,z):
     """Prove the C SDK uses the identical whole-component transaction."""
     lib=C.CDLL(str(path.resolve()))
@@ -189,6 +236,33 @@ def main():
         b = dict(x0=1,y0=0,z0=0,x1=1,y1=0,z1=0)
         recipe = dict(version=2,seed=849,width=131072,depth=131072,height=512)
         first.tool("create", fail=True, recipe=recipe, bounds=a, max_chunks=17)
+        first.tool("create", fail=True, recipe={**recipe,"seed":9007199254740993},bounds=a)
+        if args.sdk:
+            unsafe=sdk_seed_checkpoint(args.sdk,9007199254740993)
+            import_data(first,"checkpoint",unsafe,fail=True)
+            assert first.tool("status")["active"] is False
+            # Full-width counters are valid natively and must be exact in
+            # JSON clients. Construct a signed, ordinary native checkpoint
+            # with large metadata; the native load performs validation.
+            safe=sdk_seed_checkpoint(args.sdk,9007199254740991)
+            payload=json.loads(json.loads(safe)["payload"])
+            inner=json.loads(json.loads(payload["world"])["payload"])
+            inner.update(tick=9007199254740993,dirty=9007199254740995,scanned=3000,last_moves=2999)
+            payload["world"]=envelope(inner)
+            oversized=inner.copy();oversized["max_chunks"]=256
+            bad={**payload,"world":envelope(oversized)}
+            import_data(first,"checkpoint",envelope(bad),fail=True)
+            assert first.tool("status")["active"] is False
+            assert sdk_reject_seeded_checkpoint(args.sdk,envelope(bad),safe)
+            exact=import_data(first,"checkpoint",envelope(payload))
+            assert exact["recipe"]["seed"]==9007199254740991
+            assert exact["stats"]["tick"]=="9007199254740993"
+            assert exact["stats"]["dirty_version"]=="9007199254740995"
+            assert exact["stats"]["scanned"]=="3000" and exact["stats"]["last_moves"]=="2999"
+            canon=export(first,"checkpoint_prepare")
+            first.tool("close",sha256=digest(canon))
+            assert first.tool("status")["active"] is False
+            print("PASS seeded MCP rejects unsafe C seed and preserves exact u64 status counters.")
         state = first.tool("create", recipe=recipe, bounds=a, max_chunks=2)
         assert state["recipe"] == recipe and state["stats"]["capacity"] == 131072*131072*512 and state["stats"]["max_chunks"] == 2 and state["pitch_m"] == .5
         first.tool("create", fail=True, recipe=recipe,bounds=a)
@@ -240,7 +314,7 @@ def main():
         unknown=first.tool("frame",perspective=outside)
         assert unknown["unresolved"]==1 and unknown["samples"][0]["kind"]==2 and unknown["samples"][0]["owner_id"]=="0"
 
-        assert first.tool("status")["stats"]["tick"] == 0
+        assert first.tool("status")["stats"]["tick"] == "0"
         # A detached, three-cell stone mass in known, cleared space moves
         # as one explicit lattice relaxation. No per-voxel visual effect.
         for z in range(10,16):
@@ -274,7 +348,7 @@ def main():
         assert export(first,"checkpoint_prepare")==blocked_before
         first.tool("step")
         before = export(first,"checkpoint_prepare")
-        assert first.tool("status")["stats"]["tick"] == 2
+        assert first.tool("status")["stats"]["tick"] == "2"
         # Transfer locks mutations, and invalid close/readback is non-destructive.
         exp = first.tool("checkpoint_prepare")
         first.tool("step",fail=True)

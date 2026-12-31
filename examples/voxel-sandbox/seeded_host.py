@@ -14,6 +14,7 @@ U, H, B, D, N = c.c_uint32, c.c_uint64, c.c_uint8, c.c_double, c.c_size_t
 P = c.POINTER
 CHECKPOINT_MAX = 48 * 1024 * 1024
 PAGE_MAX = 1024 * 1024
+MANIFEST_MAX = 96 * 1024 * 1024
 REGION_MAX = 16 * 1024 * 1024
 WORLD = (131072, 131072, 512)
 KEY = re.compile(r"^\d+:\d+:\d+$")
@@ -28,8 +29,29 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+class PublicationUncertain(OSError):
+    """Rename succeeded, but durability of the directory entry was not confirmed."""
+
+
+def bounded_read(path, limit):
+    # A concurrent or externally modified file cannot exceed the allocation bound.
+    with path.open("rb") as f:
+        data = f.read(limit + 1)
+    if not 0 < len(data) <= limit:
+        raise ValueError("Invalid saved file size")
+    return data
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def durable_replace(path, data):
-    """Publish a new file only after its content is durable."""
+    """Durable content precedes rename; failure after rename is commit-uncertain."""
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".pending-", delete=False) as f:
         pending = Path(f.name)
         try:
@@ -41,11 +63,10 @@ def durable_replace(path, data):
             raise
     try:
         os.replace(pending, path)
-        fd = os.open(path.parent, os.O_RDONLY)
         try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+            sync_directory(path.parent)
+        except OSError as exc:
+            raise PublicationUncertain("File renamed; directory durability not confirmed. Reopen to recover a complete generation.") from exc
     finally:
         pending.unlink(missing_ok=True)
 
@@ -152,9 +173,7 @@ class SeededWorld:
         if not isinstance(sha, str) or not SHA.fullmatch(sha):
             raise ValueError("Invalid page hash")
         path = self.pages / sha
-        if not 0 < path.stat().st_size <= PAGE_MAX:
-            raise ValueError("Invalid cold page size")
-        data = path.read_bytes()
+        data = bounded_read(path, PAGE_MAX)
         if digest(data) != sha:
             raise ValueError("Corrupt cold page")
         text = data.decode("utf-8")
@@ -174,6 +193,9 @@ class SeededWorld:
         path = self.pages / sha
         if path.exists():
             self._page(record)
+            # A previous page rename may have succeeded before an fsync
+            # failure. Reconfirm its directory entry before reuse.
+            sync_directory(self.pages)
         else:
             durable_replace(path, data)
         return record
@@ -199,7 +221,10 @@ class SeededWorld:
     def _commit_manifest(self, mapping):
         cp = self.checkpoint()
         self._validate_pages(cp, mapping)
-        durable_replace(self.manifest, encoded({"version": 1, "checkpoint": cp.decode("utf-8"), "pages": mapping, "player": self.player_state}))
+        data = encoded({"version": 1, "checkpoint": cp.decode("utf-8"), "pages": mapping, "player": self.player_state})
+        if not 0 < len(data) <= MANIFEST_MAX:
+            raise ValueError("Seeded save exceeds the manifest read bound")
+        durable_replace(self.manifest, data)
         self.page_index = mapping
 
     def __enter__(self):
@@ -218,9 +243,7 @@ class SeededWorld:
             if not self.context:
                 raise RuntimeError("Native context allocation failed")
             if self.manifest.exists():
-                if self.manifest.stat().st_size > 96 * 1024 * 1024:
-                    raise ValueError("Manifest too large")
-                data = json.loads(self.manifest.read_bytes())
+                data = json.loads(bounded_read(self.manifest, MANIFEST_MAX))
                 if data.get("version") != 1:
                     raise ValueError("Unsupported seeded save")
                 cp = data["checkpoint"].encode("utf-8")
@@ -359,8 +382,9 @@ class SeededWorld:
             result = json.loads(bytes(out[:actual]))
             if result["outgoing"] != plan["outgoing"]:
                 raise RuntimeError("Native region receipt disagrees with durable preview")
-            # Immutable packets are already durable. If publication fails,
-            # the prior manifest and pages still represent the old save.
+            # Immutable packets are durable. Before rename, the old save
+            # remains; after rename an unconfirmed directory fsync makes
+            # commit status uncertain. Either complete generation is valid.
             self._commit_manifest(staged)
             self.bounds = bounds
         except BaseException:

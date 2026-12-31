@@ -173,8 +173,10 @@ Use WASD, Space/Ctrl and mouse to fly; left click excavates the selected
 physical voxel, right click places a material (1–8 selects it), F5 saves,
 Esc exits. The native engine owns the region, geometry and granular
 step. The host writes immutable cold page files before atomically replacing
-the save manifest, locks out a second writer and recovers the previous
-durable state if publication fails. The optional `--snapshot FILE.png`
+the save manifest and locks out a second writer. Failure before the manifest
+rename leaves the previous save; failure after rename but before directory
+sync makes the commit uncertain. Reopen the complete old or new generation;
+all referenced page packets are verified and durable before publication. The optional `--snapshot FILE.png`
 captures the presented view; the headless CI screenshot is a smoke test,
 not a display-performance benchmark. No changes to the pinned-release
 game or default launcher.

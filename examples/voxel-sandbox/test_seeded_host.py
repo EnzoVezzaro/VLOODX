@@ -1,13 +1,15 @@
 """Real SDK travel and atomic host manifest publication, no simulated backend."""
 import hashlib
 import importlib.util
+import json
 import os
 import unittest
 import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from seeded_host import SeededWorld
+from unittest.mock import patch
+from seeded_host import SeededWorld, PublicationUncertain, bounded_read, durable_replace
 
 A = (0, 0, 0, 0, 0, 0)
 B = (1, 0, 0, 1, 0, 0)
@@ -86,6 +88,109 @@ def main():
 class NativeSeededHost(unittest.TestCase):
     def test_durable_travel_and_camera(self):
         main()
+
+    def test_durable_manifest_rename_boundaries(self):
+        with TemporaryDirectory(prefix="tidefall-publication-") as tmp:
+            root=Path(tmp)
+            real_replace, real_fsync=os.replace,os.fsync
+            with SeededWorld(root,seed=7,bounds=A,quota=2,recipe_version=1) as w:
+                old_id=w.inspect((1,0,0))[0]
+                erased=w.inspect((0,0,0))[0]
+                assert w.erase((0,0,0),erased)
+                w.travel(B)
+                b_id=w.inspect((16,0,0))[0]
+                before=w.checkpoint()
+                old_manifest=w.manifest.read_bytes()
+                # Native travel really commits; manifest rename fails before publication.
+                def fail_before(src,dst):
+                    if Path(dst)==w.manifest:
+                        raise OSError("manifest rename refused")
+                    real_replace(src,dst)
+                with patch("seeded_host.os.replace",side_effect=fail_before):
+                    with self.assertRaisesRegex(OSError,"manifest rename refused"):
+                        w.travel(C)
+                assert w.manifest.read_bytes()==old_manifest
+                with self.assertRaises(RuntimeError):
+                    w.stats()
+            with SeededWorld(root) as w:
+                assert w.bounds==B and w.checkpoint()==before and w.inspect((16,0,0))[0]==b_id
+                renamed=False
+                def track_rename(src,dst):
+                    nonlocal renamed
+                    real_replace(src,dst)
+                    if Path(dst)==w.manifest:
+                        renamed=True
+                def fail_after(fd):
+                    if renamed:
+                        raise OSError("directory fsync refused after manifest rename")
+                    real_fsync(fd)
+                # The actual rename completes and the new generation becomes
+                # visible, but a directory fsync error leaves crash durability uncertain.
+                with patch("seeded_host.os.replace",side_effect=track_rename),patch("seeded_host.os.fsync",side_effect=fail_after):
+                    with self.assertRaises(PublicationUncertain):
+                        w.travel(C)
+                assert renamed
+                new_manifest=w.manifest.read_bytes()
+                assert new_manifest!=old_manifest
+                new_cp=json.loads(new_manifest)["checkpoint"].encode("utf-8")
+                with self.assertRaises(RuntimeError):
+                    w.stats()
+            with SeededWorld(root) as w:
+                assert w.bounds==C and w.checkpoint()==new_cp
+                w.travel(A)
+                assert w.inspect((0,0,0))==(0,0,0) and w.inspect((1,0,0))[0]==old_id
+            # Model the other legal crash outcome: old manifest is intact and
+            # the immutable packets referenced by it remain fully readable.
+            durable_replace(root/"world.json",old_manifest)
+            with SeededWorld(root) as w:
+                assert w.bounds==B and w.checkpoint()==before and w.inspect((16,0,0))[0]==b_id
+                w.travel(A)
+                assert w.inspect((0,0,0))==(0,0,0) and w.inspect((1,0,0))[0]==old_id
+
+    def test_retry_uncertain_page_publication(self):
+        with TemporaryDirectory(prefix="tidefall-page-retry-") as tmp:
+            root=Path(tmp)
+            real_sync=os.fsync;real_replace=os.replace
+            with SeededWorld(root,seed=7,bounds=A,quota=2,recipe_version=1) as w:
+                before=w.checkpoint();old=w.manifest.read_bytes()
+                renamed=False
+                def track(src,dst):
+                    nonlocal renamed
+                    real_replace(src,dst)
+                    if Path(dst).parent==w.pages:
+                        renamed=True
+                def fail(fd):
+                    if renamed:
+                        raise OSError("page directory sync refused")
+                    real_sync(fd)
+                with patch("seeded_host.os.replace",side_effect=track),patch("seeded_host.os.fsync",side_effect=fail):
+                    with self.assertRaises(PublicationUncertain):
+                        w.travel(B)
+                assert renamed and w.checkpoint()==before and w.manifest.read_bytes()==old
+                assert len(list(w.pages.iterdir()))==1
+                # An existing content-addressed page is not assumed durable
+                # after the failed sync. Verify it is synced on retry first.
+                with patch("seeded_host.sync_directory",side_effect=OSError("retry refused")) as retry:
+                    with self.assertRaisesRegex(OSError,"retry refused"):
+                        w.travel(B)
+                    retry.assert_called_once_with(w.pages)
+                assert w.checkpoint()==before and w.manifest.read_bytes()==old
+                w.travel(B)
+                after=w.checkpoint()
+            with SeededWorld(root) as w:
+                assert w.bounds==B and w.checkpoint()==after
+                w.travel(A)
+                assert w.inspect((0,0,0))[0]!=0
+
+    def test_bounded_actual_file_reads(self):
+        with TemporaryDirectory(prefix="tidefall-read-bound-") as tmp:
+            p=Path(tmp)/"packet";p.write_bytes(b"abcd")
+            assert bounded_read(p,4)==b"abcd"
+            with self.assertRaises(ValueError):
+                bounded_read(p,3)
+            p.write_bytes(b"")
+            with self.assertRaises(ValueError):
+                bounded_read(p,4)
 
     @unittest.skipUnless(importlib.util.find_spec("pygame"), "pygame presentation dependency not installed")
     def test_seeded_survey_snapshot(self):
