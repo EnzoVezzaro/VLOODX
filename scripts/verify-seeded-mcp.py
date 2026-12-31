@@ -216,6 +216,38 @@ def sdk_rock_relax(path,packet,probe,x,y,z):
         assert destroy(ctx)==1
 
 
+def sdk_rock_batch(path, packet, version, tick, receipt):
+    lib=C.CDLL(str(path.resolve()))
+    U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+    def bind(name,result,*args):
+        fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+    create=bind("vloodx_session_create",U,C.c_uint32,U)
+    load=bind("vloodx_session_seeded_load",U,U,P,N)
+    save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+    batch=bind("vloodx_seeded_rock_batch_step_v1",U,*([U]*5),C.POINTER(U),N)
+    destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+    ctx=create(1,262144);assert ctx
+    try:
+        data=packet.encode("ascii")
+        h=load(ctx,(C.c_uint8*len(data)).from_buffer_copy(data),len(data));assert h
+        def cp():
+            n=save(h,None,0);assert 0<n<=50331648
+            out=(C.c_uint8*n)();assert save(h,out,n)==n
+            return bytes(out).decode("ascii")
+        assert cp()==packet
+        sentinel=(U*1)(123456)
+        assert batch(h,version,tick,512,514,sentinel,1)==10 and sentinel[0]==123456 and cp()==packet
+        out=(U*10)()
+        assert batch(h,version+1,tick,512,514,out,10)==0 and cp()==packet
+        assert batch(h,version,tick,512,513,out,10)==0 and cp()==packet
+        assert batch(h,version,tick,512,514,out,10)==10
+        keys=("tick","world_version","components","examined_cells","stone_cells","anchored","unresolved","oversized","moved_components","moved_cells")
+        assert tuple(out)==tuple(int(receipt[k]) for k in keys)
+        return cp()
+    finally:
+        assert destroy(ctx)==1
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -224,8 +256,10 @@ def main():
     first = Client(args.server)
     second = None
     try:
-        names = {t["name"] for t in first.request("tools/list")["tools"]}
-        assert "vloodx_seeded" in names
+        tools = {t["name"]:t for t in first.request("tools/list")["tools"]}
+        assert "vloodx_seeded" in tools
+        schema=tools["vloodx_seeded"]["inputSchema"]["properties"]
+        assert "rock_batch_step" in schema["op"]["enum"] and schema["max_moves"]["maximum"]==65536
         caps = first.request("tools/call", {"name":"vloodx_capabilities","arguments":{}})["structuredContent"]
         assert any(t["tool"] == "vloodx_seeded" for t in caps["tools"])
         assert first.tool("status")["active"] is False
@@ -419,8 +453,27 @@ def main():
         if args.sdk:
             assert sdk_rock_relax(args.sdk,before_large,large,65524,65524,390)==after_large
         assert first.tool("inspect",x=65524,y=65524,z=389)["id"]==large_id
-        first.tool("close",sha256=digest(after_large))
         print("PASS native adaptive stone query and whole mass 512-cell C/MCP parity",digest(after_large))
+        for z in (395,396):
+            assert first.tool("inspect",x=65521,y=65521,z=z)["id"]=="0"
+            first.tool("put",x=65521,y=65521,z=z,material=1)
+        small_id=first.tool("inspect",x=65521,y=65521,z=395)["id"]
+        before_batch=export(first,"checkpoint_prepare")
+        st=first.tool("status")["stats"]
+        ver=st["dirty_version"];tick=st["tick"]
+        first.tool("rock_batch_step",world_version=ver,tick=tick,max_cells=512,fail=True)
+        first.tool("rock_batch_step",world_version=str(int(ver)+1),tick=tick,max_cells=512,max_moves=514,fail=True)
+        first.tool("rock_batch_step",world_version=ver,tick=tick,max_cells=512,max_moves=513,fail=True)
+        assert export(first,"checkpoint_prepare")==before_batch
+        receipt=first.tool("rock_batch_step",world_version=ver,tick=tick,max_cells=512,max_moves=514)
+        assert receipt["moved_components"]==2 and receipt["moved_cells"]==514 and int(receipt["tick"])==int(tick)+1
+        assert first.tool("inspect",x=65524,y=65524,z=388)["id"]==large_id
+        assert first.tool("inspect",x=65521,y=65521,z=394)["id"]==small_id
+        after_batch=export(first,"checkpoint_prepare")
+        if args.sdk:
+            assert sdk_rock_batch(args.sdk,before_batch,int(ver),int(tick),receipt)==after_batch
+        first.tool("close",sha256=digest(after_batch))
+        print("PASS native simultaneous 514-cell stone batch C/MCP parity",digest(after_batch))
         print("PASS native seeded MCP: real edits, stale rejection, cold page round-trip, chunked checkpoint, fresh process and deterministic continuation",digest(final))
     finally:
         if second:
