@@ -216,7 +216,7 @@ def sdk_rock_relax(path,packet,probe,x,y,z):
         assert destroy(ctx)==1
 
 
-def sdk_rock_shape(path,packet,sid,shape,overlap,words):
+def sdk_rock_shape(path,packet,sid,shape,overlap,words,origin=(5,5,13),cap=8):
     lib=C.CDLL(str(path.resolve()))
     U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
     def bind(name,result,*args):
@@ -235,15 +235,72 @@ def sdk_rock_shape(path,packet,sid,shape,overlap,words):
             n=fn(*args,None,0);assert 0<n<=50331648
             out=(C.c_uint8*n)();assert fn(*args,out,n)==n
             return bytes(out).decode("ascii")
-        base=(h,5,5,13,int(sid),8,8)
+        base=(h,*origin,int(sid),cap,cap)
         assert json.loads(text(inspect,*base))==shape
         values=(C.c_double*len(words))(*words)
         assert json.loads(text(query,*base,values,len(words)))==overlap
+        n=query(*base,values,len(words),None,0);short=(C.c_uint8*8)(*[127]*8)
+        assert n>8 and query(*base,values,len(words),short,8)==n and bytes(short)==b"\x7f"*8
         assert query(*base,values,5,None,0)==0
-        assert inspect(h,5,5,13,int(sid),8,1,None,0)==0
+        assert inspect(h,*origin,int(sid),cap,1,None,0)==0
         assert text(save,h)==packet
     finally:
         assert destroy(ctx)==1
+
+
+def verify_adaptive_stone(c,sdk):
+    # Actual connected shelf and porous columns, surrounded by known air.
+    # The shape and query count exceed the native prefix admission threshold.
+    c.tool("create",recipe=dict(version=1,seed=7,width=32,depth=16,height=16),
+           bounds=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0),max_chunks=2)
+    for z in range(4,10):
+        for y in range(3,14):
+            for x in range(3,14):
+                cell=c.tool("inspect",x=x,y=y,z=z)
+                if cell["id"]!="0":
+                    c.tool("erase",x=x,y=y,z=z,id=cell["id"])
+    cells={(x,y,z) for z in range(5,9) for y in range(4,13) for x in range(4,13)
+           if z==5 or (x+y)%2==0}
+    for x,y,z in sorted(cells):
+        c.tool("put",x=x,y=y,z=z,material=1)
+    origin=(4,4,5);sid=c.tool("inspect",x=4,y=4,z=5)["id"]
+    kw=dict(x=4,y=4,z=5,id=sid,max_cells=256,max_boxes=256)
+    checkpoint=export(c,"checkpoint_prepare")
+    native=native_resident_cells(checkpoint)
+    shape=c.tool("rock_shape",**kw)
+    assert shape["cells"]==len(cells)==204 and len(shape["boxes"])==42 and not shape["unresolved"]
+    assert sorted(i for b in shape["boxes"] for i in b["member_ids"])==sorted(str(native[p]["id"]) for p in cells)
+    queries=[]
+    for z in range(9,19):
+        for y in range(7,23):
+            for x in range(7,23):
+                a,b,d=x*.25,y*.25,z*.25
+                queries.append((a,b,d,a+.25,b+.25,d+.25))
+    queries.extend([(-1e300,-1e300,-1e300,1e300,1e300,1e300),(1e299,1e299,1e299,1e300,1e300,1e300),
+                    (1.5,2.,2.5,2.,2.5,3.),(1.5,2.,2.5,2.000000000000001,2.5,3.)])
+    words=[v for q in queries for v in q]
+    # Independent direct positive-volume test over actual native geometry.
+    expected=[any(q[0]<(x+1)*.5 and q[3]>x*.5 and q[1]<(y+1)*.5 and q[4]>y*.5
+                  and q[2]<(z+1)*.5 and q[5]>z*.5 for x,y,z in cells) for q in queries]
+    assert expected[-4:]==[True,False,False,True]
+    out=c.tool("rock_overlap",**kw,queries=words)
+    assert out["cells"]==204 and out["boxes"]==42 and out["overlaps"]==expected
+    assert len(queries)*len(shape["boxes"])>=100000
+    assert out["tick"]==shape["tick"] and out["world_version"]==shape["world_version"]
+    assert export(c,"checkpoint_prepare")==checkpoint
+    if sdk:
+        sdk_rock_shape(sdk,checkpoint,sid,shape,out,words,origin,256)
+    # A broad all-hit batch is deliberately an early-hit fallback.
+    broad=[1.5,1.5,2.0,7.0,7.0,5.0]*len(queries)
+    broad_out=c.tool("rock_overlap",**kw,queries=broad)
+    assert broad_out["overlaps"]==[True]*len(queries)
+    assert broad_out["tick"]==out["tick"] and broad_out["world_version"]==out["world_version"]
+    assert export(c,"checkpoint_prepare")==checkpoint
+    if sdk:
+        sdk_rock_shape(sdk,checkpoint,sid,shape,broad_out,broad,origin,256)
+
+    c.tool("close",sha256=digest(checkpoint))
+    print("PASS native adaptive compound C/MCP parity",len(queries),"queries",sum(expected),"hits",digest(checkpoint))
 
 
 def native_resident_cells(packet):
@@ -588,6 +645,7 @@ def main():
             assert sdk_idle_rock_steps(args.sdk,before_idle,ver,tick,idle_receipts,4096,4096)==after_idle
         first.tool("close",sha256=digest(after_idle))
         print("PASS repeated exact settled native C/MCP physical ticks",digest(after_idle))
+        verify_adaptive_stone(first,args.sdk)
         print("PASS native seeded MCP: real edits, stale rejection, cold page round-trip, chunked checkpoint, fresh process and deterministic continuation",digest(final))
     finally:
         if second:
