@@ -1,0 +1,460 @@
+namespace vloodx.chunks
+
+// A versioned cold terrain recipe. This is an authoring input for native
+// sparse worlds, not an alternate simulator or a checkpoint encoding.
+@derive(Copy,std.Json,std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct TerrainRecipe {
+    pub version:u64
+    pub seed:u64
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+}
+
+pub const TERRAIN_RECIPE_VERSION:u64=1
+
+pub fn valid_terrain_recipe(r:TerrainRecipe)->bool {
+    (r.version==TERRAIN_RECIPE_VERSION || r.version==2) && r.width>=1 && r.depth>=1 && r.height>=1 &&
+        r.width<=1048576 && r.depth<=1048576 && r.height<=1048576 &&
+        r.width*r.depth*r.height<=281474976710656
+}
+
+// Bounded integer operations: no platform-dependent float sin/noise or
+// unchecked overflow. Independent of allocation and traversal order.
+priv fn terrain_hash(seed:u64,x:u64,y:u64,salt:u64)->u64 {
+    let p:u64=2147483647
+    let high=seed/p
+    let h=((seed%p)*48271+(high%p)*(83492791+salt*97)+(high/p)*65537+x*73856093+y*19349663+salt*83492791)%p
+    ((h*h+48271*h+17)%p)%1024
+}
+
+priv fn terrain_lerp(a:u64,b:u64,f:u64,n:u64)->u64 {
+    (a*(n-f)+b*f)/n
+}
+
+priv fn terrain_noise(r:TerrainRecipe,x:u64,y:u64,scale:u64,salt:u64)->u64 {
+    let ix=x/scale;let iy=y/scale
+    let fx=x%scale;let fy=y%scale
+    let a=terrain_hash(r.seed,ix,iy,salt)
+    let b=terrain_hash(r.seed,ix+1,iy,salt)
+    let c=terrain_hash(r.seed,ix,iy+1,salt)
+    let d=terrain_hash(r.seed,ix+1,iy+1,salt)
+    terrain_lerp(terrain_lerp(a,b,fx,scale),terrain_lerp(c,d,fx,scale),fy,scale)
+}
+
+priv fn terrain_height_unchecked(r:TerrainRecipe,x:u64,y:u64)->u64 {
+    // Version 1 is immutable. Version 2 limits local relief while keeping
+    // large-scale terrain variation, with integer world-space noise.
+    if r.version==2 {
+        let broad=terrain_noise(r,x,y,2048,11)
+        let hills=terrain_noise(r,x,y,256,12)
+        let local=terrain_noise(r,x,y,64,13)
+        let fine=terrain_noise(r,x,y,16,14)
+        let combined=(broad*82+hills*14+local*3+fine)/100
+        return 1+(r.height-1)*combined/1024
+    }
+    let broad=terrain_noise(r,x,y,4096,1)
+    let hills=terrain_noise(r,x,y,256,2)
+    let fine=terrain_noise(r,x,y,32,3)
+    // Every column has at least the bottom solid cell. There is no water
+    // or sand in v1: mixed material authority must be qualified separately.
+    let h=(broad*5+hills*3+fine*2)/10
+    1+(r.height-1)*h/1024
+}
+
+pub fn terrain_height(r:TerrainRecipe,x:u64,y:u64)->Option<u64> {
+    if !valid_terrain_recipe(r) || x>=r.width || y>=r.depth {return .None}
+    .Some(terrain_height_unchecked(r,x,y))
+}
+
+// One packed column keeps optical preview storage at eight bytes per
+// column. Low 21 bits: ground height; next two: soil thickness; next 21:
+// tree base height; next three each: trunk height, canopy low/high; bit 53
+// flags the actual trunk column. Tree anchors use global 16-cell tiles.
+priv const TERRAIN_COL_MASK:u64=2097151
+priv fn terrain_soil_depth(r:TerrainRecipe,x:u64,y:u64,h:u64)->u64 {
+    if r.version==1 {return 3}
+    let biome=terrain_noise(r,x,y,192,23)
+    if h*100>r.height*78 || biome<190 {0}
+    else if biome<420 {1}
+    else if biome<700 {2}
+    else {3}
+}
+priv fn terrain_column_unchecked(r:TerrainRecipe,x:u64,y:u64)->u64 {
+    let h=terrain_height_unchecked(r,x,y)
+    let soil=terrain_soil_depth(r,x,y,h)
+    let packed=h|(soil<<21)
+    if r.version==1 {return packed}
+    // Sparse native wood/leaves in gentle, soil-bearing terrain. The
+    // canopy stays within its horizontal tile, so neighboring chunk
+    // queries never depend on allocation order or a separate object list.
+    let tx=x/16;let ty=y/16
+    let chance=terrain_hash(r.seed,tx,ty,31)
+    if chance%3!=0 {return packed}
+    let ax=tx*16+4+terrain_hash(r.seed,tx,ty,32)%8
+    let ay=ty*16+4+terrain_hash(r.seed,tx,ty,33)%8
+    if ax+2>=r.width || ay+2>=r.depth {return packed}
+    let dx=if x>=ax {x-ax}else{ax-x}
+    let dy=if y>=ay {y-ay}else{ay-y}
+    if dx>2 || dy>2 || dx+dy>3 {return packed}
+    let ground=terrain_height_unchecked(r,ax,ay)
+    if terrain_soil_depth(r,ax,ay,ground)==0 || ground+7>=r.height {return packed}
+    for near in [terrain_height_unchecked(r,ax-2,ay),terrain_height_unchecked(r,ax+2,ay),
+                 terrain_height_unchecked(r,ax,ay-2),terrain_height_unchecked(r,ax,ay+2)] {
+        if near+2<ground || near>ground+2 {return packed}
+    }
+    let trunk=4+chance%2
+    let leaf_min=if dx+dy>=3 {trunk-1}else{trunk-2}
+    let leaf_max=if dx+dy>=3 {trunk+1}else if dx+dy<=1 {trunk+2}else{trunk+1}
+    packed|(ground<<23)|(trunk<<44)|(leaf_min<<47)|(leaf_max<<50)|(if dx==0 && dy==0 {1u64<<53}else{0})
+}
+priv fn terrain_column_material(column:u64,z:u64)->u8 {
+    let h=column&TERRAIN_COL_MASK
+    let soil=column>>21&3
+    if z<h {return if h-z<=soil {8u8}else{1u8}}
+    let base=column>>23&TERRAIN_COL_MASK
+    let trunk=column>>44&7
+    let low=column>>47&7
+    let high=column>>50&7
+    if trunk==0 || z<base {return 0}
+    if column>>53&1!=0 && z<base+trunk {return 12}
+    if z>=base+low && z<base+high {return 11}
+    0
+}
+pub fn terrain_material(r:TerrainRecipe,x:u64,y:u64,z:u64)->Option<u8> {
+    if !valid_terrain_recipe(r) || x>=r.width || y>=r.depth || z>=r.height {return .None}
+    .Some(terrain_column_material(terrain_column_unchecked(r,x,y),z))
+}
+
+// Native 16^3 packet in the existing local-index order. Outside the finite
+// world the padded cells are zero; a completely invalid chunk is rejected.
+pub fn terrain_chunk(r:TerrainRecipe,c:ChunkCoord)->Option<Vec<u8>> {
+    terrain_chunk_trial(r,c,true)
+}
+pub fn terrain_chunk_trial(r:TerrainRecipe,c:ChunkCoord,fast:bool)->Option<Vec<u8>> {
+    if fast {return terrain_chunk_runs(r,c)}
+    terrain_chunk_scalar(r,c)
+}
+priv fn terrain_chunk_scalar(r:TerrainRecipe,c:ChunkCoord)->Option<Vec<u8>> {
+    if !valid_terrain_recipe(r) || c.x>=(r.width+15)/16 || c.y>=(r.depth+15)/16 || c.z>=(r.height+15)/16 {return .None}
+    let cells:Vec<u8>=Vec.filled(CHUNK_CELLS,0)
+    for ly in 0..16 {for lx in 0..16 {
+        let x=c.x*16+lx;let y=c.y*16+ly
+        if x>=r.width || y>=r.depth {continue}
+        let column=terrain_column_unchecked(r,x,y)
+        for lz in 0..16 {
+            let z=c.z*16+lz
+            if z<r.height {cells[(lz*16+ly)*16+lx]=terrain_column_material(column,z)}
+        }
+    }}
+    .Some(move cells)
+}
+
+// Materialize the same canonical z-major packet by writing only the
+// occupied column intervals. Stone/soil and trunk/canopy precedence exactly
+// match terrain_column_material(); finite padding is still zero.
+priv fn terrain_chunk_runs(r:TerrainRecipe,c:ChunkCoord)->Option<Vec<u8>> {
+    if !valid_terrain_recipe(r) || c.x>=(r.width+15)/16 || c.y>=(r.depth+15)/16 || c.z>=(r.height+15)/16 {return .None}
+    let x0=c.x*16;let y0=c.y*16;let z0=c.z*16
+    let width=std.num.min(16,r.width-x0);let depth=std.num.min(16,r.depth-y0);let z1=std.num.min(r.height,z0+16)
+    if width*depth<64 {return terrain_chunk_scalar(r,c)}
+    let columns=terrain_columns_rect(r,x0,y0,width,depth)
+    let cells:Vec<u8>=Vec.filled(CHUNK_CELLS,0u8)
+    for ly in 0..depth {for lx in 0..width {
+        let column=columns[ly*width+lx];let offset=ly*16+lx
+        let h=column&TERRAIN_COL_MASK;let soil=column>>21&3
+        let stone_end=if h>soil {h-soil}else{0u64}
+        let end=std.num.min(z1,stone_end)
+        if z0<end {for z in z0..end {cells[(z-z0)*256+offset]=1u8}}
+        let soil_start=std.num.max(z0,stone_end);let soil_end=std.num.min(z1,h)
+        if soil_start<soil_end {for z in soil_start..soil_end {cells[(z-z0)*256+offset]=8u8}}
+        let base=column>>23&TERRAIN_COL_MASK;let trunk=column>>44&7
+        if trunk==0 {continue}
+        let lower=std.num.max(z0,std.num.max(h,base));let top=base+trunk
+        let is_trunk=column>>53&1!=0
+        if is_trunk {
+            let end=std.num.min(z1,top)
+            if lower<end {for z in lower..end {cells[(z-z0)*256+offset]=12u8}}
+        }
+        let leaf_lo=base+(column>>47&7);let leaf_hi=base+(column>>50&7)
+        let leaf_start=std.num.max(lower,if is_trunk {std.num.max(leaf_lo,top)}else{leaf_lo})
+        let leaf_end=std.num.min(z1,leaf_hi)
+        if leaf_start<leaf_end {for z in leaf_start..leaf_end {cells[(z-z0)*256+offset]=11u8}}
+    }}
+    .Some(move cells)
+}
+
+// First integration: create one bounded, authoritative sparse World using
+// its normal matter insertion contract and ordinary checkpoint format.
+// Cells outside the selected resident window are unavailable. This does
+// not yet regenerate unloaded pages or reserve globally stable IDs across
+// independent worlds; do not call region transitions as if it did.
+priv fn terrain_window_begin(r:TerrainRecipe,b:RegionBounds,max_chunks:u64)->Option<World> {
+    if !valid_terrain_recipe(r) || max_chunks>256 {return .None}
+    let .Some(w)=new(r.width,r.depth,r.height,max_chunks) else {return .None}
+    if !valid_region(w,b) {return .None}
+    let volume=(b.x1-b.x0+1)*(b.y1-b.y0+1)*(b.z1-b.z0+1)
+    // Bound occupied cells so the initial window can be checkpointed.
+    if volume>CHECKPOINT_CELLS/CHUNK_CELLS {return .None}
+    w.window=.Some(b)
+    .Some(move w)
+}
+
+// Slow ordinary-insertion reference retained for exact parity tests.
+priv fn terrain_initial_window_reference(r:TerrainRecipe,b:RegionBounds,max_chunks:u64)->Option<World> {
+    let .Some(w)=terrain_window_begin(r,b,max_chunks) else {return .None}
+    for cz in b.z0..b.z1+1 {for cy in b.y0..b.y1+1 {for cx in b.x0..b.x1+1 {
+        let .Some(cells)=terrain_chunk_trial(r,ChunkCoord{x:cx,y:cy,z:cz},false) else {return .None}
+        for i in 0..CHUNK_CELLS {
+            let m=cells[i]
+            if m==0 {continue}
+            if !put(mut w,cx*16+i%16,cy*16+i/16%16,cz*16+i/256,m) {return .None}
+        }
+    }}}
+    .Some(move w)
+}
+
+// Fresh, dry terrain only. Construct each bounded chunk in one pass rather
+// than removing and reinserting its map entry for every cell. Reproduce the
+// ordinary put() sequence exactly: IDs, dirty versions, active chunk order,
+// occupied counts, material properties and checkpoint bytes all match.
+pub fn terrain_initial_window(r:TerrainRecipe,b:RegionBounds,max_chunks:u64)->Option<World> {
+    terrain_initial_window_trial(r,b,max_chunks,true)
+}
+pub fn terrain_initial_window_trial(r:TerrainRecipe,b:RegionBounds,max_chunks:u64,fast:bool)->Option<World> {
+    let .Some(w)=terrain_window_begin(r,b,max_chunks) else {return .None}
+    for cz in b.z0..b.z1+1 {for cy in b.y0..b.y1+1 {for cx in b.x0..b.x1+1 {
+        let .Some(cells)=terrain_chunk_trial(r,ChunkCoord{x:cx,y:cy,z:cz},fast) else {return .None}
+        let chunk=empty_chunk()
+        for i in 0..CHUNK_CELLS {
+            let m=cells[i]
+            if m==0 {continue}
+            if m!=1 && m!=8 && m!=11 && m!=12 {return .None}
+            chunk.cells[i]=Cell{id:w.next_id,material:m,moved_tick:0}
+            chunk.occupied+=1
+            w.next_id+=1
+            w.dirty_version+=1
+        }
+        if chunk.occupied!=0 {
+            chunk.dirty_version=w.dirty_version
+            let key=chunk_key(w,cx*16,cy*16,cz*16)
+            w.occupied+=chunk.occupied
+            w.active_chunks+=1
+            add_active(mut w,key)
+            w.chunks.insert(key,move chunk)
+        }
+    }}}
+    .Some(move w)
+}
+
+test "seeded terrain bulk materialization exactly matches ordinary insertion" {
+    let r=TerrainRecipe{version:1,seed:123456789,width:33,depth:31,height:33}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:2,y1:1,z1:1}
+    let .Some(a)=terrain_initial_window_reference(r,b,16) else {assert false;return}
+    let .Some(c)=terrain_initial_window(r,b,16) else {assert false;return}
+    assert save_checkpoint(a)==save_checkpoint(c)
+    assert std.json.encode(stats(a))==std.json.encode(stats(c))
+    assert put(mut a,0,0,31,1)==put(mut c,0,0,31,1)
+    assert erase(mut a,0,0,0) && erase(mut c,0,0,0)
+    assert save_checkpoint(a)==save_checkpoint(c)
+    let high=TerrainRecipe{version:1,seed:r.seed+2147483647,width:r.width,depth:r.depth,height:r.height}
+    let different=false
+    for y in 0..r.depth {for x in 0..r.width {
+        if terrain_height(r,x,y)!=terrain_height(high,x,y) {different=true}
+    }}
+    assert different
+}
+
+test "seeded terrain exact chunk order and world edges" {
+    let r=TerrainRecipe{version:1,seed:908713,width:131072,depth:131072,height:512}
+    assert valid_terrain_recipe(r)
+    let a=ChunkCoord{x:4095,y:4095,z:12}
+    let b=ChunkCoord{x:4096,y:4095,z:12}
+    let .Some(first)=terrain_chunk(r,a) else {assert false;return}
+    let .Some(second)=terrain_chunk(r,b) else {assert false;return}
+    assert terrain_chunk(r,b)==.Some(second.clone())
+    assert terrain_chunk(r,a)==.Some(first.clone())
+    for i in 0..CHUNK_CELLS {
+        assert terrain_material(r,a.x*16+i%16,a.y*16+i/16%16,a.z*16+i/256)==.Some(first[i])
+        assert terrain_material(r,b.x*16+i%16,b.y*16+i/16%16,b.z*16+i/256)==.Some(second[i])
+    }
+    assert terrain_chunk(r,ChunkCoord{x:8192,y:0,z:0}).is_none()
+    assert terrain_material(r,r.width,0,0).is_none()
+    let invalid=TerrainRecipe{version:3,seed:1,width:1,depth:1,height:1}
+    assert terrain_height(invalid,0,0).is_none()
+    let partial=TerrainRecipe{version:1,seed:9,width:17,depth:17,height:17}
+    let .Some(edge)=terrain_chunk(partial,ChunkCoord{x:1,y:1,z:0}) else {assert false;return}
+    for z in 0..16 {assert edge[z*256+1]==0 && edge[z*256+16]==0}
+}
+
+test "seeded terrain resident authority and edited checkpoint restore" {
+    let r=TerrainRecipe{version:1,seed:21,width:131072,depth:131072,height:512}
+    let bounds=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(w)=terrain_initial_window(r,bounds,4) else {assert false;return}
+    assert stats(w).capacity==8796093022208
+    assert get(w,32,0,0).is_none()
+    assert get(w,0,0,16).is_none()
+    let .Some(original)=get(w,0,0,0) else {assert false;return}
+    assert original.material==(terrain_material(r,0,0,0) ?? 0)
+    assert original.id!=0 && erase(mut w,0,0,0)
+    let .Some(neighbor)=get(w,16,0,0) else {assert false;return}
+    assert neighbor.id!=0
+    let .Some(packet)=save_checkpoint(w) else {assert false;return}
+    let .Some(restored)=load_checkpoint(packet) else {assert false;return}
+    assert save_checkpoint(restored)==.Some(packet)
+    assert get(restored,0,0,0)==.Some(empty_cell())
+    assert get(restored,16,0,0)==.Some(neighbor)
+    assert get(restored,32,0,0).is_none()
+    assert put(mut restored,0,0,0,1)
+    let .Some(replacement)=get(restored,0,0,0) else {assert false;return}
+    assert replacement.id!=original.id
+    assert terrain_initial_window(r,RegionBounds{x0:0,y0:0,z0:0,x1:16,y1:0,z1:0},32).is_none()
+}
+
+test "seeded terrain version two limits local relief and materializes actual trees" {
+    let old=TerrainRecipe{version:1,seed:849,width:131072,depth:131072,height:512}
+    let r=TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+    assert valid_terrain_recipe(r)
+    let changed=false
+    let found=false
+    let ax=0u64;let ay=0u64
+    for y in 65472..65600 {for x in 65472..65600 {
+        let .Some(h)=terrain_height(r,x,y) else {assert false;return}
+        let .Some(next)=terrain_height(r,x+1,y) else {assert false;return}
+        assert h<=next+3 && next<=h+3
+        if terrain_height(old,x,y)!=.Some(h) {changed=true}
+        let column=terrain_column_unchecked(r,x,y)
+        if column>>53&1!=0 && !found {found=true;ax=x;ay=y}
+    }}
+    assert changed && found
+    let .Some(ground)=terrain_height(r,ax,ay) else {assert false;return}
+    assert terrain_material(r,ax,ay,ground)==.Some(12)
+    assert terrain_material(r,ax,ay,ground+6)==.Some(11) || terrain_material(r,ax,ay,ground+5)==.Some(11)
+    let cz=ground/16
+    let b=RegionBounds{x0:ax/16,y0:ay/16,z0:cz,x1:ax/16,y1:ay/16,z1:cz+1}
+    let .Some(a)=terrain_initial_window_reference(r,b,2) else {assert false;return}
+    let .Some(w)=terrain_initial_window(r,b,2) else {assert false;return}
+    assert save_checkpoint(a)==save_checkpoint(w)
+    let .Some(tree)=get(w,ax,ay,ground) else {assert false;return}
+    assert tree.id!=0 && tree.material==12
+    let .Some(s)=seeded_session_new(r,b,2) else {assert false;return}
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(restored)=seeded_session_load(saved.clone()) else {assert false;return}
+    assert seeded_session_get(restored,ax,ay,ground)==.Some(tree) && seeded_session_save(restored)==.Some(saved)
+}
+
+// Batched rectangle construction reuses identical integer lattice hashes and
+// tree anchor decisions; each interpolation keeps the scalar rounding order.
+priv fn terrain_noise_accumulate_rect(r:TerrainRecipe,x0:u64,y0:u64,width:u64,depth:u64,scale:u64,salt:u64,weight:u64,mut out:Vec<u64>) {
+    let ix0=x0/scale;let iy0=y0/scale
+    let iw=(x0+width-1)/scale-ix0+2;let ih=(y0+depth-1)/scale-iy0+2
+    let lattice:Vec<u64>=Vec.with_capacity(iw*ih)
+    for iy in 0..ih {for ix in 0..iw {lattice.push(terrain_hash(r.seed,ix0+ix,iy0+iy,salt))}}
+    for y in 0..depth {
+        let gy=y+y0;let iy=gy/scale-iy0;let fy=gy%scale
+        for x in 0..width {
+            let gx=x+x0;let ix=gx/scale-ix0;let fx=gx%scale
+            let i=iy*iw+ix
+            let value=terrain_lerp(terrain_lerp(lattice[i],lattice[i+1],fx,scale),terrain_lerp(lattice[i+iw],lattice[i+iw+1],fx,scale),fy,scale)
+            out[y*width+x]+=value*weight
+        }
+    }
+}
+priv fn terrain_columns_rect(r:TerrainRecipe,x0:u64,y0:u64,width:u64,depth:u64)->Vec<u64> {
+    let columns:Vec<u64>=Vec.filled(width*depth,0u64)
+    if r.version==1 {
+        terrain_noise_accumulate_rect(r,x0,y0,width,depth,4096,1,5,mut columns)
+        terrain_noise_accumulate_rect(r,x0,y0,width,depth,256,2,3,mut columns)
+        terrain_noise_accumulate_rect(r,x0,y0,width,depth,32,3,2,mut columns)
+        for i in 0..columns.len() {columns[i]=(1+(r.height-1)*(columns[i]/10)/1024)|(3u64<<21)}
+        return move columns
+    }
+    terrain_noise_accumulate_rect(r,x0,y0,width,depth,2048,11,82,mut columns)
+    terrain_noise_accumulate_rect(r,x0,y0,width,depth,256,12,14,mut columns)
+    terrain_noise_accumulate_rect(r,x0,y0,width,depth,64,13,3,mut columns)
+    terrain_noise_accumulate_rect(r,x0,y0,width,depth,16,14,1,mut columns)
+    // Height weights sum to 100, so the low 32 bits never carry.
+    // Store the biome in the unused high 32 bits until packing final columns.
+    terrain_noise_accumulate_rect(r,x0,y0,width,depth,192,23,1u64<<32,mut columns)
+    for i in 0..columns.len() {
+        let h=1+(r.height-1)*((columns[i]&4294967295)/100)/1024
+        let n=columns[i]>>32
+        let soil=if h*100>r.height*78 || n<190 {0u64}else if n<420 {1u64}else if n<700 {2u64}else{3u64}
+        columns[i]=h|(soil<<21)
+    }
+    for ty in y0/16..(y0+depth-1)/16+1 {for tx in x0/16..(x0+width-1)/16+1 {
+        let chance=terrain_hash(r.seed,tx,ty,31)
+        if chance%3!=0 {continue}
+        let ax=tx*16+4+terrain_hash(r.seed,tx,ty,32)%8
+        let ay=ty*16+4+terrain_hash(r.seed,tx,ty,33)%8
+        if ax+2>=r.width || ay+2>=r.depth || ax+2<x0 || ay+2<y0 || ax-2>=x0+width || ay-2>=y0+depth {continue}
+        let ground=terrain_height_unchecked(r,ax,ay)
+        if terrain_soil_depth(r,ax,ay,ground)==0 || ground+7>=r.height {continue}
+        let gentle=true
+        for near in [terrain_height_unchecked(r,ax-2,ay),terrain_height_unchecked(r,ax+2,ay),terrain_height_unchecked(r,ax,ay-2),terrain_height_unchecked(r,ax,ay+2)] {
+            if near+2<ground || near>ground+2 {gentle=false;break}
+        }
+        if !gentle {continue}
+        let trunk=4+chance%2
+        for y in std.num.max(y0,ay-2)..std.num.min(y0+depth,ay+3) {for x in std.num.max(x0,ax-2)..std.num.min(x0+width,ax+3) {
+            let dx=if x>=ax {x-ax}else{ax-x}
+            let dy=if y>=ay {y-ay}else{ay-y}
+            if dx+dy>3 {continue}
+            let leaf_min=if dx+dy>=3 {trunk-1}else{trunk-2}
+            let leaf_max=if dx+dy>=3 {trunk+1}else if dx+dy<=1 {trunk+2}else{trunk+1}
+            let i=(y-y0)*width+x-x0
+            columns[i]=columns[i]|(ground<<23)|(trunk<<44)|(leaf_min<<47)|(leaf_max<<50)|(if dx==0 && dy==0 {1u64<<53}else{0})
+        }}
+    }}
+    move columns
+}
+
+test "batched terrain rectangle exactly reproduces scalar recipe columns" {
+    for version in [1u64,2u64] {for seed in [0u64,849u64,18446744073709551615u64] {
+        let r=TerrainRecipe{version,seed,width:131072,depth:131072,height:512}
+        for q in [[0u64,0u64,1u64,1u64],[9u64,11u64,35u64,28u64],[65511u64,65497u64,192u64,193u64],[130998u64,131025u64,74u64,47u64]] {
+            let values=terrain_columns_rect(r,q[0],q[1],q[2],q[3])
+            for y in 0..q[3] {for x in 0..q[2] {
+                assert values[y*q[2]+x]==terrain_column_unchecked(r,q[0]+x,q[1]+y)
+            }}
+        }
+    }}
+    for h in [1u64,7u64,32u64,1048576u64] {
+        let r=TerrainRecipe{version:2,seed:2147483648,width:19,depth:17,height:h}
+        let values=terrain_columns_rect(r,0,0,19,17)
+        for y in 0..17 {for x in 0..19 {assert values[y*19+x]==terrain_column_unchecked(r,x,y)}}
+    }
+}
+
+test "native run materialization preserves scalar packet at rock soil tree and finite edges" {
+    for version in [1u64,2u64] {for seed in [0u64,849u64,18446744073709551615u64] {
+        let r=TerrainRecipe{version,seed,width:131069,depth:131061,height:513}
+        for xy in [[0u64,0u64],[4095u64,4096u64],[8191u64,8191u64]] {
+            let .Some(h)=terrain_height(r,xy[0]*16,xy[1]*16) else {assert false;return}
+            for z in [0u64,h/16-std.num.min(1,h/16),h/16,std.num.min(32,h/16+1),32u64] {
+                let c=ChunkCoord{x:xy[0],y:xy[1],z}
+                assert terrain_chunk_trial(r,c,false)==terrain_chunk_trial(r,c,true)
+            }
+        }
+        assert terrain_chunk_trial(r,ChunkCoord{x:8192,y:0,z:0},true).is_none()
+    }}
+    for h in [1u64,7u64,32u64,1048576u64] {
+        let r=TerrainRecipe{version:2,seed:849,width:19,depth:17,height:h}
+        for y in 0..2 {for x in 0..2 {
+            let c=ChunkCoord{x,y,z:(h-1)/16}
+            assert terrain_chunk_trial(r,c,true)==terrain_chunk_trial(r,c,false)
+        }}
+    }
+}
+
+test "native run materialized initial woody terrain retains canonical ordinary insertion checkpoint" {
+    let r=TerrainRecipe{version:2,seed:849,width:131069,depth:131061,height:513}
+    let .Some(h)=terrain_height(r,65536,65536) else {assert false;return}
+    let z0=std.num.max(2,(h+6)/16)-2
+    let b=RegionBounds{x0:4095,y0:4095,z0,x1:4096,y1:4096,z1:z0+3}
+    let .Some(a)=terrain_initial_window_reference(r,b,16) else {assert false;return}
+    let .Some(c)=terrain_initial_window(r,b,16) else {assert false;return}
+    assert save_checkpoint(a)==save_checkpoint(c) && std.json.encode(stats(a))==std.json.encode(stats(c))
+    assert step_granular(mut a) && step_granular(mut c) && save_checkpoint(a)==save_checkpoint(c)
+}

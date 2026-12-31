@@ -65,7 +65,7 @@ priv struct CheckpointEnvelope {
 }
 priv fn checkpoint_digest(payload:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload)))}
 
-pub fn save_checkpoint(w:World)->Option<str> {
+priv fn checkpoint_snapshot(w:World)->Option<Checkpoint> {
     if w.chunks.len()>CHECKPOINT_CHUNKS || w.occupied>CHECKPOINT_CELLS || w.dirty_version>9223372036854775807 {return .None}
     let keys=w.chunks.keys()
     keys.sort()
@@ -89,20 +89,75 @@ pub fn save_checkpoint(w:World)->Option<str> {
         let .Some(page)=w.paged.get_view(key) else {return .None}
         pages.push(PageReservation{key,sha256:page.sha256.clone(),occupied:page.occupied,heat_mj:page.heat_mj,moisture_mg:page.moisture_mg})
     }
-    let payload=std.json.encode(Checkpoint{version:CHECKPOINT_SCHEMA,width:w.width,depth:w.depth,height:w.height,max_chunks:w.max_chunks,dirty:w.dirty_version,tick:w.tick,next_id:w.next_id,last_moves:w.last_moves,scanned:w.scanned,active_cells:move active,chunks:move records,pages:move pages,
+    .Some(Checkpoint{version:CHECKPOINT_SCHEMA,width:w.width,depth:w.depth,height:w.height,max_chunks:w.max_chunks,dirty:w.dirty_version,tick:w.tick,next_id:w.next_id,last_moves:w.last_moves,scanned:w.scanned,active_cells:move active,chunks:move records,pages:move pages,
         heat_input_mj:w.heat_input_mj,heat_removed_mj:w.heat_removed_mj,moisture_added_mg:w.moisture_added_mg,
         moisture_removed_mg:w.moisture_removed_mg,thermal_steps:w.thermal_steps,thermal_pairs:w.thermal_pairs,thermal_elapsed_ms:w.thermal_elapsed_ms,window:w.window})
+}
+priv fn checkpoint_encode(p:Checkpoint)->Option<str> {
+    let payload=std.json.encode(p)
     let encoded=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
     if std.bytes.of_str(encoded).len()>CHECKPOINT_BYTES {return .None}
     .Some(move encoded)
 }
+pub fn save_checkpoint(w:World)->Option<str> {
+    let .Some(p)=checkpoint_snapshot(w) else {return .None}
+    checkpoint_encode(p)
+}
+// Locally built typed snapshots already own their canonical sorted records.
+// Keep the same serialized size admission, then run the SAME full loader
+// validation and reconstruction, without decoding our just-encoded JSON.
+// Each template uses the widest decimal representation of every fixed
+// integer field and the actual pinned JSON encoder, including escaping
+// inside the envelope payload. The extra comma per item is conservative.
+// Unknown/inadmissible sizes fall back to the original exact encoder.
+priv fn escaped_record_bytes(text:str)->u64 {std.bytes.of_str(std.json.encode(text)).len()-2}
+priv fn checkpoint_size_bound(p:Checkpoint)->Option<u64> {
+    if p.chunks.len()>CHECKPOINT_CHUNKS || p.active_cells.len()>CHECKPOINT_CELLS || p.pages.len()>MAX_PAGES {return .None}
+    let count=0u64
+    for c in p.chunks {
+        if c.occupied.len()>CHUNK_CELLS || c.occupied.len()>CHECKPOINT_CELLS-count {return .None}
+        count+=c.occupied.len()
+    }
+    for page in p.pages {if std.bytes.of_str(page.sha256).len()!=64 || !std.enc.is_lower_hex(page.sha256) {return .None}}
+    let hi=std.u64.MAX;let signed_min= -9223372036854775807i64-1
+    let digest="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let header=Checkpoint{version:hi,width:hi,depth:hi,height:hi,max_chunks:hi,dirty:hi,tick:hi,next_id:hi,last_moves:hi,scanned:hi,active_cells:[],chunks:[],pages:[],heat_input_mj:signed_min,heat_removed_mj:signed_min,moisture_added_mg:hi,moisture_removed_mg:hi,thermal_steps:hi,thermal_pairs:hi,thermal_elapsed_ms:hi,window:.Some(RegionBounds{x0:hi,y0:hi,z0:hi,x1:hi,y1:hi,z1:hi})}
+    let base=std.bytes.of_str(std.json.encode(CheckpointEnvelope{sha256:digest.clone(),payload:std.json.encode(header)})).len()
+    let cell=CellRecord{index:hi,cell:Cell{id:hi,material:255u8,moved_tick:hi,heat_mj:signed_min,moisture_mg:std.u32.MAX}}
+    let chunk=ChunkRecord{key:hi,dirty:hi,state:255u8,last_active:hi,occupied:[]}
+    let page=PageReservation{key:hi,sha256:digest,occupied:hi,heat_mj:signed_min,moisture_mg:hi}
+    let bound=base+count*(escaped_record_bytes(std.json.encode(cell))+1)+p.chunks.len()*(escaped_record_bytes(std.json.encode(chunk))+1)+p.active_cells.len()*(escaped_record_bytes(std.json.encode(hi))+1)+p.pages.len()*(escaped_record_bytes(std.json.encode(page))+1)
+    .Some(bound)
+}
+priv fn checkpoint_stage_local(w:World)->Option<World> {
+    checkpoint_stage_local_trial(w,false)
+}
+priv fn checkpoint_stage_local_trial(w:World,certify:bool)->Option<World> {
+    let .Some(p)=checkpoint_snapshot(w) else {return .None}
+    let proven=false
+    if certify {if checkpoint_size_bound(p) is .Some(n) {proven=n<=CHECKPOINT_BYTES}}
+    if !proven && checkpoint_encode(p).is_none() {return .None}
+    checkpoint_load_data(p,.None)
+}
 
 pub fn load_checkpoint(text:str)->Option<World> {
+    load_checkpoint_for_seeded(text,.None)
+}
+// Bound the seeded authority before allocating any dense chunk arrays.
+// Ordinary sparse checkpoint loads retain their existing limits.
+priv fn load_checkpoint_for_seeded(text:str,recipe:Option<TerrainRecipe>)->Option<World> {
     if std.bytes.of_str(text).len()>CHECKPOINT_BYTES {return .None}
     let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..} => return .None}
     if checkpoint_digest(env.payload)!=env.sha256 {return .None}
     let p=try {std.json.decode<Checkpoint>(env.payload)?} catch {std.json.Bad{..} => return .None}
+    checkpoint_load_data(p,recipe)
+}
+priv fn checkpoint_load_data(p:Checkpoint,recipe:Option<TerrainRecipe>)->Option<World> {
     if (p.version!=1 && p.version!=2 && p.version!=3 && p.version!=CHECKPOINT_SCHEMA) || (p.version==1 && p.pages.len()!=0) || p.pages.len()>MAX_PAGES || p.chunks.len()>CHECKPOINT_CHUNKS || p.chunks.len()>p.max_chunks || p.active_cells.len()>CHECKPOINT_CELLS || p.next_id<1 || p.dirty>9223372036854775807 || p.last_moves>p.scanned {return .None}
+    if recipe is .Some(r) {
+        if p.max_chunks<1 || p.max_chunks>16 || p.chunks.len()>16 ||
+            p.width!=r.width || p.depth!=r.depth || p.height!=r.height || p.window.is_none() {return .None}
+    }
     if p.heat_input_mj< -THERMAL_LEDGER_LIMIT || p.heat_input_mj>THERMAL_LEDGER_LIMIT || p.heat_removed_mj< -THERMAL_LEDGER_LIMIT || p.heat_removed_mj>THERMAL_LEDGER_LIMIT ||
         p.moisture_added_mg>THERMAL_LEDGER_LIMIT.to_u64() || p.moisture_removed_mg>p.moisture_added_mg || p.thermal_steps>THERMAL_LEDGER_LIMIT.to_u64() || p.thermal_elapsed_ms>THERMAL_LEDGER_LIMIT.to_u64() || p.thermal_pairs>3*CHUNK_CELLS*THERMAL_MAX_RESIDENT_CHUNKS {return .None}
     if p.version<3 && (p.heat_input_mj!=0 || p.heat_removed_mj!=0 || p.moisture_added_mg!=0 || p.moisture_removed_mg!=0 || p.thermal_steps!=0 || p.thermal_pairs!=0 || p.thermal_elapsed_ms!=0) {return .None}
@@ -262,4 +317,57 @@ test "sparse checkpoint schema one migrates without page metadata" {
     let e=try {std.json.decode<CheckpointEnvelope>(new_text)?} catch {std.json.Bad{..} => {assert false;return}}
     let p=try {std.json.decode<Checkpoint>(e.payload)?} catch {std.json.Bad{..} => {assert false;return}}
     assert p.version==CHECKPOINT_SCHEMA && p.pages.len()==0
+}
+
+test "native local typed checkpoint staging keeps serialization and loader rejection semantics" {
+    let .Some(w)=new(64,16,16,4) else {assert false;return}
+    assert put(mut w,0,0,0,8) && put(mut w,17,1,0,2)
+    assert add_heat(mut w,0,0,0,8000) && add_moisture(mut w,0,0,0,100)
+    let .Some(page)=evict_chunk(mut w,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    let .Some(cp)=save_checkpoint(w) else {assert false;return}
+    let .Some(a)=load_checkpoint(cp) else {assert false;return}
+    let .Some(b)=checkpoint_stage_local(w) else {assert false;return}
+    assert save_checkpoint(a)==.Some(cp.clone()) && save_checkpoint(b)==.Some(cp)
+    assert restore_chunk(mut a,page) && restore_chunk(mut b,page)
+    assert step_heat(mut a,100) && step_heat(mut b,100)
+    assert save_checkpoint(a)==save_checkpoint(b)
+    // The extracted validator also refuses invalid typed records. The
+    // local staging route calls this same validator, not a second loader.
+    let invalid=Checkpoint{version:CHECKPOINT_SCHEMA,width:64,depth:16,height:16,max_chunks:4,dirty:0,tick:0,next_id:0,last_moves:0,scanned:0,active_cells:[],chunks:[]}
+    assert checkpoint_load_data(invalid,.None).is_none()
+    let .Some(bad)=checkpoint_encode(invalid) else {assert false;return}
+    assert load_checkpoint(bad).is_none()
+}
+
+test "native checkpoint envelope bound covers actual dense pages and widest numeric records" {
+    let r=TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+    let bounds=RegionBounds{x0:4095,y0:4095,z0:0,x1:4096,y1:4096,z1:3}
+    let .Some(w)=terrain_initial_window(r,bounds,16) else {assert false;return}
+    let .Some(p)=checkpoint_snapshot(w) else {assert false;return}
+    let .Some(n)=checkpoint_size_bound(p) else {assert false;return}
+    let .Some(cp)=checkpoint_encode(p) else {assert false;return}
+    assert n<=CHECKPOINT_BYTES && std.bytes.of_str(cp).len()<=n
+    let .Some(a)=checkpoint_stage_local_trial(w,false) else {assert false;return}
+    let .Some(b)=checkpoint_stage_local_trial(w,true) else {assert false;return}
+    assert save_checkpoint(a)==save_checkpoint(b) && save_checkpoint(b)==.Some(cp)
+    let hi=std.u64.MAX;let lo= -9223372036854775807i64-1
+    let digest="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let cell=CellRecord{index:hi,cell:Cell{id:hi,material:255u8,moved_tick:hi,heat_mj:lo,moisture_mg:std.u32.MAX}}
+    let chunk=ChunkRecord{key:hi,dirty:hi,state:255u8,last_active:hi,occupied:[cell]}
+    let page=PageReservation{key:hi,sha256:digest.clone(),occupied:hi,heat_mj:lo,moisture_mg:hi}
+    let wide=Checkpoint{version:hi,width:hi,depth:hi,height:hi,max_chunks:hi,dirty:hi,tick:hi,next_id:hi,last_moves:hi,scanned:hi,active_cells:[hi],chunks:[move chunk],pages:[move page],heat_input_mj:lo,heat_removed_mj:lo,moisture_added_mg:hi,moisture_removed_mg:hi,thermal_steps:hi,thermal_pairs:hi,thermal_elapsed_ms:hi,window:.Some(RegionBounds{x0:hi,y0:hi,z0:hi,x1:hi,y1:hi,z1:hi})}
+    let .Some(limit)=checkpoint_size_bound(wide) else {assert false;return}
+    let .Some(encoded)=checkpoint_encode(wide) else {assert false;return}
+    assert std.bytes.of_str(encoded).len()<=limit
+    // A large synthetically sized record exercises the conservative fallback
+    // at the exact byte cap. It is not a valid physical checkpoint.
+    let records:Vec<ChunkRecord>=[]
+    for _ in 0..16 {records.push(ChunkRecord{key:hi,dirty:hi,state:255u8,last_active:hi,occupied:Vec.filled(CHUNK_CELLS,cell)})}
+    let pages:Vec<PageReservation>=[]
+    for _ in 0..32768 {pages.push(PageReservation{key:hi,sha256:digest.clone(),occupied:hi,heat_mj:lo,moisture_mg:hi})}
+    let large=Checkpoint{version:hi,width:hi,depth:hi,height:hi,max_chunks:hi,dirty:hi,tick:hi,next_id:hi,last_moves:hi,scanned:hi,active_cells:[],chunks:move records,pages:move pages}
+    let .Some(upper)=checkpoint_size_bound(large) else {assert false;return}
+    assert upper>CHECKPOINT_BYTES && checkpoint_encode(large).is_none()
+    let bad=Checkpoint{version:CHECKPOINT_SCHEMA,width:1,depth:1,height:1,max_chunks:1,dirty:0,tick:0,next_id:1,last_moves:0,scanned:0,active_cells:[],chunks:[],pages:[PageReservation{key:0,sha256:"not-hex",occupied:1}]}
+    assert checkpoint_size_bound(bad).is_none()
 }

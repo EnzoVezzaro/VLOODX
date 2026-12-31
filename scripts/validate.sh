@@ -7,12 +7,17 @@ fi
 python3 scripts/verify-native-core.py
 blood --version
 blood check
-blood test --show-output
+# The full-resolution octant reference deliberately exercises six momentum
+# fields at n=24 in dev mode. Keep the assertions; give this case a bounded
+# runner allowance independent of the release-mode benchmark.
+blood test --show-output \
+  --timeout='vloodx.vof_coupled_projection.locally resolved octant phase preserves variable-density component momentum=90'
 blood lint
 mkdir -p build
 blood build vloodx.main -o build/vloodx
 blood build vloodx.mcp_server.main -o build/vloodx-mcp
 python3 scripts/verify-mcp.py
+python3 scripts/verify-seeded-mcp.py
 python3 scripts/benchmark-agent-grid-batch.py --validate-only --sizes 1 64
 blood build vloodx.lab.main --release -o build/vloodx-lab
 python3 scripts/verify-lab.py

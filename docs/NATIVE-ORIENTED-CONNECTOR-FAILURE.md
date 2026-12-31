@@ -88,3 +88,14 @@ release SDK and local MCP binaries. It compares triggering-tick rigid-body
 state against the same unbroken control (no duplicate impulse/deletion),
 checks free-body gravity on the following tick, and verifies exact
 cross-host state and fresh-process checkpoint continuation.
+
+
+## Observe the actual components after a connector fails
+
+The native center/local-anchor distance-link graph now has a read-only component ledger. Each component is keyed by the smallest live body ID and contains ordered member IDs, fixed count, total mass and geometric volume, center of mass, linear momentum, angular momentum about the world origin, and kinetic energy. The ledger is derived from the current authoritative rigid bodies and surviving distance links. It does not weld, split, step or move any matter. A component is a connectivity group, not necessarily a rigid assembly; the native connector law still governs separation. Active angular-only constraints make this graph incomplete, so the query refuses while any angular limit exists.
+
+C SDK exports `vloodx_oriented_bond_components_v1(handle,output,capacity)` and `vloodx_world_owned_oriented_bond_components_v1` provide the same read-only byte-count/JSON convention as the failure report. A missing or wrong authority, including a non-oriented owning world, returns zero. Short output remains untouched. Local MCP operations are `vloodx_oriented bond_components` and `vloodx_world owned_oriented_bond_components`, advertised in the respective operation schemas. IDs and physical tick are decimal strings, not approximate floating-point numbers. Quantities use SI units. No new checkpoint schema or solver state is created.
+
+The native mixed-size fixture demonstrates actual separation of a three-body group after tensile failure, retaining the body IDs and total mass. A second native test audits the public ledger with IDs beyond 2^53, center of mass, linear and angular momentum and energy against the authoritative solver; angular limits refuse without changing its checkpoint.
+
+The extended connector C/MCP test observes the same actual failure in standalone and owning worlds: a 2 kg group becomes two 1 kg components; a 3.8 kg owning group becomes two 1.9 kg components. The unbroken control retains one group. At the trigger tick, summed post-failure linear/angular momenta and kinetic energy match the control. Both SDK and MCP preserve state byte-for-byte after observation, short buffer and angular refusal. A fresh process preserves exact component receipts after restart and 61 further steps. Checkpoints SHA-256: standalone `a2101380804632c9d029a7ea027d5fc9a8819c9aabd29d05eb760e51085478b4`, owning `5e1d9d5b38b8a9e17e176f36af2e9bdd737a35465c84079d699eef6513e65745`. This exposes a tested bounded connector failure, not a calibrated geological fracture model or a performance gain.

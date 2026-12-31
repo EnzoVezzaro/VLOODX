@@ -1,0 +1,175 @@
+namespace vloodx.cuboid
+
+// One bounded, homogeneous, dynamic root. This is a native geometric
+// refinement transaction, not an automatic stress or material failure law.
+// Connected bodies and fixed geometry are deliberately outside this API.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RefinementRecord {
+    pub parent_id:u64
+    pub first_child_id:u64
+    pub tick:u64
+}
+pub struct RefinementWorld {
+    priv world:OrientedWorld
+    priv root_mass:f64
+    priv root_half:vloodx.contact3d.Vec3
+    priv friction:f64
+    priv restitution:f64
+    priv next_id:u64
+    priv history:Vec<RefinementRecord>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RefinementSave {
+    version:u64
+    root_mass:f64
+    root_half:OrientedSaveVec
+    friction:f64
+    restitution:f64
+    next_id:u64
+    history:Vec<RefinementRecord>
+    world:str
+}
+
+pub fn refinement_new(parent:RigidCuboid,gravity:vloodx.contact3d.Vec3,bounds:vloodx.contact3d.Vec3,friction:f64,restitution:f64)->Option<RefinementWorld> {
+    let .Some(w)=oriented_new(gravity,true) else {return .None}
+    if !oriented_close_domain(mut w,bounds) || !oriented_add(mut w,1,parent,false,friction,restitution) {return .None}
+    .Some(RefinementWorld{world:move w,root_mass:parent.mass,root_half:parent.half,friction,restitution,next_id:2,history:[]})
+}
+pub fn refinement_body(w:RefinementWorld,id:u64)->Option<OrientedBody> {oriented_body(w.world,id)}
+pub fn refinement_report(w:RefinementWorld)->OrientedReport {oriented_report(w.world)}
+pub fn refinement_history(w:RefinementWorld)->Vec<RefinementRecord> {w.history.clone()}
+pub fn refinement_step(mut w:RefinementWorld)->bool {oriented_step(mut w.world)}
+
+priv fn refinement_valid(w:RefinementWorld)->bool {
+    if w.history.len()>4 || w.next_id!=2+8*w.history.len() ||
+       w.world.bounds.is_none() || !w.world.floor || w.world.links.len()!=0 ||
+       w.world.link_limits.len()!=0 || w.world.link_failures.len()!=0 ||
+       w.world.elastic_bars.len()!=0 || w.world.angular_limits.len()!=0 ||
+       !(w.root_mass>=0.001 && w.root_mass<=100000.0) ||
+       !(w.root_half.x>=0.01 && w.root_half.y>=0.01 && w.root_half.z>=0.01 &&
+         w.root_half.x<=2.0 && w.root_half.y<=2.0 && w.root_half.z<=2.0) ||
+       !(w.friction>=0.0 && w.friction<=2.0 && w.restitution>=0.0 && w.restitution<=1.0) {return false}
+    let leaves:Map<u64,u64>=Map.new()
+    leaves.insert(1,0)
+    let next=2u64
+    let previous_tick=0u64
+    for r in w.history {
+        if r.first_child_id!=next || r.tick<previous_tick || r.tick>w.world.tick {return false}
+        let .Some(depth)=leaves.remove(r.parent_id) else {return false}
+        for k in 0..8 {leaves.insert(next+k,depth+1)}
+        next+=8
+        previous_tick=r.tick
+    }
+    if leaves.len()!=w.world.bodies.len() || next!=w.next_id {return false}
+    for b in w.world.bodies {
+        let .Some(depth)=leaves.remove(b.id) else {return false}
+        let factor:f64=1.0
+        for _ in 0..depth {factor*=0.5}
+        let expected_mass=w.root_mass*factor*factor*factor
+        if b.fixed || b.friction!=w.friction || b.restitution!=w.restitution ||
+           !(std.f64.abs(b.body.mass-expected_mass)<=0.000000001*std.num.max(1.0,expected_mass)) ||
+           !(norm(sub(b.body.half,mul(w.root_half,factor)))<=0.000000000001) {return false}
+    }
+    leaves.len()==0
+}
+
+pub fn refinement_save(w:RefinementWorld)->Option<str> {
+    if !refinement_valid(w) {return .None}
+    let .Some(world)=oriented_save_checkpoint(w.world) else {return .None}
+    let payload=std.json.encode(RefinementSave{version:1,root_mass:w.root_mass,root_half:osv(w.root_half),friction:w.friction,restitution:w.restitution,next_id:w.next_id,history:w.history.clone(),world:move world})
+    .Some(std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload}))
+}
+pub fn refinement_load(text:str)->Option<RefinementWorld> {
+    if std.bytes.of_str(text).len()>1048576 {return .None}
+    let e=try {std.json.decode<OrientedEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
+    if e.sha256!=oriented_digest(e.payload) {return .None}
+    let p=try {std.json.decode<RefinementSave>(e.payload)?} catch {std.json.Bad{..}=>return .None}
+    if p.version!=1 || p.history.len()>4 {return .None}
+    let .Some(w)=oriented_load_checkpoint(p.world) else {return .None}
+    let candidate=RefinementWorld{world:move w,root_mass:p.root_mass,root_half:os_vec(p.root_half),friction:p.friction,restitution:p.restitution,next_id:p.next_id,history:move p.history}
+    if !refinement_valid(candidate) {return .None}
+    .Some(move candidate)
+}
+
+// Atomic parent retirement. Every child must be accepted by the existing
+// solver before committing the replacement. Parent IDs are never reused.
+pub fn refinement_split(mut w:RefinementWorld,parent_id:u64)->Option<RefinementRecord> {
+    if w.world.bodies.len()+7>32 {return .None}
+    let .Some(parent)=oriented_body(w.world,parent_id) else {return .None}
+    let .Some(parts)=subdivide_cuboid_octants(parent.body) else {return .None}
+    if !verify_partition(parent.body,parts) {return .None}
+    let .Some(prior)=refinement_save(w) else {return .None}
+    let .Some(candidate)=refinement_load(prior) else {return .None}
+    let bodies:Vec<OrientedBody>=[]
+    for b in candidate.world.bodies {
+        if b.id!=parent_id {bodies.push(OrientedBody{id:b.id,body:copy_body(b.body),fixed:b.fixed,friction:b.friction,restitution:b.restitution})}
+    }
+    candidate.world.bodies=move bodies
+    for i in 0..8 {
+        if !oriented_add(mut candidate.world,candidate.next_id+i,parts[i],false,parent.friction,parent.restitution) {return .None}
+    }
+    // Contact counters described the previous topology, so invalidate them.
+    candidate.world.count=0
+    candidate.world.residual=penetration(candidate.world)
+    let record=RefinementRecord{parent_id,first_child_id:candidate.next_id,tick:candidate.world.tick}
+    candidate.history.push(record)
+    candidate.next_id+=8
+    if refinement_save(candidate).is_none() {return .None}
+    w=move candidate
+    .Some(record)
+}
+
+test "native refinement world atomically retires and recursively refines parent identities" {
+    let .Some(root)=create(v(1.0,1.0,1.0),v(0.1,0.2,0.0),v(0.16,0.16,0.16),1000.0,identity(),v(0.0,0.0,0.1)) else {assert false;return}
+    let .Some(w)=refinement_new(root,v(0.0,0.0,-9.81),v(3.0,3.0,3.0),0.6,0.0) else {assert false;return}
+    let before=refinement_report(w)
+    let .Some(first)=refinement_split(mut w,1) else {assert false;return}
+    assert first.first_child_id==2 && refinement_body(w,1).is_none() && refinement_report(w).bodies==8
+    let .Some(second)=refinement_split(mut w,2) else {assert false;return}
+    assert second.first_child_id==10 && refinement_body(w,2).is_none() && refinement_report(w).bodies==15
+    let after=refinement_report(w)
+    assert norm(sub(before.linear_momentum,after.linear_momentum))<0.00000001
+    assert norm(sub(before.angular_momentum,after.angular_momentum))<0.00000001
+    assert std.f64.abs(before.kinetic_j-after.kinetic_j)<0.00000001
+    let .Some(saved)=refinement_save(w) else {assert false;return}
+    assert refinement_split(mut w,1).is_none() && refinement_save(w)==.Some(saved.clone())
+    let .Some(copy)=refinement_load(saved) else {assert false;return}
+    let floor_contact=false
+    for _ in 0..90 {
+        assert refinement_step(mut w) && refinement_step(mut copy)
+        for b in w.world.bodies {
+            if minimum_plane_distance(b.body,v(0.0,0.0,1.0),0.0)<0.00001 &&
+               refinement_report(w).contacts>0 {floor_contact=true}
+        }
+    }
+    assert floor_contact && refinement_save(w)==refinement_save(copy)
+    assert refinement_history(w).len()==2 && refinement_report(w).bodies==15
+}
+
+test "native refinement world rejects capacity and minimum size without losing matter" {
+    let z=v(0.0,0.0,0.0)
+    let .Some(root)=create(v(1.0,1.0,1.0),z,v(0.08,0.08,0.08),1000.0,identity(),z) else {assert false;return}
+    let .Some(w)=refinement_new(root,z,v(3.0,3.0,3.0),0.5,0.0) else {assert false;return}
+    for id in [1u64,2u64,3u64,4u64] {assert refinement_split(mut w,id).is_some()}
+    assert refinement_report(w).bodies==29 && refinement_history(w).len()==4
+    let .Some(saved)=refinement_save(w) else {assert false;return}
+    assert refinement_split(mut w,5).is_none() && refinement_save(w)==.Some(saved)
+    let .Some(small)=create(v(1.0,1.0,1.0),z,v(0.015,0.015,0.015),1000.0,identity(),z) else {assert false;return}
+    let .Some(s)=refinement_new(small,z,v(3.0,3.0,3.0),0.5,0.0) else {assert false;return}
+    let .Some(initial)=refinement_save(s) else {assert false;return}
+    assert refinement_split(mut s,1).is_none() && refinement_save(s)==.Some(initial)
+}
+
+test "native refinement world rejects inconsistent lineage even with recomputed digest" {
+    let z=v(0.0,0.0,0.0)
+    let .Some(root)=create(v(1.0,1.0,1.0),z,v(0.16,0.16,0.16),1000.0,identity(),z) else {assert false;return}
+    let .Some(w)=refinement_new(root,z,v(3.0,3.0,3.0),0.5,0.0) else {assert false;return}
+    assert refinement_split(mut w,1).is_some()
+    let .Some(world)=oriented_save_checkpoint(w.world) else {assert false;return}
+    let data=RefinementSave{version:1,root_mass:w.root_mass,root_half:osv(w.root_half),friction:w.friction,restitution:w.restitution,next_id:w.next_id,history:[RefinementRecord{parent_id:99,first_child_id:2,tick:0}],world:move world}
+    let payload=std.json.encode(data)
+    let forged=std.json.encode(OrientedEnvelope{sha256:oriented_digest(payload),payload:move payload})
+    assert refinement_load(forged).is_none()
+}

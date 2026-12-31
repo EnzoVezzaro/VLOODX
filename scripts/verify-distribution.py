@@ -110,8 +110,9 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     out=run([server],input="\n".join(map(json.dumps,request))+"\n")
     replies={r["id"]:r for r in map(json.loads,out.splitlines()) if "id" in r}
     assert replies[1]["result"]["serverInfo"]["version"]==version[1:]
-    expected_tools={"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks","vloodx_cuboid","vloodx_xpbd","vloodx_oriented","vloodx_stream","vloodx_regionized"}
+    expected_tools={"vloodx_simulate","vloodx_world","vloodx_journal","vloodx_microcells","vloodx_rigid","vloodx_mixed","vloodx_hydro","vloodx_thermal","vloodx_materials","vloodx_capabilities","vloodx_chunks","vloodx_cuboid","vloodx_xpbd","vloodx_oriented","vloodx_stream","vloodx_regionized","vloodx_seeded"}
     assert {t["name"] for t in replies[2]["result"]["tools"]}==expected_tools
+    print(run([sys.executable,repo/"scripts/verify-seeded-mcp.py","--server",server,"--sdk",dest/"lib"/("libvloodx.so" if target=="linux-x64" else "libvloodx.dylib")]).strip())
     assert replies[6]["result"]["structuredContent"]=={"active":False}
     assert {t["tool"] for t in replies[7]["result"]["structuredContent"]["tools"]}==expected_tools
     assert all(not replies[i]["result"].get("isError") for i in (3,4,5,6,7,8,9,10))
@@ -119,8 +120,8 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     assert replies[10]["result"]["structuredContent"]["volume_q"]==2304
     assert all(not replies[i]["result"].get("isError") for i in range(11,19))
     schema=next(t["inputSchema"] for t in replies[2]["result"]["tools"] if t["name"]=="vloodx_world")
-    assert len(set(schema["properties"]["op"]["enum"]))==93
-    assert {"perspective_frame","perspective_pick","grid_put_batch","grid_put_batch_status","shallow_create_hydrostatic_pool","shallow_hydrostatic_body"}<=set(schema["properties"]["op"]["enum"])
+    assert len(schema["properties"]["op"]["enum"])==len(set(schema["properties"]["op"]["enum"]))==94
+    assert {"perspective_frame","perspective_pick","grid_put_batch","grid_put_batch_status","shallow_create_hydrostatic_pool","shallow_hydrostatic_body","owned_oriented_bond_components"}<=set(schema["properties"]["op"]["enum"])
     assert schema["properties"]["hydrostatic_case_id"]=={"type":"integer","minimum":0,"maximum":3}
     assert replies[18]["result"]["structuredContent"]["physics"]["id"]==34 and replies[18]["result"]["structuredContent"]["physics"]["water_volume_q"]==128
     frame=replies[14]["result"]["structuredContent"];hit=replies[15]["result"]["structuredContent"]["hit"]
@@ -145,6 +146,10 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
             assert symbol+"(" in header and getattr(lib,symbol)
         for symbol in ("vloodx_session_shallow_hydrostatic_pool_create","vloodx_world_shallow_hydrostatic_body"):
             assert symbol+"(" in header and getattr(lib,symbol)
+        for symbol in ("vloodx_oriented_bond_components_v1","vloodx_world_owned_oriented_bond_components_v1"):
+            assert symbol+"(" in header and getattr(lib,symbol)
+        assert (dest/"docs/NATIVE-ORIENTED-CONNECTOR-FAILURE.md").is_file()
+        assert "owned_oriented_bond_components" in (dest/"agent/skills/vloodx-integrate/SKILL.md").read_text()
         assert (dest/"docs/NATIVE-SHALLOW-HYDROSTATIC-HOST.md").is_file()
         assert "shallow_create_hydrostatic_pool" in (dest/"agent/skills/vloodx-integrate/SKILL.md").read_text()
         assert (dest/"docs/NATIVE-SHALLOW-HOST.md").is_file()
@@ -160,6 +165,9 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     perspective_consumer=dest/"smoke-native-perspective"
     run([os.environ.get("CC","cc"),"-std=c11","-I"+str(dest/"include"),dest/"examples/sdk/perspective_consumer.c","-L"+str(dest/"lib"),"-lvloodx","-Wl,-rpath,"+rpath,"-o",perspective_consumer])
     run([perspective_consumer])
+    seeded_consumer=dest/"smoke-native-seeded"
+    run([os.environ.get("CC","cc"),"-std=c11","-I"+str(dest/"include"),dest/"examples/sdk/seeded_consumer.c","-L"+str(dest/"lib"),"-lvloodx","-Wl,-rpath,"+rpath,"-o",seeded_consumer])
+    run([seeded_consumer])
     # Re-running for the active version is an idempotent no-op that leaves it untouched.
     before=sorted(str(p.relative_to(dest)) for p in dest.rglob("*"))
     assert "already installed" in run(["bash",repo/"scripts/install.sh"])

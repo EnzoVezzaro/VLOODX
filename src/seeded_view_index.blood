@@ -1,0 +1,181 @@
+namespace vloodx.chunks
+
+// Frame-local compact lookup built only from the live resident window.
+// 255 denotes unresolved storage; 0 is known available empty space.
+// IDs are copied for exact selection receipts, never mutated or simulated.
+pub struct SeededViewIndex {
+    priv x0:u64
+    priv y0:u64
+    priv z0:u64
+    priv width:u64
+    priv depth:u64
+    priv height:u64
+    priv material:Vec<u8>
+    priv ids:Vec<u64>
+    priv brick_width:u64
+    priv brick_depth:u64
+    priv empty_bricks:Vec<u8>
+    priv empty_chunks:Vec<u8>
+}
+@derive(Copy)
+pub struct SeededViewCell {pub material:u8,pub id:u64}
+pub fn seeded_view_index(s:SeededSession)->Option<SeededViewIndex> {seeded_view_index_with_bricks(s,false)}
+pub fn seeded_view_index_with_bricks(s:SeededSession,certify:bool)->Option<SeededViewIndex> {seeded_view_index_with_hierarchy(s,certify,false)}
+pub fn seeded_view_index_with_hierarchy(s:SeededSession,certify:bool,coarse:bool)->Option<SeededViewIndex> {
+    let .Some(b)=s.world.window else {return .None}
+    let x0=b.x0*16;let y0=b.y0*16;let z0=b.z0*16
+    let width=std.num.min(s.world.width,(b.x1+1)*16)-x0
+    let depth=std.num.min(s.world.depth,(b.y1+1)*16)-y0
+    let height=std.num.min(s.world.height,(b.z1+1)*16)-z0
+    let count=width*depth*height
+    if count==0 || count>CHECKPOINT_CELLS {return .None}
+    let material:Vec<u8>=Vec.filled(count,255u8)
+    let ids:Vec<u64>=Vec.filled(count,0u64)
+    for cz in b.z0..b.z1+1 {for cy in b.y0..b.y1+1 {for cx in b.x0..b.x1+1 {
+        let key=(cz*s.world.chunks_y+cy)*s.world.chunks_x+cx
+        if s.world.paged.contains(key) {continue}
+        let nx=std.num.min(16,s.world.width-cx*16)
+        let ny=std.num.min(16,s.world.depth-cy*16)
+        let nz=std.num.min(16,s.world.height-cz*16)
+        let ox=cx*16-x0;let oy=cy*16-y0;let oz=cz*16-z0
+        if s.world.chunks.get_view(key) is .Some(c) {
+            for lz in 0..nz {for ly in 0..ny {
+                let start=((oz+lz)*depth+oy+ly)*width+ox
+                let source=(lz*16+ly)*16
+                for lx in 0..nx {
+                    material[start+lx]=c.cells[source+lx].material
+                    ids[start+lx]=c.cells[source+lx].id
+                }
+            }}
+        } else {
+            for lz in 0..nz {for ly in 0..ny {
+                let start=((oz+lz)*depth+oy+ly)*width+ox
+                for lx in 0..nx {material[start+lx]=0}
+            }}
+        }
+    }}}
+    // A brick is certified empty only if every one of its 64 cells is
+    // available and empty. Partial edge bricks are never skipped.
+    let bw=if certify {width/4}else{0u64};let bd=if certify {depth/4}else{0u64};let bh=if certify {height/4}else{0u64}
+    let empty_bricks:Vec<u8>=Vec.with_capacity(bw*bd*bh)
+    for bz in 0..bh {for by in 0..bd {for bx in 0..bw {
+        let empty=true
+        for z in 0..4 {for y in 0..4 {for x in 0..4 {
+            if material[((bz*4+z)*depth+by*4+y)*width+bx*4+x]!=0 {empty=false}
+        }}}
+        empty_bricks.push(if empty {1u8}else{0u8})
+    }}}
+    let empty_chunks:Vec<u8>=[]
+    if coarse {
+        for cz in 0..bh/4 {for cy in 0..bd/4 {for cx in 0..bw/4 {
+            let clear=true
+            for z in 0..4 {for y in 0..4 {for x in 0..4 {
+                if empty_bricks[((cz*4+z)*bd+cy*4+y)*bw+cx*4+x]==0 {clear=false}
+            }}}
+            empty_chunks.push(if clear {1u8}else{0u8})
+        }}}
+    }
+    .Some(SeededViewIndex{x0,y0,z0,width,depth,height,material:move material,ids:move ids,brick_width:bw,brick_depth:bd,empty_bricks:move empty_bricks,empty_chunks:move empty_chunks})
+}
+pub fn seeded_view_cell(index:SeededViewIndex,x:u64,y:u64,z:u64)->Option<SeededViewCell> {
+    if x<index.x0 || y<index.y0 || z<index.z0 || x>=index.x0+index.width || y>=index.y0+index.depth || z>=index.z0+index.height {return .None}
+    let i=((z-index.z0)*index.depth+y-index.y0)*index.width+x-index.x0
+    let m=index.material[i]
+    if m==255 {return .None}
+    .Some(SeededViewCell{material:m,id:index.ids[i]})
+}
+
+pub fn seeded_view_empty_brick(index:SeededViewIndex,x:u64,y:u64,z:u64)->bool {
+    if x<index.x0 || y<index.y0 || z<index.z0 || x>=index.x0+index.width || y>=index.y0+index.depth || z>=index.z0+index.height {return false}
+    let bx=(x-index.x0)/4;let by=(y-index.y0)/4;let bz=(z-index.z0)/4
+    if bx>=index.brick_width || by>=index.brick_depth || bz>=index.height/4 {return false}
+    index.empty_bricks[(bz*index.brick_depth+by)*index.brick_width+bx]!=0
+}
+
+
+pub fn seeded_view_empty_chunk(index:SeededViewIndex,x:u64,y:u64,z:u64)->bool {
+    if index.empty_chunks.len()==0 || x<index.x0 || y<index.y0 || z<index.z0 || x>=index.x0+index.width || y>=index.y0+index.depth || z>=index.z0+index.height {return false}
+    let cx=(x-index.x0)/16;let cy=(y-index.y0)/16;let cz=(z-index.z0)/16
+    let cw=index.width/16;let cd=index.depth/16
+    if cx>=cw || cy>=cd || cz>=index.height/16 {return false}
+    index.empty_chunks[(cz*cd+cy)*cw+cx]!=0
+}
+
+
+test "native seeded hierarchy certifies complete available empty chunks only" {
+    let r=TerrainRecipe{version:1,seed:7,width:18,depth:16,height:64}
+    let b=RegionBounds{x0:0,y0:0,z0:3,x1:1,y1:0,z1:3}
+    let .Some(s)=seeded_session_new(r,b,2) else {assert false;return}
+    // Actual emptiness is independent of the recipe: clear real cells.
+    for z in 48..64 {for y in 0..16 {for x in 0..18 {
+        let .Some(c)=seeded_session_get(s,x,y,z) else {assert false;return}
+        if c.material!=0 {assert seeded_session_erase(mut s,x,y,z)}
+    }}}
+    let .Some(idx)=seeded_view_index_with_hierarchy(s,true,true) else {assert false;return}
+    assert seeded_view_empty_chunk(idx,0,0,48)
+    assert !seeded_view_empty_chunk(idx,16,0,48) && !seeded_view_empty_chunk(idx,0,0,32)
+    assert seeded_session_put(mut s,15,15,63,1)
+    let .Some(edited)=seeded_view_index_with_hierarchy(s,true,true) else {assert false;return}
+    assert !seeded_view_empty_chunk(edited,0,0,48)
+    assert seeded_view_empty_brick(edited,0,0,48)
+}
+
+// Rendering candidates must cover diagonal DDA entries, not just visible
+// face ownership. A 3x3x3 separable occupancy erosion marks interior
+// cells in O(N), leaving a conservative optical shell. These records do
+// not alter the physical six-face surface API or its exposed masks.
+pub fn seeded_view_optical_shell(i:SeededViewIndex,tick:u64)->SeededSurface {
+    let w=i.width;let d=i.depth;let h=i.height;let plane=w*d
+    let xsolid:Vec<u8>=Vec.filled(w*d*h,0u8)
+    let xysolid:Vec<u8>=Vec.filled(w*d*h,0u8)
+    if w>2 {
+        for z in 0..h {for y in 0..d {for x in 1..w-1 {
+            let k=z*plane+y*w+x
+            let a=i.material[k-1];let b=i.material[k];let c=i.material[k+1]
+            if a!=0 && a!=255 && b!=0 && b!=255 && c!=0 && c!=255 {xsolid[k]=1}
+        }}}
+    }
+    if d>2 {for z in 0..h {for y in 1..d-1 {for x in 0..w {
+        let k=z*plane+y*w+x
+        xysolid[k]=xsolid[k-w]&xsolid[k]&xsolid[k+w]
+    }}}}
+    let cells:Vec<SeededSurfaceCell>=[]
+    for z in 0..h {for y in 0..d {for x in 0..w {
+        let k=z*plane+y*w+x
+        let m=i.material[k]
+        if m==0 || m==255 {continue}
+        if z>0 && z+1<h && xysolid[k-plane]&xysolid[k]&xysolid[k+plane]!=0 {continue}
+        cells.push(SeededSurfaceCell{x:i.x0+x,y:i.y0+y,z:i.z0+z,id:i.ids[k],material:m,exposed:0,unresolved:0,boundary:0})
+    }}}
+    SeededSurface{tick,version:0,cells:move cells}
+}
+
+test "native seeded optical shell includes every diagonal entry without modifying physical surface" {
+    let r=TerrainRecipe{version:2,seed:849,width:32,depth:32,height:32}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:1,z1:1}
+    let .Some(s)=seeded_session_new(r,b,8) else {assert false;return}
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    let .Some(idx)=seeded_view_index(s) else {assert false;return}
+    let shell=seeded_view_optical_shell(idx,seeded_session_stats(s).tick)
+    let ids:Map<u64,bool>=Map.new()
+    for c in shell.cells {
+        assert !ids.contains(c.id)
+        ids.insert(c.id,true)
+        let .Some(real)=seeded_session_get(s,c.x,c.y,c.z) else {assert false;return}
+        assert real.id==c.id && real.material==c.material
+    }
+    for z in 0..32 {for y in 0..32 {for x in 0..32 {
+        let .Some(c)=seeded_session_get(s,x,y,z) else {assert false;return}
+        if c.material==0 {continue}
+        let exposed=false
+        for dz in -1i64..2 {for dy in -1i64..2 {for dx in -1i64..2 {
+            let a=x.to_i64()+dx;let b=y.to_i64()+dy;let c=z.to_i64()+dz
+            if a<0 || b<0 || c<0 {exposed=true;continue}
+            if seeded_session_get(s,a.to_u64(),b.to_u64(),c.to_u64()) is .Some(n) {
+                if n.material==0 {exposed=true}
+            }else {exposed=true}
+        }}}
+        assert ids.contains(c.id)==exposed
+    }}}
+    assert seeded_session_save(s)==.Some(before)
+}

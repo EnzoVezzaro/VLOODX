@@ -177,6 +177,49 @@ priv fn make_contact(w:OrientedWorld,a:u64,b:u64,p:vloodx.contact3d.Vec3,n:vlood
     if speed< -0.1 {c.target= -restitution*speed}
     c
 }
+// The 32 impulse sweeps keep contact points, poses and inertias fixed.
+// Cache only those immutable facts; angular and linear velocities are
+// recomputed from the actual current momenta for every contact.
+@derive(Copy)
+priv struct OrientedBodyFacts {inv_mass:f64,inv_inertia:vloodx.contact3d.Vec3}
+@derive(Copy)
+priv struct OrientedRowFacts {ra:vloodx.contact3d.Vec3,rb:vloodx.contact3d.Vec3,normal_mass:f64}
+priv fn oriented_body_facts(w:OrientedWorld)->Vec<OrientedBodyFacts> {
+    let out:Vec<OrientedBodyFacts>=Vec.with_capacity(w.bodies.len())
+    for b in w.bodies {out.push(if b.fixed {OrientedBodyFacts{inv_mass:0.0,inv_inertia:v(0.0,0.0,0.0)}}else{OrientedBodyFacts{inv_mass:1.0/b.body.mass,inv_inertia:inverse_diagonal(b.body.inertia)}})}
+    move out
+}
+priv fn oriented_rows(w:OrientedWorld,contacts:[WorldContact])->Vec<OrientedRowFacts> {
+    let out:Vec<OrientedRowFacts>=Vec.with_capacity(contacts.len())
+    for c in contacts {out.push(OrientedRowFacts{ra:sub(c.point,w.bodies[c.a].body.position),rb:if c.b<w.bodies.len() {sub(c.point,w.bodies[c.b].body.position)}else{v(0.0,0.0,0.0)},normal_mass:mass_at(w,c,c.normal)})}
+    move out
+}
+priv fn cached_velocity_at(b:OrientedBody,r:vloodx.contact3d.Vec3,f:OrientedBodyFacts)->vloodx.contact3d.Vec3 {
+    if b.fixed {return v(0.0,0.0,0.0)}
+    add(b.body.velocity,cross(world_tensor(b.body.orientation,f.inv_inertia,b.body.angular_momentum),r))
+}
+priv fn cached_relative(w:OrientedWorld,c:WorldContact,row:OrientedRowFacts,f:[OrientedBodyFacts])->vloodx.contact3d.Vec3 {
+    let bv=if c.b<w.bodies.len() {cached_velocity_at(w.bodies[c.b],row.rb,f[c.b])}else{v(0.0,0.0,0.0)}
+    sub(bv,cached_velocity_at(w.bodies[c.a],row.ra,f[c.a]))
+}
+priv fn cached_effective(b:OrientedBody,r:vloodx.contact3d.Vec3,n:vloodx.contact3d.Vec3,f:OrientedBodyFacts)->f64 {
+    if b.fixed {return 0.0}
+    let rx=cross(r,n)
+    f.inv_mass+dot(rx,world_tensor(b.body.orientation,f.inv_inertia,rx))
+}
+priv fn cached_mass_at(w:OrientedWorld,c:WorldContact,n:vloodx.contact3d.Vec3,row:OrientedRowFacts,f:[OrientedBodyFacts])->f64 {
+    cached_effective(w.bodies[c.a],row.ra,n,f[c.a])+if c.b<w.bodies.len() {cached_effective(w.bodies[c.b],row.rb,n,f[c.b])}else{0.0}
+}
+priv fn cached_apply(mut b:OrientedBody,r:vloodx.contact3d.Vec3,j:vloodx.contact3d.Vec3,f:OrientedBodyFacts) {
+    if !b.fixed {
+        b.body.velocity=add(b.body.velocity,mul(j,f.inv_mass))
+        b.body.angular_momentum=add(b.body.angular_momentum,cross(r,j))
+    }
+}
+priv fn cached_impulse(mut w:OrientedWorld,c:WorldContact,j:vloodx.contact3d.Vec3,row:OrientedRowFacts,f:[OrientedBodyFacts]) {
+    cached_apply(mut w.bodies[c.a],row.ra,mul(j,-1.0),f[c.a])
+    if c.b<w.bodies.len() {cached_apply(mut w.bodies[c.b],row.rb,j,f[c.b])}
+}
 priv fn constraints(w:OrientedWorld)->Vec<WorldContact> {
     let out:Vec<WorldContact>=[]
     for i in 0..w.bodies.len() {
@@ -203,10 +246,47 @@ priv fn constraints(w:OrientedWorld)->Vec<WorldContact> {
     }
     move out
 }
-priv fn correct_positions(mut w:OrientedWorld) {
+// Pair axes and projected radii depend only on orientation and half extents.
+// Final positional projection translates bodies but cannot rotate or resize
+// them. Cache the exact tested prefix, lazily, for this one solver phase.
+// No cache survives a tick or enters the authoritative checkpoint.
+@derive(Copy)
+priv struct OrientedSatTerm {normal:vloodx.contact3d.Vec3,radius:f64,valid:bool}
+priv struct OrientedSatCache {terms:Vec<OrientedSatTerm>,lengths:Vec<u8>,n:u64}
+priv fn oriented_sat_cache(n:u64)->OrientedSatCache {
+    let pairs=if n>1 {n*(n-1)/2}else{0u64}
+    OrientedSatCache{terms:Vec.filled(pairs*15,OrientedSatTerm{normal:v(0.0,0.0,0.0),radius:0.0,valid:false}),lengths:Vec.filled(pairs,0u8),n}
+}
+priv fn oriented_sat_cached(a:RigidCuboid,b:RigidCuboid,i:u64,j:u64,mut cache:OrientedSatCache)->Option<BoxOverlap> {
+    let pair=i*(2*cache.n-i-1)/2+j-i-1
+    let d=sub(b.position,a.position)
+    let best:f64=1000000.0;let axis=v(1.0,0.0,0.0)
+    for k in 0..15 {
+        let index=pair*15+k
+        if k>=cache.lengths[pair].to_u64() {
+            let n=if k<3 {basis(a.orientation,k)}else if k<6 {basis(b.orientation,k-3)}else{cross(basis(a.orientation,(k-6)/3),basis(b.orientation,(k-6)%3))}
+            let length=norm(n)
+            if length<0.00000001 {cache.terms[index]=OrientedSatTerm{normal:n,radius:0.0,valid:false}}else{
+                n=mul(n,1.0/length)
+                cache.terms[index]=OrientedSatTerm{normal:n,radius:projected_radius(a,n)+projected_radius(b,n),valid:true}
+            }
+            cache.lengths[pair]=(k+1).to_u8()
+        }
+        let term=cache.terms[index]
+        if !term.valid {continue}
+        let n=term.normal;let center=dot(d,n);let depth=term.radius-std.f64.abs(center)
+        if depth< -0.000000001 {return .None}
+        if depth<best {best=depth;axis=if center<0.0 {mul(n,-1.0)}else{n}}
+    }
+    .Some(BoxOverlap{normal:axis,penetration_m:std.num.max(0.0,best)})
+}
+priv fn correct_positions(mut w:OrientedWorld,use_cache:bool) {
     // Separate bounded positional projection, not a velocity impulse.
     // Deep overlap is corrected progressively; no hidden kinetic boost.
-    for _ in 0..12 {correct_positions_pass(mut w)}
+    if use_cache && w.bodies.len()>1 {
+        let cache=oriented_sat_cache(w.bodies.len())
+        for _ in 0..12 {correct_positions_pass_cached(mut w,mut cache)}
+    }else{for _ in 0..12 {correct_positions_pass(mut w)}}
 }
 priv fn correct_positions_pass(mut w:OrientedWorld) {
     for i in 0..w.bodies.len() {
@@ -229,6 +309,27 @@ priv fn correct_positions_pass(mut w:OrientedWorld) {
         }
     }
 }
+priv fn correct_positions_pass_cached(mut w:OrientedWorld,mut cache:OrientedSatCache) {
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].fixed && w.bounds.is_some() {
+            let .Some(bounds)=w.bounds else {return}
+            correct_domain(mut w.bodies[i].body,bounds)
+        } else if w.floor && !w.bodies[i].fixed {
+            let d=minimum_plane_distance(w.bodies[i].body,v(0.0,0.0,1.0),0.0)
+            if d< -0.00000001 {w.bodies[i].body.position.z-=d}
+        }
+        for j in i+1..w.bodies.len() {
+            let ia=inv_mass(w.bodies[i])
+            let ib=inv_mass(w.bodies[j])
+            if ia+ib==0.0 {continue}
+            let .Some(g)=oriented_sat_cached(w.bodies[i].body,w.bodies[j].body,i,j,mut cache) else {continue}
+            let depth=std.num.max(0.0,g.penetration_m-0.000001)*0.8
+            let d=mul(g.normal,depth/(ia+ib))
+            w.bodies[i].body.position=sub(w.bodies[i].body.position,mul(d,ia))
+            w.bodies[j].body.position=add(w.bodies[j].body.position,mul(d,ib))
+        }
+    }
+}
 priv fn penetration(w:OrientedWorld)->f64 {
     let residual=0.0
     for i in 0..w.bodies.len() {
@@ -242,6 +343,13 @@ priv fn penetration(w:OrientedWorld)->f64 {
     residual
 }
 pub fn oriented_step(mut w:OrientedWorld)->bool {
+    oriented_step_row_trial(mut w,w.bodies.len()>=16,2)
+}
+pub fn oriented_step_sat_trial(mut w:OrientedWorld,use_cache:bool)->bool {
+    oriented_step_row_trial(mut w,use_cache,0)
+}
+pub fn oriented_step_row_trial(mut w:OrientedWorld,use_cache:bool,mode:u8)->bool {
+    if mode!=0 && mode!=2 {return false}
     // Work on a detached candidate, committing only complete finite native
     // state. 120Hz model clock; no rendering/host delta enters the solver.
     if w.tick>=9223372036854775807 {return false}
@@ -256,33 +364,38 @@ pub fn oriented_step(mut w:OrientedWorld)->bool {
     if !project_oriented_links(mut next) || !project_angular_limits(mut next) {return false}
     let contacts=constraints(next)
     next.count=contacts.len()
+    // The impulse sweeps change velocities and angular momentum, never
+    // poses, mass, inertia or contact normals. Each normal denominator
+    // is therefore exactly invariant; tangent directions still vary.
+    let facts=if mode==2 && contacts.len()!=0 {oriented_body_facts(next)}else{[]}
+    let rows=if mode==2 && contacts.len()!=0 {oriented_rows(next,contacts)}else{[]}
     for _ in 0..32 {
         for i in 0..contacts.len() {
             let c=contacts[i]
             let n=c.normal
-            let d=mass_at(next,c,n)
+            let d=if mode==2 {rows[i].normal_mass}else{mass_at(next,c,n)}
             if d<=0.0 {continue}
-            let nv=dot(relative(next,c),n)
+            let nv=dot(if mode==2 {cached_relative(next,c,rows[i],facts)}else{relative(next,c)},n)
             let updated=std.num.max(0.0,c.normal_lambda+(c.target-nv)/d)
-            impulse(mut next,c,mul(n,updated-c.normal_lambda))
+            if mode==2 {cached_impulse(mut next,c,mul(n,updated-c.normal_lambda),rows[i],facts)}else{impulse(mut next,c,mul(n,updated-c.normal_lambda))}
             c.normal_lambda=updated
-            let rv=relative(next,c)
+            let rv=if mode==2 {cached_relative(next,c,rows[i],facts)}else{relative(next,c)}
             let tangent=sub(rv,mul(n,dot(rv,n)))
             let speed=norm(tangent)
             let friction=c.tangent_lambda
             if speed>0.000000001 {
                 let unit=mul(tangent,1.0/speed)
-                friction=sub(friction,mul(unit,speed/mass_at(next,c,unit)))
+                friction=sub(friction,mul(unit,speed/(if mode==2 {cached_mass_at(next,c,unit,rows[i],facts)}else{mass_at(next,c,unit)})))
             }
             let limit=c.friction*c.normal_lambda
             let size=norm(friction)
             if size>limit && size>0.0 {friction=mul(friction,limit/size)}
-            impulse(mut next,c,sub(friction,c.tangent_lambda))
+            if mode==2 {cached_impulse(mut next,c,sub(friction,c.tangent_lambda),rows[i],facts)}else{impulse(mut next,c,sub(friction,c.tangent_lambda))}
             c.tangent_lambda=friction
             contacts[i]=c
         }
     }
-    correct_positions(mut next)
+    correct_positions(mut next,use_cache)
     // The last pair separation can move a body into a wall. Prioritize
     // actual wall containment with one final positional-only projection;
     // the reported residual still includes any remaining pair overlap.
@@ -464,4 +577,77 @@ pub fn oriented_add_values(mut w:OrientedWorld,id:u64,values:[f64],fixed:bool)->
     let .Some(body)=create(v(values[0],values[1],values[2]),v(values[3],values[4],values[5]),v(values[6],values[7],values[8]),
         values[9],q,v(values[14],values[15],values[16])) else {return false}
     oriented_add(mut w,id,body,fixed,values[17],values[18])
+}
+
+test "native pair SAT prefix preserves exact geometry as fixed orientations translate" {
+    let zero=v(0.0,0.0,0.0)
+    for q in [identity(),axis_angle(v(0.3,1.0,0.5),0.31) ?? identity(),axis_angle(v(1.0,0.0,0.0),0.000000001) ?? identity()] {
+        let qb=axis_angle(v(-0.2,0.7,1.0),0.41) ?? identity()
+        let .Some(a)=create(zero,zero,v(0.5,0.2,0.15),2650.0,q,zero) else {assert false;return}
+        let cache=oriented_sat_cache(2)
+        for shift in [4.0f64,1.0,0.5,0.25,0.0,-0.25,-1.0,4.0] {
+            for offset in [0.0f64,0.2,0.44,0.8] {
+                let .Some(b)=create(v(shift,offset,-0.1),zero,v(0.4,0.18,0.12),2650.0,qb,zero) else {assert false;return}
+                let ref=overlap(a,b);let fast=oriented_sat_cached(a,b,0,1,mut cache)
+                assert ref.is_some()==fast.is_some()
+                if ref is .Some(g) {
+                    let .Some(h)=fast else {assert false;return}
+                    assert std.f64.to_bits(g.penetration_m)==std.f64.to_bits(h.penetration_m)
+                    assert std.f64.to_bits(g.normal.x)==std.f64.to_bits(h.normal.x) && std.f64.to_bits(g.normal.y)==std.f64.to_bits(h.normal.y) && std.f64.to_bits(g.normal.z)==std.f64.to_bits(h.normal.z)
+                }
+            }
+        }
+        assert cache.lengths[0]==15
+    }
+}
+
+test "native cached position projection exactly continues a 16-body ordinary stone stack" {
+    let zero=v(0.0,0.0,0.0)
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    for i in 0..16 {
+        let q=axis_angle(v(0.3,1.0,0.5),0.03*(i%6).to_f64()) ?? identity()
+        let .Some(body)=create(v((i%4).to_f64()*0.23,(i/4%2).to_f64()*0.23,0.13+(i/8).to_f64()*0.25),zero,v(0.11,0.10,0.12),2650.0,q,zero) else {assert false;return}
+        assert oriented_add(mut w,i+1,body,false,0.5,0.05)
+    }
+    let .Some(cp)=oriented_save_checkpoint(w) else {assert false;return}
+    let .Some(a)=oriented_load_checkpoint(cp) else {assert false;return}
+    let .Some(b)=oriented_load_checkpoint(cp) else {assert false;return}
+    let contact=false
+    for _ in 0..40 {
+        assert oriented_step_sat_trial(mut a,false) && oriented_step(mut b)
+        assert oriented_save_checkpoint(a)==oriented_save_checkpoint(b)
+        if oriented_report(a).contacts>0 {contact=true}
+    }
+    assert contact
+}
+
+test "native immutable contact rows preserve changing momentum and exact contact effective masses" {
+    let zero=v(0.0,0.0,0.0)
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    let q=axis_angle(v(0.3,1.0,0.5),0.14) ?? identity()
+    let .Some(a)=create(v(0.0,0.0,0.10),v(0.1,0.03,-0.2),v(0.12,0.10,0.12),2650.0,q,v(0.1,0.2,0.3)) else {assert false;return}
+    let .Some(b)=create(v(0.20,0.01,0.10),zero,v(0.12,0.10,0.12),2650.0,identity(),zero) else {assert false;return}
+    assert oriented_add(mut w,1,a,false,0.5,0.05) && oriented_add(mut w,2,b,true,0.5,0.05)
+    let .Some(cp)=oriented_save_checkpoint(w) else {assert false;return}
+    let .Some(x)=oriented_load_checkpoint(cp) else {assert false;return}
+    let .Some(y)=oriented_load_checkpoint(cp) else {assert false;return}
+    let contacts=constraints(x)
+    let facts=oriented_body_facts(y);let rows=oriented_rows(y,contacts)
+    let wall=false;let pair=false
+    for i in 0..contacts.len() {
+        let c=contacts[i];let row=rows[i]
+        if c.b==w.bodies.len() {wall=true}else{pair=true}
+        let before=mass_at(x,c,c.normal)
+        let dx=relative(x,c);let dy=cached_relative(y,c,row,facts)
+        assert std.f64.to_bits(dx.x)==std.f64.to_bits(dy.x) && std.f64.to_bits(dx.y)==std.f64.to_bits(dy.y) && std.f64.to_bits(dx.z)==std.f64.to_bits(dy.z)
+        for n in [c.normal,v(1.0,0.0,0.0),v(0.0,1.0,0.0)] {
+            assert std.f64.to_bits(mass_at(x,c,n))==std.f64.to_bits(cached_mass_at(y,c,n,row,facts))
+        }
+        let impulse_delta=v(0.002,-0.001,0.004)
+        impulse(mut x,c,impulse_delta)
+        cached_impulse(mut y,c,impulse_delta,row,facts)
+        assert std.f64.to_bits(before)==std.f64.to_bits(mass_at(x,c,c.normal)) && std.f64.to_bits(before)==std.f64.to_bits(row.normal_mass)
+        assert oriented_save_checkpoint(x)==oriented_save_checkpoint(y)
+    }
+    assert wall && pair
 }

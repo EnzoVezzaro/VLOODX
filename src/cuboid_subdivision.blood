@@ -1,0 +1,100 @@
+namespace vloodx.cuboid
+
+// Conservative geometric refinement. This divides one homogeneous rigid
+// box into eight disjoint children without adding an impulse or energy.
+// It is not a stress threshold, a collision response, or an edit of a world.
+// A caller must retire the parent atomically and track constituent identity
+// before adopting the returned bodies into an authoritative solver.
+pub fn subdivide_cuboid_octants(parent:RigidCuboid)->Option<Vec<RigidCuboid>> {
+    let h=parent.half
+    if !valid_vec(parent.position) || !valid_vec(parent.velocity) || !valid_vec(parent.angular_momentum) ||
+        !(h.x>=0.001 && h.y>=0.001 && h.z>=0.001 && h.x<=10.0 && h.y<=10.0 && h.z<=10.0) ||
+        !(parent.mass>=0.000000008 && parent.mass<=1000000.0) ||
+        !(std.f64.abs(orientation_norm(parent.orientation)-1.0)<=0.000000001) {return .None}
+    // Check that the parent's declared inertia is that of its uniform box.
+    let i=mul(v(h.y*h.y+h.z*h.z,h.x*h.x+h.z*h.z,h.x*h.x+h.y*h.y),parent.mass/3.0)
+    if !(norm(sub(i,parent.inertia))<=0.000000001*std.num.max(norm(i),0.000000001)) ||
+        parent.inertia.x<=0.0 || parent.inertia.y<=0.0 || parent.inertia.z<=0.0 {return .None}
+    let density=parent.mass/(8.0*h.x*h.y*h.z)
+    let omega=angular_velocity(parent)
+    let half=mul(h,0.5)
+    let result:Vec<RigidCuboid>=Vec.with_capacity(8)
+    for k in 0..8 {
+        let local=v(if (k&1)==0 {-half.x} else {half.x},if (k&2)==0 {-half.y} else {half.y},if (k&4)==0 {-half.z} else {half.z})
+        let r=rotate(parent.orientation,local)
+        let position=add(parent.position,r)
+        let velocity=add(parent.velocity,cross(omega,r))
+        let .Some(child)=create(position,velocity,half,density,parent.orientation,omega) else {return .None}
+        result.push(move child)
+    }
+    .Some(move result)
+}
+
+priv fn verify_partition(parent:RigidCuboid,parts:Vec<RigidCuboid>)->bool {
+    let mass=0.0
+    let volume=0.0
+    let linear=v(0.0,0.0,0.0)
+    let angular=v(0.0,0.0,0.0)
+    let energy=0.0
+    let moment=v(0.0,0.0,0.0)
+    for child in parts {
+        mass+=child.mass
+        volume+=8.0*child.half.x*child.half.y*child.half.z
+        let p=mul(child.velocity,child.mass)
+        linear=add(linear,p)
+        let r=sub(child.position,parent.position)
+        angular=add(angular,add(child.angular_momentum,cross(r,p)))
+        moment=add(moment,mul(r,child.mass))
+        energy+=kinetic_energy(child)
+    }
+    let eps=0.00000001
+    std.f64.abs(mass-parent.mass)<=eps*std.num.max(1.0,parent.mass) &&
+        std.f64.abs(volume-8.0*parent.half.x*parent.half.y*parent.half.z)<=eps &&
+        norm(sub(linear,mul(parent.velocity,parent.mass)))<=eps*std.num.max(1.0,norm(linear)) &&
+        norm(sub(angular,parent.angular_momentum))<=eps*std.num.max(1.0,norm(parent.angular_momentum)) &&
+        norm(moment)<=eps*std.num.max(1.0,parent.mass) &&
+        std.f64.abs(energy-kinetic_energy(parent))<=eps*std.num.max(1.0,kinetic_energy(parent))
+}
+
+test "native cuboid subdivision conserves rotating matter through two levels" {
+    let .Some(q)=axis_angle(v(0.6,0.0,0.8),0.7) else {assert false;return}
+    let .Some(parent)=create(v(1.0,2.0,3.0),v(0.9,-0.4,0.2),v(0.2,0.3,0.4),2600.0,q,v(0.3,-0.6,0.9)) else {assert false;return}
+    let .Some(parts)=subdivide_cuboid_octants(parent) else {assert false;return}
+    assert parts.len()==8 && verify_partition(parent,parts)
+    let .Some(grains)=subdivide_cuboid_octants(parts[0]) else {assert false;return}
+    assert grains.len()==8 && verify_partition(parts[0],grains)
+    let combined:Vec<RigidCuboid>=Vec.with_capacity(15)
+    for g in grains {combined.push(copy_body(g))}
+    for i in 1..8 {combined.push(copy_body(parts[i]))}
+    assert combined.len()==15 && verify_partition(parent,combined)
+    for i in 0..8 {for j in i+1..8 {
+        // Adjacent octants touch but cannot overlap by positive depth.
+        if overlap(parts[i],parts[j]) is .Some(contact) {assert contact.penetration_m<=0.00000001}
+    }}
+    let .Some(small)=create(v(0.0,0.0,0.0),v(0.0,0.0,0.0),v(0.0005,0.0005,0.0005),1000.0,identity(),v(0.0,0.0,0.0)) else {assert false;return}
+    assert subdivide_cuboid_octants(small).is_none()
+}
+
+test "native cuboid children enter the ordinary contact solver and restart" {
+    let z=v(0.0,0.0,0.0)
+    let .Some(parent)=create(v(1.0,1.0,1.2),z,v(0.2,0.2,0.2),1000.0,identity(),z) else {assert false;return}
+    let .Some(parts)=subdivide_cuboid_octants(parent) else {assert false;return}
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    assert oriented_close_domain(mut w,v(3.0,3.0,3.0))
+    for i in 0..8 {assert oriented_add(mut w,i+1,parts[i],false,0.5,0.0)}
+    let .Some(packet)=oriented_save_checkpoint(w) else {assert false;return}
+    let .Some(copy)=oriented_load_checkpoint(packet) else {assert false;return}
+    let observed=false
+    for _ in 0..100 {
+        assert oriented_step(mut w) && oriented_step(mut copy)
+        if oriented_report(w).contacts>0 {observed=true}
+    }
+    assert observed && oriented_save_checkpoint(w)==oriented_save_checkpoint(copy)
+    let mass=0.0
+    for i in 0..8 {
+        let .Some(body)=oriented_body(w,i+1) else {assert false;return}
+        assert body.body.half.x==0.1 && body.body.half.y==0.1 && body.body.half.z==0.1
+        mass+=body.body.mass
+    }
+    assert std.f64.abs(mass-parent.mass)<0.000000001
+}

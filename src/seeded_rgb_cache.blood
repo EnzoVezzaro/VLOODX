@@ -1,0 +1,82 @@
+namespace vloodx.chunks
+
+// Derived, bounded display data only. Never part of checkpoint, native
+// physics, picking, or the definition of fresh simulated frames.
+@derive(Copy,std.Eq)
+pub struct SeededRgbCacheKey {
+    priv camera:[u64;15]
+    priv world_version:u64
+    priv visited:u64
+    priv bounds:Option<RegionBounds>
+}
+@derive(Copy)
+pub struct SeededRgbCacheReceipt {
+    pub visible:u64
+    pub unresolved:u64
+    pub preview:u64
+}
+priv struct SeededRgbCache {
+    key:SeededRgbCacheKey
+    receipt:SeededRgbCacheReceipt
+    bytes:Vec<u8>
+}
+pub fn seeded_rgb_cache_key(s:SeededSession,camera:[u64;15])->SeededRgbCacheKey {
+    SeededRgbCacheKey{camera,world_version:s.world.dirty_version,visited:s.visited.len(),bounds:s.world.window}
+}
+pub fn seeded_rgb_cache_read(s:SeededSession,key:SeededRgbCacheKey,mut output:[u8])->Option<SeededRgbCacheReceipt> {
+    let .Some(c)=s.rgb_cache else {return .None}
+    if c.key!=key || c.bytes.len()!=output.len() || key!=seeded_rgb_cache_key(s,key.camera) {return .None}
+    for i in 0..output.len() {output[i]=c.bytes[i]}
+    .Some(c.receipt)
+}
+// Two-hit admission: moving cameras and changed geometry only update a
+// cheap key. An identical successful request repeated once stores bytes;
+// the third and later requests can avoid native raster work.
+pub fn seeded_rgb_cache_finish(mut s:SeededSession,key:SeededRgbCacheKey,receipt:SeededRgbCacheReceipt,output:[u8]) {
+    if output.len()==0 || output.len()>8388608 || key!=seeded_rgb_cache_key(s,key.camera) {return}
+    if s.rgb_hint==.Some(key) {
+        let bytes=Vec.filled(output.len(),0u8)
+        for i in 0..output.len() {bytes[i]=output[i]}
+        s.rgb_cache=.Some(SeededRgbCache{key,receipt,bytes:move bytes})
+    }else{
+        s.rgb_hint=.Some(key)
+        s.rgb_cache=.None
+    }
+}
+
+test "seeded RGB cache requires two equal requests and invalidates real edits and restart" {
+    let recipe=TerrainRecipe{version:2,seed:849,width:32,depth:16,height:16}
+    let a=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(recipe,a,2) else {assert false;return}
+    let camera:[u64;15]=[1,1,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let key=seeded_rgb_cache_key(s,camera)
+    let bytes:[u8;3]=[19,20,21]
+    let out:[u8;3]=[0,0,0]
+    let receipt=SeededRgbCacheReceipt{visible:1,unresolved:0,preview:0}
+    assert seeded_rgb_cache_read(s,key,mut out).is_none()
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    seeded_rgb_cache_finish(mut s,key,receipt,bytes)
+    assert seeded_rgb_cache_read(s,key,mut out).is_none()
+    seeded_rgb_cache_finish(mut s,key,receipt,bytes)
+    let .Some(hit)=seeded_rgb_cache_read(s,key,mut out) else {assert false;return}
+    assert out==bytes && hit.visible==1
+    assert seeded_session_save(s)==.Some(before.clone())
+    let .Some(restored)=seeded_session_load(before) else {assert false;return}
+    assert seeded_rgb_cache_read(restored,seeded_rgb_cache_key(restored,camera),mut out).is_none()
+    assert seeded_session_step_granular(mut s)
+    assert seeded_rgb_cache_key(s,camera)==key
+    assert seeded_rgb_cache_read(s,key,mut out).is_some()
+    let other=camera;other[14]=1
+    assert seeded_rgb_cache_read(s,seeded_rgb_cache_key(s,other),mut out).is_none()
+    let .Some(cell)=seeded_session_get(s,0,0,0) else {assert false;return}
+    assert cell.material!=0 && seeded_session_erase(mut s,0,0,0)
+    assert seeded_rgb_cache_read(s,key,mut out).is_none()
+    let edit_key=seeded_rgb_cache_key(s,camera)
+    assert seeded_rgb_cache_read(s,edit_key,mut out).is_none()
+    seeded_rgb_cache_finish(mut s,edit_key,receipt,bytes)
+    seeded_rgb_cache_finish(mut s,edit_key,receipt,bytes)
+    assert seeded_rgb_cache_read(s,edit_key,mut out).is_some()
+    let .Some(plan)=seeded_session_prepare(s,a) else {assert false;return}
+    assert seeded_session_switch(mut s,a,seeded_session_stats(s).dirty_version,seeded_session_stats(s).tick,plan.token,[]).is_some()
+    assert seeded_rgb_cache_read(s,seeded_rgb_cache_key(s,camera),mut out).is_none()
+}

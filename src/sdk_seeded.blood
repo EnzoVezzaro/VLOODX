@@ -1,0 +1,412 @@
+namespace vloodx.sdk
+
+// New additive ABI-1 surface. A managed context reserves native seeded
+// resident/ledger/cache capacity before creating or loading a child.
+// Reservation units are a conservative resource policy, not bytes.
+priv const SEEDED_UNITS:u64=262144
+
+@export("vloodx_session_seeded_create")
+pub fn session_seeded_create(context:u64,seed:u64,width:u64,depth:u64,height:u64,max_chunks:u64,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64)->u64 {
+    session_seeded_create_impl(context,1,seed,width,depth,height,max_chunks,x0,y0,z0,x1,y1,z1)
+}
+// Explicit genesis recipe version; existing constructor remains v1.
+@export("vloodx_session_seeded_create_versioned")
+pub fn session_seeded_create_versioned(context:u64,version:u64,seed:u64,width:u64,depth:u64,height:u64,max_chunks:u64,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64)->u64 {
+    session_seeded_create_impl(context,version,seed,width,depth,height,max_chunks,x0,y0,z0,x1,y1,z1)
+}
+priv fn session_seeded_create_impl(context:u64,version:u64,seed:u64,width:u64,depth:u64,height:u64,max_chunks:u64,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64)->u64 {
+    if (version!=1 && version!=2) || max_chunks<1 || max_chunks>16 {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let child=0u64
+    if admit(s,SEEDED_UNITS) {
+        let r=vloodx.chunks.TerrainRecipe{version,seed,width,depth,height}
+        let b=vloodx.chunks.RegionBounds{x0,y0,z0,x1,y1,z1}
+        if vloodx.chunks.seeded_session_new(r,b,max_chunks) is .Some(w) {
+            if std.hot.try_box_new<vloodx.chunks.SeededSession>(move w) is .Ok(h) {child=h}
+        }
+    }
+    finish_create(context,move s,8,SEEDED_UNITS,child)
+}
+@export("vloodx_session_seeded_load")
+pub fn session_seeded_load(context:u64,input:[u8])->u64 {
+    if input.len()==0 || input.len()>vloodx.chunks.CHECKPOINT_BYTES*3 {return 0}
+    let .Some(s)=std.hot.try_box_take<HostSession>(context) else {return 0}
+    let child=0u64
+    if admit(s,SEEDED_UNITS) {
+        if read_stream_text(input) is .Some(cp) {
+            if vloodx.chunks.seeded_session_load(cp) is .Some(w) {
+                if vloodx.chunks.seeded_session_stats(w).max_chunks<=16 {
+                    if std.hot.try_box_new<vloodx.chunks.SeededSession>(move w) is .Ok(h) {child=h}
+                }
+            }
+        }
+    }
+    finish_create(context,move s,8,SEEDED_UNITS,child)
+}
+@export("vloodx_seeded_inspect")
+pub fn seeded_inspect(handle:u64,x:u64,y:u64,z:u64,mut output:[u64])->u32 {
+    if output.len()<3 {return 0}
+    std.hot.try_with_box<vloodx.chunks.SeededSession,u32>(handle,|s| {
+        let .Some(c)=vloodx.chunks.seeded_session_get(s,x,y,z) else {return 0u32}
+        output[0]=c.id;output[1]=c.material.to_u64();output[2]=c.moved_tick
+        1u32
+    }) ?? 0
+}
+@export("vloodx_seeded_availability")
+pub fn seeded_availability(handle:u64,x:u64,y:u64,z:u64)->u32 {
+    std.hot.try_with_box<vloodx.chunks.SeededSession,u32>(handle,|s| {
+        let a=vloodx.chunks.seeded_session_availability(s,x,y,z)
+        (if a.inside_world {1u32}else{0u32})|(if a.available {2u32}else{0u32})|(if a.paged {4u32}else{0u32})
+    }) ?? 0
+}
+@export("vloodx_seeded_put")
+pub fn seeded_put(handle:u64,x:u64,y:u64,z:u64,material:u32)->u32 {
+    if material<1 || material>12 {return 0}
+    std.hot.try_with_box_mut<vloodx.chunks.SeededSession,u32>(handle,|mut s| {
+        if vloodx.chunks.seeded_session_put(mut s,x,y,z,material.to_u8()) {1u32}else{0u32}
+    }) ?? 0
+}
+@export("vloodx_seeded_erase")
+pub fn seeded_erase(handle:u64,x:u64,y:u64,z:u64,id:u64)->u32 {
+    std.hot.try_with_box_mut<vloodx.chunks.SeededSession,u32>(handle,|mut s| {
+        let .Some(c)=vloodx.chunks.seeded_session_get(s,x,y,z) else {return 0u32}
+        if id!=0 && c.id==id && vloodx.chunks.seeded_session_erase(mut s,x,y,z) {1u32}else{0u32}
+    }) ?? 0
+}
+@export("vloodx_seeded_step")
+pub fn seeded_step(handle:u64)->u32 {
+    std.hot.try_with_box_mut<vloodx.chunks.SeededSession,u32>(handle,|mut s| {
+        if vloodx.chunks.seeded_session_step_granular(mut s) {1u32}else{0u32}
+    }) ?? 0
+}
+@export("vloodx_seeded_stats")
+pub fn seeded_stats(handle:u64,mut output:[u64])->u64 {
+    std.hot.try_with_box<vloodx.chunks.SeededSession,u64>(handle,|s| {
+        let w=vloodx.chunks.seeded_session_stats(s)
+        if output.len()<12 {return 12u64}
+        let fields:[u64;12]=[w.width,w.depth,w.height,w.allocated_chunks,w.active_chunks,w.occupied,w.capacity,w.dirty_version,w.tick,w.max_chunks,w.active_cells,w.last_moves]
+        for i in 0..12 {output[i]=fields[i]}
+        12u64
+    }) ?? 0
+}
+@export("vloodx_seeded_checkpoint")
+pub fn seeded_checkpoint(handle:u64,mut output:[u8])->u64 {
+    let cp=std.hot.try_with_box<vloodx.chunks.SeededSession,str>(handle,|s| {vloodx.chunks.seeded_session_save(s) ?? ""}) ?? ""
+    write_text(cp,mut output)
+}
+@export("vloodx_seeded_region_plan")
+pub fn seeded_region_plan(handle:u64,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64,mut output:[u8])->u64 {
+    let b=vloodx.chunks.RegionBounds{x0,y0,z0,x1,y1,z1}
+    let text=std.hot.try_with_box<vloodx.chunks.SeededSession,str>(handle,|s| {
+        let .Some(p)=vloodx.chunks.seeded_session_prepare_transport(s,b) else {return ""}
+        std.json.encode(p)
+    }) ?? ""
+    write_text(text,mut output)
+}
+@export("vloodx_seeded_region_switch")
+pub fn seeded_region_switch(handle:u64,input:[u8],mut output:[u8])->u64 {
+    if input.len()>vloodx.chunks.REGION_API_BYTES {return 0}
+    let .Some(text)=read_text(input) else {return 0}
+    let r=try {std.json.decode<vloodx.chunks.RegionRequest>(text)?} catch {std.json.Bad{..}=>return 0}
+    let capacity=output.len()
+    let reply=std.hot.try_with_box_mut<vloodx.chunks.SeededSession,RegionReply>(handle,|mut s| {
+        let bound=vloodx.chunks.seeded_session_request_bound(s,r)
+        if bound==0 || capacity<bound {return RegionReply{needed:bound,text:""}}
+        let .Some(result)=vloodx.chunks.seeded_session_switch_transport(mut s,r) else {return RegionReply{needed:0,text:""}}
+        let encoded=std.json.encode(result)
+        assert std.bytes.of_str(encoded).len()<=bound
+        RegionReply{needed:bound,text:move encoded}
+    }) ?? RegionReply{needed:0,text:""}
+    if reply.text=="" {return reply.needed}
+    write_text(reply.text,mut output)
+}
+
+// Packed integer surface packet: [schema=1,tick,version,count], then
+// [x,y,z,id,material,exposed,unresolved,boundary] per physical surface cell.
+// Short output writes nothing; cache warming has no physical state effect.
+@export("vloodx_seeded_surface")
+pub fn seeded_surface_packet(handle:u64,mut output:[u64])->u64 {
+    std.hot.try_with_box_mut<vloodx.chunks.SeededSession,u64>(handle,|mut s| {
+        let .Some(p)=vloodx.chunks.seeded_surface_cached(mut s) else {return 0u64}
+        let needed=4+8*p.surface.cells.len()
+        if output.len()<needed {return needed}
+        output[0]=1;output[1]=p.surface.tick;output[2]=p.surface.version;output[3]=p.surface.cells.len()
+        let k=4u64
+        for c in p.surface.cells {
+            output[k]=c.x;output[k+1]=c.y;output[k+2]=c.z;output[k+3]=c.id
+            output[k+4]=c.material.to_u64();output[k+5]=c.exposed;output[k+6]=c.unresolved;output[k+7]=c.boundary
+            k+=8
+        }
+        needed
+    }) ?? 0
+}
+
+// Native perspective over the half-metre seeded lattice; exact buffers
+// are written by disjoint native row tasks.
+// Six words per pixel: RGB, kind, physical ID, material, axial/radial bits.
+// Unknown frontier is explicit. Quality is an opt-in additive entrypoint.
+@export("vloodx_seeded_perspective_render")
+pub fn seeded_perspective_render(handle:u64,width:u32,height:u32,camera:[f64],mut output:[u64],mut metadata:[u64])->u64 {
+    provide {std.tasks.PoolTasks} {seeded_perspective_render_impl(handle,width,height,camera,0,false,mut output,mut metadata)}
+}
+// Explicit versioned optical quality: 0 simple, 2 SI-anchored surface
+// materials. Shadows remain unsupported (reject other values).
+@export("vloodx_seeded_perspective_render_quality_v1")
+pub fn seeded_perspective_render_quality_v1(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,mut output:[u64],mut metadata:[u64])->u64 {
+    provide {std.tasks.PoolTasks} {seeded_perspective_render_impl(handle,width,height,camera,flags,false,mut output,mut metadata)}
+}
+// Preview is explicitly opt-in and versioned separately. Flags 0/2 are
+// simple/detailed, flag 4 adds visually provisional virgin genesis only.
+// Six metadata words include the number of provisional pixels.
+@export("vloodx_seeded_perspective_render_quality_v2")
+pub fn seeded_perspective_render_quality_v2(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,mut output:[u64],mut metadata:[u64])->u64 {
+    provide {std.tasks.PoolTasks} {seeded_perspective_render_impl(handle,width,height,camera,flags,true,mut output,mut metadata)}
+}
+priv fn seeded_perspective_render_impl(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,extended:bool,mut output:[u64],mut metadata:[u64])->u64 needs {std.tasks.Tasks} {
+    if (!extended && flags!=0 && flags!=2) || (extended && flags!=0 && flags!=2 && flags!=4 && flags!=6) {return 0}
+    let preview=extended && (flags&4)!=0
+    let .Some(v)=camera_view(width,height,camera,flags&2) else {return 0}
+    let required=v.width*v.height*6
+    let live=std.hot.try_with_box<vloodx.chunks.SeededSession,bool>(handle,|_| {true}) ?? false
+    if !live {return 0}
+    if output.len()<required {return required}
+    if metadata.len()<(if extended {6u64}else{5u64}) {return 0}
+    let .Some(s)=std.hot.try_box_take<vloodx.chunks.SeededSession>(handle) else {return 0}
+    if output.len()==required {
+        let result:Option<vloodx.voxel.SeededViewReceipt>=if preview {
+            if v.width*v.height>=2073600 {
+                let hybrid=vloodx.voxel.seeded_perspective_preview_words_window_projected(mut s,v,mut output)
+                if hybrid is .Some(h) {.Some(h.view)}else{vloodx.voxel.seeded_perspective_preview_words_macro(mut s,v,mut output)}
+            }
+            else if v.width*v.height>=230400 {vloodx.voxel.seeded_perspective_preview_words_bricks(mut s,v,mut output)}
+            else {vloodx.voxel.seeded_perspective_preview_words_cached(mut s,v,mut output)}
+        }else{vloodx.voxel.seeded_perspective_words_into_parallel(s,v,mut output)}
+        if std.hot.try_box_put<vloodx.chunks.SeededSession>(handle,move s).is_some() {return 0}
+        let .Some(receipt)=result else {return 0}
+        metadata[0]=receipt.width;metadata[1]=receipt.height;metadata[2]=receipt.tick;metadata[3]=receipt.visible;metadata[4]=receipt.unresolved
+        if extended {metadata[5]=receipt.preview}
+        return required
+    }
+    let result=if preview {vloodx.voxel.seeded_perspective_preview_frame(s,v)}else{vloodx.voxel.seeded_perspective_parallel(s,v)}
+    if std.hot.try_box_put<vloodx.chunks.SeededSession>(handle,move s).is_some() {return 0}
+    let .Some(frame)=result else {return 0}
+    let visible=0u64;let unknown=0u64;let provisional=0u64
+    for i in 0..frame.pixels.len() {
+        let p=frame.pixels[i]
+        let k=i*6
+        output[k]=p.rgb;output[k+1]=p.kind.to_u64();output[k+2]=p.owner_id;output[k+3]=p.material.to_u64()
+        output[k+4]=std.f64.to_bits(p.depth_m);output[k+5]=std.f64.to_bits(p.distance_m)
+        if p.kind==1 {visible+=1}
+        if p.kind==2 {unknown+=1}
+        if p.kind==3 || p.kind==4 {provisional+=1}
+    }
+    metadata[0]=frame.width;metadata[1]=frame.height;metadata[2]=frame.tick;metadata[3]=visible;metadata[4]=unknown
+    if extended {metadata[5]=provisional}
+    required
+}
+// Complete read-only classification. Metadata [kind,x,y,z,id,material],
+// geometry [axial metres,radial metres,normal x,normal y,normal z].
+@export("vloodx_seeded_perspective_pick")
+pub fn seeded_perspective_pick(handle:u64,width:u32,height:u32,camera:[f64],x:u32,y:u32,mut metadata:[u64],mut geometry:[f64])->u32 {
+    if metadata.len()<6 || geometry.len()<5 {return 0}
+    let .Some(v)=camera_view(width,height,camera,0) else {return 0}
+    std.hot.try_with_box<vloodx.chunks.SeededSession,u32>(handle,|s| {
+        let .Some(p)=vloodx.voxel.seeded_perspective_pick(s,v,x.to_u64(),y.to_u64()) else {return 0u32}
+        metadata[0]=p.kind.to_u64();metadata[1]=p.x;metadata[2]=p.y;metadata[3]=p.z;metadata[4]=p.id;metadata[5]=p.material.to_u64()
+        geometry[0]=p.depth_m;geometry[1]=p.distance_m;geometry[2]=p.nx;geometry[3]=p.ny;geometry[4]=p.nz
+        1u32
+    }) ?? 0
+}
+
+// Pure recipe query for selecting an initial resident window. It is not the
+// live height of edited terrain; clients must pick/inspect actual cells.
+@export("vloodx_seeded_genesis_height")
+pub fn seeded_genesis_height(seed:u64,width:u64,depth:u64,height:u64,x:u64,y:u64)->u64 {
+    vloodx.chunks.terrain_height(vloodx.chunks.TerrainRecipe{version:1,seed,width,depth,height},x,y) ?? 0
+}
+
+@export("vloodx_seeded_genesis_height_versioned")
+pub fn seeded_genesis_height_versioned(version:u64,seed:u64,width:u64,depth:u64,height:u64,x:u64,y:u64)->u64 {
+    vloodx.chunks.terrain_height(vloodx.chunks.TerrainRecipe{version,seed,width,depth,height},x,y) ?? 0
+}
+
+// Native sparse-body overlap: 0 invalid handle; otherwise 1+mask where
+// bit 0 means a real occupied voxel and bit 1 means unavailable/outside.
+@export("vloodx_seeded_player_probe")
+pub fn seeded_player_probe(handle:u64,x:f64,y:f64,z:f64)->u32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {return 0}
+    std.hot.try_with_box<vloodx.chunks.SeededSession,u32>(handle,|s| {
+        1u32+vloodx.chunks.seeded_player_overlap(s,x,y,z).to_u32()
+    }) ?? 0
+}
+// Fixed 120 Hz native player step. Eight caller-owned doubles:
+// feet xyz, velocity xyz, grounded (0/1), unavailable (0/1).
+// No hidden clock, world update or writes on invalid/short input.
+@export("vloodx_seeded_player_step")
+pub fn seeded_player_step(handle:u64,input:[f64],dx:f64,dy:f64,jump:u32,sprint:u32,mut output:[f64])->u32 {
+    if input.len()!=8 || output.len()<8 || jump>1 || sprint>1 ||
+        (input[6]!=0.0 && input[6]!=1.0) || (input[7]!=0.0 && input[7]!=1.0) {return 0}
+    std.hot.try_with_box<vloodx.chunks.SeededSession,u32>(handle,|s| {
+        let state=vloodx.chunks.SeededPlayerState{x:input[0],y:input[1],z:input[2],vx:input[3],vy:input[4],vz:input[5],grounded:input[6]!=0.0,unavailable:input[7]!=0.0}
+        let .Some(next)=vloodx.chunks.seeded_player_step(s,state,dx,dy,jump==1,sprint==1) else {return 0u32}
+        output[0]=next.x;output[1]=next.y;output[2]=next.z;output[3]=next.vx;output[4]=next.vy;output[5]=next.vz
+        output[6]=if next.grounded {1.0}else{0.0};output[7]=if next.unavailable {1.0}else{0.0}
+        1u32
+    }) ?? 0
+}
+
+
+// Native guarded placement uses the caller's current feet pose.
+@export("vloodx_seeded_player_put")
+pub fn seeded_player_put(handle:u64,px:f64,py:f64,pz:f64,x:u64,y:u64,z:u64,material:u32)->u32 {
+    if material<1 || material>12 {return 0}
+    std.hot.try_with_box_mut<vloodx.chunks.SeededSession,u32>(handle,|mut s| {
+        if vloodx.chunks.seeded_player_put(mut s,px,py,pz,x,y,z,material.to_u8()) {1u32}else{0u32}
+    }) ?? 0
+}
+
+
+// Direct, tightly packed RGB bytes, same six-word aggregate metadata and
+// quality flags as the full geometry frame. Exact-sized output only.
+@export("vloodx_seeded_perspective_rgb_v1")
+pub fn seeded_perspective_rgb(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,mut output:[u8],mut metadata:[u64])->u64 {
+    if flags!=0 && flags!=2 && flags!=4 && flags!=6 {return 0}
+    let .Some(v)=camera_view(width,height,camera,flags&2) else {return 0}
+    let required=v.width*v.height*3
+    let live=std.hot.try_with_box<vloodx.chunks.SeededSession,bool>(handle,|_| {true}) ?? false
+    if !live {return 0}
+    if output.len()<required {return required}
+    if output.len()!=required || metadata.len()<6 {return 0}
+    let .Some(s)=std.hot.try_box_take<vloodx.chunks.SeededSession>(handle) else {return 0}
+    provide {std.tasks.PoolTasks} {
+        let result=vloodx.voxel.seeded_perspective_rgb(mut s,v,(flags&4)!=0,mut output)
+        if std.hot.try_box_put<vloodx.chunks.SeededSession>(handle,move s).is_some() {return 0}
+        let .Some(receipt)=result else {return 0}
+        metadata[0]=receipt.width;metadata[1]=receipt.height;metadata[2]=receipt.tick;metadata[3]=receipt.visible;metadata[4]=receipt.unresolved;metadata[5]=receipt.preview
+        required
+    }
+}
+
+// Optional bounded memoized RGB presentation. The existing native RGB
+// endpoint retains its exact uncached behavior for changing cameras.
+@export("vloodx_seeded_perspective_rgb_memoized_v1")
+pub fn seeded_perspective_rgb_memoized(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,mut output:[u8],mut metadata:[u64])->u64 {
+    if flags!=0 && flags!=2 && flags!=4 && flags!=6 {return 0}
+    let .Some(v)=camera_view(width,height,camera,flags&2) else {return 0}
+    let required=v.width*v.height*3
+    let live=std.hot.try_with_box<vloodx.chunks.SeededSession,bool>(handle,|_| {true}) ?? false
+    if !live {return 0}
+    if output.len()<required {return required}
+    if output.len()!=required || metadata.len()<6 {return 0}
+    let .Some(s)=std.hot.try_box_take<vloodx.chunks.SeededSession>(handle) else {return 0}
+    provide {std.tasks.PoolTasks} {
+        let result=vloodx.voxel.seeded_perspective_rgb_memoized(mut s,v,(flags&4)!=0,mut output)
+        if std.hot.try_box_put<vloodx.chunks.SeededSession>(handle,move s).is_some() {return 0}
+        let .Some(receipt)=result else {return 0}
+        metadata[0]=receipt.width;metadata[1]=receipt.height;metadata[2]=receipt.tick;metadata[3]=receipt.visible;metadata[4]=receipt.unresolved;metadata[5]=receipt.preview
+        required
+    }
+}
+
+
+// Experimental exact projection path for a complete finite resident
+// seeded world and certified air near plane. No optical genesis preview.
+// Zero on unsupported geometry; caller can use the ordinary DDA API.
+@export("vloodx_seeded_perspective_tiles_v1")
+pub fn seeded_perspective_tiles(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,mut output:[u64],mut metadata:[u64])->u64 {
+    if flags!=0 && flags!=2 {return 0}
+    let .Some(v)=camera_view(width,height,camera,flags) else {return 0}
+    let required=v.width*v.height*6
+    let live=std.hot.try_with_box<vloodx.chunks.SeededSession,bool>(handle,|_| {true}) ?? false
+    if !live {return 0}
+    if output.len()<required {return required}
+    if output.len()!=required || metadata.len()<6 {return 0}
+    let .Some(s)=std.hot.try_box_take<vloodx.chunks.SeededSession>(handle) else {return 0}
+    provide {std.tasks.PoolTasks} {
+        let result=vloodx.voxel.seeded_perspective_words_tiles(mut s,v,mut output)
+        if std.hot.try_box_put<vloodx.chunks.SeededSession>(handle,move s).is_some() {return 0}
+        let .Some(receipt)=result else {return 0}
+        metadata[0]=receipt.width;metadata[1]=receipt.height;metadata[2]=receipt.tick;metadata[3]=receipt.visible;metadata[4]=receipt.unresolved;metadata[5]=receipt.preview
+        required
+    }
+}
+
+
+// Explicit native streamed-window visibility path. Flags 0/2 preserve
+// the actual frontier; 4/6 continue into optical virgin preview only.
+// No output on a refused window or camera. The ordinary API can fall back.
+@export("vloodx_seeded_perspective_window_tiles_v1")
+pub fn seeded_perspective_window_tiles(handle:u64,width:u32,height:u32,camera:[f64],flags:u32,mut output:[u64],mut metadata:[u64])->u64 {
+    if flags!=0 && flags!=2 && flags!=4 && flags!=6 {return 0}
+    let .Some(v)=camera_view(width,height,camera,flags&2) else {return 0}
+    let required=v.width*v.height*6
+    let live=std.hot.try_with_box<vloodx.chunks.SeededSession,bool>(handle,|_| {true}) ?? false
+    if !live {return 0}
+    if output.len()<required {return required}
+    if output.len()!=required || metadata.len()<6 {return 0}
+    let .Some(s)=std.hot.try_box_take<vloodx.chunks.SeededSession>(handle) else {return 0}
+    provide {std.tasks.PoolTasks} {
+        let result=if flags&4!=0 {vloodx.voxel.seeded_perspective_preview_words_window_tiles(mut s,v,mut output)}
+            else {vloodx.voxel.seeded_perspective_words_window_tiles(mut s,v,mut output)}
+        if std.hot.try_box_put<vloodx.chunks.SeededSession>(handle,move s).is_some() {return 0}
+        let .Some(receipt)=result else {return 0}
+        metadata[0]=receipt.width;metadata[1]=receipt.height;metadata[2]=receipt.tick;metadata[3]=receipt.visible;metadata[4]=receipt.unresolved;metadata[5]=receipt.preview
+        required
+    }
+}
+
+// Explicit bounded native stone-connectivity audit. JSON uses the native
+// u64 integer values, not JavaScript floating point approximations.
+@export("vloodx_seeded_rock_probe_v1")
+pub fn seeded_rock_probe_v1(handle:u64,x:u64,y:u64,z:u64,id:u64,max_cells:u64,mut output:[u8])->u64 {
+    let result=std.hot.try_with_box<vloodx.chunks.SeededSession,str>(handle,|s| {
+        let .Some(p)=vloodx.chunks.seeded_rock_probe(s,x,y,z,id,max_cells) else {return ""}
+        std.json.encode(p)
+    }) ?? ""
+    write_text(result,mut output)
+}
+// Four exact words: new tick, world version, moved cell count, seed ID.
+// A short output receives the required length without advancing state;
+// all native admission checks occur before publishing a whole-mass move.
+@export("vloodx_seeded_rock_relax_v1")
+pub fn seeded_rock_relax_v1(handle:u64,x:u64,y:u64,z:u64,id:u64,version:u64,tick:u64,max_cells:u64,mut output:[u64])->u64 {
+    std.hot.try_with_box_mut<vloodx.chunks.SeededSession,u64>(handle,|mut s| {
+        if output.len()<4 {return 4u64}
+        let .Some(p)=vloodx.chunks.seeded_rock_relax(mut s,x,y,z,id,version,tick,max_cells) else {return 0u64}
+        output[0]=p.tick;output[1]=p.world_version;output[2]=p.moved;output[3]=p.seed_id
+        4u64
+    }) ?? 0
+}
+
+// Ten exact words: tick, version, components, examined, stone, anchored,
+// unresolved, oversized, moved components, moved cells. Short buffers
+// never step the world. Both bounds and the observed clock are explicit.
+@export("vloodx_seeded_rock_batch_step_v1")
+pub fn seeded_rock_batch_step_v1(handle:u64,version:u64,tick:u64,max_component:u64,max_moves:u64,mut output:[u64])->u64 {
+    std.hot.try_with_box_mut<vloodx.chunks.SeededSession,u64>(handle,|mut s| {
+        if output.len()<10 {return 10u64}
+        let .Some(r)=vloodx.chunks.seeded_rock_batch_step(mut s,version,tick,max_component,max_moves,true) else {return 0u64}
+        let words:[u64;10]=[r.tick,r.world_version,r.components,r.examined_cells,r.stone_cells,r.anchored,r.unresolved,r.oversized,r.moved_components,r.moved_cells]
+        for i in 0..10 {output[i]=words[i]}
+        10u64
+    }) ?? 0
+}
+
+// Read-only exact compound geometry and metric overlap; no physics tick.
+@export("vloodx_seeded_rock_shape_v1")
+pub fn seeded_rock_shape_v1(handle:u64,x:u64,y:u64,z:u64,id:u64,max_cells:u64,max_boxes:u64,mut output:[u8])->u64 {
+    let result=std.hot.try_with_box<vloodx.chunks.SeededSession,str>(handle,|s| {
+        let .Some(shape)=vloodx.chunks.seeded_rock_shape(s,x,y,z,id,max_cells,max_boxes) else {return ""}
+        std.json.encode(vloodx.chunks.seeded_rock_shape_wire(shape))
+    }) ?? ""
+    write_text(result,mut output)
+}
+@export("vloodx_seeded_rock_overlap_v1")
+pub fn seeded_rock_overlap_v1(handle:u64,x:u64,y:u64,z:u64,id:u64,max_cells:u64,max_boxes:u64,words:[f64],mut output:[u8])->u64 {
+    let .Some(queries)=vloodx.chunks.seeded_rock_queries(words) else {return 0}
+    let result=std.hot.try_with_box<vloodx.chunks.SeededSession,str>(handle,|s| {
+        let .Some(hits)=vloodx.chunks.seeded_rock_overlap_batch(s,x,y,z,id,max_cells,max_boxes,queries) else {return ""}
+        std.json.encode(vloodx.chunks.seeded_rock_overlap_wire(hits))
+    }) ?? ""
+    write_text(result,mut output)
+}

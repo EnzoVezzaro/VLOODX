@@ -44,12 +44,14 @@ priv fn closed_fields(g:vloodx.vof_cube_cutcell.Geometry)->Vec<vloodx.vof_cube_c
 pub fn space_time_geometry(n:u64,cube:vloodx.vof_cube_cutcell.Cube,dz:f64)->Option<SpaceTimeGeometry> {
     if n<4 || n>48 || n%2!=0 || !finite(dz) { return .None }
     let dx=0.4/n.to_f64()
-    if abs(dz)>dx { return .None }
-    let nz=3*n/2
-    let count=n*n*nz
-    let .Some(old)=vloodx.vof_cube_cutcell.build(n,n,nz,dx,cube) else { return .None }
+    space_time_geometry_dims(n,n,3*n/2,dx,cube,dz)
+}
+priv fn space_time_geometry_dims(nx:u64,ny:u64,nz:u64,dx:f64,cube:vloodx.vof_cube_cutcell.Cube,dz:f64)->Option<SpaceTimeGeometry> {
+    if !finite(dz) || abs(dz)>dx { return .None }
+    let count=nx*ny*nz
+    let .Some(old)=vloodx.vof_cube_cutcell.build(nx,ny,nz,dx,cube) else { return .None }
     let newcube=vloodx.vof_cube_cutcell.Cube { center:plus(cube.center,v(0.0,0.0,dz)),edge_m:cube.edge_m }
-    let .Some(next)=vloodx.vof_cube_cutcell.build(n,n,nz,dx,newcube) else { return .None }
+    let .Some(next)=vloodx.vof_cube_cutcell.build(nx,ny,nz,dx,newcube) else { return .None }
     let oldv=geometry_volume(old)
     let newv=geometry_volume(next)
     let events:Vec<f64>=[0.0,1.0]
@@ -70,7 +72,7 @@ pub fn space_time_geometry(n:u64,cube:vloodx.vof_cube_cutcell.Cube,dz:f64)->Opti
         let weight=events[j+1]-events[j]
         let mid=0.5*(events[j+1]+events[j])
         let sample=vloodx.vof_cube_cutcell.Cube { center:plus(cube.center,v(0.0,0.0,dz*mid)),edge_m:cube.edge_m }
-        let .Some(g)=vloodx.vof_cube_cutcell.build(n,n,nz,dx,sample) else { return .None }
+        let .Some(g)=vloodx.vof_cube_cutcell.build(nx,ny,nz,dx,sample) else { return .None }
         let cv=geometry_volume(g)
         let closed=closed_fields(g)
         for i in 0..count {
@@ -97,14 +99,14 @@ pub fn space_time_geometry(n:u64,cube:vloodx.vof_cube_cutcell.Cube,dz:f64)->Opti
     for i in 0..count {
         if vol[i]==0.0 { continue }
         for axis in 0..3 {
-            if (axis==0 && i%n+1>=n) || (axis==1 && (i/n)%n+1>=n) || (axis==2 && i/(n*n)+1>=nz) { continue }
-            let k=i+(if axis==0 { 1 } else if axis==1 { n } else { n*n })
+            if (axis==0 && i%nx+1>=nx) || (axis==1 && (i/nx)%ny+1>=ny) || (axis==2 && i/(nx*ny)+1>=nz) { continue }
+            let k=i+(if axis==0 { 1 } else if axis==1 { nx } else { nx*ny })
             if vol[k]==0.0 { continue }
             let open=if axis==0 { ox[i] } else if axis==1 { oy[i] } else { oz[i] }
             if open>0.0 { faces.push(.{ low:i,high:k,axis,area_m2:open }) }
         }
     }
-    .Some(SpaceTimeGeometry { nx:n,ny:n,nz,dx_m:dx,old_cube:cube,new_cube:newcube,displacement_m:dz,events:move events,old_volume_m3:move oldv,new_volume_m3:move newv,average_volume_m3:move vol,secant_jz_m2:move jz,faces:move faces,appearing_cells:appeared,disappearing_cells:gone,global_volume_change_m3:total,average_volume_error_m3:average })
+    .Some(SpaceTimeGeometry { nx,ny,nz,dx_m:dx,old_cube:cube,new_cube:newcube,displacement_m:dz,events:move events,old_volume_m3:move oldv,new_volume_m3:move newv,average_volume_m3:move vol,secant_jz_m2:move jz,faces:move faces,appearing_cells:appeared,disappearing_cells:gone,global_volume_change_m3:total,average_volume_error_m3:average })
 }
 
 @derive(Copy)
@@ -134,16 +136,25 @@ pub struct SweptPhase {
 // explicit donor CFL, this is a conservative bounded implicit method; it
 // can be diffusive and is not yet moving-dual momentum advection.
 pub fn swept_phase(g:SpaceTimeGeometry,old_water:Vec<f64>,fluxes:Vec<f64>)->Option<SweptPhase> {
+    swept_phase_precision(g,old_water,fluxes,false)
+}
+priv fn swept_phase_precision(g:SpaceTimeGeometry,old_water:Vec<f64>,fluxes:Vec<f64>,precise:bool)->Option<SweptPhase> {
+    swept_phase_precision_impl(g,old_water,fluxes,precise,false)
+}
+// A flat, stable row graph for a validated phase. Preserve original
+// per-row face order and all floating point arithmetic.
+priv fn swept_phase_precision_impl(g:SpaceTimeGeometry,old_water:Vec<f64>,fluxes:Vec<f64>,precise:bool,compact:bool)->Option<SweptPhase> {
     let count=g.old_volume_m3.len()
     if old_water.len()!=count || fluxes.len()!=g.faces.len() || g.new_volume_m3.len()!=count { return .None }
     let out:Vec<f64>=Vec.filled(count,0.0)
     let net:Vec<f64>=Vec.filled(count,0.0)
     let incoming:Vec<Vec<Incoming>>=[]
+    let offsets:Vec<u64>=if compact {Vec.filled(count+1,0)}else{[]}
     let alpha:Vec<f64>=Vec.filled(count,0.0)
     let oldw:f64=0.0
     let olda:f64=0.0
     for i in 0..count {
-        incoming.push([])
+        if !compact {incoming.push([])}
         if !finite(old_water[i]) || old_water[i]<0.0 || old_water[i]>g.old_volume_m3[i] { return .None }
         oldw+=old_water[i]
         olda+=g.old_volume_m3[i]-old_water[i]
@@ -160,40 +171,58 @@ pub fn swept_phase(g:SpaceTimeGeometry,old_water:Vec<f64>,fluxes:Vec<f64>)->Opti
         out[donor]+=amount
         net[donor]-=amount
         net[recv]+=amount
-        incoming[recv].push(.{ donor,volume:amount })
+        if compact {offsets[recv+1]+=1}else{incoming[recv].push(.{ donor,volume:amount })}
+    }
+    let entries:Vec<Incoming>=[]
+    if compact {
+        for i in 0..count {offsets[i+1]+=offsets[i]}
+        entries=Vec.filled(offsets[count],.{donor:0,volume:0.0})
+        let cursor=offsets.clone()
+        for j in 0..g.faces.len() {
+            let f=g.faces[j];let q=fluxes[j];let amount=abs(q)
+            if amount==0.0 {continue}
+            let donor=if q>=0.0 {f.low}else{f.high};let recv=if q>=0.0 {f.high}else{f.low}
+            entries[cursor[recv]]=.{donor,volume:amount};cursor[recv]+=1
+        }
     }
     let geo:f64=0.0
     let cfl:f64=0.0
     let tol=1e-10*g.dx_m*g.dx_m*g.dx_m
     let diag:Vec<f64>=Vec.filled(count,0.0)
+    let allowance:Vec<f64>=if precise {Vec.filled(count,0.0)}else{[]}
     for i in 0..count {
         let d=g.new_volume_m3[i]-g.old_volume_m3[i]-net[i]
         geo=max(geo,abs(d))
         if g.old_volume_m3[i]>0.0 { cfl=max(cfl,out[i]/g.old_volume_m3[i]) }
         diag[i]=g.new_volume_m3[i]+out[i]
-        if diag[i]==0.0 && (old_water[i]!=0.0 || incoming[i].len()!=0) { return .None }
+        if precise {allowance[i]=max(1e-14*diag[i],1.1*abs(d)+7.2e-15*diag[i])}
+        if diag[i]==0.0 && (old_water[i]!=0.0 || (if compact {offsets[i+1]!=offsets[i]}else{incoming[i].len()!=0})) { return .None }
     }
     if geo>tol { return .None }
     let iterations:u64=0
-    let residual:f64=1.0
-    while residual>tol && iterations<4096 {
+    let target=if precise {1.0}else{tol}
+    let residual:f64=if precise {2.0}else{1.0}
+    while residual>target && iterations<4096 {
         for i in 0..count {
             if diag[i]==0.0 { continue }
             let source=old_water[i]
-            for f in incoming[i] { source+=f.volume*alpha[f.donor] }
+            if compact {for j in offsets[i]..offsets[i+1] {let f=entries[j];source+=f.volume*alpha[f.donor]}}else{for f in incoming[i] { source+=f.volume*alpha[f.donor] }}
             let ratio=source/diag[i]
             if !finite(ratio) || ratio<0.0 || ratio>1.0+1e-8 { return .None }
             alpha[i]=min(1.0,ratio)
         }
         residual=0.0
         for i in 0..count {
+            if precise && diag[i]==0.0 {continue}
             let actual=diag[i]*alpha[i]-old_water[i]
-            for f in incoming[i] { actual-=f.volume*alpha[f.donor] }
-            residual=max(residual,abs(actual))
+            if compact {for j in offsets[i]..offsets[i+1] {let f=entries[j];actual-=f.volume*alpha[f.donor]}}else{for f in incoming[i] { actual-=f.volume*alpha[f.donor] }}
+            let r=if precise {abs(actual)/allowance[i]}else{abs(actual)}
+            if !finite(r) {return .None}
+            residual=max(residual,r)
         }
         iterations+=1
     }
-    if residual>tol { return .None }
+    if residual>target { return .None }
     let water:Vec<f64>=Vec.filled(count,0.0)
     let wf:Vec<f64>=Vec.filled(g.faces.len(),0.0)
     let mf:Vec<f64>=Vec.filled(g.faces.len(),0.0)
@@ -255,4 +284,91 @@ test "space-time sweep analytic seam appearance and time-average aperture" {
         assert g.faces[j].low==back.faces[j].low && g.faces[j].high==back.faces[j].high
         assert abs(g.faces[j].area_m2-back.faces[j].area_m2)<1e-14
     }
+}
+
+// Three normal-component MAC dual lattices, each trimmed by half a cell
+// at the two normal tank walls. Geometry is expressed in its local
+// coordinates; origin_m restores world coordinates. The cube must remain
+// strictly interior to that lattice, not merely the primal tank.
+@derive(std.Json)
+pub struct DualSpaceTimeGeometry {pub axis:u64,pub origin_m:vloodx.vof_cube_cutcell.Vec3,pub local:SpaceTimeGeometry}
+pub fn dual_space_time_geometry(n:u64,cube:vloodx.vof_cube_cutcell.Cube,dz:f64,axis:u64)->Option<DualSpaceTimeGeometry> {
+    if n<4 || n>48 || n%2!=0 || axis>2 || !finite(dz) {return .None}
+    let dx=0.4/n.to_f64();let nz=3*n/2
+    let origin=v(if axis==0 {dx*0.5}else{0.0},if axis==1 {dx*0.5}else{0.0},if axis==2 {dx*0.5}else{0.0})
+    let local_cube=vloodx.vof_cube_cutcell.Cube{center:minus(cube.center,origin),edge_m:cube.edge_m}
+    let .Some(g)=space_time_geometry_dims(n-if axis==0 {1}else{0},n-if axis==1 {1}else{0},nz-if axis==2 {1}else{0},dx,local_cube,dz) else {return .None}
+    .Some(DualSpaceTimeGeometry{axis,origin_m:origin,local:move g})
+}
+priv fn integrated_dual_boundary_rate(g:SpaceTimeGeometry,i:u64)->f64 {
+    let dx=g.dx_m;let nx=g.nx;let ny=g.ny
+    let xl=(i%nx).to_f64()*dx;let yl=((i/nx)%ny).to_f64()*dx;let zl=(i/(nx*ny)).to_f64()*dx;let zh=((i/(nx*ny))+1).to_f64()*dx
+    let c=g.old_cube.center;let half=g.old_cube.edge_m*0.5
+    let xy=overlap(xl,xl+dx,c.x-half,c.x+half)*overlap(yl,yl+dx,c.y-half,c.y+half)
+    let rate=0.0
+    for k in 0..g.events.len()-1 {
+        let a=g.events[k];let b=g.events[k+1];let z=c.z+g.displacement_m*(a+b)*0.5
+        let top=z+half;let bottom=z-half
+        let it=if (top>zl || (g.displacement_m==0.0 && top==zl)) && top<zh {1.0}else{0.0}
+        let ib=if bottom>zl && (bottom<zh || (g.displacement_m==0.0 && bottom==zh)) {1.0}else{0.0}
+        rate+=(b-a)*xy*(ib-it)
+    }
+    rate
+}
+test "dual swept geometry matches exact MAC dual volumes and integrated wall rate" {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1}
+    for n in [8u64,12u64,24u64] {
+        let .Some(m)=new(n,cube,390.732,0.3) else {assert false;return}
+        for axis in 0..3 {for sign in [-1.0f64,1.0] {
+            let dz=sign*0.7*m.geo.dx_m
+            let .Some(d)=dual_space_time_geometry(n,cube,dz,axis) else {assert false;return}
+            let g=d.local
+            assert abs(g.global_volume_change_m3)<1e-12 && abs(g.average_volume_error_m3)<1e-12
+            for i in 0..g.old_volume_m3.len() {
+                assert abs(g.secant_jz_m2[i]-integrated_dual_boundary_rate(g,i))<1e-11
+            }
+            for f in m.faces {
+                if f.axis!=axis {continue}
+                let i=f.low;let x=i%n;let y=(i/n)%n;let z=i/(n*n)
+                let idx=(z*g.ny+y)*g.nx+x
+                let .Some(w)=flat_dual_mass(m.geo,f,0.3) else {assert false;return}
+                assert abs(g.old_volume_m3[idx]-w.available_m3)<1e-12
+            }
+            let next=vloodx.vof_cube_cutcell.Cube{center:plus(cube.center,v(0.0,0.0,dz)),edge_m:cube.edge_m}
+            let .Some(rev)=dual_space_time_geometry(n,next,-dz,axis) else {assert false;return}
+            for i in 0..g.old_volume_m3.len() {
+                assert abs(g.old_volume_m3[i]-rev.local.new_volume_m3[i])<1e-12
+                assert abs(g.average_volume_m3[i]-rev.local.average_volume_m3[i])<1e-12
+            }
+        }}
+    }
+    assert dual_space_time_geometry(8,cube,0.001,3).is_none()
+    let aligned=vloodx.vof_cube_cutcell.Cube{center:v(0.2,0.2,0.325),edge_m:0.1}
+    let .Some(d)=dual_space_time_geometry(8,aligned,0.0,2) else {assert false;return}
+    for i in 0..d.local.old_volume_m3.len() {
+        assert abs(d.local.secant_jz_m2[i]-integrated_dual_boundary_rate(d.local,i))<1e-11
+    }
+}
+
+@derive(std.Json)
+pub struct DualSweepMeasure {pub n:u64,pub axis:u64,pub displacement_m:f64,pub cells:u64,pub faces:u64,pub events:u64,pub appearing_cells:u64,pub disappearing_cells:u64,pub global_volume_change_m3:f64,pub average_volume_error_m3:f64,pub max_integrated_rate_error_m2:f64,pub max_initial_dual_volume_error_m3:f64,pub max_reverse_average_error_m3:f64}
+pub fn measure_dual_sweep(n:u64,cube:vloodx.vof_cube_cutcell.Cube,dz:f64,axis:u64)->Option<DualSweepMeasure> {
+    let .Some(m)=new(n,cube,390.732,0.3) else {return .None}
+    let .Some(d)=dual_space_time_geometry(n,cube,dz,axis) else {return .None}
+    let g=d.local
+    let next=vloodx.vof_cube_cutcell.Cube{center:plus(cube.center,v(0.0,0.0,dz)),edge_m:cube.edge_m}
+    let .Some(rev)=dual_space_time_geometry(n,next,-dz,axis) else {return .None}
+    let rate=0.0;let initial=0.0;let reverse=0.0
+    for i in 0..g.old_volume_m3.len() {
+        rate=max(rate,abs(g.secant_jz_m2[i]-integrated_dual_boundary_rate(g,i)))
+        reverse=max(reverse,abs(g.average_volume_m3[i]-rev.local.average_volume_m3[i]))
+    }
+    for f in m.faces {
+        if f.axis!=axis {continue}
+        let i=f.low;let x=i%n;let y=(i/n)%n;let z=i/(n*n)
+        let idx=(z*g.ny+y)*g.nx+x
+        let .Some(w)=flat_dual_mass(m.geo,f,0.3) else {return .None}
+        initial=max(initial,abs(g.old_volume_m3[idx]-w.available_m3))
+    }
+    .Some(DualSweepMeasure{n,axis,displacement_m:dz,cells:g.old_volume_m3.len(),faces:g.faces.len(),events:g.events.len(),appearing_cells:g.appearing_cells,disappearing_cells:g.disappearing_cells,global_volume_change_m3:g.global_volume_change_m3,average_volume_error_m3:g.average_volume_error_m3,max_integrated_rate_error_m2:rate,max_initial_dual_volume_error_m3:initial,max_reverse_average_error_m3:reverse})
 }

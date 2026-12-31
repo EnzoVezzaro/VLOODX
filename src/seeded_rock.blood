@@ -1,0 +1,293 @@
+namespace vloodx.chunks
+
+// Bounded geological connectivity on actual native stone cells only.
+// Face-adjacent stone represents one continuous rock mass in this coarse
+// terrain model, NOT authored rigid bonds or a stress/fracture law.
+// Unknown resident frontiers are unresolved, never treated as air.
+@derive(Copy,std.Json,std.Eq)
+pub struct SeededRockCell {
+    pub x:u64
+    pub y:u64
+    pub z:u64
+    pub id:u64
+}
+@derive(std.Json)
+pub struct SeededRockProbe {
+    pub world_version:u64
+    pub tick:u64
+    pub seed_id:u64
+    pub cells:Vec<SeededRockCell>
+    pub floor:bool
+    pub blocked_below:bool
+    pub unresolved:bool
+    pub can_relax:bool
+}
+@derive(std.Json)
+pub struct SeededRockRelax {
+    pub tick:u64
+    pub world_version:u64
+    pub moved:u64
+    pub translation_z_m:f64
+    pub seed_id:u64
+}
+priv fn rock_xyz(w:World,key:u64)->[u64;3] {
+    [key%w.width,(key/w.width)%w.depth,key/(w.width*w.depth)]
+}
+pub fn seeded_rock_probe_sparse(s:SeededSession,x:u64,y:u64,z:u64,id:u64,max_cells:u64)->Option<SeededRockProbe> {
+    if id==0 || max_cells<1 || max_cells>4096 {return .None}
+    let .Some(start)=get(s.world,x,y,z) else {return .None}
+    if start.id!=id || start.material!=1 {return .None}
+    let seen:Map<u64,bool>=Map.new()
+    let first=linear_key(s.world,x,y,z)
+    let queue:Vec<u64>=[first]
+    seen.insert(first,true)
+    let floor=false;let blocked=false;let unresolved=false
+    let cursor=0u64
+    while cursor<queue.len() {
+        let key=queue[cursor];cursor+=1
+        let p=rock_xyz(s.world,key)
+        let cx=p[0];let cy=p[1];let cz=p[2]
+        if cz==0 {floor=true}
+        for face in 0..6 {
+            if (face==0 && cx==0)||(face==1 && cx+1==s.world.width)||(face==2 && cy==0)||(face==3 && cy+1==s.world.depth)||(face==4 && cz==0)||(face==5 && cz+1==s.world.height) {continue}
+            let nx=if face==0 {cx-1}else if face==1 {cx+1}else{cx}
+            let ny=if face==2 {cy-1}else if face==3 {cy+1}else{cy}
+            let nz=if face==4 {cz-1}else if face==5 {cz+1}else{cz}
+            let .Some(other)=get(s.world,nx,ny,nz) else {unresolved=true;continue}
+            if other.material!=1 {
+                // Non-stone matter below is a contact obstacle, not a
+                // claim about its load capacity, density or bonding.
+                if face==4 && other.material!=0 {blocked=true}
+                continue
+            }
+            let k=linear_key(s.world,nx,ny,nz)
+            if seen.contains(k) {continue}
+            if queue.len()>=max_cells {return .None}
+            seen.insert(k,true);queue.push(k)
+        }
+    }
+    // Linear world order puts every lower source ahead of the source
+    // immediately above it, allowing a whole-mass downward move without
+    // losing any identity even for vertically adjacent members.
+    queue.sort()
+    let cells:Vec<SeededRockCell>=Vec.with_capacity(queue.len())
+    for key in queue {
+        let p=rock_xyz(s.world,key)
+        let .Some(c)=get(s.world,p[0],p[1],p[2]) else {return .None}
+        cells.push(SeededRockCell{x:p[0],y:p[1],z:p[2],id:c.id})
+    }
+    .Some(SeededRockProbe{world_version:s.world.dirty_version,tick:s.world.tick,seed_id:id,cells:move cells,floor,blocked_below:blocked,unresolved,can_relax:!floor && !blocked && !unresolved})
+}
+
+// Small components do not pay for a whole-resident occupancy index.
+// If a bounded sparse traversal reaches 128 members, retry with a compact
+// exact resident index. Cap and unavailable-frontier semantics are identical.
+pub fn seeded_rock_probe(s:SeededSession,x:u64,y:u64,z:u64,id:u64,max_cells:u64)->Option<SeededRockProbe> {
+    if id==0 || max_cells<1 || max_cells>4096 {return .None}
+    if max_cells<=128 {return seeded_rock_probe_sparse(s,x,y,z,id,max_cells)}
+    if seeded_rock_probe_sparse(s,x,y,z,id,128) is .Some(result) {return .Some(move result)}
+    let .Some(start)=get(s.world,x,y,z) else {return .None}
+    if start.id!=id || start.material!=1 {return .None}
+    seeded_rock_probe_indexed(s,x,y,z,id,max_cells)
+}
+
+// One explicit, discrete lattice gravity-relaxation transaction. This
+// does not claim acceleration/rotation, impact fracture, or a timed
+// continuous-body simulation. The whole admitted component translates
+// together by 0.5m, with checkpoint-admitted native identities and fields
+// preserved. A blocked or uncertain component never consumes a tick.
+// In a resident world proven to contain no sand, neighbor reactivation
+// of sand is vacuous. Keep the exact ordered native destination/source
+// writes, chunk wake/reclaim rules, IDs and ledgers of move_cell.
+priv fn rock_no_resident_sand(w:World)->bool {
+    for key in w.chunks.keys() {
+        let .Some(chunk)=w.chunks.get_view(key) else {return false}
+        for cell in chunk.cells {if cell.material==2 {return false}}
+    }
+    true
+}
+priv fn rock_move_no_sand(mut w:World,x:u64,y:u64,z:u64,id:u64)->bool {
+    if z==0 {return false}
+    let .Some(c)=get(w,x,y,z) else {return false}
+    let .Some(dest)=get(w,x,y,z-1) else {return false}
+    if c.id!=id || c.material!=1 || dest.material!=0 {return false}
+    let moved=Cell{id:c.id,material:c.material,moved_tick:w.tick,heat_mj:c.heat_mj,moisture_mg:c.moisture_mg}
+    if !write_cell(mut w,x,y,z-1,moved) {return false}
+    write_cell(mut w,x,y,z,empty_cell())
+}
+pub fn seeded_rock_relax(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,version:u64,tick:u64,max_cells:u64)->Option<SeededRockRelax> {
+    seeded_rock_relax_impl(mut s,x,y,z,id,version,tick,max_cells,true)
+}
+pub fn seeded_rock_relax_reference(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,version:u64,tick:u64,max_cells:u64)->Option<SeededRockRelax> {
+    seeded_rock_relax_impl(mut s,x,y,z,id,version,tick,max_cells,false)
+}
+priv fn seeded_rock_relax_impl(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,version:u64,tick:u64,max_cells:u64,fast:bool)->Option<SeededRockRelax> {
+    if s.world.dirty_version!=version || s.world.tick!=tick || tick==std.u64.MAX {return .None}
+    let .Some(probe)=seeded_rock_probe(s,x,y,z,id,max_cells) else {return .None}
+    if !probe.can_relax || s.world.dirty_version>9223372036854775807u64-(probe.cells.len()+s.world.active_cells.len())*2 {return .None}
+    let .Some(staged)=seeded_stage_copy(s.world) else {return .None}
+    let heat=staged.heat_resident_mj;let moisture=staged.moisture_resident_mg
+    let occupied=staged.occupied;let next_id=staged.next_id
+    // One native tick also advances ordinary granular matter. If that
+    // movement blocks a stone destination, the entire staged tick fails
+    // atomically, rather than skipping the sand clock or overwriting it.
+    if !step_granular(mut staged) {return .None}
+    let no_sand=fast && probe.cells.len()>=128 && rock_no_resident_sand(staged)
+    for row in probe.cells {
+        let .Some(c)=get(staged,row.x,row.y,row.z) else {return .None}
+        if c.id!=row.id || c.material!=1 || row.z==0 {return .None}
+        let moved=if no_sand {rock_move_no_sand(mut staged,row.x,row.y,row.z,row.id)}else{move_cell(mut staged,row.x,row.y,row.z,row.x,row.y,row.z-1)}
+        if !moved {return .None}
+    }
+    if staged.heat_resident_mj!=heat || staged.moisture_resident_mg!=moisture || staged.occupied!=occupied || staged.next_id!=next_id {return .None}
+    staged.last_moves+=probe.cells.len();staged.scanned+=probe.cells.len()
+    let visited:Map<u64,bool>=Map.new()
+    for key in s.visited.keys() {visited.insert(key,true)}
+    let candidate=SeededSession{recipe:s.recipe,world:move staged,visited:move visited,surface_cache:Map.new(),preview_cache:.None,rgb_hint:.None,rgb_cache:.None,rock_idle:.None}
+    if seeded_session_save(candidate).is_none() {return .None}
+    let out=SeededRockRelax{tick:candidate.world.tick,world_version:candidate.world.dirty_version,moved:probe.cells.len(),translation_z_m:-0.5,seed_id:id}
+    s.world=move candidate.world
+    .Some(out)
+}
+
+priv fn rock_fixture()->Option<SeededSession> {
+    let r=TerrainRecipe{version:1,seed:7,width:32,depth:16,height:16}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,b,2) else {return .None}
+    for z in 1..16 {for y in 0..16 {for x in 0..16 {
+        let .Some(c)=seeded_session_get(s,x,y,z) else {return .None}
+        if c.material!=0 && !seeded_session_erase(mut s,x,y,z) {return .None}
+    }}}
+    .Some(move s)
+}
+test "seeded stone component relaxes together with actual identity and exact checkpoint" {
+    let .Some(s)=rock_fixture() else {assert false;return}
+    for xyz in [[4u64,4,5],[4u64,4,6],[5u64,4,6]] {
+        assert seeded_session_put(mut s,xyz[0],xyz[1],xyz[2],1)
+    }
+    assert add_heat(mut s.world,4,4,5,1000)
+    assert seeded_session_put(mut s,8,8,8,2)
+    let .Some(sand)=seeded_session_get(s,8,8,8) else {assert false;return}
+    let .Some(a)=seeded_session_get(s,4,4,5) else {assert false;return}
+    let .Some(b)=seeded_session_get(s,4,4,6) else {assert false;return}
+    let .Some(c)=seeded_session_get(s,5,4,6) else {assert false;return}
+    let .Some(p)=seeded_rock_probe(s,4,4,5,a.id,4) else {assert false;return}
+    let .Some(indexed)=seeded_rock_probe_indexed(s,4,4,5,a.id,4) else {assert false;return}
+    assert std.json.encode(indexed)==std.json.encode(p)
+    assert p.can_relax && p.cells.len()==3
+    assert seeded_rock_probe(s,4,4,5,a.id,2).is_none() && seeded_rock_probe_indexed(s,4,4,5,a.id,2).is_none()
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    assert seeded_rock_relax(mut s,4,4,5,a.id,p.world_version+1,p.tick,4).is_none()
+    assert seeded_session_save(s)==.Some(before.clone())
+    let .Some(out)=seeded_rock_relax(mut s,4,4,5,a.id,p.world_version,p.tick,4) else {assert false;return}
+    assert out.moved==3 && out.tick==p.tick+1 && out.translation_z_m == -0.5
+    let .Some(da)=seeded_session_get(s,4,4,4) else {assert false;return}
+    let .Some(db)=seeded_session_get(s,4,4,5) else {assert false;return}
+    let .Some(dc)=seeded_session_get(s,5,4,5) else {assert false;return}
+    let .Some(empty)=seeded_session_get(s,5,4,6) else {assert false;return}
+    assert da.id==a.id && da.heat_mj==a.heat_mj && da.material==a.material
+    assert db.id==b.id && dc.id==c.id && empty.material==0
+    assert thermal_stats(s.world).residual_heat_mj==0
+    let .Some(grain)=seeded_session_get(s,8,8,7) else {assert false;return}
+    assert grain.id==sand.id && grain.material==2 && seeded_session_stats(s).last_moves==4
+    let .Some(packet)=seeded_session_save(s) else {assert false;return}
+    let .Some(restored)=seeded_session_load(packet.clone()) else {assert false;return}
+    for i in 0..3 {
+        let z=4u64-i
+        let .Some(pa)=seeded_rock_probe(s,4,4,z,a.id,4) else {assert false;return}
+        let .Some(pb)=seeded_rock_probe(restored,4,4,z,a.id,4) else {assert false;return}
+        assert pa.can_relax && pb.can_relax
+        assert seeded_rock_relax(mut s,4,4,z,a.id,pa.world_version,pa.tick,4).is_some()
+        assert seeded_rock_relax(mut restored,4,4,z,a.id,pb.world_version,pb.tick,4).is_some()
+        assert seeded_session_save(s)==seeded_session_save(restored)
+    }
+    // At the real foundation the stone is connected to the ground and the
+    // component exceeds this explicit small quota. Do not pretend air.
+    if seeded_rock_probe(s,4,4,1,a.id,4) is .Some(ground) {assert !ground.can_relax}
+}
+test "seeded stone relaxation refuses unloaded frontier and actual contact atomically" {
+    let .Some(s)=rock_fixture() else {assert false;return}
+    assert seeded_session_put(mut s,15,7,5,1)
+    let .Some(edge)=seeded_session_get(s,15,7,5) else {assert false;return}
+    let .Some(p)=seeded_rock_probe(s,15,7,5,edge.id,8) else {assert false;return}
+    let .Some(indexed)=seeded_rock_probe_indexed(s,15,7,5,edge.id,8) else {assert false;return}
+    assert std.json.encode(indexed)==std.json.encode(p)
+    assert p.unresolved && !p.can_relax
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    assert seeded_rock_relax(mut s,15,7,5,edge.id,p.world_version,p.tick,8).is_none()
+    assert seeded_session_save(s)==.Some(before)
+    assert seeded_session_put(mut s,4,4,5,1) && seeded_session_put(mut s,4,4,4,8)
+    let .Some(c)=seeded_session_get(s,4,4,5) else {assert false;return}
+    let .Some(blocked)=seeded_rock_probe(s,4,4,5,c.id,8) else {assert false;return}
+    let .Some(indexed)=seeded_rock_probe_indexed(s,4,4,5,c.id,8) else {assert false;return}
+    assert std.json.encode(indexed)==std.json.encode(blocked)
+    assert blocked.blocked_below && !blocked.can_relax && !blocked.unresolved
+    let .Some(blocked_cp)=seeded_session_save(s) else {assert false;return}
+    assert seeded_rock_relax(mut s,4,4,5,c.id,blocked.world_version,blocked.tick,8).is_none()
+    assert seeded_session_save(s)==.Some(blocked_cp)
+}
+
+test "seeded stone relaxation stages ordinary granular obstruction with no partial tick" {
+    let .Some(s)=rock_fixture() else {assert false;return}
+    // Sand has a blocked cell directly below and its first diagonal on
+    // the next ordinary tick is the intended destination of the stone.
+    assert seeded_session_put(mut s,4,4,5,1)
+    assert seeded_session_put(mut s,3,4,4,8)
+    assert seeded_session_put(mut s,3,4,5,2)
+    let .Some(stone)=seeded_session_get(s,4,4,5) else {assert false;return}
+    let .Some(p)=seeded_rock_probe(s,4,4,5,stone.id,8) else {assert false;return}
+    let .Some(indexed)=seeded_rock_probe_indexed(s,4,4,5,stone.id,8) else {assert false;return}
+    assert std.json.encode(indexed)==std.json.encode(p)
+    assert p.can_relax
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    assert seeded_rock_relax(mut s,4,4,5,stone.id,p.world_version,p.tick,8).is_none()
+    assert seeded_session_save(s)==.Some(before)
+    // The ordinary independent tick really would move that grain into
+    // the destination. The failed relaxation did not consume it.
+    let .Some(grain)=seeded_session_get(s,3,4,5) else {assert false;return}
+    assert seeded_session_step_granular(mut s)
+    let .Some(obstruction)=seeded_session_get(s,4,4,4) else {assert false;return}
+    assert obstruction.id==grain.id && obstruction.material==2
+}
+
+// Indexed reference candidate: the same actual face connectivity and
+// refusal semantics, with bounded local occupancy and dense visited bits
+// instead of repeated sparse-map lookups. Compare on small and large
+// components before choosing any automatic threshold.
+pub fn seeded_rock_probe_indexed(s:SeededSession,x:u64,y:u64,z:u64,id:u64,max_cells:u64)->Option<SeededRockProbe> {
+    if id==0 || max_cells<1 || max_cells>4096 {return .None}
+    let .Some(idx)=seeded_view_index(s) else {return .None}
+    let .Some(start)=seeded_view_cell(idx,x,y,z) else {return .None}
+    if start.id!=id || start.material!=1 {return .None}
+    let width=idx.width;let depth=idx.depth;let height=idx.height;let plane=width*depth
+    let first=((z-idx.z0)*depth+y-idx.y0)*width+x-idx.x0
+    let seen=Vec.filled(width*depth*height,0u8)
+    let queue:Vec<u64>=[first];seen[first]=1
+    let floor=false;let blocked=false;let unresolved=false;let cursor=0u64
+    while cursor<queue.len() {
+        let key=queue[cursor];cursor+=1
+        let lx=key%width;let ly=(key/width)%depth;let lz=key/plane
+        let cx=idx.x0+lx;let cy=idx.y0+ly;let cz=idx.z0+lz
+        if cz==0 {floor=true}
+        for face in 0..6 {
+            if (face==0 && cx==0)||(face==1 && cx+1==s.world.width)||(face==2 && cy==0)||(face==3 && cy+1==s.world.depth)||(face==4 && cz==0)||(face==5 && cz+1==s.world.height) {continue}
+            if (face==0 && lx==0)||(face==1 && lx+1==width)||(face==2 && ly==0)||(face==3 && ly+1==depth)||(face==4 && lz==0)||(face==5 && lz+1==height) {unresolved=true;continue}
+            let n=if face==0 {key-1}else if face==1 {key+1}else if face==2 {key-width}else if face==3 {key+width}else if face==4 {key-plane}else{key+plane}
+            let material=idx.material[n]
+            if material==255 {unresolved=true;continue}
+            if material!=1 {
+                if face==4 && material!=0 {blocked=true}
+                continue
+            }
+            if seen[n]!=0 {continue}
+            if queue.len()>=max_cells {return .None}
+            seen[n]=1;queue.push(n)
+        }
+    }
+    queue.sort()
+    let cells:Vec<SeededRockCell>=Vec.with_capacity(queue.len())
+    for k in queue {
+        cells.push(SeededRockCell{x:idx.x0+k%width,y:idx.y0+(k/width)%depth,z:idx.z0+k/plane,id:idx.ids[k]})
+    }
+    .Some(SeededRockProbe{world_version:s.world.dirty_version,tick:s.world.tick,seed_id:id,cells:move cells,floor,blocked_below:blocked,unresolved,can_relax:!floor&&!blocked&&!unresolved})
+}

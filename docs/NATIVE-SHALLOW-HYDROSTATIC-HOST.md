@@ -35,8 +35,7 @@ check before dispatch: hydrostatic_case_id is exclusive to the explicit
 hydrostatic create operation, obstacle to ordinary shallow create, and
 all four batch fields to grid_put_batch, and camera/pixel fields to their matching perspective operations. An irrelevant value or explicit
 null rejects before authority, checkpoint-transfer or ordinary mutation.
-The tool roster remains 16 and the union world operation enum has 93
-entries; ordinary batch semantics and schema bounds remain unchanged.
+The current development tool roster has 17 tools and the union world operation enum has 94 entries. The added owning oriented bond-component query does not change hydrostatic, ordinary batch or schema bounds.
 
 Managed same-thread C:
 - `vloodx_session_shallow_hydrostatic_pool_create(context, case_id)`

@@ -1,0 +1,74 @@
+namespace vloodx.vof_coupled_projection
+
+// Same actual component momentum operator, now using masses and fluxes
+// aggregated from the one native transported octant phase authority.
+pub fn transport_octant_dual_momentum(n:u64,state:OctantPhaseState,axis:u64,old:Vec<f64>,boundary_velocity:Vec<f64>)->Option<DualMomentumTransport> {
+    if !state.precise {return .None}
+    let .Some(a)=aggregate_octant_dual_mass(n,state,axis) else{return .None}
+    let f=state.lift.geometry
+    let .Some(d)=dual_space_time_geometry(n,f.old_cube,f.displacement_m,axis) else{return .None}
+    dual_mass_momentum_transport(d.local,a.old_mass_kg,a.new_mass_kg,a.mass_face_flux_kg,a.boundary_mass_in_kg,1000.0,old,boundary_velocity)
+}
+@derive(std.Json)
+pub struct OctantMomentumReceipt {pub n:u64,pub up:bool,pub phase_iterations:u64,pub max_water_balance_m3:f64,pub max_air_balance_m3:f64,pub water_drift_m3:f64,pub air_drift_m3:f64,pub momentum:Vec<DualMomentumMeasure>}
+pub fn measure_octant_dual_momentum(n:u64,up:bool)->Option<OctantMomentumReceipt> {
+    let .Some(c)=sweep_measure(n,up) else{return .None}
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,c.old_center_z_m),edge_m:0.1}
+    let .Some(g)=space_time_geometry(n,cube,c.displacement_m) else{return .None}
+    let q:Vec<f64>=[]
+    for i in 0..g.faces.len() {q.push(g.faces[i].area_m2*c.face_velocity_ms[i]*(1.0/120.0))}
+    let .Some(state)=octant_flat_phase_precise_reference(n,cube,c.displacement_m,q,0.35) else{return .None}
+    let rows:Vec<DualMomentumMeasure>=[]
+    for axis in 0..3 {
+        let .Some(d)=dual_space_time_geometry(n,cube,c.displacement_m,axis) else{return .None}
+        let .Some(a)=aggregate_octant_dual_mass(n,state,axis) else{return .None}
+        let local=d.local;let count=local.old_volume_m3.len()
+        for uniform in [true,false] {
+            let old:Vec<f64>=[];let boundary:Vec<f64>=[]
+            for i in 0..count {old.push(if uniform {0.25}else{0.02*(i%7).to_f64()-0.06});boundary.push(if uniform {0.25}else{0.05})}
+            match dual_mass_momentum_transport(local,a.old_mass_kg,a.new_mass_kg,a.mass_face_flux_kg,a.boundary_mass_in_kg,1000.0,old,boundary) {
+                .Some(r)=>{
+                    let error=0.0
+                    if uniform {for i in 0..count {if local.new_volume_m3[i]>0.0 {error=max(error,abs(r.transport_velocity_ms[i]-0.25))}}}
+                    rows.push(DualMomentumMeasure{n,axis,up,uniform,accepted:true,appearing_cells:local.appearing_cells,max_uniform_error_ms:error,local_momentum_error_kg_ms:r.max_local_momentum_residual_kg_ms,global_momentum_error_kg_ms:r.global_momentum_residual_kg_ms,max_mass_error_kg:r.max_mass_residual_kg,energy_identity_error_j:r.energy_identity_residual_j,numerical_dissipation_j:r.time_dissipation_j+r.face_dissipation_j+r.boundary_dissipation_j,velocity_bound_error_ms:r.max_velocity_bound_error_ms,iterations:r.iterations})
+                },
+                .None=>rows.push(DualMomentumMeasure{n,axis,up,uniform,accepted:false,appearing_cells:local.appearing_cells,max_uniform_error_ms:0.0,local_momentum_error_kg_ms:0.0,global_momentum_error_kg_ms:0.0,max_mass_error_kg:0.0,energy_identity_error_j:0.0,numerical_dissipation_j:0.0,velocity_bound_error_ms:0.0,iterations:0})
+            }
+        }
+    }
+    .Some(OctantMomentumReceipt{n,up,phase_iterations:state.phase.iterations,max_water_balance_m3:state.phase.max_water_balance_residual_m3,max_air_balance_m3:state.phase.max_air_balance_residual_m3,water_drift_m3:abs(state.phase.new_water_m3-state.phase.old_water_m3),air_drift_m3:abs(state.phase.new_air_m3-state.phase.old_air_m3),momentum:move rows})
+}
+
+test "locally resolved octant phase preserves variable-density component momentum" {
+    for n in [8u64,24u64] {
+        let .Some(r)=measure_octant_dual_momentum(n,false) else {assert false;return}
+        assert r.momentum.len()==6
+        for a in r.momentum {
+            assert a.accepted && a.max_mass_error_kg<1e-10 && a.local_momentum_error_kg_ms<1e-9 && a.global_momentum_error_kg_ms<1e-8 && a.energy_identity_error_j<1e-9
+            assert a.velocity_bound_error_ms<1e-8
+            if a.uniform {assert a.max_uniform_error_ms<1e-8}else{assert a.numerical_dissipation_j>0.0}
+        }
+    }
+}
+
+test "precise phase continuation keeps one mass authority for public momentum transport" {
+    let .Some(c)=sweep_measure(8,false) else {assert false;return}
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,c.old_center_z_m),edge_m:0.1}
+    let .Some(g)=space_time_geometry(8,cube,c.displacement_m) else {assert false;return}
+    let q:Vec<f64>=[]
+    for i in 0..g.faces.len() {q.push(g.faces[i].area_m2*c.face_velocity_ms[i]*(1.0/120.0))}
+    let .Some(s)=octant_flat_phase_precise_reference(8,cube,c.displacement_m,q,0.35) else {assert false;return}
+    let .Some(a)=aggregate_octant_dual_mass(8,s,0) else {assert false;return}
+    let old:Vec<f64>=Vec.filled(a.old_mass_kg.len(),0.25)
+    let .Some(r)=transport_octant_dual_momentum(8,s,0,old,old) else {assert false;return}
+    assert r.max_velocity_bound_error_ms<1e-8 && r.global_momentum_residual_kg_ms<1e-8
+    let .Some(default_state)=octant_flat_phase_reference(8,cube,c.displacement_m,q,0.35) else {assert false;return}
+    assert transport_octant_dual_momentum(8,default_state,0,old,old).is_none()
+    let next=vloodx.vof_cube_cutcell.Cube{center:plus(cube.center,v(0.0,0.0,c.displacement_m)),edge_m:0.1}
+    let .Some(back)=crossing(8,next,600.0,0.3,1.0/120.0) else {assert false;return}
+    let .Some(gg)=space_time_geometry(8,next,back.displacement_m) else {assert false;return}
+    let qq:Vec<f64>=[]
+    for i in 0..gg.faces.len() {qq.push(gg.faces[i].area_m2*back.face_velocity_ms[i]*(1.0/120.0))}
+    let .Some(t)=octant_phase_precise_transport(8,next,back.displacement_m,qq,octant_phase_water(s)) else {assert false;return}
+    assert t.precise && abs(t.phase.old_water_m3-s.phase.new_water_m3)<1e-12 && abs(t.phase.new_water_m3-s.phase.old_water_m3)<1e-11
+}

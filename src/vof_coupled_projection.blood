@@ -183,13 +183,103 @@ priv fn apply(m:Model,p:Vec<f64>,mut out:Vec<f64>) {
         out[face.high]-=term
     }
 }
+// The generalized rigid boundary has nonzero rows only at the
+// cube surface. Preserve ascending row order and the face loop order.
+priv fn nonzero_rows(m:Model)->Vec<u64> {
+    let list:Vec<u64>=[]
+    for i in 0..m.rows.len() {
+        let r=m.rows[i]
+        if r.t.x!=0.0 || r.t.y!=0.0 || r.t.z!=0.0 || r.r.x!=0.0 || r.r.y!=0.0 || r.r.z!=0.0 {list.push(i)}
+    }
+    move list
+}
+@derive(Copy)
+priv struct OperatorFace {low:u64,high:u64,area_sq:f64,mass:f64}
+priv fn apply_sparse(m:Model,p:Vec<f64>,mut out:Vec<f64>,indices:Vec<u64>,faces:Vec<OperatorFace>) {
+    let t=zero();let r=zero()
+    for i in indices {t=plus(t,scale(m.rows[i].t,p[i]));r=plus(r,scale(m.rows[i].r,p[i]))}
+    let acc=vloodx.vof_cube_cutcell.Generalized{translation:scale(t,1.0/m.mass),rotation:scale(r,1.0/m.inertia)}
+    if !valid(acc.translation) || !valid(acc.rotation) {apply(m,p,mut out);return}
+    for i in 0..out.len() {out[i]=0.0}
+    for i in indices {out[i]=qdot(m.rows[i],acc)}
+    for face in faces {
+        let term=face.area_sq*(p[face.low]-p[face.high])/face.mass
+        out[face.low]+=term;out[face.high]-=term
+    }
+}
+// Modified incomplete Cholesky of the nearest-neighbor fluid graph,
+// using the full diagonal including rigid contribution. The full
+// reciprocal rigid operator still drives every CG matrix-vector product.
+// Cartesian face adjacency has no triangles. The modification compensates
+// for dropped upper-neighbor fill (0.97); an unsafe pivot falls back to the
+// original positive diagonal. L L^T is SPD on the active unknowns.
+priv struct MicFactor {x:Vec<f64>,y:Vec<f64>,z:Vec<f64>,pivot:Vec<f64>}
+priv fn mic_factor(m:Model)->Option<MicFactor> {
+    let count=m.rows.len();let nx=m.geo.nx;let plane=nx*m.geo.ny
+    let x:Vec<f64>=Vec.filled(count,0.0);let y:Vec<f64>=Vec.filled(count,0.0);let z:Vec<f64>=Vec.filled(count,0.0);let pivot:Vec<f64>=Vec.filled(count,0.0);let upper:Vec<f64>=Vec.filled(count,0.0)
+    for f in m.faces {
+        let a= -sq(f.area)/f.mass
+        upper[f.low]+=a
+        if f.axis==0 {x[f.high]=a}else if f.axis==1 {y[f.high]=a}else{z[f.high]=a}
+    }
+    for i in 0..count {
+        if m.volume[i]<=0.0 {continue}
+        let correction=0.0
+        if x[i]!=0.0 {let a=x[i];let j=i-1;correction+=a*(upper[j]-a)*sq(pivot[j]);x[i]=a*pivot[j]}
+        if y[i]!=0.0 {let a=y[i];let j=i-nx;correction+=a*(upper[j]-a)*sq(pivot[j]);y[i]=a*pivot[j]}
+        if z[i]!=0.0 {let a=z[i];let j=i-plane;correction+=a*(upper[j]-a)*sq(pivot[j]);z[i]=a*pivot[j]}
+        let d=m.diagonal[i]-sq(x[i])-sq(y[i])-sq(z[i])-0.97*correction
+        if d<0.25*m.diagonal[i] {d=m.diagonal[i]}
+        if !finite(d) || d<=0.0 {return .None}
+        pivot[i]=1.0/std.f64.sqrt(d)
+    }
+    .Some(MicFactor{x:move x,y:move y,z:move z,pivot:move pivot})
+}
+priv fn mic_solve(m:Model,f:MicFactor,r:Vec<f64>,mut out:Vec<f64>)->f64 {
+    let count=m.rows.len();let nx=m.geo.nx;let plane=nx*m.geo.ny
+    for i in 0..count {
+        if m.volume[i]<=0.0 {out[i]=0.0;continue}
+        let q=r[i]
+        if f.x[i]!=0.0 {q-=f.x[i]*out[i-1]}
+        if f.y[i]!=0.0 {q-=f.y[i]*out[i-nx]}
+        if f.z[i]!=0.0 {q-=f.z[i]*out[i-plane]}
+        out[i]=q*f.pivot[i]
+    }
+    for j in 0..count {
+        let i=count-1-j
+        if m.volume[i]<=0.0 {continue}
+        let q=out[i]
+        if i+1<count && f.x[i+1]!=0.0 {q-=f.x[i+1]*out[i+1]}
+        if i+nx<count && f.y[i+nx]!=0.0 {q-=f.y[i+nx]*out[i+nx]}
+        if i+plane<count && f.z[i+plane]!=0.0 {q-=f.z[i+plane]*out[i+plane]}
+        out[i]=q*f.pivot[i]
+    }
+    let rz=0.0
+    for i in 0..count {rz+=r[i]*out[i]}
+    rz
+}
 priv fn kinetic(m:Model,u:Vec<f64>,q:vloodx.vof_cube_cutcell.Generalized)->f64 {
     let e=0.5*(m.mass*dot(q.translation,q.translation)+m.inertia*dot(q.rotation,q.rotation))
     for i in 0..m.faces.len() { e+=0.5*m.faces[i].mass*sq(u[i]) }
     e
 }
 pub fn project(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generalized,dt:f64)->Option<Projection> {
+    project_sparse_trial(m,predicted,body,dt,m.geo.nx>=32)
+}
+pub fn project_sparse_trial(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generalized,dt:f64,sparse:bool)->Option<Projection> {
+    project_mic_impl(m,predicted,body,dt,sparse,false,false)
+}
+// Explicit research reference; the default solver keeps its existing
+// Jacobi iteration path and exact continuation behavior.
+pub fn project_mic_reference(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generalized,dt:f64)->Option<Projection> {
+    project_mic_impl(m,predicted,body,dt,m.geo.nx>=32,true,false)
+}
+priv fn project_mic_impl(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generalized,dt:f64,sparse:bool,mic:bool,fixed_obstacle:bool)->Option<Projection> {
     if predicted.len()!=m.faces.len() || !valid(body.translation) || !valid(body.rotation) || !finite(dt) || dt<=0.0 || dt>0.02 { return .None }
+    if fixed_obstacle {
+        if norm(body.translation)!=0.0 || norm(body.rotation)!=0.0 {return .None}
+        for row in m.rows {if norm(row.t)!=0.0 || norm(row.r)!=0.0 {return .None}}
+    }
     if m.vertical_guide && (body.translation.x!=0.0 || body.translation.y!=0.0 || norm(body.rotation)!=0.0) { return .None }
     for speed in predicted { if !finite(speed) { return .None } }
     let count=m.rows.len()
@@ -207,34 +297,68 @@ pub fn project(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generaliz
     let ap:Vec<f64>=Vec.filled(count,0.0)
     let rr:f64=0.0
     let rz:f64=0.0
-    for i in 0..count {
-        if m.volume[i]<=0.0 { continue }
-        rhs[i]=-(before[i]-mean)/dt
-        r[i]=rhs[i]
-        d[i]=r[i]/m.diagonal[i]
-        rr+=sq(r[i])
-        rz+=r[i]*d[i]
+    if mic {
+        for i in 0..count {
+            if m.volume[i]<=0.0 {continue}
+            rhs[i]=-(before[i]-mean)/dt
+            r[i]=rhs[i]
+            rr+=sq(r[i])
+        }
+    }else{
+        for i in 0..count {
+            if m.volume[i]<=0.0 { continue }
+            rhs[i]=-(before[i]-mean)/dt
+            r[i]=rhs[i]
+            d[i]=r[i]/m.diagonal[i]
+            rr+=sq(r[i])
+            rz+=r[i]*d[i]
+        }
     }
     let target=m.active.to_f64()*sq(1e-11*m.geo.dx_m*m.geo.dx_m*m.geo.dx_m/dt)
+    let factor=MicFactor{x:[],y:[],z:[],pivot:[]}
+    let preconditioned:Vec<f64>=if mic && rr>target {Vec.filled(count,0.0)}else{[]}
+    if mic && rr>target {
+        let .Some(f)=mic_factor(m) else {return .None}
+        factor=move f
+        rz=mic_solve(m,factor,r,mut d)
+    }
+    let compact=sparse && rr>target && finite(rr) && finite(rz)
+    let indices:Vec<u64>=if compact {nonzero_rows(m)}else{[]}
+    let op_faces:Vec<OperatorFace>=if compact {Vec.with_capacity(m.faces.len())}else{[]}
+    if compact {for face in m.faces {op_faces.push(.{low:face.low,high:face.high,area_sq:sq(face.area),mass:face.mass})}}
     let it:u64=0
     while rr>target && it<64*(m.geo.nx+m.geo.ny+m.geo.nz) {
-        apply(m,d,mut ap)
+        if compact {apply_sparse(m,d,mut ap,indices,op_faces)}else{apply(m,d,mut ap)}
         let denom:f64=0.0
         for i in 0..count { denom+=d[i]*ap[i] }
         if denom<=0.0 || !finite(denom) || rz<=0.0 { return .None }
         let alpha=rz/denom
         let nr:f64=0.0
         let nz:f64=0.0
-        for i in 0..count {
-            if m.volume[i]<=0.0 { continue }
-            p[i]+=alpha*d[i]
-            r[i]-=alpha*ap[i]
-            nr+=sq(r[i])
-            nz+=sq(r[i])/m.diagonal[i]
+        if mic {
+            for i in 0..count {
+                if m.volume[i]<=0.0 {continue}
+                p[i]+=alpha*d[i]
+                r[i]-=alpha*ap[i]
+                nr+=sq(r[i])
+            }
+        }else{
+            for i in 0..count {
+                if m.volume[i]<=0.0 { continue }
+                p[i]+=alpha*d[i]
+                r[i]-=alpha*ap[i]
+                nr+=sq(r[i])
+                nz+=sq(r[i])/m.diagonal[i]
+            }
         }
-        if !finite(nr) || !finite(nz) { return .None }
+        if mic {nz=mic_solve(m,factor,r,mut preconditioned)}
+        if !finite(nr) || !finite(nz) || (mic && nz<0.0) { return .None }
         let beta=nz/rz
-        for i in 0..count { if m.volume[i]>0.0 { d[i]=r[i]/m.diagonal[i]+beta*d[i] } }
+        if mic {
+            for i in 0..count {if m.volume[i]>0.0 {d[i]=preconditioned[i]+beta*d[i]}}
+        }else{
+            for i in 0..count { if m.volume[i]>0.0 { d[i]=r[i]/m.diagonal[i]+beta*d[i] } }
+        }
         rr=nr
         rz=nz
         it+=1
@@ -270,7 +394,14 @@ pub fn project(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generaliz
     for i in 0..count { quadratic+=p[i]*ap[i] }
     let energy_error=abs(eb-ea-0.5*dt*dt*quadratic)
     let adjoint_error:f64=0.0
-    if m.swept_jz.len()>0 {
+    if fixed_obstacle {
+        // A fixed obstacle has a constraint reaction, not a body impulse.
+        // The solver rows are zero, but the actual geometric pressure
+        // reaction is still evaluated and checked at zero wall velocity.
+        let .Some(reaction)=vloodx.vof_cube_cutcell.reaction(m.geo,p,next) else{return .None}
+        if norm(next.translation)!=0.0 || norm(next.rotation)!=0.0 || !valid(reaction.force_n) || !valid(reaction.torque_nm) {return .None}
+        adjoint_error=reaction.adjoint_residual_w
+    }else if m.swept_jz.len()>0 {
         let work:f64=0.0
         let force:f64=0.0
         for i in 0..count { force+=p[i]*m.swept_jz[i]
@@ -431,5 +562,298 @@ test "coupled cube projection light upward heavy downward and neutral refinement
         assert abs(light.water_volume_m3-0.04761)<1e-12 && abs(heavy.water_volume_m3-0.04761)<1e-12
         assert light.energy_projection_error_j<1e-10 && heavy.energy_projection_error_j<1e-10
         assert light.divergence_max_s1<1e-8 && heavy.divergence_max_s1<1e-8
+    }
+}
+
+// Fixed flat-interface hydrostatic reconstruction reference. The pressure
+// is split into hydrostatic background plus the existing coupled pressure
+// deviation. In this exact rest background, gravity and hydrostatic
+// gradient cancel in the fluid. Integrate the actual solid patches
+// for the background force and torque, including a piecewise-linear
+// pressure crossing the flat interface on each vertical rectangle.
+// This is deliberately not the moving-interface solver or an extra force
+// added after projection. The deviation still uses the same C M^-1 C^T
+// and actual reciprocal fluid/body pressure update.
+@derive(std.Json)
+pub struct FlatHydrostaticReference {
+    pub n:u64
+    pub density_kg_m3:f64
+    pub water_height_m:f64
+    pub displaced_water_m3:f64
+    pub analytical_background_force_n:f64
+    pub integrated_background_force_n:f64
+    pub background_lateral_force_n:f64
+    pub background_torque_nm:f64
+    pub dynamic_force_z_n:f64
+    pub total_force_z_n:f64
+    pub body_z_velocity_ms:f64
+    pub unconstrained_z_velocity_ms:f64
+    pub fluid_max_speed_ms:f64
+    pub max_divergence_s1:f64
+    pub dynamic_energy_error_j:f64
+    pub total_body_impulse_error_kg_ms:f64
+    pub total_angular_impulse_error_kg_m2_s:f64
+    pub water_volume_m3:f64
+    pub dynamic_iterations:u64
+}
+priv fn flat_pressure(z:f64,height:f64)->f64 {9.81*(1.2*(0.6-z)+998.8*max(0.0,height-z))}
+// Integrate p(z) on each actual rectangular patch. The horizontal face
+// pressure is uniform. For a vertical face, the pressure and its first
+// moment about the patch center integrate exactly on the single wet and
+// dry linear pieces. No cell-center approximation of the background.
+priv fn flat_background_reaction(g:vloodx.vof_cube_cutcell.Geometry,height:f64)->vloodx.vof_cube_cutcell.Generalized {
+    let force=zero();let torque=zero()
+    let half=g.cube.edge_m*0.5;let bottom=g.cube.center.z-half;let top=g.cube.center.z+half
+    for cell in g.cells {for patch in cell.patches {
+        let n=patch.normal_out_of_solid
+        let impulse=zero();let extra=zero()
+        if n.z!=0.0 {
+            impulse=scale(n,-patch.area_m2*flat_pressure(patch.center_m.z,height))
+        }else{
+            let lo=max(bottom,cell.z.to_f64()*g.dx_m);let hi=min(top,(cell.z+1).to_f64()*g.dx_m)
+            let span=hi-lo
+            if span<=0.0 {continue}
+            let mid=patch.center_m.z;let wet=max(0.0,min(hi,height)-lo);let wm=lo+wet*0.5
+            let air_integral=1.2*(0.6-mid)*span
+            let wet_integral=998.8*(height-wm)*wet
+            let air_moment= -1.2*span*span*span/12.0
+            let wet_moment=998.8*((wm-mid)*(height-wm)*wet-wet*wet*wet/12.0)
+            let width=patch.area_m2/span
+            impulse=scale(n,-9.81*width*(air_integral+wet_integral))
+            extra=cross(v(0.0,0.0,1.0),scale(n,-9.81*width*(air_moment+wet_moment)))
+        }
+        force=plus(force,impulse)
+        torque=plus(torque,plus(cross(minus(patch.center_m,g.cube.center),impulse),extra))
+    }}
+    vloodx.vof_cube_cutcell.Generalized{translation:force,rotation:torque}
+}
+// Explicit initial-state pressure reconstruction result. Projection fields
+// belong to the dynamic deviation, not the total hydrostatic background.
+@derive(std.Json)
+pub struct FlatHydrostaticProjection {
+    pub dynamic:Projection
+    pub background_pressure_pa:Vec<f64>
+    pub total_pressure_pa:Vec<f64>
+    pub background_force_n:vloodx.vof_cube_cutcell.Vec3
+    pub background_torque_nm:vloodx.vof_cube_cutcell.Vec3
+    pub total_force_n:vloodx.vof_cube_cutcell.Vec3
+    pub total_torque_nm:vloodx.vof_cube_cutcell.Vec3
+    pub predicted:vloodx.vof_cube_cutcell.Generalized
+}
+priv fn flat_reference_project(m:Model,height:f64,dt:f64)->Option<FlatHydrostaticProjection> {
+    if !finite(dt) || dt<=0.0 || dt>0.02 {return .None}
+    let background=flat_background_reaction(m.geo,height)
+    let predicted=vloodx.vof_cube_cutcell.Generalized{translation:scale(plus(scale(background.translation,1.0/m.mass),v(0.0,0.0,-9.81)),dt),rotation:scale(background.rotation,dt/m.inertia)}
+    let .Some(dynamic)=project(m,Vec.filled(m.faces.len(),0.0),predicted,dt) else {return .None}
+    let background_pressure_pa:Vec<f64>=Vec.filled(m.volume.len(),0.0)
+    let total_pressure_pa:Vec<f64>=Vec.filled(m.volume.len(),0.0)
+    for i in 0..m.volume.len() {
+        if m.volume[i]<=0.0 {continue}
+        let z=((i/(m.geo.nx*m.geo.ny)).to_f64()+0.5)*m.geo.dx_m
+        background_pressure_pa[i]=flat_pressure(z,height)
+        total_pressure_pa[i]=background_pressure_pa[i]+dynamic.pressure_pa[i]
+    }
+    let total_force_n=plus(background.translation,dynamic.pressure_force_n)
+    let total_torque_nm=plus(background.rotation,dynamic.pressure_torque_nm)
+    .Some(FlatHydrostaticProjection{dynamic:move dynamic,background_pressure_pa:move background_pressure_pa,total_pressure_pa:move total_pressure_pa,background_force_n:background.translation,background_torque_nm:background.rotation,total_force_n,total_torque_nm,predicted})
+}
+// Creates its own flat rest state. Arbitrary transported phase, moving
+// geometry, rotation and ongoing world ticks are deliberately not admitted.
+pub fn flat_hydrostatic_reference(n:u64,cube:vloodx.vof_cube_cutcell.Cube,density:f64,height:f64,dt:f64)->Option<FlatHydrostaticProjection> {
+    let .Some(m)=new(n,cube,density,height) else {return .None}
+    flat_reference_project(m,height,dt)
+}
+pub fn measure_flat_hydrostatic_reference(n:u64,cube:vloodx.vof_cube_cutcell.Cube,density:f64,height:f64)->Option<FlatHydrostaticReference> {
+    let .Some(m)=new(n,cube,density,height) else {return .None}
+    let half=cube.edge_m*0.5
+    let submerged=max(0.0,min(cube.center.z+half,height)-(cube.center.z-half))
+    let wet=cube.edge_m*cube.edge_m*submerged
+    let volume=cube.edge_m*cube.edge_m*cube.edge_m
+    let analytical=9.81*(1000.0*wet+1.2*(volume-wet))
+    let dt=1.0/120.0
+    let .Some(r)=flat_reference_project(m,height,dt) else {return .None}
+    let p=r.dynamic
+    let predicted_z=r.predicted.translation.z
+    let speed=0.0
+    for u in p.face_velocity_ms {speed=max(speed,abs(u))}
+    let total=r.total_force_n
+    let torque=r.total_torque_nm
+    let impulse_error=norm(minus(scale(p.body.translation,m.mass),scale(plus(total,v(0.0,0.0,-m.mass*9.81)),dt)))
+    let angular_error=norm(minus(scale(p.body.rotation,m.inertia),scale(torque,dt)))
+    .Some(FlatHydrostaticReference{n,density_kg_m3:density,water_height_m:height,displaced_water_m3:wet,analytical_background_force_n:analytical,integrated_background_force_n:r.background_force_n.z,background_lateral_force_n:norm(v(r.background_force_n.x,r.background_force_n.y,0.0)),background_torque_nm:norm(r.background_torque_nm),dynamic_force_z_n:p.pressure_force_n.z,total_force_z_n:total.z,body_z_velocity_ms:p.body.translation.z,unconstrained_z_velocity_ms:predicted_z,fluid_max_speed_ms:speed,max_divergence_s1:p.divergence_max_s1,dynamic_energy_error_j:p.energy_projection_error_j,total_body_impulse_error_kg_ms:impulse_error,total_angular_impulse_error_kg_m2_s:angular_error,water_volume_m3:m.water,dynamic_iterations:p.iterations})
+}
+
+priv fn flat_hydrostatic_ledger_valid(q:FlatHydrostaticReference)->bool {
+    abs(q.integrated_background_force_n-q.analytical_background_force_n)<1e-10 && q.max_divergence_s1<1e-8 && q.dynamic_energy_error_j<1e-10 && q.total_body_impulse_error_kg_ms<1e-10 && q.total_angular_impulse_error_kg_m2_s<1e-10 && q.background_lateral_force_n<1e-10 && q.background_torque_nm<1e-10 && abs(q.water_volume_m3-0.04761)<1e-12
+}
+
+test "flat hydrostatic reference integrates actual patch force and balances neutral density" {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1}
+    for n in [4u64,8u64,12u64,24u64] {
+        let .Some(neutral)=measure_flat_hydrostatic_reference(n,cube,390.732,0.3) else {assert false;return}
+        let .Some(light)=measure_flat_hydrostatic_reference(n,cube,100.0,0.3) else {assert false;return}
+        let .Some(heavy)=measure_flat_hydrostatic_reference(n,cube,1800.0,0.3) else {assert false;return}
+        assert flat_hydrostatic_ledger_valid(neutral) && flat_hydrostatic_ledger_valid(light) && flat_hydrostatic_ledger_valid(heavy)
+        assert abs(neutral.body_z_velocity_ms)<1e-10 && neutral.fluid_max_speed_ms<1e-10
+        assert light.body_z_velocity_ms>0.0 && light.body_z_velocity_ms<light.unconstrained_z_velocity_ms
+        assert heavy.body_z_velocity_ms<0.0 && heavy.body_z_velocity_ms>heavy.unconstrained_z_velocity_ms
+    }
+}
+
+test "flat hydrostatic reconstruction is independent of partial immersion grid alignment" {
+    for cube in [vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1},vloodx.vof_cube_cutcell.Cube{center:v(0.221,0.172,0.285),edge_m:0.082}] {
+        for height in [0.28f64,0.32,0.4] {
+            let bottom=cube.center.z-cube.edge_m*0.5
+            let wet=max(0.0,min(cube.edge_m,height-bottom))
+            let density=1.2+998.8*wet/cube.edge_m
+            for n in [8u64,12u64,24u64] {
+                let .Some(r)=measure_flat_hydrostatic_reference(n,cube,density,height) else {assert false;return}
+                assert abs(r.integrated_background_force_n-r.analytical_background_force_n)<1e-10
+                assert r.background_lateral_force_n<1e-10 && r.background_torque_nm<1e-10
+                assert abs(r.body_z_velocity_ms)<1e-10 && r.fluid_max_speed_ms<1e-10 && r.max_divergence_s1<1e-8
+                assert r.total_body_impulse_error_kg_ms<1e-10 && r.total_angular_impulse_error_kg_m2_s<1e-10
+                assert r.dynamic_energy_error_j<1e-10 && abs(r.water_volume_m3-(0.16*height-cube.edge_m*cube.edge_m*wet))<1e-12
+            }
+        }
+    }
+}
+
+test "flat hydrostatic initial projection returns the total pressure field without spurious neutral flow" {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1}
+    let .Some(r)=flat_hydrostatic_reference(12,cube,390.732,0.3,1.0/120.0) else {assert false;return}
+    assert r.background_pressure_pa.len()==r.total_pressure_pa.len() && r.total_pressure_pa.len()==r.dynamic.pressure_pa.len()
+    for i in 0..r.total_pressure_pa.len() {assert r.total_pressure_pa[i]==r.background_pressure_pa[i]+r.dynamic.pressure_pa[i] && abs(r.dynamic.pressure_pa[i])<1e-8}
+    assert r.background_pressure_pa[0]>r.background_pressure_pa[r.background_pressure_pa.len()-1]
+    assert norm(r.dynamic.body.translation)<1e-10 && norm(r.dynamic.body.rotation)<1e-10
+    for u in r.dynamic.face_velocity_ms {assert abs(u)<1e-10}
+    assert flat_hydrostatic_reference(12,cube,390.732,0.3,0.0).is_none()
+}
+
+test "compact cut-cell operator matches dense projection at enabled resolution" {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1}
+    let .Some(m)=new(32,cube,390.732,0.3) else {assert false;return}
+    let u:Vec<f64>=Vec.filled(m.faces.len(),0.0)
+    for body in [vloodx.vof_cube_cutcell.Generalized{translation:v(0.02,0.01,0.1),rotation:v(0.3,0.1,0.2)},vloodx.vof_cube_cutcell.Generalized{translation:zero(),rotation:zero()}] {
+        let .Some(a)=project_sparse_trial(m,u,body,1.0/120.0,false) else {assert false;return}
+        let .Some(b)=project(m,u,body,1.0/120.0) else {assert false;return}
+        assert std.json.encode(a)==std.json.encode(b)
+    }
+    let bad=vloodx.vof_cube_cutcell.Generalized{translation:v(0.0,0.0,0.0),rotation:zero()}
+    assert project(m,u,bad,0.0).is_none()
+}
+
+test "modified incomplete Cholesky converges to the same coupled pressure solution" {
+    for density in [100.0f64,390.732,1800.0] {
+        let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.221,0.172,0.285),edge_m:0.082}
+        let .Some(m)=new(16,cube,density,if density==1800.0 {0.4}else{0.28}) else {assert false;return}
+        let u:Vec<f64>=Vec.filled(m.faces.len(),0.0)
+        let body=vloodx.vof_cube_cutcell.Generalized{translation:v(0.02,-0.04,0.1),rotation:v(0.2,-0.3,0.1)}
+        let .Some(a)=project(m,u,body,1.0/120.0) else {assert false;return}
+        let .Some(b)=project_mic_reference(m,u,body,1.0/120.0) else {assert false;return}
+        assert a.pressure_pa.len()==b.pressure_pa.len() && a.face_velocity_ms.len()==b.face_velocity_ms.len()
+        for i in 0..a.pressure_pa.len() {assert abs(a.pressure_pa[i]-b.pressure_pa[i])<1e-6}
+        for i in 0..a.face_velocity_ms.len() {assert abs(a.face_velocity_ms[i]-b.face_velocity_ms[i])<1e-8}
+        assert norm(minus(a.body.translation,b.body.translation))<1e-8 && norm(minus(a.body.rotation,b.body.rotation))<1e-8
+        assert norm(minus(a.pressure_force_n,b.pressure_force_n))<1e-7 && norm(minus(a.pressure_torque_nm,b.pressure_torque_nm))<1e-7
+        assert b.divergence_max_s1<1e-8 && b.energy_projection_error_j<1e-9 && b.impulse_error_kg_ms<1e-10 && b.angular_impulse_error_kg_m2_s<1e-10
+        assert b.iterations<a.iterations
+        let rest=vloodx.vof_cube_cutcell.Generalized{translation:zero(),rotation:zero()}
+        let .Some(c)=project(m,u,rest,1.0/120.0) else {assert false;return}
+        let .Some(d)=project_mic_reference(m,u,rest,1.0/120.0) else {assert false;return}
+        assert c.iterations==0 && std.json.encode(c)==std.json.encode(d)
+        assert project_mic_reference(m,u,rest,0.0).is_none()
+    }
+}
+
+// Exact rectangular MAC dual-volume masses for an initial flat interface.
+// This geometry is a separate fixed-state model, not a transported-phase
+// or moving-dual-momentum implementation.
+@derive(Copy,std.Json)
+pub struct FlatDualMass {pub available_m3:f64,pub water_m3:f64,pub air_m3:f64,pub solid_m3:f64,pub mass_kg:f64}
+priv fn flat_dual_mass(g:vloodx.vof_cube_cutcell.Geometry,f:Face,height:f64)->Option<FlatDualMass> {
+    let dx=g.dx_m;let nx=g.nx;let ny=g.ny
+    let xl=((f.low%nx).to_f64()+if f.axis==0 {0.5}else{0.0})*dx
+    let yl=(((f.low/nx)%ny).to_f64()+if f.axis==1 {0.5}else{0.0})*dx
+    let zl=((f.low/(nx*ny)).to_f64()+if f.axis==2 {0.5}else{0.0})*dx
+    let xh=xl+dx;let yh=yl+dx;let zh=zl+dx
+    let half=g.cube.edge_m*0.5;let c=g.cube.center
+    let cx=overlap(xl,xh,c.x-half,c.x+half);let cy=overlap(yl,yh,c.y-half,c.y+half)
+    let cz=overlap(zl,zh,c.z-half,c.z+half)
+    let solid=cx*cy*cz
+    let full=(xh-xl)*(yh-yl)*(zh-zl)
+    let available=full-solid
+    let wet_top=min(zh,height)
+    let water_raw=(xh-xl)*(yh-yl)*max(0.0,wet_top-zl)-cx*cy*overlap(zl,wet_top,c.z-half,c.z+half)
+    let water=max(0.0,min(available,water_raw));let air=available-water
+    let mass=1000.0*water+1.2*air
+    if !finite(available) || available<1e-8*full || !finite(water_raw) || abs(water_raw-water)>1e-12*full || !finite(mass) || mass<=0.0 {return .None}
+    .Some(FlatDualMass{available_m3:available,water_m3:water,air_m3:air,solid_m3:solid,mass_kg:mass})
+}
+// Build the same pressure rows/open faces with exact phase masses in the
+// face-centered dual boxes instead of approximate area*dx*mean density.
+pub fn flat_dual_model(n:u64,cube:vloodx.vof_cube_cutcell.Cube,density:f64,height:f64)->Option<Model> {
+    let .Some(m)=new(n,cube,density,height) else {return .None}
+    let diagonal:Vec<f64>=Vec.filled(m.rows.len(),0.0)
+    for i in 0..m.faces.len() {
+        let face=m.faces[i]
+        let .Some(w)=flat_dual_mass(m.geo,face,height) else {return .None}
+        m.faces[i].mass=w.mass_kg
+        let a=sq(face.area)/w.mass_kg
+        diagonal[face.low]+=a;diagonal[face.high]+=a
+    }
+    for i in 0..m.rows.len() {
+        if m.volume[i]<=0.0 {continue}
+        let r=m.rows[i]
+        diagonal[i]+=dot(r.t,r.t)/m.mass+dot(r.r,r.r)/m.inertia
+        if !finite(diagonal[i]) || diagonal[i]<=0.0 {return .None}
+    }
+    m.diagonal=move diagonal
+    .Some(move m)
+}
+pub fn flat_dual_hydrostatic_reference(n:u64,cube:vloodx.vof_cube_cutcell.Cube,density:f64,height:f64,dt:f64)->Option<FlatHydrostaticProjection> {
+    let .Some(m)=flat_dual_model(n,cube,density,height) else {return .None}
+    flat_reference_project(m,height,dt)
+}
+pub fn flat_dual_added_mass(n:u64)->Option<AddedMassMeasure> {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.2,0.2,0.2),edge_m:0.091}
+    let .Some(m)=flat_dual_model(n,cube,600.0,0.3) else {return .None}
+    let q=vloodx.vof_cube_cutcell.Generalized{translation:v(0.0,0.0,0.1),rotation:zero()}
+    let .Some(r)=project(m,Vec.filled(m.faces.len(),0.0),q,1.0/120.0) else {return .None}
+    let z=r.body.translation.z
+    if z<=0.0 || z>=0.1 {return .None}
+    let mi=m.mass*(0.1/z-1.0);let fluid_energy=0.0
+    for i in 0..m.faces.len() {fluid_energy+=0.5*m.faces[i].mass*sq(r.face_velocity_ms[i])}
+    let me=2.0*fluid_energy/sq(z)
+    .Some(AddedMassMeasure{n,predicted_z_ms:0.1,actual_z_ms:z,body_mass_kg:m.mass,added_mass_impulse_kg:mi,added_mass_energy_kg:me,relative_method_error:abs(mi-me)/max(mi,me),lateral_speed_ms:std.f64.sqrt(sq(r.body.translation.x)+sq(r.body.translation.y)),angular_speed_rad_s:norm(r.body.rotation),pressure_work_w:r.pressure_work_after_w})
+}
+test "flat dual mass integrates uncut mixed and solid-cut MAC boxes" {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1}
+    let .Some(m)=flat_dual_model(4,cube,390.732,0.3) else {assert false;return}
+    let seen=0u64
+    for f in m.faces {
+        let expected:f64=if f.low==0 && f.axis==0 {1.0}else if f.low==32 && f.axis==2 {0.5006}else if f.low==37 && f.axis==0 {0.746539}else if f.low==37 && f.axis==2 {0.36189794}else{0.0}
+        if expected>0.0 {
+            let .Some(w)=flat_dual_mass(m.geo,f,0.3) else {assert false;return}
+            assert abs(w.mass_kg-expected)<1e-12 && abs(f.mass-expected)<1e-12
+            assert abs(w.available_m3-w.water_m3-w.air_m3)<1e-15 && abs(w.available_m3+w.solid_m3-0.001)<1e-15
+            seen+=1
+        }
+    }
+    assert seen==4
+}
+test "flat dual mass conserves reciprocal pressure work and neutral rest" {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1}
+    for n in [4u64,8u64,12u64,24u64] {
+        let .Some(r)=flat_dual_hydrostatic_reference(n,cube,390.732,0.3,1.0/120.0) else {assert false;return}
+        assert norm(r.dynamic.body.translation)<1e-10 && r.dynamic.divergence_max_s1<1e-8
+        for density in [100.0f64,1800.0] {
+            let .Some(q)=flat_dual_hydrostatic_reference(n,cube,density,0.3,1.0/120.0) else {assert false;return}
+            let vz=q.dynamic.body.translation.z
+            assert if density<390.732 {vz>0.0 && vz<q.predicted.translation.z}else{vz<0.0 && vz>q.predicted.translation.z}
+            assert abs(q.background_force_n.z-3.83308092)<1e-10 && abs(q.background_force_n.x)<1e-10 && abs(q.background_force_n.y)<1e-10
+            assert q.dynamic.divergence_max_s1<1e-8 && q.dynamic.energy_projection_error_j<1e-10
+        }
+        let .Some(a)=flat_dual_added_mass(n) else {assert false;return}
+        assert a.relative_method_error<1e-8 && a.lateral_speed_ms<1e-8 && a.angular_speed_rad_s<1e-8 && abs(a.pressure_work_w)<1e-8
     }
 }

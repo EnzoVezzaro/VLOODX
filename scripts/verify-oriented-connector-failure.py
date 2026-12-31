@@ -44,6 +44,9 @@ def run(owning):
     setlimit=bind(pre+'link_limit_set',u32,u64,u64,f64,f64)
     clear=bind(pre+'link_limit_clear',u32,u64,u64)
     report=bind(pre+'failure_report',u64,u64,buf,sz)
+    components=bind(pre+'bond_components_v1',u64,u64,buf,sz)
+    angular_add=bind(pre+'angular_limit_add',u32,u64,u64,u64,u64,ds,sz,f64,f64)
+    angular_remove=bind(pre+'angular_limit_remove',u32,u64,u64)
     distance=bind(pre+'distance_add',u32,u64,u64,u64,u64,f64,f64)
     inspect=bind(pre+'distance_inspect',u64,u64,u64,buf,sz)
     pin=bind(pre+'pin',u32,u64,u64,u32)
@@ -63,12 +66,14 @@ def run(owning):
         schema=next(t['inputSchema'] for t in m.req('tools/list',{})['tools'] if t['name']==tool)
         assert op+'link_limit_set' in schema['properties']['op']['enum']
         assert op+'failure_report' in schema['properties']['op']['enum']
+        assert op+'bond_components' in schema['properties']['op']['enum']
         if owning:
             h=create(16,16,16);assert h and cfg(h,1000,9810)==1
             m.call(tool,'create',width=16,depth=16,height=16);m.call(tool,'configure_grid',edge_dmm=1000,gravity_mm=9810)
             for z in (10,6):
                 assert put(h,5,5,z,4)==1;m.call(tool,'put',x=5,y=5,z=z,material=4)
-            assert report(h,None,0)==0
+            assert report(h,None,0)==0 and components(h,None,0)==0
+            m.call(tool,op+'bond_components',expect=False)
             assert setlimit(h,9,.1,.1)==0
             assert migrate(h,0)==1;m.call(tool,'migrate_oriented',allow_open_sides=False)
             fixed=next(b['id'] for b in bodies(h) if b['position']['z']>.8)
@@ -89,6 +94,16 @@ def run(owning):
         assert link_add(h,9,fixed,moving,rest)==1
         m.call(tool,op+'distance_add',id=9,first_id=fixed,second_id=moving,rest_m=rest,compliance_m_per_n=.002)
         legacy=packet(save,h);assert legacy==m.call(tool,'checkpoint')['text'].encode()
+        before=json.loads(packet(components,h))
+        assert before==m.call(tool,op+'bond_components') and before['tick']=='0'
+        assert len(before['components'])==1
+        whole=before['components'][0]
+        assert whole['member_ids']==[str(i) for i in sorted((fixed,moving))]
+        assert whole['fixed_members']==1 and whole['mass_kg']>0 and whole['volume_m3']>0
+        assert packet(save,h)==legacy
+        n=components(h,None,0);short=(C.c_uint8*8)(*[127]*8)
+        assert n>8 and components(h,short,8)==n and bytes(short)==b'\x7f'*8
+
         control=load_packet(load,legacy);assert control
         assert setlimit(h,9,.1,.1)==1
         args=dict(id=9,tensile_strain_limit=.1,tensile_force_limit_n=.1)
@@ -116,6 +131,19 @@ def run(owning):
         assert len(bodies(h))==2 and inspect(h,9,None,0)==0 and inspect(control,9,None,0)>0
         broken=packet(save,h)
         assert broken==m.call(tool,'checkpoint')['text'].encode()
+        observed=json.loads(packet(components,h))
+        assert observed==m.call(tool,op+'bond_components') and observed['tick']=='1'
+        parts=observed['components']
+        assert len(parts)==2 and [p['member_ids'] for p in parts]==[[str(i)] for i in sorted((fixed,moving))]
+        assert sum(p['fixed_members'] for p in parts)==whole['fixed_members']
+        for key in ('mass_kg','volume_m3'):
+            assert abs(sum(p[key] for p in parts)-whole[key])<1e-10
+        still=json.loads(packet(components,control))
+        assert len(still['components'])==1 and still['components'][0]['member_ids']==whole['member_ids']
+        for key in ('momentum_x_kg_m_s','momentum_y_kg_m_s','momentum_z_kg_m_s','angular_x_kg_m2_s','angular_y_kg_m2_s','angular_z_kg_m2_s','kinetic_j'):
+            assert abs(sum(p[key] for p in parts)-still['components'][0][key])<1e-9
+        assert packet(save,h)==broken and m.call(tool,'checkpoint')['text'].encode()==broken
+
         assert link_add(h,9,fixed,moving,rest)==0 and setlimit(h,9,.1,.1)==0 and clear(h,9)==0
         m.call(tool,op+'distance_add',expect=False,id=9,first_id=fixed,second_id=moving,rest_m=rest,compliance_m_per_n=.002)
         m.call(tool,op+'link_limit_clear',expect=False,id=9)
@@ -137,8 +165,23 @@ def run(owning):
         cp=packet(save,h)
         assert cp==packet(save,other)==m.call(tool,'checkpoint')['text'].encode()==fresh.call(tool,'checkpoint')['text'].encode()
         assert packet(report,h)==packet(report,other)
+        end=json.loads(packet(components,h))
+        assert end==json.loads(packet(components,other))==m.call(tool,op+'bond_components')==fresh.call(tool,op+'bond_components')
+        # Angular-only coupling prevents a complete center-link graph claim.
+        axes=(f64*6)(1,0,0,1,0,0)
+        assert angular_add(h,10,fixed,moving,axes,6,.3,.001)==1
+        m.call(tool,op+'angular_limit_add',id=10,first_id=fixed,second_id=moving,first_local=dict(x=1,y=0,z=0),second_local=dict(x=1,y=0,z=0),max_angle_rad=.3,compliance_rad_per_nm=.001)
+        limited=packet(save,h)
+        assert limited==m.call(tool,'checkpoint')['text'].encode()
+        assert components(h,None,0)==0
+        m.call(tool,op+'bond_components',expect=False)
+        assert packet(save,h)==limited and m.call(tool,'checkpoint')['text'].encode()==limited
+        assert angular_remove(h,10)==1
+        m.call(tool,op+'angular_limit_remove',id=10)
+        assert json.loads(packet(components,h))==m.call(tool,op+'bond_components')==end
+
         assert len(bodies(h))==2
-        print(('owning' if owning else 'standalone')+' native ordinary connector C/MCP PASS SHA256 '+hashlib.sha256(cp).hexdigest())
+        print(('owning' if owning else 'standalone')+' native ordinary connector C/MCP PASS mass_kg='+str(whole['mass_kg'])+' -> '+str([p['mass_kg'] for p in parts])+' SHA256 '+hashlib.sha256(cp).hexdigest())
     finally:
         if fresh:fresh.close()
         m.close()

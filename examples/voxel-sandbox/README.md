@@ -146,3 +146,59 @@ Occupancy, player collision and edits still operate on grid cells. The
 fractional ray path excludes linked microgrids. Horizontal motion, diagonal
 grain relaxation on slopes, liquids and non-metric fixtures retain their
 existing rules. This is not a continuous general rigid-body solver.
+
+## Experimental seeded world survey
+
+The new native seeded-world SDK supports a 65.536 km square logical world
+with a bounded resident volume. This separate survey mode has free-flight
+camera controls, ordinary voxel edits, durable travel and restart. It does
+not replace Coral Reach or claim player-body physics, quests, mixed fluids
+or fully qualified distant rendering. The survey shows a native optical
+preview of never-visited genesis terrain; previously visited unavailable
+regions remain visibly unresolved. Neither is editable until loaded.
+New saves select genesis recipe 2 (gentler land, soil/rock and actual
+native wood/leaves); version-1 saves retain their original terrain.
+
+Build the current branch's SDK (the pinned release does not have these
+exports):
+
+```sh
+# From the repository root
+./scripts/build-sdk.sh
+mkdir -p build/lib
+ln -sf ../libvloodx.so build/lib/libvloodx.so  # Linux; use .dylib on macOS
+export TIDE_SDK="$PWD/build" TIDE_LOCAL_BUILD=1
+cd examples/voxel-sandbox
+python3 -m unittest -v test_seeded_host
+python3 seeded_survey.py --folder "$HOME/.local/share/tidefall/seeded-world"
+```
+
+Use WASD, Space/Ctrl and mouse to fly; left click excavates the selected
+physical voxel, right click places a material (1–8 selects it), F5 saves,
+Esc exits. The native engine owns the region, geometry and granular
+step. The host writes immutable cold page files before atomically replacing
+the save manifest and locks out a second writer. Failure before the manifest
+rename leaves the previous save; failure after rename but before directory
+sync makes the commit uncertain. Reopen the complete old or new generation;
+all referenced page packets are verified and durable before publication. The optional `--snapshot FILE.png`
+captures the presented view; the headless CI screenshot is a smoke test,
+not a display-performance benchmark. No changes to the pinned-release
+game or default launcher.
+
+### Experimental native walking mode
+
+Add `--walk` to `seeded_survey.py` to use a real native 0.56 × 0.56 ×
+1.8 m colliding player box with fixed 120 Hz acceleration, gravity and
+jump. WASD and Shift walk/sprint, Space jumps, left click excavates.
+Right-click places a block only if its actual cell is available and empty
+and does not overlap the native player box. F5 and normal exit persist
+the last native player state alongside the region checkpoint; free-flight
+survey remains available without `--walk`. Unknown frontiers stop travel
+without acting as real ground. The host preloads a window containing the
+entire player before attempting a boundary crossing. This is a bounded
+dry controller, not a fluid/swimming or rigid-body contact model.
+
+The survey requests packed native RGB24 directly, with no full-frame geometry
+allocation or byte swizzle in the normal display path. Exact native picking
+remains separate. At 1920 × 1080 this changes the frame receipt from 99,532,800
+bytes to 6,220,800 bytes. The original six-word audit API remains available.

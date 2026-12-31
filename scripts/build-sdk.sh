@@ -20,3 +20,6 @@ build/sdk-medium-contact-consumer
 
 "${CC:-clang}" -std=c11 -Wall -Wextra -Werror -Ibuild examples/sdk/perspective_consumer.c -Lbuild -lvloodx "-Wl,-rpath,$rpath" -o build/sdk-perspective-consumer
 build/sdk-perspective-consumer
+
+"${CC:-clang}" -std=c11 -Wall -Wextra -Werror -Ibuild examples/sdk/seeded_consumer.c -Lbuild -lvloodx "-Wl,-rpath,$rpath" -o build/sdk-seeded-consumer
+build/sdk-seeded-consumer

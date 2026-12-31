@@ -1,0 +1,657 @@
+#!/usr/bin/env python3
+"""Exercise actual native local MCP seeded authority, not a mock backend."""
+import argparse
+import ctypes as C
+import hashlib
+import json
+import pathlib
+import struct
+import queue
+import subprocess
+import threading
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+class Client:
+    def __init__(self, server):
+        self.process = subprocess.Popen(
+            [str(server)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, encoding="utf-8", bufsize=1,
+        )
+        self.lines = queue.Queue()
+        def read():
+            for line in self.process.stdout:
+                self.lines.put(line)
+            self.lines.put(None)
+        threading.Thread(target=read, daemon=True).start()
+        self.serial = 0
+        self.request("initialize", {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "seeded-native-test", "version": "1"},
+        })
+        self.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def write(self, msg):
+        self.process.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
+        self.process.stdin.flush()
+
+    def request(self, method, params=None):
+        self.serial += 1
+        self.write({"jsonrpc": "2.0", "id": self.serial, "method": method, "params": params or {}})
+        line = self.lines.get(timeout=30)
+        assert line is not None, "native MCP exited"
+        reply = json.loads(line)
+        assert reply["id"] == self.serial, reply
+        return reply["result"]
+
+    def tool(self, op, fail=False, **kwargs):
+        result = self.request("tools/call", {
+            "name": "vloodx_seeded", "arguments": {"op": op, **kwargs},
+        })
+        assert bool(result.get("isError")) == fail, (op, str(result)[:200])
+        return result.get("structuredContent")
+
+    def close(self):
+        self.process.stdin.close()
+        try:
+            assert self.process.wait(timeout=10) == 0
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            raise
+
+
+def digest(text):
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def export(c, operation, **kwargs):
+    manifest = c.tool(operation, **kwargs)
+    chunks = []
+    for offset in range(0, manifest["bytes"], manifest["chunk_bytes"]):
+        chunk = c.tool("export_chunk", transfer_id=manifest["transfer_id"], offset=offset)
+        assert chunk["offset"] == offset and chunk["next_offset"] == offset + len(chunk["text"])
+        chunks.append(chunk["text"])
+    text = "".join(chunks)
+    assert len(text) == manifest["bytes"] and digest(text) == manifest["sha256"]
+    c.tool("transfer_abort", transfer_id=manifest["transfer_id"])
+    return text
+
+
+def import_data(c, kind, text, fail=False, **extra):
+    m = c.tool(kind + "_import_begin", bytes=len(text), sha256=digest(text))
+    serial = m["transfer_id"]
+    c.tool(kind + "_import_commit", transfer_id=serial, fail=True, **extra)
+    c.tool("import_append", transfer_id=serial, offset=1, text="x", fail=True)
+    for off in range(0, len(text), m["chunk_bytes"]):
+        chunk = text[off:off + m["chunk_bytes"]]
+        r = c.tool("import_append", transfer_id=serial, offset=off, text=chunk)
+        assert r["offset"] == off + len(chunk)
+    return c.tool(kind + "_import_commit", transfer_id=serial, fail=fail, **extra)
+
+
+def region(c, bounds, packets, wrong_hash=False):
+    plan_text = export(c, "region_prepare", bounds=bounds)
+    plan = json.loads(plan_text)
+    assert len(plan["incoming"]) == len(packets)
+    request = {"schema_version": 1, "bounds": plan["bounds"], "world_version": plan["world_version"],
+               "tick": plan["tick"], "token": plan["token"], "packets": packets}
+    req = json.dumps(request, separators=(",", ":"), ensure_ascii=True)
+    if wrong_hash:
+        import_data(c, "region", req, fail=True, plan_sha256="0"*64)
+    return plan, import_data(c, "region", req, plan_sha256=digest(plan_text))
+
+
+def sdk_continue(path, packet):
+    """Read the MCP checkpoint via the actual managed C SDK; step once."""
+    lib = C.CDLL(str(path.resolve()))
+    U, N, P = C.c_uint64, C.c_size_t, C.POINTER(C.c_uint8)
+    def bind(name, restype, *argtypes):
+        f = getattr(lib,name)
+        f.restype, f.argtypes = restype, argtypes
+        return f
+    create=bind("vloodx_session_create", U, C.c_uint32,U)
+    load=bind("vloodx_session_seeded_load", U,U,P,N)
+    save=bind("vloodx_seeded_checkpoint", U,U,P,N)
+    step=bind("vloodx_seeded_step", C.c_uint32,U)
+    destroy=bind("vloodx_session_destroy", C.c_uint32,U)
+    ctx=create(1,262144)
+    assert ctx
+    try:
+        data=packet.encode("ascii")
+        h=load(ctx,(C.c_uint8*len(data)).from_buffer_copy(data),len(data))
+        assert h
+        def cp():
+            size=save(h,None,0)
+            assert 0<size<=50331648
+            buf=(C.c_uint8*size)()
+            assert save(h,buf,size)==size
+            return bytes(buf).decode("ascii")
+        assert cp()==packet
+        assert step(h)==1
+        return cp()
+    finally:
+        assert destroy(ctx)==1
+
+
+def sdk_seed_checkpoint(path, seed):
+    """Create a valid full-u64 recipe through the actual C ABI, not forged JSON."""
+    lib=C.CDLL(str(path.resolve()))
+    U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+    def bind(name,result,*args):
+        fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+    create=bind("vloodx_session_create",U,C.c_uint32,U)
+    seeded=bind("vloodx_session_seeded_create_versioned",U,*([U]*13))
+    save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+    destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+    ctx=create(1,262144);assert ctx
+    try:
+        h=seeded(ctx,2,seed,16,16,16,1,0,0,0,0,0,0);assert h
+        n=save(h,None,0);assert 0<n<=50331648
+        out=(C.c_uint8*n)();assert save(h,out,n)==n
+        text=bytes(out).decode("ascii")
+        assert json.loads(json.loads(text)["payload"])["recipe"]["seed"]==seed
+        return text
+    finally:
+        assert destroy(ctx)==1
+
+
+def sdk_reject_seeded_checkpoint(path, bad, good):
+    lib=C.CDLL(str(path.resolve()))
+    U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+    def bind(name,result,*args):
+        fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+    create=bind("vloodx_session_create",U,C.c_uint32,U)
+    load=bind("vloodx_session_seeded_load",U,U,P,N)
+    destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+    ctx=create(1,262144);assert ctx
+    def read(cp):
+        data=cp.encode("ascii")
+        return load(ctx,(C.c_uint8*len(data)).from_buffer_copy(data),len(data))
+    try:
+        assert read(bad)==0
+        assert read(good) # Failed load did not consume admission reservation.
+        return True
+    finally:
+        assert destroy(ctx)==1
+
+
+def envelope(payload):
+    text=json.dumps(payload,separators=(",",":"),ensure_ascii=True)
+    return json.dumps({"payload":text,"sha256":digest(text)},separators=(",",":"),ensure_ascii=True)
+
+
+def sdk_rock_relax(path,packet,probe,x,y,z):
+    """Prove the C SDK uses the identical whole-component transaction."""
+    lib=C.CDLL(str(path.resolve()))
+    U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+    def bind(name,result,*args):
+        f=getattr(lib,name);f.restype=result;f.argtypes=args;return f
+    create=bind("vloodx_session_create",U,C.c_uint32,U)
+    load=bind("vloodx_session_seeded_load",U,U,P,N)
+    save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+    inspect=bind("vloodx_seeded_rock_probe_v1",U,*([U]*6),P,N)
+    relax=bind("vloodx_seeded_rock_relax_v1",U,*([U]*8),C.POINTER(U),N)
+    destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+    ctx=create(1,262144);assert ctx
+    try:
+        data=packet.encode("ascii")
+        h=load(ctx,(C.c_uint8*len(data)).from_buffer_copy(data),len(data));assert h
+        def text(fn,*args):
+            n=fn(*args,None,0);assert 0<n<=50331648
+            out=(C.c_uint8*n)();assert fn(*args,out,n)==n
+            return bytes(out).decode("ascii")
+        assert text(save,h)==packet
+        sid=int(probe["seed_id"]);v=int(probe["world_version"]);t=int(probe["tick"])
+        count=len(probe["cells"]);bound=max(8,count)
+        actual=json.loads(text(inspect,h,x,y,z,sid,bound))
+        assert actual["can_relax"] and [str(c["id"]) for c in actual["cells"]]==[c["id"] for c in probe["cells"]]
+        assert relax(h,x,y,z,sid,v,t,bound,None,0)==4 and text(save,h)==packet
+        out=(U*4)()
+        assert relax(h,x,y,z,sid,v+1,t,bound,out,4)==0 and text(save,h)==packet
+        assert relax(h,x,y,z,sid,v,t,bound,out,4)==4 and out[2]==count and out[3]==sid
+        return text(save,h)
+    finally:
+        assert destroy(ctx)==1
+
+
+def sdk_rock_shape(path,packet,sid,shape,overlap,words,origin=(5,5,13),cap=8):
+    lib=C.CDLL(str(path.resolve()))
+    U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+    def bind(name,result,*args):
+        f=getattr(lib,name);f.restype=result;f.argtypes=args;return f
+    create=bind("vloodx_session_create",U,C.c_uint32,U)
+    load=bind("vloodx_session_seeded_load",U,U,P,N)
+    save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+    inspect=bind("vloodx_seeded_rock_shape_v1",U,*([U]*7),P,N)
+    query=bind("vloodx_seeded_rock_overlap_v1",U,*([U]*7),C.POINTER(C.c_double),N,P,N)
+    destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+    ctx=create(1,262144);assert ctx
+    try:
+        data=packet.encode("ascii")
+        h=load(ctx,(C.c_uint8*len(data)).from_buffer_copy(data),len(data));assert h
+        def text(fn,*args):
+            n=fn(*args,None,0);assert 0<n<=50331648
+            out=(C.c_uint8*n)();assert fn(*args,out,n)==n
+            return bytes(out).decode("ascii")
+        base=(h,*origin,int(sid),cap,cap)
+        assert json.loads(text(inspect,*base))==shape
+        values=(C.c_double*len(words))(*words)
+        assert json.loads(text(query,*base,values,len(words)))==overlap
+        n=query(*base,values,len(words),None,0);short=(C.c_uint8*8)(*[127]*8)
+        assert n>8 and query(*base,values,len(words),short,8)==n and bytes(short)==b"\x7f"*8
+        assert query(*base,values,5,None,0)==0
+        assert inspect(h,*origin,int(sid),cap,1,None,0)==0
+        assert text(save,h)==packet
+    finally:
+        assert destroy(ctx)==1
+
+
+def verify_adaptive_stone(c,sdk):
+    # Actual connected shelf and porous columns, surrounded by known air.
+    # The shape and query count exceed the native prefix admission threshold.
+    c.tool("create",recipe=dict(version=1,seed=7,width=32,depth=16,height=16),
+           bounds=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0),max_chunks=2)
+    for z in range(4,10):
+        for y in range(3,14):
+            for x in range(3,14):
+                cell=c.tool("inspect",x=x,y=y,z=z)
+                if cell["id"]!="0":
+                    c.tool("erase",x=x,y=y,z=z,id=cell["id"])
+    cells={(x,y,z) for z in range(5,9) for y in range(4,13) for x in range(4,13)
+           if z==5 or (x+y)%2==0}
+    for x,y,z in sorted(cells):
+        c.tool("put",x=x,y=y,z=z,material=1)
+    origin=(4,4,5);sid=c.tool("inspect",x=4,y=4,z=5)["id"]
+    kw=dict(x=4,y=4,z=5,id=sid,max_cells=256,max_boxes=256)
+    checkpoint=export(c,"checkpoint_prepare")
+    native=native_resident_cells(checkpoint)
+    shape=c.tool("rock_shape",**kw)
+    assert shape["cells"]==len(cells)==204 and len(shape["boxes"])==42 and not shape["unresolved"]
+    assert sorted(i for b in shape["boxes"] for i in b["member_ids"])==sorted(str(native[p]["id"]) for p in cells)
+    queries=[]
+    for z in range(9,19):
+        for y in range(7,23):
+            for x in range(7,23):
+                a,b,d=x*.25,y*.25,z*.25
+                queries.append((a,b,d,a+.25,b+.25,d+.25))
+    queries.extend([(-1e300,-1e300,-1e300,1e300,1e300,1e300),(1e299,1e299,1e299,1e300,1e300,1e300),
+                    (1.5,2.,2.5,2.,2.5,3.),(1.5,2.,2.5,2.000000000000001,2.5,3.)])
+    words=[v for q in queries for v in q]
+    # Independent direct positive-volume test over actual native geometry.
+    expected=[any(q[0]<(x+1)*.5 and q[3]>x*.5 and q[1]<(y+1)*.5 and q[4]>y*.5
+                  and q[2]<(z+1)*.5 and q[5]>z*.5 for x,y,z in cells) for q in queries]
+    assert expected[-4:]==[True,False,False,True]
+    out=c.tool("rock_overlap",**kw,queries=words)
+    assert out["cells"]==204 and out["boxes"]==42 and out["overlaps"]==expected
+    assert len(queries)*len(shape["boxes"])>=100000
+    assert out["tick"]==shape["tick"] and out["world_version"]==shape["world_version"]
+    assert export(c,"checkpoint_prepare")==checkpoint
+    if sdk:
+        sdk_rock_shape(sdk,checkpoint,sid,shape,out,words,origin,256)
+    # A broad all-hit batch is deliberately an early-hit fallback.
+    broad=[1.5,1.5,2.0,7.0,7.0,5.0]*len(queries)
+    broad_out=c.tool("rock_overlap",**kw,queries=broad)
+    assert broad_out["overlaps"]==[True]*len(queries)
+    assert broad_out["tick"]==out["tick"] and broad_out["world_version"]==out["world_version"]
+    assert export(c,"checkpoint_prepare")==checkpoint
+    if sdk:
+        sdk_rock_shape(sdk,checkpoint,sid,shape,broad_out,broad,origin,256)
+
+    c.tool("close",sha256=digest(checkpoint))
+    print("PASS native adaptive compound C/MCP parity",len(queries),"queries",sum(expected),"hits",digest(checkpoint))
+
+
+def native_resident_cells(packet):
+    seeded=json.loads(json.loads(packet)["payload"])
+    world=json.loads(json.loads(seeded["world"])["payload"])
+    cx=(world["width"]+15)//16;cy=(world["depth"]+15)//16
+    cells={}
+    for chunk in world["chunks"]:
+        key=chunk["key"]
+        ox=(key%cx)*16;oy=(key//cx%cy)*16;oz=(key//(cx*cy))*16
+        for row in chunk["occupied"]:
+            i=row["index"]
+            cells[(ox+i%16,oy+i//16%16,oz+i//256)]=row["cell"]
+    return cells
+
+
+def sdk_rock_batch(path, packet, version, tick, receipt):
+    lib=C.CDLL(str(path.resolve()))
+    U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+    def bind(name,result,*args):
+        fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+    create=bind("vloodx_session_create",U,C.c_uint32,U)
+    load=bind("vloodx_session_seeded_load",U,U,P,N)
+    save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+    batch=bind("vloodx_seeded_rock_batch_step_v1",U,*([U]*5),C.POINTER(U),N)
+    destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+    ctx=create(1,262144);assert ctx
+    try:
+        data=packet.encode("ascii")
+        h=load(ctx,(C.c_uint8*len(data)).from_buffer_copy(data),len(data));assert h
+        def cp():
+            n=save(h,None,0);assert 0<n<=50331648
+            out=(C.c_uint8*n)();assert save(h,out,n)==n
+            return bytes(out).decode("ascii")
+        assert cp()==packet
+        sentinel=(U*1)(123456)
+        assert batch(h,version,tick,512,514,sentinel,1)==10 and sentinel[0]==123456 and cp()==packet
+        out=(U*10)()
+        assert batch(h,version+1,tick,512,514,out,10)==0 and cp()==packet
+        assert batch(h,version,tick,512,513,out,10)==0 and cp()==packet
+        assert batch(h,version,tick,512,514,out,10)==10
+        keys=("tick","world_version","components","examined_cells","stone_cells","anchored","unresolved","oversized","moved_components","moved_cells")
+        assert tuple(out)==tuple(int(receipt[k]) for k in keys)
+        return cp()
+    finally:
+        assert destroy(ctx)==1
+
+
+def sdk_idle_rock_steps(path,packet,version,tick,receipts,max_cells,max_moves):
+    lib=C.CDLL(str(path.resolve()))
+    U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+    def bind(name,result,*args):
+        fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+    create=bind("vloodx_session_create",U,C.c_uint32,U)
+    load=bind("vloodx_session_seeded_load",U,U,P,N)
+    save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+    batch=bind("vloodx_seeded_rock_batch_step_v1",U,*([U]*5),C.POINTER(U),N)
+    destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+    ctx=create(1,262144);assert ctx
+    try:
+        data=packet.encode("ascii")
+        h=load(ctx,(C.c_uint8*len(data)).from_buffer_copy(data),len(data));assert h
+        keys=("tick","world_version","components","examined_cells","stone_cells","anchored","unresolved","oversized","moved_components","moved_cells")
+        for receipt in receipts:
+            out=(U*10)()
+            assert batch(h,version,tick,max_cells,max_moves,out,10)==10
+            assert tuple(out)==tuple(int(receipt[k]) for k in keys)
+            version=int(out[1]);tick=int(out[0])
+        n=save(h,None,0);assert 0<n<=50331648
+        out=(C.c_uint8*n)();assert save(h,out,n)==n
+        return bytes(out).decode("ascii")
+    finally:
+        assert destroy(ctx)==1
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
+    p.add_argument("--sdk", type=pathlib.Path)
+    args = p.parse_args()
+    first = Client(args.server)
+    second = None
+    try:
+        tools = {t["name"]:t for t in first.request("tools/list")["tools"]}
+        assert "vloodx_seeded" in tools
+        schema=tools["vloodx_seeded"]["inputSchema"]["properties"]
+        assert "rock_batch_step" in schema["op"]["enum"] and schema["max_moves"]["maximum"]==65536
+        caps = first.request("tools/call", {"name":"vloodx_capabilities","arguments":{}})["structuredContent"]
+        assert any(t["tool"] == "vloodx_seeded" for t in caps["tools"])
+        assert first.tool("status")["active"] is False
+        first.tool("status", fail=True, x=0)
+        first.tool("status", fail=True, path="/tmp/forbidden")
+        first.tool("inspect", fail=True, x=0, y=0, z=0)
+        a = dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        b = dict(x0=1,y0=0,z0=0,x1=1,y1=0,z1=0)
+        recipe = dict(version=2,seed=849,width=131072,depth=131072,height=512)
+        first.tool("create", fail=True, recipe=recipe, bounds=a, max_chunks=17)
+        first.tool("create", fail=True, recipe={**recipe,"seed":9007199254740993},bounds=a)
+        if args.sdk:
+            unsafe=sdk_seed_checkpoint(args.sdk,9007199254740993)
+            import_data(first,"checkpoint",unsafe,fail=True)
+            assert first.tool("status")["active"] is False
+            # Full-width counters are valid natively and must be exact in
+            # JSON clients. Construct a signed, ordinary native checkpoint
+            # with large metadata; the native load performs validation.
+            safe=sdk_seed_checkpoint(args.sdk,9007199254740991)
+            payload=json.loads(json.loads(safe)["payload"])
+            inner=json.loads(json.loads(payload["world"])["payload"])
+            inner.update(tick=9007199254740993,dirty=9007199254740995,scanned=3000,last_moves=2999)
+            payload["world"]=envelope(inner)
+            oversized=inner.copy();oversized["max_chunks"]=256
+            bad={**payload,"world":envelope(oversized)}
+            import_data(first,"checkpoint",envelope(bad),fail=True)
+            assert first.tool("status")["active"] is False
+            assert sdk_reject_seeded_checkpoint(args.sdk,envelope(bad),safe)
+            exact=import_data(first,"checkpoint",envelope(payload))
+            assert exact["recipe"]["seed"]==9007199254740991
+            assert exact["stats"]["tick"]=="9007199254740993"
+            assert exact["stats"]["dirty_version"]=="9007199254740995"
+            assert exact["stats"]["scanned"]=="3000" and exact["stats"]["last_moves"]=="2999"
+            # Every mutator returning the flat stats contract uses the same
+            # exact encoding, not just the enclosing status response.
+            stepped=first.tool("step")
+            assert stepped["tick"]=="9007199254740994"
+            assert stepped==first.tool("status")["stats"]
+            cell=first.tool("inspect",x=0,y=0,z=0);assert cell["id"]!="0"
+            changed=first.tool("erase",x=0,y=0,z=0,id=cell["id"])
+            assert changed["tick"]==stepped["tick"] and int(changed["dirty_version"])>int(stepped["dirty_version"])
+            assert changed==first.tool("status")["stats"]
+            changed=first.tool("put",x=0,y=0,z=0,material=1)
+            assert changed==first.tool("status")["stats"]
+            assert all(isinstance(changed[k],str) for k in ("tick","dirty_version","scanned","last_moves"))
+            canon=export(first,"checkpoint_prepare")
+            first.tool("close",sha256=digest(canon))
+            assert first.tool("status")["active"] is False
+            print("PASS seeded MCP rejects unsafe C seed and preserves exact u64 status counters.")
+        state = first.tool("create", recipe=recipe, bounds=a, max_chunks=2)
+        assert state["recipe"] == recipe and state["stats"]["capacity"] == 131072*131072*512 and state["stats"]["max_chunks"] == 2 and state["pitch_m"] == .5
+        first.tool("create", fail=True, recipe=recipe,bounds=a)
+        original = first.tool("inspect", x=1,y=0,z=0)
+        removed = first.tool("inspect", x=0,y=0,z=0)
+        assert int(original["id"]) > 0 and int(removed["id"]) > 0
+        first.tool("erase", fail=True,x=0,y=0,z=0,id=original["id"])
+        first.tool("put", fail=True,x=0,y=0,z=0,material=1)
+        first.tool("erase",x=0,y=0,z=0,id=removed["id"])
+        assert first.tool("inspect",x=0,y=0,z=0)["id"] == "0"
+        first.tool("put",x=0,y=0,z=0,material=2)
+        new = first.tool("inspect",x=0,y=0,z=0)
+        assert new["id"] not in ("0",removed["id"],original["id"])
+        first.tool("erase",x=0,y=0,z=0,id=new["id"])
+        # Carve a small ordinary walking pocket. The caller controls the
+        # player pose; it must neither intersect solids nor advance the world.
+        for z in range(12,16):
+            for y in (4,5):
+                for x in (4,5):
+                    cell = first.tool("inspect", x=x,y=y,z=z)
+                    if cell["id"] != "0":
+                        first.tool("erase",x=x,y=y,z=z,id=cell["id"])
+        player = dict(x=2.5,y=2.5,z=6.0,vx=0.0,vy=0.0,vz=0.0,grounded=False,unavailable=False)
+        assert first.tool("player_probe",player=player)["mask"] == 0
+        first.tool("player_put",player=player,x=4,y=4,z=12,material=1,fail=True)
+        target=first.tool("inspect",x=3,y=3,z=15)
+        if target["id"]!="0":
+            first.tool("erase",x=3,y=3,z=15,id=target["id"])
+        first.tool("player_put",player=player,x=3,y=3,z=15,material=8)
+        assert first.tool("inspect",x=3,y=3,z=15)["material"]==8
+        pose=first.tool("player_step",player=player,dx=0.0,dy=0.0)
+        assert pose["grounded"] and abs(pose["z"]-6.0)<1e-8
+        floor=first.tool("inspect",x=4,y=4,z=11)
+        camera=dict(width=1,height=1,origin_x_m=2.25,origin_y_m=2.25,origin_z_m=7.75,
+                    forward_x=0.0,forward_y=0.0,forward_z=-1.0,up_x=0.0,up_y=1.0,up_z=0.0,
+                    vertical_fov_deg=60.0,near_m=0.05,far_m=6.0)
+        hit=first.tool("pick",perspective=camera,pixel={"x":0,"y":0})
+        assert hit["kind"] == 1 and hit["id"] == floor["id"] and hit["z"] == 11
+        frame=first.tool("frame",perspective=camera)
+        sample=frame["samples"][0]
+        assert frame["visible"]==1 and frame["tick"]=="0" and sample["owner_id"]==hit["id"]
+        assert int(sample["depth_bits"])==struct.unpack("<Q",struct.pack("<d",hit["depth_m"]))[0]
+        assert int(sample["distance_bits"])==struct.unpack("<Q",struct.pack("<d",hit["distance_m"]))[0]
+        large=first.tool("frame",perspective={**camera,"width":96,"height":64})
+        assert len(large["samples"])==96*64 and large["tick"]=="0"
+        first.tool("frame",perspective={**camera,"width":97},fail=True)
+        first.tool("frame",perspective=camera,pixel={"x":0,"y":0},fail=True)
+        outside={**camera,"origin_x_m":20.25}
+        unknown=first.tool("frame",perspective=outside)
+        assert unknown["unresolved"]==1 and unknown["samples"][0]["kind"]==2 and unknown["samples"][0]["owner_id"]=="0"
+
+        assert first.tool("status")["stats"]["tick"] == "0"
+        # A detached, three-cell stone mass in known, cleared space moves
+        # as one explicit lattice relaxation. No per-voxel visual effect.
+        for z in range(10,16):
+            for y in range(4,8):
+                for x in range(4,8):
+                    cell=first.tool("inspect",x=x,y=y,z=z)
+                    if cell["id"]!="0":
+                        first.tool("erase",x=x,y=y,z=z,id=cell["id"])
+        for x,y,z in ((5,5,13),(5,5,14),(6,5,14)):
+            first.tool("put",x=x,y=y,z=z,material=1)
+        sid=first.tool("inspect",x=5,y=5,z=13)["id"]
+        first.tool("rock_probe",x=5,y=5,z=13,id=sid,max_cells=2,fail=True)
+        probe=first.tool("rock_probe",x=5,y=5,z=13,id=sid,max_cells=8)
+        assert probe["can_relax"] and len(probe["cells"])==3
+        rock_before=export(first,"checkpoint_prepare")
+        first.tool("rock_shape",x=5,y=5,z=13,id=sid,max_cells=8,fail=True)
+        first.tool("rock_shape",x=5,y=5,z=13,id=sid,max_cells=8,max_boxes=1,fail=True)
+        shape=first.tool("rock_shape",x=5,y=5,z=13,id=sid,max_cells=8,max_boxes=8)
+        assert shape["cells"]==3 and shape["volume_m3"]==.375 and not shape["unresolved"]
+        assert sorted(i for b in shape["boxes"] for i in b["member_ids"])==sorted(c["id"] for c in probe["cells"])
+        words=[3.1,2.6,6.6,3.4,2.9,6.9, 2.6,2.6,6.6,2.9,2.9,6.9, 2.0,2.5,6.5,2.5,3.0,7.0, 3.1,2.6,7.1,3.4,2.9,7.4]
+        kwargs=dict(x=5,y=5,z=13,id=sid,max_cells=8,max_boxes=8)
+        overlap=first.tool("rock_overlap",**kwargs,queries=words)
+        assert overlap["overlaps"]==[False,True,False,True] and overlap["cells"]==3
+        first.tool("rock_overlap",**kwargs,queries=words[:5],fail=True)
+        first.tool("rock_overlap",**kwargs,queries=[2,2,2,1,3,3],fail=True)
+        first.tool("rock_overlap",**kwargs,fail=True)
+        assert export(first,"checkpoint_prepare")==rock_before
+        if args.sdk:
+            sdk_rock_shape(args.sdk,rock_before,sid,shape,overlap,words)
+            print("PASS exact C/MCP compound shapes and metric overlaps.")
+        first.tool("rock_relax",x=5,y=5,z=13,id=sid,max_cells=8,world_version=str(int(probe["world_version"])+1),tick=probe["tick"],fail=True)
+        assert export(first,"checkpoint_prepare")==rock_before
+        moved=first.tool("rock_relax",x=5,y=5,z=13,id=sid,max_cells=8,world_version=probe["world_version"],tick=probe["tick"])
+        assert moved["moved"]==3 and moved["translation_z_m"]==-.5
+        for member in probe["cells"]:
+            assert first.tool("inspect",x=member["x"],y=member["y"],z=member["z"]-1)["id"]==member["id"]
+        rock_after=export(first,"checkpoint_prepare")
+        if args.sdk:
+            assert sdk_rock_relax(args.sdk,rock_before,probe,5,5,13)==rock_after
+            print("PASS exact C/MCP whole-rock lattice relaxation.")
+        first.tool("put",x=5,y=5,z=11,material=8)
+        blocked=first.tool("rock_probe",x=5,y=5,z=12,id=sid,max_cells=8)
+        assert blocked["blocked_below"] and not blocked["can_relax"]
+        blocked_before=export(first,"checkpoint_prepare")
+        first.tool("rock_relax",x=5,y=5,z=12,id=sid,max_cells=8,world_version=blocked["world_version"],tick=blocked["tick"],fail=True)
+        assert export(first,"checkpoint_prepare")==blocked_before
+        first.tool("step")
+        before = export(first,"checkpoint_prepare")
+        assert first.tool("status")["stats"]["tick"] == "2"
+        # Transfer locks mutations, and invalid close/readback is non-destructive.
+        exp = first.tool("checkpoint_prepare")
+        first.tool("step",fail=True)
+        first.tool("export_chunk",transfer_id=exp["transfer_id"],offset=1,fail=True)
+        first.tool("transfer_abort",transfer_id=exp["transfer_id"])
+        first.tool("close",sha256="0"*64,fail=True)
+        assert export(first,"checkpoint_prepare") == before
+        check=first.tool("region_import_begin",bytes=2,sha256="0"*64)
+        first.tool("import_append",transfer_id=check["transfer_id"],offset=0,text="{}")
+        first.tool("checkpoint_import_commit",transfer_id=check["transfer_id"],fail=True)
+        first.tool("region_import_commit",transfer_id=check["transfer_id"],plan_sha256="0"*64,fail=True)
+        assert export(first,"checkpoint_prepare") == before
+
+        forward, receipt = region(first,b,[],wrong_hash=True)
+        assert receipt["outgoing_pages"] == len(forward["outgoing"]) == 1
+        assert first.tool("availability",x=1,y=0,z=0) == {"inside_world":True,"available":False,"paged":True}
+        first.tool("inspect",x=1,y=0,z=0,fail=True)
+        first.tool("put",x=1,y=0,z=0,material=1,fail=True)
+        _,back = region(first,a,[forward["outgoing"][0]["packet"]])
+        assert back["outgoing_pages"] == 1
+        assert first.tool("inspect",x=1,y=0,z=0) == original
+        assert first.tool("inspect",x=0,y=0,z=0)["id"] == "0"
+        packet = export(first,"checkpoint_prepare")
+        # Fresh independently started MCP process loads the exact state,
+        # not generated history. Same native checkpoint and continuation.
+        second = Client(args.server)
+        import_data(second,"checkpoint",packet)
+        assert export(second,"checkpoint_prepare") == packet
+        assert second.tool("inspect",x=1,y=0,z=0) == original
+        first.tool("step")
+        second.tool("step")
+        final = export(first,"checkpoint_prepare")
+        assert export(second,"checkpoint_prepare") == final
+        if args.sdk:
+            assert sdk_continue(args.sdk,packet) == final
+            print("PASS exact managed C SDK checkpoint and continuation.")
+        first.tool("close",sha256=digest(final))
+        assert first.tool("status")["active"] is False
+        # Large actual stone component crosses the adaptive threshold;
+        # no resident granular material exists, so neighbor sand wake is
+        # provably vacuous. Verify the public transaction through both
+        # native hosts, not just an internal fixture.
+        high=dict(x0=4095,y0=4095,z0=24,x1=4095,y1=4095,z1=24)
+        first.tool("create",recipe=recipe,bounds=high,max_chunks=2)
+        for z in range(390,398):
+            for y in range(65524,65532):
+                for x in range(65524,65532):
+                    first.tool("put",x=x,y=y,z=z,material=1)
+        large_id=first.tool("inspect",x=65524,y=65524,z=390)["id"]
+        large=first.tool("rock_probe",x=65524,y=65524,z=390,id=large_id,max_cells=512)
+        assert len(large["cells"])==512 and large["can_relax"]
+        before_large=export(first,"checkpoint_prepare")
+        r=first.tool("rock_relax",x=65524,y=65524,z=390,id=large_id,max_cells=512,world_version=large["world_version"],tick=large["tick"])
+        assert r["moved"]==512
+        after_large=export(first,"checkpoint_prepare")
+        if args.sdk:
+            assert sdk_rock_relax(args.sdk,before_large,large,65524,65524,390)==after_large
+        assert first.tool("inspect",x=65524,y=65524,z=389)["id"]==large_id
+        print("PASS native adaptive stone query and whole mass 512-cell C/MCP parity",digest(after_large))
+        for z in (395,396):
+            assert first.tool("inspect",x=65521,y=65521,z=z)["id"]=="0"
+            first.tool("put",x=65521,y=65521,z=z,material=1)
+        small_id=first.tool("inspect",x=65521,y=65521,z=395)["id"]
+        before_batch=export(first,"checkpoint_prepare")
+        st=first.tool("status")["stats"]
+        ver=st["dirty_version"];tick=st["tick"]
+        first.tool("rock_batch_step",world_version=ver,tick=tick,max_cells=512,fail=True)
+        first.tool("rock_batch_step",world_version=str(int(ver)+1),tick=tick,max_cells=512,max_moves=514,fail=True)
+        first.tool("rock_batch_step",world_version=ver,tick=tick,max_cells=512,max_moves=513,fail=True)
+        assert export(first,"checkpoint_prepare")==before_batch
+        receipt=first.tool("rock_batch_step",world_version=ver,tick=tick,max_cells=512,max_moves=514)
+        assert receipt["moved_components"]==2 and receipt["moved_cells"]==514 and int(receipt["tick"])==int(tick)+1
+        assert first.tool("inspect",x=65524,y=65524,z=388)["id"]==large_id
+        assert first.tool("inspect",x=65521,y=65521,z=394)["id"]==small_id
+        after_batch=export(first,"checkpoint_prepare")
+        old_cells=native_resident_cells(before_batch);new_cells=native_resident_cells(after_batch)
+        source=[(x,y,z) for z in range(389,397) for y in range(65524,65532) for x in range(65524,65532)]
+        source.extend([(65521,65521,395),(65521,65521,396)])
+        assert len({old_cells[p]["id"] for p in source})==514
+        for x,y,z in source:
+            before=old_cells[(x,y,z)];after=new_cells[(x,y,z-1)]
+            assert all(before[k]==after[k] for k in ("id","material","heat_mj","moisture_mg"))
+            assert after["moved_tick"]==int(receipt["tick"])
+        assert sorted(c["id"] for c in old_cells.values())==sorted(c["id"] for c in new_cells.values())
+        if args.sdk:
+            assert sdk_rock_batch(args.sdk,before_batch,int(ver),int(tick),receipt)==after_batch
+        first.tool("close",sha256=digest(after_batch))
+        print("PASS native simultaneous 514-cell stone batch C/MCP parity",digest(after_batch))
+        # One actual settled native terrain chunk; repeated explicit batch
+        # ticks still advance the physical clock and preserve exact matter.
+        first.tool("create",recipe=recipe,bounds=a,max_chunks=1)
+        before_idle=export(first,"checkpoint_prepare")
+        stats=first.tool("status")["stats"]
+        ver=int(stats["dirty_version"]);tick=int(stats["tick"])
+        assert stats["active_cells"]==0
+        idle_receipts=[]
+        for i in range(4):
+            out=first.tool("rock_batch_step",world_version=str(ver),tick=str(tick+i),max_cells=4096,max_moves=4096)
+            assert int(out["tick"])==tick+i+1 and int(out["world_version"])==ver and out["moved_cells"]==0
+            idle_receipts.append(out)
+        after_idle=export(first,"checkpoint_prepare")
+        assert native_resident_cells(before_idle)==native_resident_cells(after_idle)
+        if args.sdk:
+            assert sdk_idle_rock_steps(args.sdk,before_idle,ver,tick,idle_receipts,4096,4096)==after_idle
+        first.tool("close",sha256=digest(after_idle))
+        print("PASS repeated exact settled native C/MCP physical ticks",digest(after_idle))
+        verify_adaptive_stone(first,args.sdk)
+        print("PASS native seeded MCP: real edits, stale rejection, cold page round-trip, chunked checkpoint, fresh process and deterministic continuation",digest(final))
+    finally:
+        if second:
+            second.close()
+        first.close()
+
+
+if __name__ == "__main__":
+    main()
