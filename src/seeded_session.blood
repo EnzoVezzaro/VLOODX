@@ -189,6 +189,12 @@ priv struct SeededSessionSaveV12 {
     fragment_heat:FragmentHeatState
     fragment_contact_heat:FragmentContactHeatState
 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SeededSessionSaveV13 {
+    version:u64
+    payload_b64:str
+}
 pub fn seeded_session_gravity(s:SeededSession)->f64 {s.gravity_m_s2}
 priv fn seeded_gravity_valid(g:f64)->bool {std.f64.is_finite(g) && g>=0.0 && g<=100.0}
 pub fn seeded_session_set_gravity(mut s:SeededSession,g:f64)->bool {
@@ -483,6 +489,7 @@ priv fn seeded_checkpoint_admit(s:SeededSession,certify:bool)->bool {
 pub fn seeded_checkpoint_envelope_bound(s:SeededSession)->Option<u64> {seeded_checkpoint_size_bound(s)}
 pub fn seeded_session_save(s:SeededSession)->Option<str> {
     if ((s.fragments.next>1 || s.liquid.is_some()) && s.world.next_id>FRAGMENT_BASE) || !liquid_patch_valid(s) || !fragment_heat_valid(s) || !fragment_contact_heat_valid(s) {return .None}
+    if fragment_extended(s.fragments) && (!fragment_state_valid(s) || !ecology_validate(s,s.ecology)) {return .None}
     let .Some(world)=save_checkpoint(s.world) else {return .None}
     let keys=s.visited.keys();keys.sort()
     let payload=if s.liquid is .Some(p) {
@@ -517,6 +524,10 @@ pub fn seeded_session_save(s:SeededSession)->Option<str> {
         let b64=std.enc.base64_str(std.bytes.of_str(payload),std.enc.Base64.Standard)
         payload=std.json.encode(SeededSessionSaveV11{version:11,base_json_b64:move b64,fragment_heat:fragment_heat_copy(s.fragment_heat)})
     }
+    if fragment_extended(s.fragments) {
+        let b64=std.enc.base64_str(std.bytes.of_str(payload),std.enc.Base64.Standard)
+        payload=std.json.encode(SeededSessionSaveV13{version:13,payload_b64:move b64})
+    }
     let result=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
     if std.bytes.of_str(result).len()>CHECKPOINT_BYTES*3 {return .None}
     .Some(move result)
@@ -526,7 +537,21 @@ pub fn seeded_session_load(text:str)->Option<SeededSession> {
     if std.bytes.of_str(text).len()>CHECKPOINT_BYTES*3 {return .None}
     let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
     if env.sha256!=checkpoint_digest(env.payload) {return .None}
-    let v12=try {std.json.decode<SeededSessionSaveV12>(env.payload)?} catch {std.json.Bad{..}=>return seeded_session_load_v11_or_base(env.payload)}
+    let v13=try {std.json.decode<SeededSessionSaveV13>(env.payload)?} catch {std.json.Bad{..}=>{
+        let .Some(s)=seeded_session_load_payload(env.payload) else {return .None}
+        if fragment_extended(s.fragments) {return .None}
+        return .Some(move s)
+    }}
+    if v13.version!=13 {return .None}
+    let bytes=try {std.enc.base64_decode_vec(std.bytes.of_str(v13.payload_b64),std.enc.Base64.Standard)?} catch {std.Malformed{..}=>return .None}
+    if std.enc.base64_str(bytes,std.enc.Base64.Standard)!=v13.payload_b64 {return .None}
+    let payload=try {std.bytes.to_str_ascii(bytes)?} catch {std.Malformed{..}=>return .None}
+    let .Some(s)=seeded_session_load_payload(payload) else {return .None}
+    if !fragment_extended(s.fragments) {return .None}
+    .Some(move s)
+}
+priv fn seeded_session_load_payload(payload:str)->Option<SeededSession> {
+    let v12=try {std.json.decode<SeededSessionSaveV12>(payload)?} catch {std.json.Bad{..}=>return seeded_session_load_v11_or_base(payload)}
     if v12.version!=12 || !v12.fragment_contact_heat.started {return .None}
     let .Some(s)=seeded_session_load_wrapped_base(v12.base_json_b64) else {return .None}
     s.fragment_heat=move v12.fragment_heat;s.fragment_contact_heat=move v12.fragment_contact_heat

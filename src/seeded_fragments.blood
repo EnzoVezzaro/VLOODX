@@ -15,6 +15,12 @@ pub struct SeededFragment {
     pub material:u8
     // Edge in 1/16 m units: 4, 2 or 1 for 25, 12.5 or 6.25 cm.
     pub units:u64
+    // Nominal atom volume/mass stays in units; compacted clods have a
+    // smaller real cubic collider. Absent fields preserve old JSON bytes.
+    @std.Json(omit_empty)
+    pub compact_scale:Option<f64>=.None
+    @std.Json(omit_empty)
+    pub surface_units:Option<u64>=.None
     // Lower corner of the actual collider and velocity in SI units.
     pub x:f64
     pub y:f64
@@ -49,7 +55,19 @@ pub fn seeded_fragment(s:SeededSession,i:u64)->Option<SeededFragment> {
     if i>=s.fragments.pieces.len() {return .None}
     .Some(s.fragments.pieces[i])
 }
-pub fn seeded_fragment_edge(f:SeededFragment)->f64 {f.units.to_f64()/16.0}
+pub fn seeded_fragment_edge(f:SeededFragment)->f64 {f.units.to_f64()/16.0*(f.compact_scale ?? 1.0)}
+priv fn fragment_scale(depression_um:u64)->Option<f64> {
+    if depression_um==0 {return .None}
+    if depression_um>ECOLOGY_MAX_DEPRESSION_UM {return .None}
+    let volume=1.0-depression_um.to_f64()/500000.0
+    let q=1.0f64
+    for _ in 0..8 {q=(2.0*q+volume/(q*q))/3.0}
+    .Some(q)
+}
+priv fn fragment_extended(a:SeededFragmentState)->bool {
+    for f in a.pieces {if f.compact_scale.is_some() || f.surface_units.is_some() {return true}}
+    false
+}
 pub fn fragment_material(m:u8)->bool {m>=1 && m<=12 && m!=3}
 priv fn fragment_root_volume(f:SeededFragment)->u64 {f.units*f.units*f.units}
 priv fn fragment_hits_box(f:SeededFragment,x:f64,y:f64,z:f64,w:f64,d:f64,h:f64)->bool {
@@ -64,6 +82,8 @@ priv fn fragment_cell_overlap(s:SeededSession,x:u64,y:u64,z:u64)->bool {
     seeded_fragments_overlap(s,x.to_f64()*0.5,y.to_f64()*0.5,z.to_f64()*0.5,0.5,0.5,0.5)
 }
 priv fn fragment_valid(w:World,f:SeededFragment)->bool {
+    if f.compact_scale is .Some(q) {if f.material!=8 || !std.f64.is_finite(q) || q<0.98 || q>=1.0 {return false}}
+    if f.surface_units is .Some(a) {if f.material!=8 || a!=f.units*f.units {return false}}
     let e=seeded_fragment_edge(f)
     (f.units==1 || f.units==2 || f.units==4) && fragment_material(f.material) &&
         std.f64.is_finite(f.x) && std.f64.is_finite(f.y) && std.f64.is_finite(f.z) &&
@@ -118,14 +138,14 @@ priv fn fragment_same(a:SeededFragment,b:SeededFragment)->bool {
     a.x==b.x && a.y==b.y && a.z==b.z && a.vx==b.vx && a.vy==b.vy && a.vz==b.vz
 }
 priv fn fragment_shift(f:SeededFragment,axis:u64,d:f64)->SeededFragment {
-    SeededFragment{id:f.id,root:f.root,parent:f.parent,material:f.material,units:f.units,
+    SeededFragment{id:f.id,root:f.root,parent:f.parent,material:f.material,units:f.units,compact_scale:f.compact_scale,surface_units:f.surface_units,
         x:f.x+(if axis==0 {d}else{0.0}),y:f.y+(if axis==1 {d}else{0.0}),z:f.z+(if axis==2 {d}else{0.0}),vx:f.vx,vy:f.vy,vz:f.vz}
 }
 priv fn fragment_velocity(f:SeededFragment,axis:u64)->f64 {
     if axis==0 {f.vx}else if axis==1 {f.vy}else{f.vz}
 }
 priv fn fragment_axis_velocity(f:SeededFragment,axis:u64,v:f64)->SeededFragment {
-    SeededFragment{id:f.id,root:f.root,parent:f.parent,material:f.material,units:f.units,x:f.x,y:f.y,z:f.z,
+    SeededFragment{id:f.id,root:f.root,parent:f.parent,material:f.material,units:f.units,compact_scale:f.compact_scale,surface_units:f.surface_units,x:f.x,y:f.y,z:f.z,
         vx:if axis==0 {v}else{f.vx},vy:if axis==1 {v}else{f.vy},vz:if axis==2 {v}else{f.vz}}
 }
 @derive(Copy)
@@ -257,7 +277,7 @@ priv fn fragment_piece_id(next:u64)->u64 {FRAGMENT_BASE+next}
 priv fn fragment_children(parent:SeededFragment,next:u64,nx:f64,ny:f64,nz:f64)->Vec<SeededFragment> {
     let children:Vec<SeededFragment>=Vec.with_capacity(8)
     let units=parent.units/2
-    let e=units.to_f64()/16.0
+    let e=seeded_fragment_edge(parent)*0.5
     // Ordinary mining supplies a bounded external separation impulse.
     // Opposite octants receive opposite deviations; the common outward
     // component is tool work, not spontaneous energy/momentum creation.
@@ -266,7 +286,8 @@ priv fn fragment_children(parent:SeededFragment,next:u64,nx:f64,ny:f64,nz:f64)->
         let sx=if a==0 {-0.32}else{0.32}
         let sy=if b==0 {-0.32}else{0.32}
         let sz=if c==0 {-0.32}else{0.32}
-        children.push(SeededFragment{id:fragment_piece_id(next+i),root:parent.root,parent:parent.id,material:parent.material,units,
+        children.push(SeededFragment{id:fragment_piece_id(next+i),root:parent.root,parent:parent.id,material:parent.material,units,compact_scale:parent.compact_scale,
+            surface_units:if parent.surface_units.is_some() && c==1 {.Some(units*units)}else{.None},
             x:parent.x+a.to_f64()*e,y:parent.y+b.to_f64()*e,z:parent.z+c.to_f64()*e,
             vx:std.num.max(-20.0,std.num.min(20.0,parent.vx+nx*0.6+sx)),
             vy:std.num.max(-20.0,std.num.min(20.0,parent.vy+ny*0.6+sy)),
@@ -290,6 +311,18 @@ priv fn fragment_soil_surface_clear(s:SeededSession,c:Cell)->bool {
     if c.material!=8 {return true}
     ecology_record(s.ecology,c.id).is_none()
 }
+// Region-wide atom refinement stays restricted to unmodified dry matter.
+// Ordinary fracture can transfer a non-burning soil surface to live
+// clod owners. Never silently delete a reactive layer or moisture.
+priv fn fragment_soil_surface_admit(s:SeededSession,c:Cell,x:u64,y:u64,z:u64)->bool {
+    if c.material!=8 {return true}
+    let .Some(i)=ecology_record(s.ecology,c.id) else {return true}
+    let r=s.ecology.records[i]
+    !r.detached && !r.burning && r.x==x && r.y==y && r.z==z && r.burn_remainder_ms==0 &&
+        s.ecology.revision<THERMAL_LEDGER_LIMIT.to_u64() && !fragment_cell_overlap(s,x,y,z) &&
+        !seeded_liquid_overlap_cell(s,x,y,z) && !vapor_marker_in_cell(s,x,y,z)
+}
+
 priv fn seeded_fragment_break_dry(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,nx:f64,ny:f64,nz:f64)->bool {
     if s.world.next_id>FRAGMENT_BASE || id==0 || (id<FRAGMENT_BASE && z==0) || s.world.dirty_version>=9223372036854775807 || s.fragments.next>4611686018427387895 ||
         !(std.f64.abs(nx)+std.f64.abs(ny)+std.f64.abs(nz)==1.0) {return false}
@@ -313,13 +346,26 @@ priv fn seeded_fragment_break_dry(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,n
         // soil transaction must first move all real retained water owners.
         // Legacy representative moisture and surface ecology remain guarded.
         if c.id!=id || !fragment_material(c.material) || (c.heat_mj!=0 && !s.world.metric_heat) || c.moisture_mg!=0 ||
-            (c.material==8 && seeded_metric_water_count(s,id)>0) || !fragment_soil_surface_clear(s,c) {return false}
+            (c.material==8 && seeded_metric_water_count(s,id)>0) || !fragment_soil_surface_admit(s,c,x,y,z) {return false}
         let source=s.fragment_heat.from_cells_mj+c.heat_mj
         if c.heat_mj!=0 && (s.fragment_heat.events>=THERMAL_LEDGER_LIMIT.to_u64() || source< -THERMAL_LEDGER_LIMIT || source>THERMAL_LEDGER_LIMIT) {return false}
-        let parent=SeededFragment{id,root:id,parent:0,material:c.material,units:8,x:x.to_f64()*0.5,y:y.to_f64()*0.5,z:z.to_f64()*0.5,vx:0.0,vy:0.0,vz:0.0}
+        let surface:Option<u64>=if c.material==8 {ecology_record(s.ecology,id)}else{.None}
+        let scale:Option<f64>=if surface is .Some(i) {fragment_scale(s.ecology.records[i].depression_um)}else{.None}
+        let offset=0.25*(1.0-(scale ?? 1.0))
+        // Compacted bulk material breaks into eight smaller cubic clods.
+        // Center in x/y, keep its base; the redistributed cube envelope
+        // may occupy previously depressed space, preflighted above.
+        let parent=SeededFragment{id,root:id,parent:0,material:c.material,units:8,compact_scale:scale,
+            surface_units:if surface.is_some() {.Some(64u64)}else{.None},
+            x:x.to_f64()*0.5+offset,y:y.to_f64()*0.5+offset,z:z.to_f64()*0.5,vx:0.0,vy:0.0,vz:0.0}
         let pieces=fragment_children(parent,s.fragments.next,nx,ny,nz)
         if !fragment_heat_split_valid(pieces,c.heat_mj) || !erase(mut s.world,x,y,z) {return false}
         if c.material==8 {seeded_metric_clear_credit(mut s,c.id)}
+        if surface is .Some(i) {
+            // Single fuel/char/emissions ledger remains attached by the
+            // original root ID; actual surface-bearing clods own area.
+            let r=s.ecology.records[i];r.detached=true;s.ecology.records[i]=r;s.ecology.revision+=1
+        }
         if c.heat_mj!=0 {
             s.fragment_heat.from_cells_mj=source
             fragment_heat_split(mut s.fragment_heat,id,pieces,c.heat_mj)
@@ -340,7 +386,7 @@ priv fn seeded_fragment_break_dry(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,n
 priv fn seeded_fragment_break_wet_soil(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,nx:f64,ny:f64,nz:f64)->bool {
     if z==0 || s.fragments.pieces.len()+8>FRAGMENT_LIMIT || s.fragments.roots.len()>=FRAGMENT_LIMIT/8 {return false}
     let .Some(c)=get(s.world,x,y,z) else {return false}
-    if c.id!=id || c.material!=8 || c.moisture_mg!=0 || !fragment_soil_surface_clear(s,c) {return false}
+    if c.id!=id || c.material!=8 || c.moisture_mg!=0 || !fragment_soil_surface_admit(s,c,x,y,z) {return false}
     let .Some(p)=s.liquid else {return false}
     if !liquid_resident(s,p.bounds) || !seeded_liquid_patch_contains(s,x,y,z) {return false}
     let ids:Vec<u64>=[]
@@ -383,6 +429,7 @@ pub fn seeded_fragment_collect_root(mut s:SeededSession,id:u64,px:f64,py:f64,pz:
     let keep:Vec<SeededFragment>=[]
     for f in s.fragments.pieces {
         if f.root!=root {keep.push(f);continue}
+        if f.surface_units.is_some() {return .None}
         let e=seeded_fragment_edge(f)*0.5
         let dx=f.x+e-px;let dy=f.y+e-py;let dz=f.z+e-pz
         if !fragment_resident(s.world,f) || dx*dx+dy*dy+dz*dz>reach*reach || f.material!=material {return .None}
@@ -447,14 +494,16 @@ pub struct SeededFragmentStats {
     pub ticks:u64
 }
 pub fn seeded_fragment_stats(s:SeededSession)->SeededFragmentStats {
-    let units=0u64;let mass=0.0
+    let units=0u64;let mass=0.0;let volume=0.0
     let catalog=vloodx.materials.defaults()
     for f in s.fragments.pieces {
         units+=fragment_root_volume(f)
+        let e=seeded_fragment_edge(f)
+        volume+=if f.compact_scale.is_some() {e*e*e}else{fragment_root_volume(f).to_f64()/4096.0}
         if catalog.get(f.material.to_u16()) is .Some(m) {mass+=fragment_root_volume(f).to_f64()/4096.0*m.density_g_m3.to_f64()/1000.0}
     }
     SeededFragmentStats{roots:s.fragments.roots.len(),pieces:s.fragments.pieces.len(),volume_units:units,
-        volume_m3:units.to_f64()/4096.0,mass_kg:mass,ticks:s.fragments.ticks}
+        volume_m3:volume,mass_kg:mass,ticks:s.fragments.ticks}
 }
 priv fn fragment_state_valid(s:SeededSession)->bool {
     let a=s.fragments
@@ -465,9 +514,22 @@ priv fn fragment_state_valid(s:SeededSession)->bool {
         if r.id==0 || r.id>=s.world.next_id || !fragment_material(r.material) || !in_bounds(s.world,r.x,r.y,r.z) {return false}
         if get(s.world,r.x,r.y,r.z) is .Some(c) {if c.id==r.id {return false}}
         for j in 0..i {if a.roots[j].id==r.id {return false}}
-        let total=0u64
-        for f in a.pieces {if f.root==r.id {if f.material!=r.material {return false};total+=fragment_root_volume(f)}}
+        let total=0u64;let surfaces=0u64;let extended=false
+        for f in a.pieces {if f.root==r.id {
+            if f.material!=r.material {return false}
+            total+=fragment_root_volume(f)
+            surfaces+=f.surface_units ?? 0
+            if f.compact_scale.is_some() || f.surface_units.is_some() {extended=true}
+        }}
         if total!=512 {return false}
+        if !extended && r.material==8 && ecology_record(s.ecology,r.id).is_some() {return false}
+        if extended {
+            let .Some(i)=ecology_record(s.ecology,r.id) else {return false}
+            let e=s.ecology.records[i]
+            if r.material!=8 || !e.detached || e.burning || e.x!=r.x || e.y!=r.y || e.z!=r.z || surfaces!=64 {return false}
+            let scale=fragment_scale(e.depression_um)
+            for f in a.pieces {if f.root==r.id && f.compact_scale!=scale {return false}}
+        }
     }
     for i in 0..a.pieces.len() {
         let f=a.pieces[i]
@@ -597,10 +659,11 @@ test "native dry sand asphalt soil and leaf mining preserves catalog material vo
     assert !fragment_material(3) && !fragment_material(13)
 }
 
-test "native soil fracture rejects deformed ecology and representative moisture without deleting either" {
+test "native soil fracture rejects burning ecology and representative moisture without deleting either" {
     let .Some(s)=player_fixture() else {assert false;return}
     assert seeded_session_put(mut s,4,4,4,8) && seeded_session_put(mut s,9,9,4,8)
     assert seeded_session_footfall(mut s,4,4,4)
+    assert seeded_session_ignite(mut s,4,4,4)
     assert add_moisture(mut s.world,9,9,4,100)
     let .Some(a)=get(s.world,4,4,4) else {assert false;return}
     let .Some(b)=get(s.world,9,9,4) else {assert false;return}

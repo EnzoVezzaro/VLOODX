@@ -1592,6 +1592,57 @@ def verify_live_liquid_expand_stream(server,sdk):
     finally:
         c.close()
 
+def verify_native_compacted_clods(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for (x,y,z),cell in native_resident_cells(export(c,"checkpoint_prepare")).items():
+            if z:c.tool("erase",x=x,y=y,z=z,id=str(cell["id"]))
+        xyz=dict(x=7,y=7,z=4);c.tool("put",**xyz,material=8);root=c.tool("inspect",**xyz)["id"]
+        initial=export(c,"checkpoint_prepare")
+        for _ in range(14):c.tool("footfall",**xyz)
+        r=c.tool("fragment_break",**xyz,id=root,normal=[1,0,0])
+        assert r["mass_kg"]==162.5 and abs(r["volume_m3"]-.12)<1e-12
+        ids=[str(9223372036854775808+i) for i in range(5,9)]
+        c.tool("clod_surface",id=str(9223372036854775809),fail=True)
+        surfaces=[c.tool("clod_surface",id=k) for k in ids]
+        assert sum(x["fuel_mg"] for x in surfaces)==100 and sum(x["surface_units"] for x in surfaces)==64
+        r=c.tool("fragment_break",x=0,y=0,z=0,id=ids[-1],normal=[0,0,1])
+        assert r["pieces"]==15 and r["mass_kg"]==162.5
+        for _ in range(120):c.tool("fragment_step")
+        final=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(final)["payload"])["version"]==13
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,result,*args):
+                fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            footfall=bind("vloodx_seeded_footfall",C.c_uint32,U,U,U,U)
+            split=bind("vloodx_seeded_fragment_break",C.c_uint32,U,U,U,U,U,C.c_double,C.c_double,C.c_double)
+            surface=bind("vloodx_seeded_clod_surface",U,U,U,P,N)
+            step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                for _ in range(14):assert footfall(h,7,7,4)==1
+                assert split(h,7,7,4,int(root),1,0,0)==1
+                for k,expected in zip(ids,surfaces):
+                    n=surface(h,int(k),None,0);assert n>0
+                    out=(C.c_uint8*n)();assert surface(h,int(k),out,n)==n and json.loads(bytes(out))==expected
+                assert split(h,0,0,0,int(ids[-1]),0,0,1)==1
+                for _ in range(120):assert step(h)==1
+                n=save(h,None,0);out=(C.c_uint8*n)()
+                assert save(h,out,n)==n and bytes(out).decode("ascii")==final
+                print("PASS native compacted clods C/MCP exact surface ownership and V13 checkpoint",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -1614,6 +1665,7 @@ def main():
     verify_depressed_soil_contact(args.server,args.sdk)
     verify_native_ambient_wind(args.server,args.sdk)
     verify_native_atmospheric_rain(args.server,args.sdk)
+    verify_native_compacted_clods(args.server,args.sdk)
     verify_liquid_thermal(args.server,args.sdk)
     verify_water_phase(args.server,args.sdk)
     verify_vapor_phase(args.server,args.sdk)
