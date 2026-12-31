@@ -113,6 +113,7 @@ class SeededWorld:
         self.stats_native = bind("vloodx_seeded_stats", H, H, P(H), N)
         self.plan_native = bind("vloodx_seeded_region_plan", H, H, *([H] * 6), P(B), N)
         self.switch_native = bind("vloodx_seeded_region_switch", H, H, c.c_char_p, N, P(B), N)
+        self.render_rgb = bind("vloodx_seeded_perspective_rgb_v1", H, H, U, U, P(D), N, U, P(B), N, P(H), N)
         self.render_quality = bind("vloodx_seeded_perspective_render_quality_v2", H, H, U, U, P(D), N, U, P(H), N, P(H), N)
         self.render_native = bind("vloodx_seeded_perspective_render", H, H, U, U, P(D), N, P(H), N, P(H), N)
         self.player_probe_native = bind("vloodx_seeded_player_probe", U, H, D, D, D)
@@ -363,6 +364,17 @@ class SeededWorld:
             raise
 
     def frame(self, width, height, camera, quality=6):
+        self._ensure_live()
+        n = width * height * 3
+        if len(self._rgb) != n:
+            self._rgb = bytearray(n)
+        pixels = (B * n).from_buffer(self._rgb)
+        meta = (H * 6)()
+        if self.render_rgb(self.handle, width, height, (D * 12)(*camera), 12, quality, pixels, n, meta, 6) != n:
+            raise RuntimeError("Native RGB perspective failed")
+        return self._rgb, tuple(meta)
+
+    def frame_reference(self, width, height, camera, quality=6):
         self._ensure_live()
         n = width * height * 6
         if len(self._words) != n:

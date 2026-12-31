@@ -191,3 +191,8 @@ survey remains available without `--walk`. Unknown frontiers stop travel
 without acting as real ground. The host preloads a window containing the
 entire player before attempting a boundary crossing. This is a bounded
 dry controller, not a fluid/swimming or rigid-body contact model.
+
+The survey requests packed native RGB24 directly, with no full-frame geometry
+allocation or byte swizzle in the normal display path. Exact native picking
+remains separate. At 1920 × 1080 this changes the frame receipt from 99,532,800
+bytes to 6,220,800 bytes. The original six-word audit API remains available.

@@ -187,6 +187,18 @@ int main(void) {
     assert(vloodx_seeded_perspective_render_quality_v2(c,640,360,camera,12,6,large,large_words,large_meta,6)==large_words);
     assert(vloodx_seeded_perspective_render_quality_v2(c,640,360,camera,12,6,reference,large_words+1,ref_meta,6)==large_words);
     assert(reference[large_words]==UINT64_C(0x123456789abcdef0) && memcmp(large,reference,large_words*sizeof *large)==0 && memcmp(large_meta,ref_meta,sizeof large_meta)==0);
+    const uint64_t rgb_n=640*360*3;
+    uint8_t *rgb=malloc(rgb_n),sentinel=123;
+    uint64_t rgb_meta[6]={99,99,99,99,99,99};
+    assert(rgb);
+    assert(vloodx_seeded_perspective_rgb_v1(c,640,360,camera,12,6,&sentinel,1,rgb_meta,6)==rgb_n && sentinel==123 && rgb_meta[0]==99);
+    assert(vloodx_seeded_perspective_rgb_v1(c,640,360,camera,12,6,rgb,rgb_n,rgb_meta,6)==rgb_n);
+    assert(memcmp(rgb_meta,large_meta,sizeof rgb_meta)==0);
+    for(uint64_t i=0;i<rgb_n/3;i++){
+        uint64_t color=large[i*6];
+        assert(rgb[i*3]==(uint8_t)(color>>16) && rgb[i*3+1]==(uint8_t)(color>>8) && rgb[i*3+2]==(uint8_t)color);
+    }
+    free(rgb);
     free(large);free(reference);
     assert(vloodx_session_release(ctx,c));
     const uint64_t walker=vloodx_session_seeded_create(ctx,7,32,16,16,2,0,0,0,0,0,0);

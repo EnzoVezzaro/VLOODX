@@ -70,6 +70,8 @@ def main():
             before=w.checkpoint()
             pixels, meta=w.frame(5,3,camera)
             rgb=bytes(pixels)
+            reference, reference_meta=w.frame_reference(5,3,camera)
+            assert rgb==bytes(reference) and meta==reference_meta
             assert len(rgb)==45 and meta[3]>0
             hit, geometry=w.pick(5,3,camera,2,1)
             assert hit[0]==1 and w.inspect(hit[1:4])[0]==hit[4]

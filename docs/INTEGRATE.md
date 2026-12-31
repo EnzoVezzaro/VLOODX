@@ -439,3 +439,9 @@ mixed-material physics or an unlimited active world. See
 and the [external C consumer](../examples/sdk/seeded_consumer.c).
 
 The seeded C SDK also exposes `vloodx_seeded_player_put`: provide the current caller-owned feet pose and target cell; one native session operation rejects occupied, unavailable or player-overlapping placement. Rejected edits leave the checkpoint unchanged. Moving granular matter does not yet have reciprocal player contact.
+
+For display only, `vloodx_seeded_perspective_rgb_v1` writes exactly three
+RGB bytes per pixel into a caller-owned buffer, with the same six aggregate
+metadata words and quality flags as the full frame. A short buffer returns
+the required byte count without writing. Use the original full geometry
+API for audit/depth/identity frames or the native pick call for selection.
