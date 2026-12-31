@@ -50,7 +50,23 @@ pub fn seeded_player_put(mut s:SeededSession,px:f64,py:f64,pz:f64,x:u64,y:u64,z:
     seeded_session_put(mut s,x,y,z,material)
 }
 priv fn player_approach(a:f64,b:f64)->f64 {a+std.num.max(-0.2,std.num.min(0.2,b-a))}
+// The box moves less than one lattice cell along each axis. A clear start
+// and blocked endpoint can add exactly one new layer on that axis. Within
+// the fixed orthogonal footprint, that layer is either wholly clear for
+// the player or obstructed. The reference bisection therefore changes its
+// answer at the same floor/ceil transition as the original overlap query.
+// Keep the exact bisection arithmetic and fallback for other geometries.
+priv fn player_leading_index(value:f64,axis:u64,positive:bool)->f64 {
+    if positive {((value+if axis==2 {1.8}else{0.28})*2.0).ceil()}
+    else {((value-if axis==2 {0.0}else{0.28})*2.0).floor()}
+}
 pub fn seeded_player_step(s:SeededSession,state:SeededPlayerState,dx:f64,dy:f64,jump:bool,sprint:bool)->Option<SeededPlayerState> {
+    player_step_impl(s,state,dx,dy,jump,sprint,true)
+}
+pub fn seeded_player_step_reference(s:SeededSession,state:SeededPlayerState,dx:f64,dy:f64,jump:bool,sprint:bool)->Option<SeededPlayerState> {
+    player_step_impl(s,state,dx,dy,jump,sprint,false)
+}
+priv fn player_step_impl(s:SeededSession,state:SeededPlayerState,dx:f64,dy:f64,jump:bool,sprint:bool,fast:bool)->Option<SeededPlayerState> {
     if !player_position_valid(state.x,state.y,state.z) || !std.f64.is_finite(dx) || !std.f64.is_finite(dy) || dx*dx+dy*dy>1.000001 ||
         !std.f64.is_finite(state.vx) || !std.f64.is_finite(state.vy) || !std.f64.is_finite(state.vz) ||
         std.f64.abs(state.vx)>6.0 || std.f64.abs(state.vy)>6.0 || std.f64.abs(state.vz)>20.0 {return .None}
@@ -73,10 +89,16 @@ pub fn seeded_player_step(s:SeededSession,state:SeededPlayerState,dx:f64,dy:f64,
         let hit=seeded_player_overlap(s,pos[0],pos[1],pos[2])
         if hit!=0 {
             let lo=0.0;let hi=1.0
+            let start_layer=player_leading_index(start,axis,delta>0.0)
+            let end_layer=player_leading_index(pos[axis],axis,delta>0.0)
+            let one_layer=fast && delta!=0.0 && std.f64.abs(delta)<0.5 &&
+                end_layer-start_layer==(if delta>0.0 {1.0}else{-1.0})
             for _ in 0..24 {
                 let mid=(lo+hi)*0.5
                 pos[axis]=start+delta*mid
-                if seeded_player_overlap(s,pos[0],pos[1],pos[2])==0 {lo=mid}else{hi=mid}
+                let clear=if one_layer {player_leading_index(pos[axis],axis,delta>0.0)==start_layer}
+                    else {seeded_player_overlap(s,pos[0],pos[1],pos[2])==0}
+                if clear {lo=mid}else{hi=mid}
             }
             pos[axis]=start+delta*lo
             vel[axis]=0.0
@@ -179,4 +201,62 @@ test "native seeded player placement rejects body overlap and unavailable cells 
     // At z=3.5 the feet may exactly touch the top of a placed cell.
     assert seeded_player_put(mut s,2.25,3.25,3.5,4,6,6,1)
     assert seeded_player_overlap(s,2.25,3.25,3.5)==0
+}
+
+
+pub fn seeded_player_state_equal(a:SeededPlayerState,b:SeededPlayerState)->bool {
+    std.f64.to_bits(a.x)==std.f64.to_bits(b.x) && std.f64.to_bits(a.y)==std.f64.to_bits(b.y) &&
+    std.f64.to_bits(a.z)==std.f64.to_bits(b.z) && std.f64.to_bits(a.vx)==std.f64.to_bits(b.vx) &&
+    std.f64.to_bits(a.vy)==std.f64.to_bits(b.vy) && std.f64.to_bits(a.vz)==std.f64.to_bits(b.vz) &&
+    a.grounded==b.grounded && a.unavailable==b.unavailable
+}
+test "native seeded player single-layer contact matches every reference bit" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    for z in 1..6 {for y in 0..16 {
+        assert seeded_session_put(mut s,5,y,z,1)
+    }}
+    for z in 1..5 {for x in 7..14 {assert seeded_session_put(mut s,x,8,z,1)}}
+    // Ceiling and one ordinary obstacle test the opposite vertical plane.
+    for y in 1..6 {for x in 1..4 {assert seeded_session_put(mut s,x,y,6,1)}}
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    let origins:[[f64;3];6]=[[1.25,2.25,0.5],[3.75,2.25,0.5],[7.6,2.25,0.5],[1.25,2.25,1.0],[0.3,0.3,0.5],[5.0,7.7,0.5]]
+    for origin in origins {
+        let p=SeededPlayerState{x:origin[0],y:origin[1],z:origin[2],vx:0.0,vy:0.0,vz:0.0,grounded:false,unavailable:false}
+        for i in 0..1200 {
+            let dirs:[[f64;2];6]=[[1.0,0.0],[0.0,1.0],[-1.0,0.0],[0.0,-1.0],[0.0,0.0],[0.6,0.8]]
+            let d=dirs[i/100%6]
+            let jump=i%120==0
+            let sprint=i%240<120
+            let .Some(a)=seeded_player_step_reference(s,p,d[0],d[1],jump,sprint) else {assert false;return}
+            let .Some(b)=seeded_player_step(s,p,d[0],d[1],jump,sprint) else {assert false;return}
+            assert seeded_player_state_equal(a,b)
+            p=b
+        }
+    }
+    assert seeded_session_save(s)==.Some(before)
+}
+
+test "native seeded player certified contact agrees near exact lattice planes" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    for z in 1..6 {for y in 0..16 {assert seeded_session_put(mut s,5,y,z,1)}}
+    for x in 7..15 {for y in 0..16 {assert seeded_session_put(mut s,x,y,6,1)}}
+    let positions:[f64;9]=[0.28,0.280000000001,1.22,1.25,2.219999999999,2.22,3.280000000001,7.719999999999,7.72]
+    let heights:[f64;6]=[0.5,0.500000000001,1.199999999999,1.2,1.200000000001,3.5]
+    let directions:[[f64;2];5]=[[1.0,0.0],[-1.0,0.0],[0.0,1.0],[0.0,-1.0],[0.6,0.8]]
+    let vzs:[f64;3]=[-20.0,0.0,20.0]
+    let checked=0u64
+    for x in positions {for y in positions {for z in heights {
+        if seeded_player_overlap(s,x,y,z)!=0 {continue}
+        for d in directions {for vz in vzs {
+            let p=SeededPlayerState{x,y,z,vx:d[0]*6.0,vy:d[1]*6.0,vz,grounded:false,unavailable:false}
+            let a=seeded_player_step_reference(s,p,d[0],d[1],false,true)
+            let b=seeded_player_step(s,p,d[0],d[1],false,true)
+            if a is .Some(ref) {
+                let .Some(actual)=b else {assert false;return}
+                assert seeded_player_state_equal(ref,actual)
+            }else{assert b.is_none()}
+            checked+=1
+        }}
+    }}}
+    assert checked>2000
 }
