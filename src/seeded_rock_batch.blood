@@ -1,0 +1,186 @@
+namespace vloodx.chunks
+
+// One native coarse resident terrain tick. All detached components are
+// classified after ordinary granular motion, from actual geometry only.
+// No continuous acceleration, rotation, stress, or fracture law.
+@derive(std.Json)
+pub struct SeededRockBatchPlan {
+    pub components:u64
+    pub examined_cells:u64
+    pub stone_cells:u64
+    pub anchored:u64
+    pub unresolved:u64
+    pub oversized:u64
+    pub movable_components:u64
+    pub cells:Vec<SeededRockCell>
+}
+@derive(std.Json)
+pub struct SeededRockBatchStep {
+    pub tick:u64
+    pub world_version:u64
+    pub components:u64
+    pub examined_cells:u64
+    pub stone_cells:u64
+    pub anchored:u64
+    pub unresolved:u64
+    pub oversized:u64
+    pub moved_components:u64
+    pub moved_cells:u64
+}
+
+priv fn rock_batch_cell(s:SeededSession,idx:Option<SeededViewIndex>,key:u64,x0:u64,y0:u64,z0:u64,width:u64,depth:u64)->SeededViewCell {
+    if idx is .Some(i) {return SeededViewCell{material:i.material[key],id:i.ids[key]}}
+    let x=x0+key%width;let y=y0+key/width%depth;let z=z0+key/(width*depth)
+    if get(s.world,x,y,z) is .Some(c) {return SeededViewCell{material:c.material,id:c.id}}
+    SeededViewCell{material:255,id:0}
+}
+
+pub fn seeded_rock_batch_plan(s:SeededSession,max_component:u64,max_moves:u64,indexed:bool)->Option<SeededRockBatchPlan> {
+    if max_component<1 || max_component>4096 || max_moves<1 || max_moves>CHECKPOINT_CELLS {return .None}
+    let .Some(b)=s.world.window else {return .None}
+    let x0=b.x0*16;let y0=b.y0*16;let z0=b.z0*16
+    let width=std.num.min(s.world.width,(b.x1+1)*16)-x0
+    let depth=std.num.min(s.world.depth,(b.y1+1)*16)-y0
+    let height=std.num.min(s.world.height,(b.z1+1)*16)-z0
+    let plane=width*depth;let count=plane*height
+    if count<1 || count>CHECKPOINT_CELLS {return .None}
+    let idx:Option<SeededViewIndex>=.None
+    if indexed {
+        let .Some(i)=seeded_view_index(s) else {return .None}
+        idx=.Some(move i)
+    }
+    let seen=Vec.filled(count,0u8)
+    let movable:Vec<u64>=[]
+    let result=SeededRockBatchPlan{components:0,examined_cells:count,stone_cells:0,anchored:0,unresolved:0,oversized:0,movable_components:0,cells:[]}
+    let queue:Vec<u64>=[]
+    for first in 0..count {
+        if seen[first]!=0 || rock_batch_cell(s,idx,first,x0,y0,z0,width,depth).material!=1 {continue}
+        result.components+=1
+        queue.clear();queue.push(first);seen[first]=1
+        let cursor=0u64;let anchored=false;let unresolved=false
+        // Traverse oversized components to completion, so a disconnected
+        // prefix can never be falsely admitted as a small falling clump.
+        while cursor<queue.len() {
+            let k=queue[cursor];cursor+=1
+            let lx=k%width;let ly=k/width%depth;let lz=k/plane
+            let cx=x0+lx;let cy=y0+ly;let cz=z0+lz
+            if cz==0 {anchored=true}
+            for face in 0..6 {
+                if (face==0 && cx==0)||(face==1 && cx+1==s.world.width)||(face==2 && cy==0)||(face==3 && cy+1==s.world.depth)||(face==4 && cz==0)||(face==5 && cz+1==s.world.height) {continue}
+                if (face==0 && lx==0)||(face==1 && lx+1==width)||(face==2 && ly==0)||(face==3 && ly+1==depth)||(face==4 && lz==0)||(face==5 && lz+1==height) {unresolved=true;continue}
+                let n=if face==0 {k-1}else if face==1 {k+1}else if face==2 {k-width}else if face==3 {k+width}else if face==4 {k-plane}else{k+plane}
+                let m=rock_batch_cell(s,idx,n,x0,y0,z0,width,depth).material
+                if m==255 {unresolved=true;continue}
+                if m!=1 {
+                    if face==4 && m!=0 {anchored=true}
+                    continue
+                }
+                if seen[n]==0 {seen[n]=1;queue.push(n)}
+            }
+        }
+        result.stone_cells+=queue.len()
+        if anchored {result.anchored+=1}
+        if unresolved {result.unresolved+=1}
+        if queue.len()>max_component {result.oversized+=1}
+        if !anchored && !unresolved && queue.len()<=max_component {
+            if queue.len()>max_moves-movable.len() {return .None}
+            result.movable_components+=1
+            for k in queue {movable.push(k)}
+        }
+    }
+    movable.sort()
+    for k in movable {
+        let cell=rock_batch_cell(s,idx,k,x0,y0,z0,width,depth)
+        if cell.material!=1 || cell.id==0 {return .None}
+        result.cells.push(SeededRockCell{x:x0+k%width,y:y0+k/width%depth,z:z0+k/plane,id:cell.id})
+    }
+    .Some(move result)
+}
+
+pub fn seeded_rock_batch_step(mut s:SeededSession,version:u64,tick:u64,max_component:u64,max_moves:u64,indexed:bool)->Option<SeededRockBatchStep> {
+    if max_component<1 || max_component>4096 || max_moves<1 || max_moves>CHECKPOINT_CELLS || s.world.dirty_version!=version || s.world.tick!=tick || tick==std.u64.MAX {return .None}
+    if s.world.dirty_version>9223372036854775807u64-(max_moves+s.world.active_cells.len())*2 {return .None}
+    let .Some(staged)=seeded_stage_copy(s.world) else {return .None}
+    let heat=staged.heat_resident_mj;let moisture=staged.moisture_resident_mg;let occupied=staged.occupied;let next_id=staged.next_id
+    // Sand advances first; a newly blocked destination remains supported.
+    if !step_granular(mut staged) {return .None}
+    let visited:Map<u64,bool>=Map.new()
+    for k in s.visited.keys() {visited.insert(k,true)}
+    let candidate=SeededSession{recipe:s.recipe,world:move staged,visited:move visited,surface_cache:Map.new(),preview_cache:.None,rgb_hint:.None,rgb_cache:.None}
+    let .Some(plan)=seeded_rock_batch_plan(candidate,max_component,max_moves,indexed) else {return .None}
+    let no_sand=plan.cells.len()>=128 && rock_no_resident_sand(candidate.world)
+    for row in plan.cells {
+        let .Some(c)=get(candidate.world,row.x,row.y,row.z) else {return .None}
+        if c.id!=row.id || c.material!=1 || row.z==0 {return .None}
+        let ok=if no_sand {rock_move_no_sand(mut candidate.world,row.x,row.y,row.z,row.id)}else{move_cell(mut candidate.world,row.x,row.y,row.z,row.x,row.y,row.z-1)}
+        if !ok {return .None}
+    }
+    if candidate.world.heat_resident_mj!=heat || candidate.world.moisture_resident_mg!=moisture || candidate.world.occupied!=occupied || candidate.world.next_id!=next_id {return .None}
+    candidate.world.scanned+=plan.cells.len();candidate.world.last_moves+=plan.cells.len()
+    if seeded_session_save(candidate).is_none() {return .None}
+    let receipt=SeededRockBatchStep{tick:candidate.world.tick,world_version:candidate.world.dirty_version,components:plan.components,examined_cells:plan.examined_cells,stone_cells:plan.stone_cells,anchored:plan.anchored,unresolved:plan.unresolved,oversized:plan.oversized,moved_components:plan.movable_components,moved_cells:plan.cells.len()}
+    s.world=move candidate.world
+    .Some(receipt)
+}
+
+test "native seeded rock batch moves independent masses on one tick" {
+    let .Some(s)=rock_fixture() else {assert false;return}
+    for xyz in [[4u64,4,5],[4u64,4,6],[5u64,4,6],[10u64,10,8],[15u64,7,5],[7u64,7,5]] {assert seeded_session_put(mut s,xyz[0],xyz[1],xyz[2],1)}
+    assert seeded_session_put(mut s,7,7,4,8) && seeded_session_put(mut s,12,12,8,2)
+    assert add_heat(mut s.world,4,4,5,1000)
+    let .Some(a)=seeded_session_get(s,4,4,5) else {assert false;return}
+    let .Some(b)=seeded_session_get(s,10,10,8) else {assert false;return}
+    let .Some(edge)=seeded_session_get(s,15,7,5) else {assert false;return}
+    let .Some(anchor)=seeded_session_get(s,7,7,5) else {assert false;return}
+    let .Some(sand)=seeded_session_get(s,12,12,8) else {assert false;return}
+    let .Some(p)=seeded_rock_batch_plan(s,8,8,true) else {assert false;return}
+    let .Some(q)=seeded_rock_batch_plan(s,8,8,false) else {assert false;return}
+    assert std.json.encode(p)==std.json.encode(q) && p.movable_components==2 && p.cells.len()==4
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let stats=seeded_session_stats(s)
+    assert seeded_rock_batch_step(mut s,stats.dirty_version,stats.tick,8,3,true).is_none() && seeded_session_save(s)==.Some(cp.clone())
+    let .Some(other)=seeded_session_load(cp) else {assert false;return}
+    let .Some(out)=seeded_rock_batch_step(mut s,stats.dirty_version,stats.tick,8,8,true) else {assert false;return}
+    let .Some(ref)=seeded_rock_batch_step(mut other,stats.dirty_version,stats.tick,8,8,false) else {assert false;return}
+    assert std.json.encode(out)==std.json.encode(ref) && out.moved_cells==4 && out.moved_components==2 && out.tick==stats.tick+1
+    assert seeded_session_save(s)==seeded_session_save(other)
+    let .Some(aa)=seeded_session_get(s,4,4,4) else {assert false;return}
+    assert aa.id==a.id && aa.heat_mj==a.heat_mj
+    let .Some(bb)=seeded_session_get(s,10,10,7) else {assert false;return}
+    assert bb.id==b.id
+    assert seeded_session_get(s,15,7,5)==.Some(edge) && seeded_session_get(s,7,7,5)==.Some(anchor)
+    let .Some(ss)=seeded_session_get(s,12,12,7) else {assert false;return}
+    assert ss.id==sand.id
+    assert seeded_session_stats(s).last_moves==5 && thermal_stats(s.world).residual_heat_mj==0
+}
+
+test "native seeded batch reclassifies support after ordinary granular motion" {
+    let .Some(s)=rock_fixture() else {assert false;return}
+    assert seeded_session_put(mut s,4,4,5,1) && seeded_session_put(mut s,3,4,4,8) && seeded_session_put(mut s,3,4,5,2)
+    let .Some(stone)=seeded_session_get(s,4,4,5) else {assert false;return}
+    let .Some(grain)=seeded_session_get(s,3,4,5) else {assert false;return}
+    let st=seeded_session_stats(s)
+    let .Some(p)=seeded_rock_batch_plan(s,8,8,true) else {assert false;return}
+    assert p.cells.len()==1
+    let .Some(r)=seeded_rock_batch_step(mut s,st.dirty_version,st.tick,8,8,true) else {assert false;return}
+    assert r.moved_cells==0 && r.tick==st.tick+1
+    assert seeded_session_get(s,4,4,5)==.Some(stone)
+    let .Some(g)=seeded_session_get(s,4,4,4) else {assert false;return}
+    assert g.id==grain.id
+}
+
+test "native rock batch never moves an oversized component prefix" {
+    let .Some(s)=rock_fixture() else {assert false;return}
+    for x in 4..9 {assert seeded_session_put(mut s,x,4,8,1)}
+    assert seeded_session_put(mut s,10,10,8,1)
+    let .Some(large)=seeded_session_get(s,4,4,8) else {assert false;return}
+    let .Some(small)=seeded_session_get(s,10,10,8) else {assert false;return}
+    let .Some(p)=seeded_rock_batch_plan(s,2,16,true) else {assert false;return}
+    let .Some(q)=seeded_rock_batch_plan(s,2,16,false) else {assert false;return}
+    assert std.json.encode(p)==std.json.encode(q) && p.oversized>=1 && p.movable_components==1 && p.cells.len()==1
+    let st=seeded_session_stats(s)
+    let .Some(r)=seeded_rock_batch_step(mut s,st.dirty_version,st.tick,2,16,true) else {assert false;return}
+    assert r.moved_cells==1 && seeded_session_get(s,4,4,8)==.Some(large)
+    let .Some(d)=seeded_session_get(s,10,10,7) else {assert false;return}
+    assert d.id==small.id
+}
