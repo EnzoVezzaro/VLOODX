@@ -766,6 +766,78 @@ def verify_liquid_thermal(server,sdk):
     finally:
         c.close()
 
+def verify_water_phase(server,sdk):
+    c=Client(server); replay=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(5,11):
+            for x in range(5,11):
+                for z in range(4,10):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=1)
+        c.tool("put",x=7,y=7,z=7,material=3)
+        assert c.tool("liquid_open",bounds=b)["mass_kg"]==125
+        pid=13835058055282163713;freeze=-6526250000;latent=5218750000
+        original=export(c,"checkpoint_prepare")
+        c.tool("liquid_heat",id=str(pid),delta_mj=-2000000000,fail=True)
+        assert export(c,"checkpoint_prepare")==original
+        c.tool("liquid_heat",id=str(pid),delta_mj=freeze)
+        frozen=c.tool("liquid_phase",id=str(pid))
+        assert frozen["phase"]==13 and frozen["mass_kg"]==15.625 and frozen["temperature_mc"]==0
+        assert abs(frozen["volume_m3"]*917-15.625)<1e-9
+        frozen_cp=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(frozen_cp)["payload"])["version"]==9
+        import_data(replay,"checkpoint",frozen_cp)
+        assert replay.tool("liquid_phase",id=str(pid))==frozen and export(replay,"checkpoint_prepare")==frozen_cp
+        c.tool("liquid_heat",id=str(pid),delta_mj=latent-1)
+        nsteps=0
+        for _ in range(240):
+            c.tool("liquid_step");nsteps+=1
+            if nsteps%12==0:
+                c.tool("liquid_thermal_step",dt_ms=100)
+                if c.tool("liquid_phase",id=str(pid))["phase"]==3: break
+        thawed=c.tool("liquid_phase",id=str(pid))
+        stats=c.tool("liquid_thermal_stats")
+        assert thawed["phase"]==3 and thawed["mass_kg"]==15.625
+        assert stats["total_energy_mj"]==-1307500001 and stats["residual_mj"]==0
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            heat=bind("vloodx_seeded_liquid_heat",C.c_uint32,U,U,C.c_int64)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            phase=bind("vloodx_seeded_liquid_phase",U,U,U,P,N)
+            receipt=bind("vloodx_seeded_liquid_thermal_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=original.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                def read(fn,*a):
+                    length=fn(h,*a,None,0);buf=(C.c_uint8*length)()
+                    assert length and fn(h,*a,buf,length)==length
+                    return bytes(buf).decode("ascii")
+                assert heat(h,pid,-2000000000)==0 and read(save)==original
+                assert heat(h,pid,freeze)==1 and read(save)==frozen_cp
+                assert json.loads(read(phase,pid))==frozen and heat(h,pid,latent-1)==1
+                n=(U*1)()
+                for k in range(1,nsteps+1):
+                    assert step(h)==1
+                    if k%12==0: assert thermal(h,100,n,1)==1
+                assert json.loads(read(phase,pid))==thawed and json.loads(read(receipt))==stats and read(save)==final
+                print(f"PASS native V9 phase C/MCP exact freeze, {nsteps} actual ticks, thermal contact thaw, checkpoint and conserved latent energy")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close();replay.close()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -776,6 +848,7 @@ def main():
     verify_liquid_expansion(args.server,args.sdk)
     verify_liquid_reframe(args.server,args.sdk)
     verify_liquid_thermal(args.server,args.sdk)
+    verify_water_phase(args.server,args.sdk)
     first = Client(args.server)
     second = None
     try:
