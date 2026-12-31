@@ -157,12 +157,13 @@ def sdk_rock_relax(path,packet,probe,x,y,z):
             return bytes(out).decode("ascii")
         assert text(save,h)==packet
         sid=int(probe["seed_id"]);v=int(probe["world_version"]);t=int(probe["tick"])
-        actual=json.loads(text(inspect,h,x,y,z,sid,8))
+        count=len(probe["cells"]);bound=max(8,count)
+        actual=json.loads(text(inspect,h,x,y,z,sid,bound))
         assert actual["can_relax"] and [str(c["id"]) for c in actual["cells"]]==[c["id"] for c in probe["cells"]]
-        assert relax(h,x,y,z,sid,v,t,8,None,0)==4 and text(save,h)==packet
+        assert relax(h,x,y,z,sid,v,t,bound,None,0)==4 and text(save,h)==packet
         out=(U*4)()
-        assert relax(h,x,y,z,sid,v+1,t,8,out,4)==0 and text(save,h)==packet
-        assert relax(h,x,y,z,sid,v,t,8,out,4)==4 and out[2]==3 and out[3]==sid
+        assert relax(h,x,y,z,sid,v+1,t,bound,out,4)==0 and text(save,h)==packet
+        assert relax(h,x,y,z,sid,v,t,bound,out,4)==4 and out[2]==count and out[3]==sid
         return text(save,h)
     finally:
         assert destroy(ctx)==1
@@ -312,6 +313,28 @@ def main():
             print("PASS exact managed C SDK checkpoint and continuation.")
         first.tool("close",sha256=digest(final))
         assert first.tool("status")["active"] is False
+        # Large actual stone component crosses the adaptive threshold;
+        # no resident granular material exists, so neighbor sand wake is
+        # provably vacuous. Verify the public transaction through both
+        # native hosts, not just an internal fixture.
+        high=dict(x0=4095,y0=4095,z0=24,x1=4095,y1=4095,z1=24)
+        first.tool("create",recipe=recipe,bounds=high,max_chunks=2)
+        for z in range(390,398):
+            for y in range(65524,65532):
+                for x in range(65524,65532):
+                    first.tool("put",x=x,y=y,z=z,material=1)
+        large_id=first.tool("inspect",x=65524,y=65524,z=390)["id"]
+        large=first.tool("rock_probe",x=65524,y=65524,z=390,id=large_id,max_cells=512)
+        assert len(large["cells"])==512 and large["can_relax"]
+        before_large=export(first,"checkpoint_prepare")
+        r=first.tool("rock_relax",x=65524,y=65524,z=390,id=large_id,max_cells=512,world_version=large["world_version"],tick=large["tick"])
+        assert r["moved"]==512
+        after_large=export(first,"checkpoint_prepare")
+        if args.sdk:
+            assert sdk_rock_relax(args.sdk,before_large,large,65524,65524,390)==after_large
+        assert first.tool("inspect",x=65524,y=65524,z=389)["id"]==large_id
+        first.tool("close",sha256=digest(after_large))
+        print("PASS native adaptive stone query and whole mass 512-cell C/MCP parity",digest(after_large))
         print("PASS native seeded MCP: real edits, stale rejection, cold page round-trip, chunked checkpoint, fresh process and deterministic continuation",digest(final))
     finally:
         if second:
