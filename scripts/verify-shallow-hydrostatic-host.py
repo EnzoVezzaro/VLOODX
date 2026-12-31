@@ -100,7 +100,7 @@ try:
         with MCP() as m:
             tools=m.req('tools/list',{})['result']['tools'];schema=next(t['inputSchema'] for t in tools if t['name']=='vloodx_world')
             assert {'shallow_create_hydrostatic_pool','shallow_hydrostatic_body'}<=set(schema['properties']['op']['enum'])
-            assert len(tools)==16 and len(schema['properties']['op']['enum'])==93
+            assert len(tools)==17 and any(t['name']=='vloodx_seeded' for t in tools) and len(schema['properties']['op']['enum'])==93
             assert schema['properties']['hydrostatic_case_id']['minimum']==0 and schema['properties']['hydrostatic_case_id']['maximum']==3
             assert schema['properties']['grid_cells']['maxItems']==512
             assert 'kind7' in next(c['limit'] for c in m.call('vloodx_capabilities')['tools'] if c['tool']=='vloodx_world')
