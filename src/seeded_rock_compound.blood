@@ -91,10 +91,24 @@ priv fn rock_metric_overlap(q:SeededRockAabb,x:u64,y:u64,z:u64,nx:u64,ny:u64,nz:
     q.lo.x<(x+nx).to_f64()*0.5 && q.hi.x>x.to_f64()*0.5 && q.lo.y<(y+ny).to_f64()*0.5 && q.hi.y>y.to_f64()*0.5 && q.lo.z<(z+nz).to_f64()*0.5 && q.hi.z>z.to_f64()*0.5
 }
 pub fn seeded_rock_overlap_batch(s:SeededSession,x:u64,y:u64,z:u64,id:u64,max_cells:u64,max_boxes:u64,queries:Vec<SeededRockAabb>)->Option<SeededRockOverlapBatch> {
+    seeded_rock_overlap_impl(s,x,y,z,id,max_cells,max_boxes,queries,true)
+}
+// Existing exact compound scan, retained for matched benchmarks.
+pub fn seeded_rock_overlap_boxes_reference(s:SeededSession,x:u64,y:u64,z:u64,id:u64,max_cells:u64,max_boxes:u64,queries:Vec<SeededRockAabb>)->Option<SeededRockOverlapBatch> {
+    seeded_rock_overlap_impl(s,x,y,z,id,max_cells,max_boxes,queries,false)
+}
+priv fn seeded_rock_overlap_impl(s:SeededSession,x:u64,y:u64,z:u64,id:u64,max_cells:u64,max_boxes:u64,queries:Vec<SeededRockAabb>,adaptive:bool)->Option<SeededRockOverlapBatch> {
     if queries.len()==0 || queries.len()>4096 {return .None}
     for q in queries {if !valid_rock_query(q) {return .None}}
     let .Some(shape)=seeded_rock_shape(s,x,y,z,id,max_cells,max_boxes) else {return .None}
     if shape.unresolved {return .None}
+    if adaptive && rock_prefix_prefer(shape,queries) {
+        if rock_prefix_shape(shape) is .Some(prefix) {
+            let hits:Vec<bool>=Vec.with_capacity(queries.len())
+            for q in queries {hits.push(rock_prefix_overlap(prefix,q))}
+            return .Some(SeededRockOverlapBatch{world_version:shape.world_version,tick:shape.tick,seed_id:shape.seed_id,cells:shape.cells,boxes:shape.boxes.len(),overlaps:move hits})
+        }
+    }
     let hits:Vec<bool>=Vec.with_capacity(queries.len())
     for q in queries {
         let overlap=false
@@ -234,4 +248,130 @@ test "native stone compound verifies mixed geometry and rejects invalid metric q
     assert seeded_rock_queries([0.0,0.0,0.0,0.0,1.0,1.0]).is_none()
     assert seeded_rock_queries([0.0,0.0,0.0,1.0,1.0]).is_none()
     assert seeded_rock_queries([0.0,0.0,0.0,1.0,1.0,1.0]).is_some()
+}
+// Derived bounded summed-volume table. Only exact compound cells are set;
+// no occupancy from unrelated material/neighboring regions is included.
+priv struct RockPrefix {
+    x0:u64
+    y0:u64
+    z0:u64
+    x1:u64
+    y1:u64
+    z1:u64
+    nx:u64
+    ny:u64
+    nz:u64
+    sums:Vec<i64>
+}
+// Conservative estimated work gate: keep small or simple groups on the
+// original direct scan. The prefix cap and exact construction still apply.
+priv fn rock_prefix_prefer(shape:SeededRockShape,queries:Vec<SeededRockAabb>)->bool {
+    if shape.boxes.len()<32 || queries.len()<256 || shape.boxes.len()*queries.len()<100000 {return false}
+    // The worst-case box count overestimates broad or early-hit queries.
+    // Sample 16 evenly spaced queries using the exact direct order.
+    // This is only a cost hint; it never changes any geometry result.
+    let tested=0u64
+    for i in 0..16 {
+        let q=queries[i*queries.len()/16]
+        for box in shape.boxes {
+            tested+=1
+            if rock_metric_overlap(q,box.x,box.y,box.z,box.nx,box.ny,box.nz) {break}
+        }
+    }
+    if tested<=128 {return false}
+    let x0=shape.boxes[0].x;let y0=shape.boxes[0].y;let z0=shape.boxes[0].z
+    let x1=x0+shape.boxes[0].nx;let y1=y0+shape.boxes[0].ny;let z1=z0+shape.boxes[0].nz
+    for b in shape.boxes {
+        x0=std.num.min(x0,b.x);y0=std.num.min(y0,b.y);z0=std.num.min(z0,b.z)
+        x1=std.num.max(x1,b.x+b.nx);y1=std.num.max(y1,b.y+b.ny);z1=std.num.max(z1,b.z+b.nz)
+    }
+    let volume=(x1-x0+1)*(y1-y0+1)*(z1-z0+1)
+    let work=shape.boxes.len()*queries.len()
+    volume<=131072 && work>=100000 && work>=16*volume
+}
+priv fn rock_prefix_shape(shape:SeededRockShape)->Option<RockPrefix> {
+    if shape.unresolved || shape.boxes.len()==0 {return .None}
+    let x0=shape.boxes[0].x;let y0=shape.boxes[0].y;let z0=shape.boxes[0].z
+    let x1=x0+shape.boxes[0].nx;let y1=y0+shape.boxes[0].ny;let z1=z0+shape.boxes[0].nz
+    for b in shape.boxes {
+        x0=std.num.min(x0,b.x);y0=std.num.min(y0,b.y);z0=std.num.min(z0,b.z)
+        x1=std.num.max(x1,b.x+b.nx);y1=std.num.max(y1,b.y+b.ny);z1=std.num.max(z1,b.z+b.nz)
+    }
+    let nx=x1-x0+1;let ny=y1-y0+1;let nz=z1-z0+1
+    if nx*ny*nz>131072 {return .None}
+    let plane=nx*ny
+    let sum:Vec<i64>=Vec.filled(plane*nz,0i64)
+    for b in shape.boxes {for z in b.z..b.z+b.nz {for y in b.y..b.y+b.ny {for x in b.x..b.x+b.nx {
+        let i=(z-z0+1)*plane+(y-y0+1)*nx+x-x0+1
+        if sum[i]!=0 {return .None}
+        sum[i]=1
+    }}}}
+    // Three unit-stride partial passes; each prefix includes [0,x),[0,y),[0,z) in source cells.
+    for z in 1..nz {for y in 1..ny {for x in 1..nx {
+        let i=z*plane+y*nx+x;sum[i]+=sum[i-1]
+    }}}
+    for z in 1..nz {for y in 1..ny {for x in 1..nx {
+        let i=z*plane+y*nx+x;sum[i]+=sum[i-nx]
+    }}}
+    for z in 1..nz {for y in 1..ny {for x in 1..nx {
+        let i=z*plane+y*nx+x;sum[i]+=sum[i-plane]
+    }}}
+    if sum[sum.len()-1]!=shape.cells.to_i64() {return .None}
+    .Some(RockPrefix{x0,y0,z0,x1,y1,z1,nx,ny,nz,sums:move sum})
+}
+priv fn rock_prefix_at(p:RockPrefix,x:u64,y:u64,z:u64)->i64 {p.sums[(z*p.ny+y)*p.nx+x]}
+priv fn rock_prefix_overlap(p:RockPrefix,q:SeededRockAabb)->bool {
+    // Clamp BEFORE doubling: inputs can be any finite metric value.
+    let lx=std.num.max(q.lo.x,p.x0.to_f64()*0.5);let hx=std.num.min(q.hi.x,p.x1.to_f64()*0.5)
+    let ly=std.num.max(q.lo.y,p.y0.to_f64()*0.5);let hy=std.num.min(q.hi.y,p.y1.to_f64()*0.5)
+    let lz=std.num.max(q.lo.z,p.z0.to_f64()*0.5);let hz=std.num.min(q.hi.z,p.z1.to_f64()*0.5)
+    if lx>=hx || ly>=hy || lz>=hz {return false}
+    let a=(lx*2.0).floor().to_u64()-p.x0;let b=(hx*2.0).ceil().to_u64()-p.x0
+    let c=(ly*2.0).floor().to_u64()-p.y0;let d=(hy*2.0).ceil().to_u64()-p.y0
+    let e=(lz*2.0).floor().to_u64()-p.z0;let f=(hz*2.0).ceil().to_u64()-p.z0
+    // Signed count eliminates unsigned intermediate underflow.
+    let count=rock_prefix_at(p,b,d,f)-rock_prefix_at(p,a,d,f)-rock_prefix_at(p,b,c,f)-rock_prefix_at(p,b,d,e)+rock_prefix_at(p,a,c,f)+rock_prefix_at(p,a,d,e)+rock_prefix_at(p,b,c,e)-rock_prefix_at(p,a,c,e)
+    count>0
+}
+pub fn seeded_rock_overlap_prefix(s:SeededSession,x:u64,y:u64,z:u64,id:u64,max_cells:u64,max_boxes:u64,queries:Vec<SeededRockAabb>)->Option<SeededRockOverlapBatch> {
+    if queries.len()==0 || queries.len()>4096 {return .None}
+    for q in queries {if !valid_rock_query(q) {return .None}}
+    let .Some(shape)=seeded_rock_shape(s,x,y,z,id,max_cells,max_boxes) else {return .None}
+    let .Some(prefix)=rock_prefix_shape(shape) else {return .None}
+    let hits:Vec<bool>=Vec.with_capacity(queries.len())
+    for q in queries {hits.push(rock_prefix_overlap(prefix,q))}
+    .Some(SeededRockOverlapBatch{world_version:shape.world_version,tick:shape.tick,seed_id:shape.seed_id,cells:shape.cells,boxes:shape.boxes.len(),overlaps:move hits})
+}
+
+test "native stone prefix queries preserve cavities and strict metric faces" {
+    let .Some(s)=rock_fixture() else {assert false;return}
+    for z in 5..9 {for y in 4..13 {for x in 4..13 {
+        if z==5 || (x+y)%2==0 {assert seeded_session_put(mut s,x,y,z,1)}
+    }}}
+    let .Some(c)=seeded_session_get(s,4,4,5) else {assert false;return}
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let queries:Vec<SeededRockAabb>=[]
+    for z in 9..19 {for y in 7..23 {for x in 7..23 {
+        let xx=x.to_f64()*0.25;let yy=y.to_f64()*0.25;let zz=z.to_f64()*0.25
+        queries.push(SeededRockAabb{lo:vloodx.contact3d.v(xx,yy,zz),hi:vloodx.contact3d.v(xx+0.25,yy+0.25,zz+0.25)})
+    }}}
+    queries.push(SeededRockAabb{lo:vloodx.contact3d.v(-1e300,-1e300,-1e300),hi:vloodx.contact3d.v(1e300,1e300,1e300)})
+    queries.push(SeededRockAabb{lo:vloodx.contact3d.v(1e299,1e299,1e299),hi:vloodx.contact3d.v(1e300,1e300,1e300)})
+    queries.push(SeededRockAabb{lo:vloodx.contact3d.v(1.5,2.0,2.5),hi:vloodx.contact3d.v(2.0,2.5,3.0)})
+    queries.push(SeededRockAabb{lo:vloodx.contact3d.v(1.5,2.0,2.5),hi:vloodx.contact3d.v(2.000000000000001,2.5,3.0)})
+    let .Some(shape)=seeded_rock_shape(s,4,4,5,c.id,256,256) else {assert false;return}
+    let few:Vec<SeededRockAabb>=[queries[0]]
+    let broad=Vec.filled(queries.len(),SeededRockAabb{lo:vloodx.contact3d.v(1.5,1.5,2.0),hi:vloodx.contact3d.v(7.0,7.0,5.0)})
+    assert rock_prefix_prefer(shape,queries) && !rock_prefix_prefer(shape,few) && !rock_prefix_prefer(shape,broad)
+    let .Some(broad_hits)=seeded_rock_overlap_batch(s,4,4,5,c.id,256,256,broad) else {assert false;return}
+    for hit in broad_hits.overlaps {assert hit}
+    let .Some(adaptive)=seeded_rock_overlap_batch(s,4,4,5,c.id,256,256,queries) else {assert false;return}
+    let .Some(direct)=seeded_rock_overlap_boxes_reference(s,4,4,5,c.id,256,256,queries) else {assert false;return}
+    assert std.json.encode(adaptive)==std.json.encode(direct)
+    let .Some(a)=seeded_rock_overlap_prefix(s,4,4,5,c.id,256,256,queries) else {assert false;return}
+    let .Some(b)=seeded_rock_overlap_batch_reference(s,4,4,5,c.id,256,queries) else {assert false;return}
+    assert a.overlaps==b.overlaps && a.cells==b.cells
+    let n=a.overlaps.len()
+    assert a.overlaps[n-4] && !a.overlaps[n-3] && !a.overlaps[n-2] && a.overlaps[n-1]
+    assert seeded_session_save(s)==.Some(cp)
 }
