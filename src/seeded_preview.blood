@@ -316,3 +316,143 @@ test "native genesis preview fused macro certificate rejects a newly visited chi
     let .Some(other)=seeded_preview_cell_with_edge(next,g[0]+16,g[1],g[2]) else {assert false;return}
     assert other.material==0 && other.empty_edge<64
 }
+
+// Derived bounded optical range certificate. A 3D prefix sum counts
+// non-virgin native chunks; a 2D sparse max table over chunk column tops
+// gives an exact upper bound on ground and canopy. The source remains
+// the same preview index, and no world state or IDs are created.
+pub struct SeededPreviewSkyRange {
+    priv x0:u64
+    priv y0:u64
+    priv z0:u64
+    priv x1:u64
+    priv y1:u64
+    priv z1:u64
+    priv cx0:u64
+    priv cy0:u64
+    priv cz0:u64
+    priv cw:u64
+    priv cd:u64
+    priv ch:u64
+    priv levels_x:u64
+    priv logs:Vec<u8>
+    priv tops:Vec<u64>
+    priv nonvirgin:Vec<u64>
+    priv start_virgin:Vec<u8>
+}
+priv fn sky_prefix_index(x:u64,y:u64,z:u64,w:u64,d:u64)->u64 {(z*d+y)*w+x}
+pub fn seeded_preview_sky_range(p:SeededPreviewIndex)->SeededPreviewSkyRange {
+    let cw=p.chunk_width;let cd=p.chunk_depth;let ch=p.chunk_height
+    let size=std.num.max(cw,cd)
+    let logs:Vec<u8>=Vec.filled(size+1,0u8)
+    for i in 2..size+1 {logs[i]=logs[i/2]+1}
+    let lx=logs[cw].to_u64()+1;let ly=logs[cd].to_u64()+1
+    let plane=cw*cd
+    let tops:Vec<u64>=Vec.filled(lx*ly*plane,0u64)
+    for i in 0..plane {tops[i]=p.chunk_top[i]}
+    for ky in 0..ly {for kx in 0..lx {
+        if ky==0 && kx==0 {continue}
+        let stride_x=1u64<<kx
+        let stride_y=1u64<<ky
+        let level=(ky*lx+kx)*plane
+        let prev=if kx>0 {level-plane}else{level-lx*plane}
+        let off=if kx>0 {stride_x/2}else{stride_y/2*cw}
+        for y in 0..cd-stride_y+1 {for x in 0..cw-stride_x+1 {
+            let i=y*cw+x
+            tops[level+i]=std.num.max(tops[prev+i],tops[prev+i+off])
+        }}
+    }}
+    let pw=cw+1;let pd=cd+1
+    let prefix:Vec<u64>=Vec.filled(pw*pd*(ch+1),0u64)
+    for z in 1..ch+1 {for y in 1..cd+1 {for x in 1..cw+1 {
+        let n=if p.virgin[((z-1)*cd+y-1)*cw+x-1]==0 {1u64}else{0u64}
+        let positive=n+prefix[sky_prefix_index(x-1,y,z,pw,pd)]+prefix[sky_prefix_index(x,y-1,z,pw,pd)]+prefix[sky_prefix_index(x,y,z-1,pw,pd)]+prefix[sky_prefix_index(x-1,y-1,z-1,pw,pd)]
+        let negative=prefix[sky_prefix_index(x-1,y-1,z,pw,pd)]+prefix[sky_prefix_index(x-1,y,z-1,pw,pd)]+prefix[sky_prefix_index(x,y-1,z-1,pw,pd)]
+        prefix[sky_prefix_index(x,y,z,pw,pd)]=positive-negative
+    }}}
+    SeededPreviewSkyRange{x0:p.x0,y0:p.y0,z0:p.z0,x1:p.x0+p.width,y1:p.y0+p.depth,z1:p.z0+p.height,
+        cx0:p.cx0,cy0:p.cy0,cz0:p.cz0,cw,cd,ch,levels_x:lx,logs:move logs,tops:move tops,nonvirgin:move prefix,start_virgin:p.virgin.clone()}
+}
+// Cheap necessary condition for any rectangle starting here. Failure
+// avoids endpoint projection and sparse-table/prefix queries.
+pub fn seeded_preview_sky_start_possible(r:SeededPreviewSkyRange,x:u64,y:u64,z:u64)->bool {
+    if x<r.x0 || y<r.y0 || z<r.z0 || x>=r.x1 || y>=r.y1 || z>=r.z1 {return false}
+    let cx=x/16-r.cx0;let cy=y/16-r.cy0;let cz=z/16-r.cz0
+    z>=r.tops[cy*r.cw+cx] && r.start_virgin[(cz*r.cd+cy)*r.cw+cx]!=0
+}
+// Inclusive cell endpoints. Their component-wise rectangle encloses every
+// cell of a monotone lattice traversal, so a certified rectangle is a
+// conservative proof, never an approximate sky classification.
+pub fn seeded_preview_certified_sky(r:SeededPreviewSkyRange,ax:u64,ay:u64,az:u64,bx:u64,by:u64,bz:u64)->bool {
+    let x0=std.num.min(ax,bx);let x1=std.num.max(ax,bx)
+    let y0=std.num.min(ay,by);let y1=std.num.max(ay,by)
+    let z0=std.num.min(az,bz);let z1=std.num.max(az,bz)
+    if x0<r.x0 || y0<r.y0 || z0<r.z0 || x1>=r.x1 || y1>=r.y1 || z1>=r.z1 {return false}
+    let i0=x0/16-r.cx0;let i1=x1/16-r.cx0
+    let j0=y0/16-r.cy0;let j1=y1/16-r.cy0
+    let k0=z0/16-r.cz0;let k1=z1/16-r.cz0
+    let kx=r.logs[i1-i0+1].to_u64();let ky=r.logs[j1-j0+1].to_u64()
+    let ix=i1+1-(1u64<<kx);let jy=j1+1-(1u64<<ky)
+    let off=(ky*r.levels_x+kx)*r.cw*r.cd
+    let top=std.num.max(std.num.max(r.tops[off+j0*r.cw+i0],r.tops[off+j0*r.cw+ix]),
+        std.num.max(r.tops[off+jy*r.cw+i0],r.tops[off+jy*r.cw+ix]))
+    if z0<top {return false}
+    let pw=r.cw+1;let pd=r.cd+1
+    let a=i0;let b=i1+1;let c=j0;let d=j1+1;let e=k0;let f=k1+1
+    let positive=r.nonvirgin[sky_prefix_index(b,d,f,pw,pd)]+r.nonvirgin[sky_prefix_index(a,c,f,pw,pd)]+r.nonvirgin[sky_prefix_index(a,d,e,pw,pd)]+r.nonvirgin[sky_prefix_index(b,c,e,pw,pd)]
+    let negative=r.nonvirgin[sky_prefix_index(a,d,f,pw,pd)]+r.nonvirgin[sky_prefix_index(b,c,f,pw,pd)]+r.nonvirgin[sky_prefix_index(b,d,e,pw,pd)]+r.nonvirgin[sky_prefix_index(a,c,e,pw,pd)]
+    positive==negative
+}
+
+test "native genesis sky range certifies only empty virgin rectangles" {
+    let r=TerrainRecipe{version:2,seed:7,width:128,depth:128,height:128}
+    let b=RegionBounds{x0:0,y0:0,z0:7,x1:0,y1:0,z1:7}
+    let .Some(s)=seeded_session_new(r,b,2) else {assert false;return}
+    let .Some(p)=seeded_preview_index_cached(mut s,64,64,96,96) else {assert false;return}
+    let range=seeded_preview_sky_range(p)
+    assert !seeded_preview_certified_sky(range,0,0,112,31,31,127)
+    assert !seeded_preview_certified_sky(range,16,16,0,31,31,0)
+    assert !seeded_preview_certified_sky(range,16,16,112,128,31,127)
+    let count=0u64
+    for z in [96u64,112] {for y in 1..7 {for x in 1..7 {
+        let ax=x*16+1;let ay=y*16+1
+        if seeded_preview_certified_sky(range,ax,ay,z,ax+18,ay+18,z+3) {
+            count+=1
+            for i in ax..ax+19 {for j in ay..ay+19 {for k in z..z+4 {
+                assert seeded_preview_cell(p,i,j,k)==.Some(0u8)
+            }}}
+        }
+    }}}
+    assert count>0
+}
+
+test "native genesis sky range tables match brute conservative partial rectangles" {
+    let r=TerrainRecipe{version:2,seed:849,width:66,depth:50,height:48}
+    let b=RegionBounds{x0:1,y0:1,z0:2,x1:1,y1:1,z1:2}
+    let .Some(s)=seeded_session_new(r,b,1) else {assert false;return}
+    let .Some(p)=seeded_preview_index(s,25,23,30,33) else {assert false;return}
+    let range=seeded_preview_sky_range(p)
+    let checks=0u64;let clear=0u64;let blocked=0u64
+    for z0 in 0..p.chunk_height {for z1 in z0..p.chunk_height {
+        for y0 in 0..p.chunk_depth {for y1 in y0..p.chunk_depth {
+            for x0 in 0..p.chunk_width {for x1 in x0..p.chunk_width {
+                let ax=std.num.max(p.x0,(p.cx0+x0)*16)
+                let ay=std.num.max(p.y0,(p.cy0+y0)*16)
+                let az=std.num.max(p.z0,std.num.min(p.z0+p.height-1,(p.cz0+z0+1)*16-1))
+                let bx=std.num.min(p.x0+p.width-1,(p.cx0+x1+1)*16-1)
+                let by=std.num.min(p.y0+p.depth-1,(p.cy0+y1+1)*16-1)
+                let bz=std.num.min(p.z0+p.height-1,(p.cz0+z1+1)*16-1)
+                let expected=true
+                for j in y0..y1+1 {for i in x0..x1+1 {
+                    if p.chunk_top[j*p.chunk_width+i]>az {expected=false}
+                    for k in z0..z1+1 {if p.virgin[(k*p.chunk_depth+j)*p.chunk_width+i]==0 {expected=false}}
+                }}
+                assert seeded_preview_certified_sky(range,ax,ay,az,bx,by,bz)==expected
+                assert seeded_preview_certified_sky(range,bx,by,bz,ax,ay,az)==expected
+                checks+=1
+                if expected {assert seeded_preview_sky_start_possible(range,ax,ay,az) && seeded_preview_sky_start_possible(range,bx,by,bz);clear+=1}else{blocked+=1}
+            }}
+        }}
+    }}
+    assert checks>100 && clear>0 && blocked>0
+}
