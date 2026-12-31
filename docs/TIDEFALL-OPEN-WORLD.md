@@ -19,3 +19,20 @@ Today Tidefall moves between 24 × 18 × 9 m districts. Each has isolated ticks 
 7. **Benchmark.** On fixed hardware and settings report native terrain-generation throughput, memory/resident limits, traversal and page-load latency, physics step time, actual render/presentation times p50/p95/p99, frame/owner parity, checkpoint bytes, and frame-time hitches. Run repeatable same-M2 comparisons with matched Minecraft workload. 120 FPS is a goal (8.33 ms), not a guarantee.
 
 The first milestone is bounded, deterministic native terrain generation and an initial resident window. It does not yet implement live cross-region physics, persistent procedural overrides, fine fracture, or a new playable world. Keep this PR in draft until its claims match executable tests.
+
+## First measurements (Linux Cloud, Blood 0.0.26)
+
+The native generator creates a bounded 8,192-cell, two-chunk initial window of the 8.8 trillion-position logical world.
+
+| Representation | Bytes |
+| --- | ---: |
+| Canonical initial native checkpoint | 849,326 |
+| Versioned virgin terrain recipe plus window bounds | 164 |
+
+In five runs, regenerating the initial window from the recipe reproduced the same checkpoint byte for byte (SHA-256 `7004ec4c825f5204369af320892a4b79e35d6da676fbda6590d407086143926c`). Median generation was 0.634 ms versus 6.314 ms for loading the raw checkpoint. The size ratio is 5,178.8× and the latency ratio is 9.96× **for this fresh, unmodified fixture only**, not a new compression ratio for edited or active worlds. Existing compressed checkpoints are not the baseline. Editing even one cell invalidates the virgin recipe as a substitute. The current module uses existing material insertion and does not permit seed-based eviction or regeneration of an edited page.
+
+Run `blood build vloodx.seeded_terrain_benchmark.main --release -o build/seeded-terrain-benchmark` then `build/seeded-terrain-benchmark`.
+
+## Initial fracture qualification
+
+The native cuboid refinement splits one homogeneous parent into eight disjoint children with inherited orientation and rigid velocity field. Recursive refinement preserved mass, volume, linear and angular momentum, and kinetic energy within the test tolerances. A separate fixture entered the existing oriented contact solver, detected gravity-driven floor contacts and restored exactly. A read-only component report recognizes groups of different-sized bodies linked by native connectors; a normal hanging-load test retired an overloaded tensile link and preserved body identities and group mass across checkpoint restoration. These are five focused release tests including the two terrain tests. No automatic subdivision based on material stress has been added; parent retirement, stable lineage, coupled sediment and atomic world ownership are still required.

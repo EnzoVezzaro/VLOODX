@@ -1,0 +1,86 @@
+namespace vloodx.cuboid
+
+// Observes the actual distance-connector graph, including surviving soft
+// anchors. No body or connector is changed, welded, split or moved here.
+@derive(std.Json)
+pub struct BondComponent {
+    pub root_id:u64
+    pub member_ids:Vec<u64>
+    pub fixed_members:u64
+    pub mass_kg:f64
+    pub volume_m3:f64
+    pub momentum_x_kg_m_s:f64
+    pub momentum_y_kg_m_s:f64
+    pub momentum_z_kg_m_s:f64
+    pub kinetic_j:f64
+}
+
+// Angular constraints may link bodies outside the center-link graph;
+// refuse that combination instead of reporting false physical separation.
+pub fn oriented_bond_components(w:OrientedWorld)->Option<Vec<BondComponent>> {
+    if w.angular_limits.len()!=0 {return .None}
+    let labels:Vec<u64>=[]
+    for body in w.bodies {labels.push(body.id)}
+    for link in w.links {
+        if link.first>=labels.len() || link.second>=labels.len() {return .None}
+        let a=labels[link.first]; let b=labels[link.second]
+        if a==b {continue}
+        let low=std.num.min(a,b); let high=std.num.max(a,b)
+        for i in 0..labels.len() {if labels[i]==high {labels[i]=low}}
+    }
+    let roots=labels.clone(); roots.sort()
+    let result:Vec<BondComponent>=[]
+    let previous=0u64
+    for root in roots {
+        if root==previous {continue};previous=root
+        let ids:Vec<u64>=[]
+        for i in 0..labels.len() {if labels[i]==root {ids.push(w.bodies[i].id)}}
+        ids.sort()
+        let mass=0.0;let volume=0.0;let kinetic=0.0;let fixed=0u64
+        let momentum=v(0.0,0.0,0.0)
+        for id in ids {
+            let .Some(body)=oriented_body(w,id) else {return .None}
+            mass+=body.body.mass
+            volume+=8.0*body.body.half.x*body.body.half.y*body.body.half.z
+            momentum=add(momentum,mul(body.body.velocity,body.body.mass))
+            kinetic+=kinetic_energy(body.body)
+            if body.fixed {fixed+=1}
+        }
+        result.push(BondComponent{root_id:root,member_ids:move ids,fixed_members:fixed,mass_kg:mass,volume_m3:volume,momentum_x_kg_m_s:momentum.x,momentum_y_kg_m_s:momentum.y,momentum_z_kg_m_s:momentum.z,kinetic_j:kinetic})
+    }
+    .Some(move result)
+}
+
+test "native mixed size bonded pieces separate by actual tensile failure" {
+    let z=v(0.0,0.0,0.0)
+    let .Some(w)=oriented_new(v(0.0,0.0,-9.81),true) else {assert false;return}
+    assert oriented_close_domain(mut w,v(3.0,3.0,4.0))
+    let .Some(a)=create(v(1.5,1.5,2.0),z,v(0.10,0.10,0.10),1000.0,identity(),z) else {assert false;return}
+    let .Some(b)=create(v(1.5,1.5,1.7),z,v(0.075,0.075,0.075),1000.0,identity(),z) else {assert false;return}
+    let .Some(c)=create(v(1.5,1.5,1.4),z,v(0.05,0.05,0.05),1000.0,identity(),z) else {assert false;return}
+    assert oriented_add(mut w,30,a,true,0.5,0.0) && oriented_add(mut w,10,b,false,0.5,0.0) && oriented_add(mut w,20,c,false,0.5,0.0)
+    assert oriented_distance_add(mut w,100,30,10,0.3,0.002)
+    assert oriented_distance_add(mut w,101,10,20,0.3,0.002)
+    assert oriented_link_limit_set(mut w,101,0.000001,0.000001)
+    let .Some(initial)=oriented_bond_components(w) else {assert false;return}
+    assert initial.len()==1 && initial[0].member_ids==[10,20,30] && initial[0].root_id==10
+    let target_mass=a.mass+b.mass+c.mass
+    assert std.f64.abs(initial[0].mass_kg-target_mass)<0.000000001
+    let broken=false
+    for _ in 0..60 {
+        assert oriented_step(mut w)
+        if oriented_failure_report(w).failures.len()!=0 {broken=true;break}
+    }
+    assert broken
+    let report=oriented_failure_report(w)
+    assert report.failures.len()==1 && report.failures[0].id==101 && report.dissipated_elastic_j>0.0
+    let .Some(parts)=oriented_bond_components(w) else {assert false;return}
+    assert parts.len()==2 && parts[0].member_ids==[10,30] && parts[1].member_ids==[20]
+    assert std.f64.abs(parts[0].mass_kg+parts[1].mass_kg-target_mass)<0.000000001
+    let .Some(packet)=oriented_save_checkpoint(w) else {assert false;return}
+    let .Some(restored)=oriented_load_checkpoint(packet) else {assert false;return}
+    let .Some(restored_parts)=oriented_bond_components(restored) else {assert false;return}
+    assert std.json.encode(parts)==std.json.encode(restored_parts)
+    assert oriented_step(mut w) && oriented_step(mut restored)
+    assert oriented_save_checkpoint(w)==oriented_save_checkpoint(restored)
+}
