@@ -529,6 +529,7 @@ def verify_metric_soil(server,sdk):
             release=bind("vloodx_seeded_liquid_release",C.c_uint32,U,U,U,U,U)
             soil=bind("vloodx_seeded_metric_soil",U,U,U,U,U,P,N)
             retained=bind("vloodx_seeded_liquid_retained",U,U,C.POINTER(U),N)
+            erase=bind("vloodx_seeded_erase",C.c_uint32,U,U,U,U,U)
             wetting=bind("vloodx_seeded_liquid_wetting",C.c_uint32,U,U,U,C.POINTER(U),N)
             destroy=bind("vloodx_session_destroy",C.c_uint32,U)
             ctx=create(1,262144)
@@ -566,13 +567,31 @@ def verify_metric_soil(server,sdk):
                 assert state()==saved==export(c,"checkpoint_prepare")
                 assert absorb(h,int(pid),hx,hy,hz)==0
                 c.tool("liquid_absorb",**host,id=pid,fail=True)
-                c.tool("erase",**host,id=wet["host"],fail=True)
+                c.tool("erase",**host,id="0",fail=True)
                 assert state()==saved==export(c,"checkpoint_prepare")
                 assert release(h,int(pid),hx,hy,hz-1)==1
                 done=c.tool("liquid_release",x=hx,y=hy,z=hz-1,id=pid)
                 assert done["parcels"]==8 and done["retained_parcels"]==0 and done["mass_kg"]==125
                 assert state()==export(c,"checkpoint_prepare")
                 print("PASS native metric soil C/MCP exact retain/release of water identity, 15.625 kg pore water, V6 checkpoint and total 125 kg")
+                # Restore the original wet checkpoint in an independent context.
+                other=Client(server)
+                ctx2=create(1,262144)
+                assert ctx2
+                try:
+                    import_data(other,"checkpoint",saved)
+                    raw=saved.encode("ascii")
+                    h2=load(ctx2,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw))
+                    assert h2 and erase(h2,hx,hy,hz,int(wet["host"]))==1
+                    other.tool("erase",**host,id=wet["host"])
+                    n2=save(h2,None,0); buf2=(C.c_uint8*n2)()
+                    assert save(h2,buf2,n2)==n2 and bytes(buf2).decode("ascii")==export(other,"checkpoint_prepare")
+                    assert other.tool("inspect",**host)["material"]==0
+                    assert retained(h2,stats,2)==2 and stats[0]==0
+                    print("PASS wet-soil excavation C/MCP exact continuation, original water identity retained")
+                finally:
+                    other.close()
+                    assert destroy(ctx2)==1
             finally:
                 assert destroy(ctx)==1
     finally:

@@ -22,7 +22,11 @@ done
 for f in frontier hud interface island light play play_tests save; do
   cp "src/$f.blood" "$stage/desktop/src/"
 done
-cp headless/replay.blood "$stage/desktop/src/main.blood"
+if [ "${TIDEFALL_CAPTURE:-0}" = 1 ]; then
+  cp headless/capture.blood "$stage/desktop/src/main.blood"
+else
+  cp headless/replay.blood "$stage/desktop/src/main.blood"
+fi
 sed -n '/^priv fn shortcut(/,$p' src/main.blood >> "$stage/desktop/src/main.blood"
 cd "$stage"
 export BLOOD_JOBS=${BLOOD_JOBS:-2}

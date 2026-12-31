@@ -17,8 +17,9 @@ pub fn seeded_metric_water_count(s:SeededSession,host:u64)->u64 {
 pub fn seeded_metric_water_mg(s:SeededSession,host:u64)->u64 {seeded_metric_water_count(s,host)*15625000}
 pub fn seeded_metric_water_visual(s:SeededSession,host:u64)->u32 {
     let n=seeded_metric_water_count(s,host)
+    if n==0 {return 0}
     let cap=seeded_soil_capacity()
-    if n==0 || cap==0 {return 0}
+    if cap==0 {return 0}
     (n*1000/cap).to_u32()
 }
 pub fn seeded_has_metric_water(s:SeededSession)->bool {
@@ -120,6 +121,43 @@ pub fn seeded_liquid_patch_release(mut s:SeededSession,id:u64,x:u64,y:u64,z:u64)
     true
 }
 
+// Removing a wet static soil voxel is an explicit material edit. Return
+// each trapped native parcel to the newly freed volume in its original
+// identity. The entire edit is staged; no retained water is discarded.
+pub fn seeded_metric_excavate(mut s:SeededSession,x:u64,y:u64,z:u64)->bool {
+    let .Some(p)=s.liquid else {return false}
+    let b=p.bounds
+    if !liquid_resident(s,b) || !seeded_liquid_patch_contains(s,x,y,z) || s.world.dirty_version>=9223372036854775807 ||
+       fragment_cell_overlap(s,x,y,z) {return false}
+    let .Some(host)=get(s.world,x,y,z) else {return false}
+    let count=seeded_metric_water_count(s,host.id)
+    if host.material!=8 || count==0 || count>8 {return false}
+    let .Some(staged)=seeded_stage_copy(s.world) else {return false}
+    if !erase(mut staged,x,y,z) {return false}
+    let .Some(f)=vloodx.particle_fluid.restore_checkpoint(vloodx.particle_fluid.checkpoint(p.fluid)) else {return false}
+    let active=p.active.clone()
+    let retained:Vec<SeededRetainedWater>=[]
+    let released=0u64
+    for row in p.retained {
+        if row.host!=host.id {retained.push(row);continue}
+        if row.x!=x || row.y!=y || row.z!=z || released>=8 {return false}
+        let pos=liquid_vec((x-b.x0*16).to_f64()*0.5+0.125+(released%2).to_f64()*0.25,
+            (y-b.y0*16).to_f64()*0.5+0.125+(released/2%2).to_f64()*0.25,
+            (z-b.z0*16).to_f64()*0.5+0.125+(released/4).to_f64()*0.25)
+        if !vloodx.particle_fluid.add(mut f,pos,liquid_vec(0.0,0.0,0.0)) {return false}
+        active.push(row.identity);released+=1
+    }
+    if released!=count {return false}
+    let .Some(p)=move s.liquid else {s.liquid=.None;return false}
+    s.liquid=.None
+    p.fluid=move f;p.active=move active;p.retained=move retained
+    vloodx.particle_fluid.refresh_contact_density(mut p.fluid)
+    s.world=move staged;s.liquid=.Some(move p)
+    seeded_metric_clear_credit(mut s,host.id)
+    s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
+    true
+}
+
 test "native metric soil retains then releases the same water identity and total mass" {
     let .Some(s)=player_fixture() else {assert false;return}
     let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
@@ -142,8 +180,15 @@ test "native metric soil retains then releases the same water identity and total
     let .Some(stats)=seeded_liquid_patch_stats(s) else {assert false;return}
     assert stats.parcels==7 && stats.retained_parcels==1 && stats.retained_mass_kg==15.625 && stats.mass_kg==125.0
     assert seeded_metric_water_mg(s,host.id)==15625000 && host.moisture_mg==0
-    assert !seeded_session_ignite(mut s,hx,hy,4) && !seeded_session_erase(mut s,hx,hy,4)
+    assert !seeded_session_ignite(mut s,hx,hy,4)
     let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(excavated)=seeded_session_load(saved.clone()) else {assert false;return}
+    assert seeded_session_erase(mut excavated,hx,hy,4)
+    let .Some(released)=seeded_liquid_patch_stats(excavated) else {assert false;return}
+    assert released.mass_kg==125.0 && released.parcels==8 && released.retained_parcels==0
+    let found_again=false
+    for i in 0..seeded_liquid_count(excavated) {let .Some(q)=seeded_liquid_voxel(excavated,i) else {continue};if q.id==found {found_again=true}}
+    assert found_again && liquid_patch_valid(excavated)
     let .Some(copy)=seeded_session_load(saved.clone()) else {assert false;return}
     assert seeded_session_save(copy)==.Some(saved)
     let away=RegionBounds{x0:1,y0:0,z0:0,x1:1,y1:0,z1:0}
