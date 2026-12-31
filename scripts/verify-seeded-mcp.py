@@ -980,6 +980,64 @@ def verify_metric_fragment_contact_heat(server,sdk):
     finally:
         c.close()
 
+def verify_metric_fragment_water_heat(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(5,11):
+            for x in range(5,11):
+                for z in range(4,10):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]:c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=1)
+        pos=dict(x=7,y=7,z=5);c.tool("put",**pos,material=1)
+        c.tool("put",x=7,y=7,z=6,material=3);c.tool("liquid_open",bounds=b);c.tool("metric_heat_enable")
+        sid=int(c.tool("metric_heat_cell",**pos)["id"])
+        c.tool("metric_heat_add",**pos,id=str(sid),delta_mj=5332500000)
+        c.tool("fragment_break",**pos,id=str(sid),normal=[1,0,0])
+        initial=export(c,"checkpoint_prepare")
+        for _ in range(10):
+            for _ in range(12):
+                c.tool("fragment_step");c.tool("liquid_step")
+            c.tool("liquid_thermal_step",dt_ms=100)
+        contact=c.tool("fragment_contact_heat_stats");receipt=c.tool("combined_heat_stats")
+        final=export(c,"checkpoint_prepare")
+        assert int(contact["water_net_mj"])<0 and int(contact["contacts"])>0
+        assert receipt["total_mj"]=="5332500000" and receipt["net_input_mj"]=="5332500000" and receipt["residual_mj"]=="0"
+        assert export(c,"checkpoint_prepare")==final
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            fstep=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            lstep=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            stats=bind("vloodx_seeded_fragment_contact_heat_stats",U,U,P,N)
+            total=bind("vloodx_seeded_combined_heat_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                n=(U*1)()
+                for _ in range(10):
+                    for _ in range(12):assert fstep(h)==1 and lstep(h)==1
+                    assert thermal(h,100,n,1)==1
+                def read(fn):
+                    length=fn(h,None,0);buf=(C.c_uint8*length)();assert fn(h,buf,length)==length
+                    return json.loads(bytes(buf))
+                assert read(stats)==contact and read(total)==receipt
+                assert thermal(h,100,n,1)==1 and n[0]==0
+                length=save(h,None,0);buf=(C.c_uint8*length)();assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS native metric fragment-water C/MCP exact actual mixed contact, combined energy and V12 continuation")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def verify_liquid_thermal(server,sdk):
     c=Client(server)
     try:
@@ -1197,6 +1255,7 @@ def main():
     verify_metric_phase_solid_heat(args.server,args.sdk)
     verify_metric_fragment_heat(args.server,args.sdk)
     verify_metric_fragment_contact_heat(args.server,args.sdk)
+    verify_metric_fragment_water_heat(args.server,args.sdk)
     verify_liquid_thermal(args.server,args.sdk)
     verify_water_phase(args.server,args.sdk)
     verify_vapor_phase(args.server,args.sdk)

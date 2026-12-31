@@ -385,6 +385,106 @@ priv fn liquid_fragment_cubes(s:SeededSession,p:SeededLiquidPatch)->Vec<vloodx.c
     ice_contact_cubes(p,mut cubes)
     move cubes
 }
+// Pressure can displace neighbouring dry pieces into each other. Keep the
+// water contact projection coupled to the admitted dry geometry. Preserve an
+// already valid proposal exactly; otherwise resolve blocked axes from the
+// last valid positions, in stable identity order, before testing water residuals.
+priv fn liquid_dry_pose(f:SeededFragment,c:vloodx.contact3d.CubeBody,ox:f64,oy:f64,oz:f64)->SeededFragment {
+    let q=f;let r=c.body.radius
+    q.x=c.body.position.x-r+ox;q.y=c.body.position.y-r+oy;q.z=c.body.position.z-r+oz
+    q.vx=c.body.velocity.x;q.vy=c.body.velocity.y;q.vz=c.body.velocity.z
+    q
+}
+priv fn liquid_fragment_in_patch(b:RegionBounds,f:SeededFragment)->bool {
+    let e=seeded_fragment_edge(f)
+    let lo_x=b.x0.to_f64()*8.0;let lo_y=b.y0.to_f64()*8.0;let lo_z=b.z0.to_f64()*8.0
+    let dims=liquid_bound_dims(b)
+    f.x>=lo_x && f.y>=lo_y && f.z>=lo_z && f.x+e<=lo_x+dims.x && f.y+e<=lo_y+dims.y && f.z+e<=lo_z+dims.z
+}
+priv fn liquid_dry_static_clear(s:SeededSession,p:SeededLiquidPatch,f:SeededFragment,player:Option<SeededPlayerState>)->bool {
+    if !fragment_coarse_clear(s,f) || !liquid_fragment_in_patch(p.bounds,f) {return false}
+    let e=seeded_fragment_edge(f)
+    for q in p.ice {if ice_box_hits(q,f.x,f.y,f.z,e,e,e) {return false}}
+    if player is .Some(q) {if fragment_hits_box(f,q.x-0.28,q.y-0.28,q.z,0.56,0.56,1.8) {return false}}
+    true
+}
+priv fn liquid_dry_clear(s:SeededSession,p:SeededLiquidPatch,f:SeededFragment,pieces:[SeededFragment],player:Option<SeededPlayerState>)->bool {
+    if !liquid_dry_static_clear(s,p,f,player) {return false}
+    let e=seeded_fragment_edge(f)
+    for q in pieces {if q.id!=f.id && fragment_hits_box(q,f.x,f.y,f.z,e,e,e) {return false}}
+    true
+}
+priv fn liquid_dry_canonical(f:SeededFragment,ox:f64,oy:f64,oz:f64)->SeededFragment {
+    let q=f;let r=seeded_fragment_edge(f)*0.5
+    q.x=(f.x-ox+r)-r+ox;q.y=(f.y-oy+r)-r+oy;q.z=(f.z-oz+r)-r+oz
+    q
+}
+priv fn liquid_project_dry(s:SeededSession,p:SeededLiquidPatch,mut cubes:Vec<vloodx.contact3d.CubeBody>,player:Option<SeededPlayerState>)->bool {
+    if s.fragments.pieces.len()==0 {return true}
+    let ox=p.bounds.x0.to_f64()*8.0;let oy=p.bounds.y0.to_f64()*8.0;let oz=p.bounds.z0.to_f64()*8.0
+    let goals=s.fragments.pieces.clone()
+    let slots:Vec<u64>=Vec.filled(goals.len(),std.u64.MAX)
+    for j in 0..cubes.len() {for i in 0..goals.len() {if goals[i].id==cubes[j].id {
+        goals[i]=liquid_dry_pose(goals[i],cubes[j],ox,oy,oz);slots[i]=j;break
+    }}}
+    let valid=true
+    for i in 0..goals.len() {if slots[i]!=std.u64.MAX && !liquid_dry_clear(s,p,goals[i],goals,player) {valid=false;break}}
+    if valid {return true}
+    let pieces=s.fragments.pieces.clone()
+    let catalog=vloodx.materials.defaults()
+    for i in 0..pieces.len() {
+        if slots[i]==std.u64.MAX {continue}
+        let q=pieces[i];let goal=goals[i]
+        q.vx=goal.vx;q.vy=goal.vy;q.vz=goal.vz
+        if !liquid_dry_clear(s,p,q,pieces,player) {return false}
+        for axis in 0..3 {
+            let delta=if axis==0 {goal.x-q.x}else if axis==1 {goal.y-q.y}else{goal.z-q.z}
+            if !std.f64.is_finite(delta) || std.f64.abs(delta)>0.5 {return false}
+            if delta==0.0 {continue}
+            let count=std.num.max(1u64,(std.f64.abs(delta)/(seeded_fragment_edge(q)*0.5)).ceil().to_u64())
+            let part=delta/count.to_f64()
+            for _ in 0..count {
+                let target=liquid_dry_canonical(fragment_shift(q,axis,part),ox,oy,oz)
+                if liquid_dry_clear(s,p,target,pieces,player) {q=target;continue}
+                let lo=0.0;let hi=1.0
+                for _ in 0..24 {
+                    let mid=(lo+hi)*0.5
+                    let probe=liquid_dry_canonical(fragment_shift(q,axis,part*mid),ox,oy,oz)
+                    if liquid_dry_clear(s,p,probe,pieces,player) {lo=mid}else{hi=mid}
+                }
+                let blocked=liquid_dry_canonical(fragment_shift(q,axis,part*hi),ox,oy,oz)
+                q=liquid_dry_canonical(fragment_shift(q,axis,part*lo),ox,oy,oz)
+                if !liquid_dry_clear(s,p,q,pieces,player) {return false}
+                let speed=fragment_velocity(q,axis)
+                if speed*part>0.0 {
+                    let exchanged=false;let edge=seeded_fragment_edge(q)
+                    if liquid_dry_static_clear(s,p,blocked,player) {
+                        for k in 0..pieces.len() {
+                            if k==i || slots[k]==std.u64.MAX || !fragment_hits_box(pieces[k],blocked.x,blocked.y,blocked.z,edge,edge,edge) {continue}
+                            let other=fragment_velocity(goals[k],axis)
+                            if (speed-other)*part<=0.0 {exchanged=true;break}
+                            let v=fragment_pair_velocity(speed,other,fragment_mass_kg(q,catalog),fragment_mass_kg(pieces[k],catalog),0.0)
+                            q=fragment_axis_velocity(q,axis,v[0]);goals[k]=fragment_axis_velocity(goals[k],axis,v[1]);pieces[k]=fragment_axis_velocity(pieces[k],axis,v[1]);exchanged=true;break
+                        }
+                    }
+                    if !exchanged {q=fragment_axis_velocity(q,axis,0.0)}
+                }
+                break
+            }
+        }
+        pieces[i]=q;goals[i]=q
+    }
+    for i in 0..pieces.len() {
+        let j=slots[i];if j==std.u64.MAX {continue}
+        let q=pieces[i];let r=seeded_fragment_edge(q)*0.5
+        let c=vloodx.contact3d.copy_cube(cubes[j])
+        c.body.position=vloodx.contact3d.v(q.x-ox+r,q.y-oy+r,q.z-oz+r)
+        c.body.velocity=vloodx.contact3d.v(q.vx,q.vy,q.vz)
+        cubes[j]=move c
+        if !liquid_dry_clear(s,p,liquid_dry_pose(q,cubes[j],ox,oy,oz),pieces,player) {return false}
+    }
+    true
+}
 priv fn liquid_apply_fragments(mut s:SeededSession,mut p:SeededLiquidPatch,b:RegionBounds,cubes:[vloodx.contact3d.CubeBody],player:Option<SeededPlayerState>)->bool {
     let old=fragment_copy(s.fragments)
     let old_ice=p.ice.clone()
@@ -458,7 +558,7 @@ priv fn liquid_step_owner(mut s:SeededSession,mode:u8,player:Option<SeededPlayer
             let contacts=if delayed {vloodx.particle_fluid.couple_cubes_deferred(mut p.fluid,mut cubes)}
                 else {vloodx.particle_fluid.couple_cubes(mut p.fluid,mut cubes)}
             let .Some(n)=contacts else {ok=false;failure=2;break}
-            if !ice_project_cubes(s,mut p,mut cubes,player) {ok=false;failure=6;break}
+            if !ice_project_cubes(s,mut p,mut cubes,player) || !liquid_project_dry(s,p,mut cubes,player) {ok=false;failure=6;break}
             let moved=if delayed {vloodx.particle_fluid.project_static_lattice_deferred(mut p.fluid,previous,0.5,|x,y,z| {liquid_mask_at(mask,width,depth,height,x,y,z)})}
                 else {vloodx.particle_fluid.project_static_lattice(mut p.fluid,previous,0.5,|x,y,z| {liquid_mask_at(mask,width,depth,height,x,y,z)})}
             if n>0 || moved>0 {needs_refresh=true}
@@ -932,4 +1032,37 @@ test "retained water outside the proposed resident patch refuses reframe atomica
     p.fluid=move f;s.liquid=.Some(move p)
     let .Some(checkpoint)=seeded_session_save(s) else {assert false;return}
     assert !seeded_liquid_patch_reframe(mut s,right) && seeded_session_save(s)==.Some(checkpoint)
+}
+
+// A controlled candidate projection checks the dry constraint itself, not
+// pressure accuracy. The mixed trajectory regression exercises actual fluid.
+test "seeded dry pressure projection resolves overlap with reciprocal normal momentum" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,13,13,10,1) && seeded_session_put(mut s,7,7,6,3)
+    let .Some(root)=seeded_session_get(s,13,13,10) else {assert false;return}
+    assert seeded_fragment_break(mut s,13,13,10,root.id,1.0,0.0,0.0)
+    assert seeded_liquid_patch_open(mut s,b)
+    for i in 0..8 {
+        let f=s.fragments.pieces[i];f.vx=0.0;f.vy=0.0;f.vz=0.0
+        if i==0 {f.x=2.0;f.y=2.0;f.z=3.0}
+        if i==1 {f.x=2.26;f.y=2.0;f.z=3.0}
+        s.fragments.pieces[i]=f
+    }
+    assert fragment_state_valid(s)
+    let .Some(p)=move s.liquid else {assert false;return}
+    s.liquid=.None
+    let cubes=liquid_fragment_cubes(s,p)
+    assert cubes.len()==8
+    let first=vloodx.contact3d.copy_cube(cubes[0]);first.body.position.x+=0.005;first.body.velocity.x=1.0;cubes[0]=move first
+    let goal=cubes[0].body.position.x
+    assert liquid_project_dry(s,p,mut cubes,.None) && cubes[0].body.position.x==goal && cubes[0].body.velocity.x==1.0
+    let c=vloodx.contact3d.copy_cube(cubes[0]);c.body.position.x+=0.045;cubes[0]=move c
+    assert liquid_project_dry(s,p,mut cubes,.None)
+    assert std.f64.abs(cubes[0].body.velocity.x-0.5)<0.000000001 && std.f64.abs(cubes[1].body.velocity.x-0.5)<0.000000001
+    assert cubes[0].body.position.x<=cubes[1].body.position.x-0.25
+    assert liquid_apply_fragments(mut s,mut p,b,cubes,.None) && fragment_state_valid(s)
+    assert s.fragments.pieces[0].id!=s.fragments.pieces[1].id
+    s.liquid=.Some(move p)
+    assert seeded_session_save(s).is_some()
 }
