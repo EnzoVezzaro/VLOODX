@@ -11,6 +11,16 @@ From examples/voxel-sandbox with Xcode command line tools and [Blood 0.0.28](htt
 
 Alternatively set BLOOD to an absolute compiler path. Rebuild after source changes. The temporary multi-package workspace uses its own lockfile and removes the two member toolchain declarations and the controller’s C export annotations in staging only. The engine repository and reference ABI stay on their existing pin. The bundle is CPU-native and ad-hoc signed for local play. It is not notarized for distribution. Metal is required. Errors do not switch to the reference host.
 
+## Continuous-water trial (opt-in)
+
+After building, launch the native binary directly on Apple Silicon to try the bounded continuous-liquid model:
+
+```sh
+TIDEFALL_CONTINUOUS_WATER=1 ./dist/Tidefall.app/Contents/MacOS/Tidefall
+```
+
+This starts a new world with the native particle basin and physical contact-limited soil wetting. G adds a coarse 125 kg source; the model tracks retained mass separately and shows wet soil. The ordinary game remains the default while arbitrary cross-region fluid flow, calibrated buoyancy, metric soil heat and production frame-rate targets remain open. Existing saves restore their saved authority; they are not silently converted. The portable headless replay tests this path on Linux; macOS display performance has not been verified for this revision.
+
 ## The Living Isles
 
 Open World starts one seeded Vloodx session. Load Game restores that session from

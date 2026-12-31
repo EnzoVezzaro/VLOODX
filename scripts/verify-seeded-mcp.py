@@ -489,12 +489,103 @@ def verify_living_matter(server, sdk):
         c.close()
 
 
+def verify_metric_soil(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(6,10):
+            for x in range(6,10):
+                for z in range(3,9):
+                    pos=dict(x=x,y=y,z=z)
+                    cell=c.tool("inspect",**pos)
+                    if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=8)
+        c.tool("put",x=7,y=7,z=5,material=3)
+        start=c.tool("liquid_open",bounds=b)
+        assert start["parcels"]==8 and start["retained_parcels"]==0 and start["mass_kg"]==125
+        for _ in range(40): c.tool("liquid_step")
+        target=None
+        for y in range(6,10):
+            for x in range(6,10):
+                pos=dict(x=x,y=y,z=4)
+                found=c.tool("liquid_contact",**pos)["id"]
+                if found!="0" and target is None: target=(pos,found)
+        assert target, "native contact not found"
+        host,pid=target
+        packet=export(c,"checkpoint_prepare")
+        c.tool("liquid_absorb",**host,id="0",fail=True)
+        assert export(c,"checkpoint_prepare")==packet
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()))
+            U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            contact=bind("vloodx_seeded_liquid_contact",U,U,U,U,U)
+            absorb=bind("vloodx_seeded_liquid_absorb",C.c_uint32,U,U,U,U,U)
+            release=bind("vloodx_seeded_liquid_release",C.c_uint32,U,U,U,U,U)
+            soil=bind("vloodx_seeded_metric_soil",U,U,U,U,U,P,N)
+            retained=bind("vloodx_seeded_liquid_retained",U,U,C.POINTER(U),N)
+            wetting=bind("vloodx_seeded_liquid_wetting",C.c_uint32,U,U,U,C.POINTER(U),N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144)
+            assert ctx
+            try:
+                raw=packet.encode("ascii")
+                h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw))
+                assert h
+                hx,hy,hz=host["x"],host["y"],host["z"]
+                assert contact(h,hx,hy,hz)==int(pid)
+                assert absorb(h,int(pid),hx,hy,hz)==1
+                got=c.tool("liquid_absorb",**host,id=pid)
+                assert got["parcels"]==7 and got["retained_parcels"]==1 and got["retained_mass_kg"]==15.625 and got["mass_kg"]==125
+                wet=c.tool("metric_soil",**host)
+                assert wet["retained_parcels"]==1 and wet["water_mg"]==15625000
+                n=soil(h,hx,hy,hz,None,0)
+                data=(C.c_uint8*n)()
+                assert soil(h,hx,hy,hz,data,n)==n and json.loads(bytes(data))==wet
+                stats=(U*2)()
+                assert retained(h,stats,2)==2 and stats[0]==1 and struct.unpack("d",struct.pack("Q",stats[1]))[0]==15.625
+                def state():
+                    n=save(h,None,0); buf=(C.c_uint8*n)()
+                    assert save(h,buf,n)==n
+                    return bytes(buf).decode("ascii")
+                saved=state()
+                assert saved==export(c,"checkpoint_prepare")
+                n=(U*1)()
+                c.tool("liquid_wetting",dt_ms=100,fail=True)
+                assert wetting(h,100,100001,n,1)==0
+                assert wetting(h,100,10000,n,1)==1 and c.tool("liquid_wetting",dt_ms=100,conductivity_um_s=10000)["moved"]==n[0]
+                saved=state()
+                assert saved==export(c,"checkpoint_prepare")
+                assert wetting(h,100,10000,n,1)==1 and n[0]==0
+                assert c.tool("liquid_wetting",dt_ms=100,conductivity_um_s=10000)["moved"]==0
+                assert state()==saved==export(c,"checkpoint_prepare")
+                assert absorb(h,int(pid),hx,hy,hz)==0
+                c.tool("liquid_absorb",**host,id=pid,fail=True)
+                c.tool("erase",**host,id=wet["host"],fail=True)
+                assert state()==saved==export(c,"checkpoint_prepare")
+                assert release(h,int(pid),hx,hy,hz-1)==1
+                done=c.tool("liquid_release",x=hx,y=hy,z=hz-1,id=pid)
+                assert done["parcels"]==8 and done["retained_parcels"]==0 and done["mass_kg"]==125
+                assert state()==export(c,"checkpoint_prepare")
+                print("PASS native metric soil C/MCP exact retain/release of water identity, 15.625 kg pore water, V6 checkpoint and total 125 kg")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
     p.add_argument("--sdk", type=pathlib.Path)
     args = p.parse_args()
     verify_living_matter(args.server,args.sdk)
+    verify_metric_soil(args.server,args.sdk)
     first = Client(args.server)
     second = None
     try:

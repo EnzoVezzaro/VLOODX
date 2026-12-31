@@ -33,13 +33,25 @@ pub fn static_lattice_contact_free(f:Fluid,pitch:f64,solid:(i64,i64,i64)->bool f
 // cells as immutable box boundaries. Unknown pages should be returned
 // solid by the caller. Revalidate density after the contact projection.
 pub fn step_static_lattice(mut f:Fluid,pitch:f64,gravity:Vec3,solid:(i64,i64,i64)->bool from {solid})->Option<u64> {
+    let .Some(hits)=step_static_lattice_deferred(mut f,pitch,gravity,solid) else {return .None}
+    if hits>0 {refresh_contact_density(mut f)}
+    .Some(hits)
+}
+// Owning coupled solves may defer the diagnostic until both static and
+// dynamic contact projections finish. This never alters their geometry.
+pub fn step_static_lattice_deferred(mut f:Fluid,pitch:f64,gravity:Vec3,solid:(i64,i64,i64)->bool from {solid})->Option<u64> {
     if !(pitch>=f.radius && pitch<=2.0) || !std.f64.is_finite(pitch) || !finite(gravity) || magnitude(gravity)>100.0 ||
         f.tick==std.u64.MAX || !static_lattice_contact_free(f,pitch,solid) {return .None}
     let previous=f.positions.clone()
     tick_gravity(mut f,gravity)
-    .Some(project_static_lattice(mut f,previous,pitch,solid))
+    .Some(project_static_lattice_deferred(mut f,previous,pitch,solid))
 }
 pub fn project_static_lattice(mut f:Fluid,previous:Vec<Vec3>,pitch:f64,solid:(i64,i64,i64)->bool from {solid})->u64 {
+    let hits=project_static_lattice_deferred(mut f,previous,pitch,solid)
+    if hits>0 {refresh_contact_density(mut f)}
+    hits
+}
+pub fn project_static_lattice_deferred(mut f:Fluid,previous:Vec<Vec3>,pitch:f64,solid:(i64,i64,i64)->bool from {solid})->u64 {
     if previous.len()!=f.positions.len() || !(pitch>=f.radius && pitch<=2.0) {return 0}
     let hits=0u64
     for i in 0..f.positions.len() {
@@ -71,7 +83,6 @@ pub fn project_static_lattice(mut f:Fluid,previous:Vec<Vec3>,pitch:f64,solid:(i6
             f.velocities[i]=damp_walls(f,p,v)
         }
     }
-    if hits>0 {refresh_contact_density(mut f)}
     hits
 }
 
@@ -140,14 +151,40 @@ pub fn parcel_overlaps_box(f:Fluid,x:f64,y:f64,z:f64,edge:f64)->bool {
 }
 
 // Post-coupling residual against the actual axis-aligned fragment collider.
-pub fn parcel_box_penetration(f:Fluid,x:f64,y:f64,z:f64,edge:f64)->f64 {
+pub fn parcel_box_penetration(f:Fluid,x:f64,y:f64,z:f64,edge:f64)->f64 {parcel_box_penetration_trial(f,x,y,z,edge,false)}
+pub fn parcel_box_penetration_trial(f:Fluid,x:f64,y:f64,z:f64,edge:f64,early:bool)->f64 {
     let depth=0.0
     for p in f.positions {
         let dx=p.x-std.num.max(x,std.num.min(x+edge,p.x))
+        let dx2=dx*dx
+        if early && dx2>=f.radius*f.radius {continue}
         let dy=p.y-std.num.max(y,std.num.min(y+edge,p.y))
+        let xy=dx2+dy*dy
+        if early && xy>=f.radius*f.radius {continue}
         let dz=p.z-std.num.max(z,std.num.min(z+edge,p.z))
-        let distance2=dx*dx+dy*dy+dz*dz
+        let distance2=xy+dz*dz
         if distance2<f.radius*f.radius {depth=std.num.max(depth,f.radius-distance2.sqrt())}
     }
     depth
+}
+
+// Exact min/max over real centers, never a broadphase copy of matter.
+@derive(Copy)
+pub struct ParcelCenterBounds {pub lo:Vec3,pub hi:Vec3}
+pub fn parcel_center_bounds(f:Fluid)->Option<ParcelCenterBounds> {
+    if f.positions.len()==0 {return .None}
+    let low=f.positions[0];let high=low
+    for p in f.positions {
+        low=vec(std.num.min(low.x,p.x),std.num.min(low.y,p.y),std.num.min(low.z,p.z))
+        high=vec(std.num.max(high.x,p.x),std.num.max(high.y,p.y),std.num.max(high.z,p.z))
+    }
+    .Some(ParcelCenterBounds{lo:low,hi:high})
+}
+pub fn parcel_box_bounds_contact(f:Fluid,b:ParcelCenterBounds,x:f64,y:f64,z:f64,edge:f64)->bool {
+    // Coordinate-wise distance from the box to an enclosing AABB is
+    // a lower bound on every actual parcel distance. Keep square order.
+    let dx=if b.hi.x<x {b.hi.x-x}else if b.lo.x>x+edge {b.lo.x-(x+edge)}else{0.0}
+    let dy=if b.hi.y<y {b.hi.y-y}else if b.lo.y>y+edge {b.lo.y-(y+edge)}else{0.0}
+    let dz=if b.hi.z<z {b.hi.z-z}else if b.lo.z>z+edge {b.lo.z-(z+edge)}else{0.0}
+    dx*dx+dy*dy+dz*dz<f.radius*f.radius
 }
