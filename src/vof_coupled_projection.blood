@@ -753,3 +753,96 @@ test "modified incomplete Cholesky converges to the same coupled pressure soluti
         assert project_mic_reference(m,u,rest,0.0).is_none()
     }
 }
+
+// Exact rectangular MAC dual-volume masses for an initial flat interface.
+// This geometry is a separate fixed-state model, not a transported-phase
+// or moving-dual-momentum implementation.
+@derive(Copy,std.Json)
+pub struct FlatDualMass {pub available_m3:f64,pub water_m3:f64,pub air_m3:f64,pub solid_m3:f64,pub mass_kg:f64}
+priv fn flat_dual_mass(g:vloodx.vof_cube_cutcell.Geometry,f:Face,height:f64)->Option<FlatDualMass> {
+    let dx=g.dx_m;let nx=g.nx;let ny=g.ny
+    let xl=((f.low%nx).to_f64()+if f.axis==0 {0.5}else{0.0})*dx
+    let yl=(((f.low/nx)%ny).to_f64()+if f.axis==1 {0.5}else{0.0})*dx
+    let zl=((f.low/(nx*ny)).to_f64()+if f.axis==2 {0.5}else{0.0})*dx
+    let xh=xl+dx;let yh=yl+dx;let zh=zl+dx
+    let half=g.cube.edge_m*0.5;let c=g.cube.center
+    let cx=overlap(xl,xh,c.x-half,c.x+half);let cy=overlap(yl,yh,c.y-half,c.y+half)
+    let cz=overlap(zl,zh,c.z-half,c.z+half)
+    let solid=cx*cy*cz
+    let full=(xh-xl)*(yh-yl)*(zh-zl)
+    let available=full-solid
+    let wet_top=min(zh,height)
+    let water_raw=(xh-xl)*(yh-yl)*max(0.0,wet_top-zl)-cx*cy*overlap(zl,wet_top,c.z-half,c.z+half)
+    let water=max(0.0,min(available,water_raw));let air=available-water
+    let mass=1000.0*water+1.2*air
+    if !finite(available) || available<1e-8*full || !finite(water_raw) || abs(water_raw-water)>1e-12*full || !finite(mass) || mass<=0.0 {return .None}
+    .Some(FlatDualMass{available_m3:available,water_m3:water,air_m3:air,solid_m3:solid,mass_kg:mass})
+}
+// Build the same pressure rows/open faces with exact phase masses in the
+// face-centered dual boxes instead of approximate area*dx*mean density.
+pub fn flat_dual_model(n:u64,cube:vloodx.vof_cube_cutcell.Cube,density:f64,height:f64)->Option<Model> {
+    let .Some(m)=new(n,cube,density,height) else {return .None}
+    let diagonal:Vec<f64>=Vec.filled(m.rows.len(),0.0)
+    for i in 0..m.faces.len() {
+        let face=m.faces[i]
+        let .Some(w)=flat_dual_mass(m.geo,face,height) else {return .None}
+        m.faces[i].mass=w.mass_kg
+        let a=sq(face.area)/w.mass_kg
+        diagonal[face.low]+=a;diagonal[face.high]+=a
+    }
+    for i in 0..m.rows.len() {
+        if m.volume[i]<=0.0 {continue}
+        let r=m.rows[i]
+        diagonal[i]+=dot(r.t,r.t)/m.mass+dot(r.r,r.r)/m.inertia
+        if !finite(diagonal[i]) || diagonal[i]<=0.0 {return .None}
+    }
+    m.diagonal=move diagonal
+    .Some(move m)
+}
+pub fn flat_dual_hydrostatic_reference(n:u64,cube:vloodx.vof_cube_cutcell.Cube,density:f64,height:f64,dt:f64)->Option<FlatHydrostaticProjection> {
+    let .Some(m)=flat_dual_model(n,cube,density,height) else {return .None}
+    flat_reference_project(m,height,dt)
+}
+pub fn flat_dual_added_mass(n:u64)->Option<AddedMassMeasure> {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.2,0.2,0.2),edge_m:0.091}
+    let .Some(m)=flat_dual_model(n,cube,600.0,0.3) else {return .None}
+    let q=vloodx.vof_cube_cutcell.Generalized{translation:v(0.0,0.0,0.1),rotation:zero()}
+    let .Some(r)=project(m,Vec.filled(m.faces.len(),0.0),q,1.0/120.0) else {return .None}
+    let z=r.body.translation.z
+    if z<=0.0 || z>=0.1 {return .None}
+    let mi=m.mass*(0.1/z-1.0);let fluid_energy=0.0
+    for i in 0..m.faces.len() {fluid_energy+=0.5*m.faces[i].mass*sq(r.face_velocity_ms[i])}
+    let me=2.0*fluid_energy/sq(z)
+    .Some(AddedMassMeasure{n,predicted_z_ms:0.1,actual_z_ms:z,body_mass_kg:m.mass,added_mass_impulse_kg:mi,added_mass_energy_kg:me,relative_method_error:abs(mi-me)/max(mi,me),lateral_speed_ms:std.f64.sqrt(sq(r.body.translation.x)+sq(r.body.translation.y)),angular_speed_rad_s:norm(r.body.rotation),pressure_work_w:r.pressure_work_after_w})
+}
+test "flat dual mass integrates uncut mixed and solid-cut MAC boxes" {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1}
+    let .Some(m)=flat_dual_model(4,cube,390.732,0.3) else {assert false;return}
+    let seen=0u64
+    for f in m.faces {
+        let expected:f64=if f.low==0 && f.axis==0 {1.0}else if f.low==32 && f.axis==2 {0.5006}else if f.low==37 && f.axis==0 {0.746539}else if f.low==37 && f.axis==2 {0.36189794}else{0.0}
+        if expected>0.0 {
+            let .Some(w)=flat_dual_mass(m.geo,f,0.3) else {assert false;return}
+            assert abs(w.mass_kg-expected)<1e-12 && abs(f.mass-expected)<1e-12
+            assert abs(w.available_m3-w.water_m3-w.air_m3)<1e-15 && abs(w.available_m3+w.solid_m3-0.001)<1e-15
+            seen+=1
+        }
+    }
+    assert seen==4
+}
+test "flat dual mass conserves reciprocal pressure work and neutral rest" {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1}
+    for n in [4u64,8u64,12u64,24u64] {
+        let .Some(r)=flat_dual_hydrostatic_reference(n,cube,390.732,0.3,1.0/120.0) else {assert false;return}
+        assert norm(r.dynamic.body.translation)<1e-10 && r.dynamic.divergence_max_s1<1e-8
+        for density in [100.0f64,1800.0] {
+            let .Some(q)=flat_dual_hydrostatic_reference(n,cube,density,0.3,1.0/120.0) else {assert false;return}
+            let vz=q.dynamic.body.translation.z
+            assert if density<390.732 {vz>0.0 && vz<q.predicted.translation.z}else{vz<0.0 && vz>q.predicted.translation.z}
+            assert abs(q.background_force_n.z-3.83308092)<1e-10 && abs(q.background_force_n.x)<1e-10 && abs(q.background_force_n.y)<1e-10
+            assert q.dynamic.divergence_max_s1<1e-8 && q.dynamic.energy_projection_error_j<1e-10
+        }
+        let .Some(a)=flat_dual_added_mass(n) else {assert false;return}
+        assert a.relative_method_error<1e-8 && a.lateral_speed_ms<1e-8 && a.angular_speed_rad_s<1e-8 && abs(a.pressure_work_w)<1e-8
+    }
+}
