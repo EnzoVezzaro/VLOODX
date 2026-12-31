@@ -25,10 +25,27 @@ is absent. For offline use set TIDE_SDK to the trusted extracted package and
 install pygame-ce beforehand. The source archive includes no third-party
 binaries, assets or game maps.
 
-Click to look around. WASD walks, Space jumps. Left click digs and right
-click places the selected block against the targeted face. Select 1–6 or
-scroll. Reach is six metres. P pauses the world and player. Tab releases the
-mouse. Esc exits. Supplies are unlimited. Edits last until you quit.
+### Expedition
+
+Click to capture the mouse. Walk with WASD, jump with Space, release the
+cursor with Tab, pause with P and exit with Esc. Aim within six metres.
+Hold left to gather. The bar tracks work on a single native ID. Switching
+owners or releasing the button cancels unfinished work. Water and the base
+layer cannot be harvested. Each material stacks to 99.
+
+Try clearing a path to the pier. Gather two stone and one wood, press C for
+a quarry tool and cut a window through the wall. The tool halves work time
+on all gatherable blocks except leaves. Right click builds against a face
+using one item. A failed edit never spends or awards material. Use 1–6,
+the wheel or Q to switch hotbar pages. Use `--creative` for unlimited
+instant edits including water.
+
+Run `./Tidefall.command --save coral.tide` and press K or F5 to save. Repeat the
+command with the same SDK and mode to resume. Esc does not autosave.
+Only use trusted local archives. Each save replaces the selected file after
+writing the complete archive beside it. It includes native checkpoints for
+visited districts, the camera, player, inventory and model clock phase.
+Unfinished mining and pending input are transient.
 
 Follow the cross streets at local y = 13.75 m or x = 15.75 m to change
 district. The HUD shows the current district and the session tick count.
@@ -44,16 +61,19 @@ construction. Approach within 3 m to stage up to 512 placements per call
 on the owning thread. On eviction a compressed native checkpoint is written
 to a private session directory before releasing the handle. Storage grows
 with exploration. A write needs 128 MiB of free space beyond its payload.
-Checkpoint or allocation failure raises an error. There is no durable save.
+Checkpoint or allocation failure raises an error. Without --save, districts last only for the session.
 
 Player contact uses an upright 0.56 × 0.56 × 1.8 m box, axis order XYZ,
 4 m/s walking, 24 m/s² acceleration, 4.8 m/s initial jump, 9.81 m/s²
 gravity and 20 m/s terminal speed. Four 120 Hz substeps per 30 Hz SDK tick
 use the latest material plane. The loop keeps elapsed-time debt and limits
-catch-up to 32 substeps per display iteration. Contact is one-way. Water
-is passable. There is no swimming, player displacement of matter or body
-reaction. A falling block can immobilize the player until cleared. The small
-inventory and MCP fixtures are separate tests.
+catch-up to 32 substeps per display iteration. Contact is one-way. The Blood
+controller integrates buoyancy from the exact fraction of its box overlapping
+whole water cells. Effective player and water densities are 960 and 1000
+kg/m³. Linear damping scales with immersion up to 4/s. These are gameplay
+parameters. There is no reciprocal fluid displacement or swimming stroke.
+A falling block can immobilize the player until cleared. Crafting is a game
+inventory rule and does not represent an engine material conversion.
 
 ## Benchmark
 

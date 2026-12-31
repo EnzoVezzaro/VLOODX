@@ -5,7 +5,8 @@ from native import H
 
 EXTENT = (48, 36, 18)
 EDGE = .5
-PALETTE = {1:"Stone", 2:"Sand", 3:"Water", 4:"Brick", 9:"Tile", 12:"Wood"}
+PALETTE = {1:"Stone", 2:"Sand", 3:"Water", 4:"Brick", 9:"Tile", 12:"Wood",
+           5:"Stucco", 6:"Glass", 7:"Road", 8:"Soil", 10:"Concrete", 11:"Leaves"}
 
 
 def blueprint(sector):

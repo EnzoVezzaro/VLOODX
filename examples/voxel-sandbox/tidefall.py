@@ -7,6 +7,7 @@ import math
 import os
 import platform
 import tempfile
+from expedition import Expedition, save, restore
 from journey import Controller, Journey
 from pathlib import Path
 from time import monotonic_ns as now
@@ -126,8 +127,15 @@ def play(args):
             paused = False
             tick = substep = 0
             debt = 0
+            game = Expedition(player, view, args.creative)
+            materials = [m for m in PALETTE if args.creative or m != 3]
+            if args.save and args.save.exists():
+                slot, tick, substep = restore(args.save, game)
+                if slot >= len(materials):
+                    raise ValueError("Invalid selection")
+            mining = False
             started = last = now()
-            notice = "Click to look"
+            notice = "K   Save     ·     Click to look" if args.save else "Click to look"
             while True:
                 stamp = now()
                 delta = stamp-last
@@ -138,7 +146,8 @@ def play(args):
                     if e.type==pg.QUIT or (e.type==pg.KEYDOWN and e.key==pg.K_ESCAPE):
                         return
                     if e.type==pg.WINDOWFOCUSLOST or (e.type==pg.KEYDOWN and e.key==pg.K_TAB):
-                        captured = False
+                        captured = mining = jump = False
+                        game.cancel()
                         pg.event.set_grab(False)
                         pg.mouse.set_visible(True)
                     if e.type==pg.KEYDOWN:
@@ -146,27 +155,42 @@ def play(args):
                             jump = True
                         if e.key==pg.K_p:
                             paused = not paused
+                            mining = jump = False
+                            game.cancel()
+                        if e.key in (pg.K_F5,pg.K_k):
+                            if args.save:
+                                try:
+                                    save(args.save, game, slot, tick, substep)
+                                    notice = "Saved"
+                                except OSError as error:
+                                    notice = "Save failed"
+                                    print(f"Save failed: {error}")
+                                last = now()
+                            else:
+                                notice = "Launch with --save NAME.tide"
+                        if e.key==pg.K_c and not paused and captured:
+                            notice = game.craft()
+                        if e.key==pg.K_q:
+                            slot = 6 if slot<6 else 0
                         if pg.K_1<=e.key<=pg.K_6:
-                            slot = e.key-pg.K_1
+                            slot = min(len(materials)-1, (slot//6)*6+e.key-pg.K_1)
                     if e.type==pg.MOUSEWHEEL:
-                        slot = (slot-e.y)%len(PALETTE)
-                    if e.type==pg.MOUSEBUTTONDOWN and e.button in (1,3):
+                        slot = (slot-e.y)%len(materials)
+                    if e.type==pg.MOUSEBUTTONUP and e.button==1:
+                        mining = False
+                        game.cancel()
+                    if e.type==pg.MOUSEBUTTONDOWN and e.button in (1,3) and not paused:
                         if not captured:
                             captured = True
                             pg.event.set_grab(True)
                             pg.mouse.set_visible(False)
                             pg.mouse.get_rel()
-                            notice = "Exploring"
+                            notice = "K   Save expedition" if args.save else "Exploring"
+                        elif e.button==1 and not args.creative:
+                            mining = True
                         else:
-                            mat = list(PALETTE)[slot] if e.button==3 else 0
-                            if mat and hit and player.overlaps(hit[1]):
-                                notice = "Occupied"
-                            elif view.edit(hit,mat):
-                                player.refresh()
-                                hit = view.target()
-                                notice = "Placed" if mat else "Removed"
-                            else:
-                                notice = "Blocked"
+                            notice = game.use(hit,materials[slot] if e.button==3 else 0)
+                            hit = view.target()
                 keys = pg.key.get_pressed()
                 if captured:
                     dx,dy = pg.mouse.get_rel()
@@ -195,6 +219,10 @@ def play(args):
                     player.prefetch()
                 view.pos = (player.body[0],player.body[1],player.body[2]+1.6)
                 hit = view.target()
+                if captured and mining and steps:
+                    notice = game.use(hit,ticks=steps)
+                    if notice=="Collected":
+                        hit = view.target()
                 start = now()
                 words = view.frame()
                 ms = (now()-start)/1e6
@@ -222,17 +250,40 @@ def play(args):
                 if hit:
                     panel((sw//2-80,sh//2+17,160,28))
                     label(f"#{hit[2]}    {hit[3]:.2f} m",sw//2-66,sh//2+23)
-                for i,name in enumerate(PALETTE.values()):
-                    x = sw//2-309+103*i
-                    panel((x,sh-91,99,37))
-                    if i==slot:
-                        pg.draw.rect(screen,"#ffbf74",(x,sh-91,99,37),2,border_radius=7)
-                    label(f"{i+1} {name}",x+10,sh-80)
-                panel((sw//2-353,sh-44,706,32))
-                label("WASD move    Space jump    L / R dig / build    P pause    Tab unlock    Esc exit"
-                      if captured else "Click to look   ·   1–6 or scroll to select material   ·   Esc exit",sw//2-342,sh-36)
-                if captured:
-                    label(notice,20,sh-76)
+                if paused:
+                    panel((sw//2-103,sh//2-74,206,34))
+                    label("PAUSED    P to resume",sw//2-86,sh//2-66,"#ffbf74")
+                if game.required:
+                    panel((sw//2-53,sh//2+53,106,9))
+                    pg.draw.rect(screen,"#ffbf74",(sw//2-50,sh//2+56,
+                        100*game.elapsed//game.required,3))
+                # Original material swatches. Terrain and targeting always
+                # come from the SDK. The interface draws no world geometry.
+                colors = ("", "#89969e", "#f5ce84", "#4cadc7", "#c36b51",
+                          "#edddbe", "#b5e8ec", "#515c6a", "#92654b",
+                          "#de8651", "#c9c3b1", "#78b56a", "#ae7344")
+                page = slot//6
+                shown = materials[6*page:6*page+6]
+                start_x = sw//2-55*len(shown)
+                for i,mat in enumerate(shown):
+                    x = start_x+110*i
+                    active = mat==materials[slot]
+                    panel((x,sh-109,105,62))
+                    if active:
+                        pg.draw.rect(screen,"#ffbf74",(x,sh-109,105,62),2,border_radius=7)
+                    pg.draw.rect(screen,colors[mat],(x+10,sh-96,15,15),border_radius=3)
+                    label(str(i+1),x+33,sh-96,"#a7c1be")
+                    label("+" if args.creative else str(game.slots[mat]),x+73,sh-96,
+                          "#ffbf74" if active else "white")
+                    label(PALETTE[mat],x+10,sh-74)
+                panel((sw//2-328,sh-42,656,32))
+                label("WASD  Move    Space  Jump    L/R  Dig / Build    Q  More    P  Pause    Tab  Cursor"
+                      if captured else "Click to look    ·    Left to dig    ·    Right to build    ·    Esc exits" if args.creative
+                      else "Click to look    ·    Hold left to gather    ·    Right to build    ·    Esc exits",sw//2-314,sh-34)
+                panel((16,91,275,62))
+                label("CREATIVE" if args.creative else "QUARRY TOOL" if game.slots[0]
+                      else "C    Tool   2 stone + 1 wood",30,102,"#ffbf74")
+                label(notice,30,128,"#c4e4dc")
                 before_flip = now()
                 pg.display.flip()
                 if args.pacing:
@@ -268,6 +319,8 @@ if __name__=="__main__":
     p.add_argument("--height",type=int,default=270)
     p.add_argument("--frames",type=int,default=60)
     p.add_argument("--metal-pack",metavar="DYLIB",help="strict optional Metal color packing on macOS")
+    p.add_argument("--creative",action="store_true",help="instant edits and unlimited materials")
+    p.add_argument("--save",type=Path,help="trusted .tide world to load and save with F5")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--trace")
     mode.add_argument("--snapshot")
@@ -275,6 +328,8 @@ if __name__=="__main__":
     args = p.parse_args()
     if not (96<=args.width<=1920 and 96<=args.height<=1080 and 4<=args.frames<=3600):
         p.error("Use 96..1920 × 96..1080, 4..3600 frames")
+    if args.save and (args.save.suffix!=".tide" or args.trace or args.snapshot or args.pacing):
+        p.error("Use --save NAME.tide for interactive play only")
     if args.trace and args.metal_pack:
         p.error("--trace does not present frames")
     benchmark(args) if args.trace else play(args)

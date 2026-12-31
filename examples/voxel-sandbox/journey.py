@@ -22,6 +22,8 @@ class Controller:
             f = getattr(self.lib,name)
             f.argtypes,f.restype = args,U
             return f
+        self.bag = bind("tide_bag",c.POINTER(U),c.c_size_t,U,U)
+        self.work = bind("tide_work",U,U)
         self.step = bind("tide_step",c.POINTER(B),c.c_size_t,c.POINTER(D),c.c_size_t,D,D,U)
         self.clear = bind("tide_clear",c.POINTER(B),c.c_size_t,D,D,D)
         self.pack = bind("tide_rgb",c.POINTER(H),c.c_size_t,c.POINTER(B),c.c_size_t)
