@@ -1548,6 +1548,50 @@ def verify_native_atmospheric_rain(server,sdk):
     finally:
         c.close()
 
+def verify_live_liquid_expand_stream(server,sdk):
+    c=Client(server)
+    try:
+        allb=dict(x0=0,y0=0,z0=0,x1=2,y1=0,z1=0)
+        left=dict(allb,x1=1);right=dict(allb,x0=1)
+        c.tool("create",recipe=dict(version=1,seed=7,width=48,depth=16,height=16),bounds=allb,max_chunks=3)
+        for (x,y,z),cell in native_resident_cells(export(c,"checkpoint_prepare")).items():
+            if z:c.tool("erase",x=x,y=y,z=z,id=str(cell["id"]))
+        c.tool("put",x=31,y=7,z=5,material=3);c.tool("put",x=33,y=9,z=5,material=3)
+        out,_=region(c,left,[])
+        c.tool("liquid_open",bounds=left)
+        initial=export(c,"checkpoint_prepare")
+        plan_text=export(c,"region_prepare",bounds=right);plan=json.loads(plan_text)
+        request=json.dumps(dict(schema_version=1,bounds=right,world_version=plan["world_version"],tick=plan["tick"],token=plan["token"],packets=[out["outgoing"][0]["packet"]]),separators=(",",":"))
+        import_data(c,"region",request,commit_op="region_import_commit_live_expand",plan_sha256=digest(plan_text))
+        w=c.tool("liquid_stats");assert w["resident"] and w["mass_kg"]==250 and w["roots"]==2
+        for _ in range(120):c.tool("liquid_step")
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,result,*args):
+                fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            switch=bind("vloodx_seeded_region_switch_live_expand",U,U,P,N,P,N)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(3,524288);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                data=request.encode("ascii");inp=(C.c_uint8*len(data)).from_buffer_copy(data)
+                length=switch(h,inp,len(data),None,0);assert length>0
+                short=(C.c_uint8*4)(9,9,9,9);assert switch(h,inp,len(data),short,4)==length and bytes(short)==b"\x09"*4
+                n=save(h,None,0);buf=(C.c_uint8*n)();assert save(h,buf,n)==n and bytes(buf).decode("ascii")==initial
+                result=(C.c_uint8*length)();assert switch(h,inp,len(data),result,length)>0
+                for _ in range(120):assert step(h)==1
+                n=save(h,None,0);buf=(C.c_uint8*n)();assert save(h,buf,n)==n and bytes(buf).decode("ascii")==final
+                print("PASS native live expansion C/MCP exact adjacent water admission and 120-step continuation",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -1557,6 +1601,7 @@ def main():
     verify_metric_soil(args.server,args.sdk)
     verify_liquid_expansion(args.server,args.sdk)
     verify_liquid_reframe(args.server,args.sdk)
+    verify_live_liquid_expand_stream(args.server,args.sdk)
     verify_metric_solid_heat(args.server,args.sdk)
     verify_metric_coupled_heat(args.server,args.sdk)
     verify_metric_phase_solid_heat(args.server,args.sdk)

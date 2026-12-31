@@ -356,6 +356,49 @@ pub fn seeded_session_switch_live_optical_trial(mut s:SeededSession,b:RegionBoun
 pub fn seeded_session_switch_live_reference(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>)->Option<RegionResult> {
     seeded_session_switch_impl(mut s,b,expected_version,expected_tick,token,packets,if s.world.occupied<CHUNK_CELLS {4u8}else{3u8},2u8,true)
 }
+// Physical streaming with opportunistic admission of adjacent resident
+// liquid space. It retains the old conservative fallback if every live
+// owner cannot fit the new view.
+pub fn seeded_session_switch_live_expand(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>)->Option<RegionResult> {
+    seeded_session_switch_impl(mut s,b,expected_version,expected_tick,token,packets,if s.world.occupied<CHUNK_CELLS {4u8}else{3u8},3u8,true)
+}
+// Admit at most one actual newly resident neighbouring slab per axis.
+// Do not inflate a small pool to the entire viewing window merely
+// because unrelated chunks were already resident.
+priv fn seeded_live_liquid_target(s:SeededSession,b:RegionBounds,old:RegionBounds,fit:RegionBounds)->RegionBounds {
+    let target=fit
+    if old.x0>b.x0 {
+        for z in fit.z0..fit.z1+1 {for y in fit.y0..fit.y1+1 {
+            if get(s.world,(old.x0-1)*16,y*16,z*16).is_none() {target.x0=old.x0-1}
+        }}
+    }
+    if old.x1<b.x1 {
+        for z in fit.z0..fit.z1+1 {for y in fit.y0..fit.y1+1 {
+            if get(s.world,(old.x1+1)*16,y*16,z*16).is_none() {target.x1=old.x1+1}
+        }}
+    }
+    if old.y0>b.y0 {
+        for z in fit.z0..fit.z1+1 {for x in fit.x0..fit.x1+1 {
+            if get(s.world,x*16,(old.y0-1)*16,z*16).is_none() {target.y0=old.y0-1}
+        }}
+    }
+    if old.y1<b.y1 {
+        for z in fit.z0..fit.z1+1 {for x in fit.x0..fit.x1+1 {
+            if get(s.world,x*16,(old.y1+1)*16,z*16).is_none() {target.y1=old.y1+1}
+        }}
+    }
+    if old.z0>b.z0 {
+        for y in fit.y0..fit.y1+1 {for x in fit.x0..fit.x1+1 {
+            if get(s.world,x*16,y*16,(old.z0-1)*16).is_none() {target.z0=old.z0-1}
+        }}
+    }
+    if old.z1<b.z1 {
+        for y in fit.y0..fit.y1+1 {for x in fit.x0..fit.x1+1 {
+            if get(s.world,x*16,y*16,(old.z1+1)*16).is_none() {target.z1=old.z1+1}
+        }}
+    }
+    target
+}
 priv fn seeded_session_switch_impl(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>,mode:u8,live_mode:u8,preseed:bool)->Option<RegionResult> {
     if mode>4 {return .None}
     let .Some(virgin)=seeded_session_virgin(s,b) else {return .None}
@@ -381,15 +424,22 @@ priv fn seeded_session_switch_impl(mut s:SeededSession,b:RegionBounds,expected_v
     let reframed=false
     if live_mode!=0 {
         if staged.liquid is .Some(p) {
-            if !liquid_resident(staged,p.bounds) {
-                let old=p.bounds
-                let fit=RegionBounds{x0:std.num.max(old.x0,b.x0),y0:std.num.max(old.y0,b.y0),z0:std.num.max(old.z0,b.z0),
-                    x1:std.num.min(old.x1,b.x1),y1:std.num.min(old.y1,b.y1),z1:std.num.min(old.z1,b.z1)}
-                if valid_region(staged.world,fit) {reframed=liquid_reframe_resident_subset(mut staged,fit,live_mode==1)}
+            let old=p.bounds
+            let fit=RegionBounds{x0:std.num.max(old.x0,b.x0),y0:std.num.max(old.y0,b.y0),z0:std.num.max(old.z0,b.z0),
+                x1:std.num.min(old.x1,b.x1),y1:std.num.min(old.y1,b.y1),z1:std.num.min(old.z1,b.z1)}
+            if valid_region(staged.world,fit) {
+                let target=if live_mode==3 {seeded_live_liquid_target(s,b,old,fit)}else{fit}
+                let new_space=target.x0<old.x0 || target.y0<old.y0 || target.z0<old.z0 || target.x1>old.x1 || target.y1>old.y1 || target.z1>old.z1
+                // The staged world owns the incoming packets. The old
+                // fluid may have become nonresident because a dry chunk
+                // left the window. Reframe can admit actual incoming
+                // water, but never discard a live or retained owner.
+                if live_mode==3 && new_space {reframed=liquid_admit_impl(mut staged,target,true,true,true)}
+                if !reframed && !liquid_resident(staged,old) {reframed=liquid_reframe_resident_subset(mut staged,fit,live_mode!=2)}
             }
         }
     }
-    if ((staged.fragments.next>1 || staged.liquid.is_some()) && staged.world.next_id>FRAGMENT_BASE) || (s.liquid.is_some() && staged.liquid.is_none()) || !liquid_patch_valid(staged) || !fragment_state_valid(staged) || !ecology_validate(staged,staged.ecology) || ((!reframed || live_mode!=1) && !seeded_checkpoint_admit(staged,mode>=3 && virgin.len()!=0 && s.world.occupied>=CHUNK_CELLS)) {return .None}
+    if ((staged.fragments.next>1 || staged.liquid.is_some()) && staged.world.next_id>FRAGMENT_BASE) || (s.liquid.is_some() && staged.liquid.is_none()) || !liquid_patch_valid(staged) || !fragment_state_valid(staged) || !ecology_validate(staged,staged.ecology) || ((!reframed || live_mode==2) && !seeded_checkpoint_admit(staged,mode>=3 && virgin.len()!=0 && s.world.occupied>=CHUNK_CELLS)) {return .None}
     result.world_version=staged.world.dirty_version
     result.state=stream_stats(staged.world)
     s.world=move staged.world
@@ -675,6 +725,11 @@ pub fn seeded_session_switch_live_transport(mut s:SeededSession,r:RegionRequest)
     if seeded_session_request_bound(s,r)==0 {return .None}
     seeded_session_switch_live(mut s,r.bounds,r.world_version,r.tick,r.token,r.packets)
 }
+pub fn seeded_session_switch_live_expand_transport(mut s:SeededSession,r:RegionRequest)->Option<RegionResult> {
+    if seeded_session_request_bound(s,r)==0 {return .None}
+    seeded_session_switch_live_expand(mut s,r.bounds,r.world_version,r.tick,r.token,r.packets)
+}
+
 
 
 test "seeded checkpoint resident quota is admitted before dense chunk allocation" {
