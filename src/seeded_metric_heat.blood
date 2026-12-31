@@ -1,0 +1,132 @@
+namespace vloodx.chunks
+
+// Opt-in on a pristine thermal ledger; ordinary seeded checkpoints retain
+// the existing representative model until explicitly upgraded.
+pub fn seeded_session_enable_metric_heat(mut s:SeededSession)->bool {
+    if s.world.metric_heat {return true}
+    if !enable_metric_heat(mut s.world) {return false}
+    s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
+    true
+}
+pub fn seeded_session_metric_heat(s:SeededSession)->bool {s.world.metric_heat}
+pub fn seeded_session_metric_heat_add(mut s:SeededSession,x:u64,y:u64,z:u64,delta_mj:i64)->bool {
+    if !s.world.metric_heat || !add_heat(mut s.world,x,y,z,delta_mj) {return false}
+    s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
+    true
+}
+pub fn seeded_session_metric_temperature(s:SeededSession,x:u64,y:u64,z:u64)->Option<i64> {
+    if !s.world.metric_heat {return .None}
+    temperature_mc(s.world,x,y,z)
+}
+pub fn seeded_session_metric_heat_step(mut s:SeededSession,dt_ms:u64)->bool {
+    if !s.world.metric_heat {return false}
+    let before=s.world.dirty_version
+    if !step_heat(mut s.world,dt_ms) {return false}
+    if s.world.dirty_version!=before {s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None}
+    true
+}
+pub fn seeded_session_metric_heat_stats(s:SeededSession)->Option<ThermalStats> {
+    if !s.world.metric_heat {return .None}
+    .Some(thermal_stats(s.world))
+}
+
+test "metric 0.5m stone heat capacity and face flux conserve exact millijoules" {
+    let .Some(w)=new(32,16,16,2) else {assert false;return}
+    assert put(mut w,15,4,4,1) && put(mut w,16,4,4,1)
+    assert enable_metric_heat(mut w)
+    // 337.5 kg * 790 J/(kg K) = 266,625 J/K.
+    assert add_heat(mut w,15,4,4,5332500000)
+    assert temperature_mc(w,15,4,4)==.Some(40000)
+    assert step_heat(mut w,1000)
+    // 3 W/(m K) * .25 m² / .5 m * 20 K * 1 s = 30 J.
+    let .Some(a)=get(w,15,4,4) else {assert false;return}
+    let .Some(b)=get(w,16,4,4) else {assert false;return}
+    assert a.heat_mj==5332470000 && b.heat_mj==30000
+    assert thermal_stats(w).total_heat_mj==5332500000 && thermal_stats(w).residual_heat_mj==0
+    let .Some(page)=evict_chunk(mut w,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    assert step_heat(mut w,1000) && get(w,16,4,4)==.Some(b)
+    let .Some(save)=save_checkpoint(w) else {assert false;return}
+    let .Some(copy)=load_checkpoint(save) else {assert false;return}
+    assert metric_heat_enabled(copy) && save_checkpoint(copy)==.Some(save)
+    assert restore_chunk(mut w,page) && restore_chunk(mut copy,page)
+    assert step_heat(mut w,1000) && step_heat(mut copy,1000)
+    assert save_checkpoint(w)==save_checkpoint(copy) && thermal_stats(copy).residual_heat_mj==0
+}
+
+test "metric thermal activation refuses balanced legacy nonzero cells and cold pages" {
+    let .Some(w)=new(32,16,16,2) else {assert false;return}
+    assert put(mut w,15,4,4,1) && put(mut w,16,4,4,1)
+    assert add_heat(mut w,15,4,4,790) && add_heat(mut w,16,4,4,-790)
+    let .Some(save)=save_checkpoint(w) else {assert false;return}
+    assert !enable_metric_heat(mut w) && save_checkpoint(w)==.Some(save)
+    let .Some(clean)=new(32,16,16,2) else {assert false;return}
+    assert put(mut clean,15,4,4,1)
+    let .Some(page)=evict_chunk(mut clean,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    assert !enable_metric_heat(mut clean)
+    assert restore_chunk(mut clean,page)
+    assert enable_metric_heat(mut clean)
+}
+
+pub fn seeded_session_metric_cell_capacity(s:SeededSession,x:u64,y:u64,z:u64)->Option<i64> {
+    if !s.world.metric_heat {return .None}
+    let .Some(c)=get(s.world,x,y,z) else {return .None}
+    let table=parcel_table_mode(true)
+    if c.material==0 || c.material.to_u64()>=table.len() {return .None}
+    .Some(heat_capacity(table[c.material.to_u64()],c))
+}
+
+@derive(std.Json)
+pub struct SeededMetricHeatReceipt {
+    pub enabled:bool
+    pub resident_mj:str
+    pub paged_mj:str
+    pub total_mj:str
+    pub input_mj:str
+    pub removed_mj:str
+    pub residual_mj:str
+    pub steps:str
+    pub elapsed_ms:str
+    pub pairs_last_step:u64
+}
+pub fn seeded_session_metric_heat_receipt(s:SeededSession)->SeededMetricHeatReceipt {
+    let a=thermal_stats(s.world)
+    SeededMetricHeatReceipt{enabled:s.world.metric_heat,resident_mj:"${a.resident_heat_mj}",paged_mj:"${a.paged_heat_mj}",total_mj:"${a.total_heat_mj}",input_mj:"${a.input_heat_mj}",removed_mj:"${a.removed_heat_mj}",residual_mj:"${a.residual_heat_mj}",steps:"${a.steps}",elapsed_ms:"${a.elapsed_ms}",pairs_last_step:a.pairs_last_step}
+}
+@derive(std.Json)
+pub struct SeededMetricCellHeat {
+    pub id:str
+    pub temperature_mc:i64
+    pub heat_mj:i64
+    pub capacity_mj_k:i64
+}
+pub fn seeded_session_metric_cell_heat(s:SeededSession,x:u64,y:u64,z:u64)->Option<SeededMetricCellHeat> {
+    let .Some(c)=get(s.world,x,y,z) else {return .None}
+    let .Some(t)=seeded_session_metric_temperature(s,x,y,z) else {return .None}
+    let .Some(cp)=seeded_session_metric_cell_capacity(s,x,y,z) else {return .None}
+    .Some(SeededMetricCellHeat{id:"${c.id}",temperature_mc:t,heat_mj:c.heat_mj,capacity_mj_k:cp})
+}
+pub fn seeded_session_metric_heat_edit(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,delta_mj:i64)->bool {
+    let .Some(c)=get(s.world,x,y,z) else {return false}
+    if c.id!=id || id==0 {return false}
+    seeded_session_metric_heat_add(mut s,x,y,z,delta_mj)
+}
+
+test "metric heat index does not skip opposite signed sources or restored chunks" {
+    let .Some(w)=new(32,16,16,2) else {assert false;return}
+    assert put(mut w,15,4,4,1) && put(mut w,16,4,4,1)
+    assert enable_metric_heat(mut w)
+    assert add_heat(mut w,15,4,4,2666250000) && add_heat(mut w,16,4,4,-2666250000)
+    assert thermal_stats(w).total_heat_mj==0
+    let .Some(saved)=save_checkpoint(w) else {assert false;return}
+    let .Some(copy)=load_checkpoint(saved) else {assert false;return}
+    assert step_heat(mut w,1000) && step_heat(mut copy,1000)
+    assert temperature_mc(w,15,4,4)==.Some(29999)
+    let .Some(a)=get(w,15,4,4) else {assert false;return}
+    let .Some(b)=get(w,16,4,4) else {assert false;return}
+    assert a.heat_mj==2666220000 && b.heat_mj== -2666220000
+    assert thermal_stats(w).residual_heat_mj==0 && save_checkpoint(w)==save_checkpoint(copy)
+    // Return both cells to ambient and prove the derived markers clear.
+    assert add_heat(mut w,15,4,4,-a.heat_mj) && add_heat(mut w,16,4,4,-b.heat_mj)
+    for key in w.chunks.keys() {let .Some(c)=w.chunks.get_view(key) else {assert false;return};assert c.heat_nonzero==0}
+    assert step_heat(mut w,1000) && thermal_stats(w).pairs_last_step==0
+}

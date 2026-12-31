@@ -704,6 +704,62 @@ def verify_liquid_reframe(server,sdk):
         direct.close();c.close()
 
 
+def verify_metric_solid_heat(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for x in range(5,9):
+            for y in range(5,8):
+                for z in range(9,12):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+        a=dict(x=6,y=6,z=10);b=dict(x=7,y=6,z=10)
+        c.tool("put",**a,material=1);c.tool("put",**b,material=1)
+        initial=export(c,"checkpoint_prepare")
+        assert c.tool("metric_heat_enable")["enabled"]
+        t=c.tool("metric_heat_cell",**a);pid=int(t["id"])
+        assert t["capacity_mj_k"]==266625000 and t["temperature_mc"]==20000
+        before=export(c,"checkpoint_prepare")
+        c.tool("metric_heat_add",**a,id=str(pid+1),delta_mj=5332500000,fail=True)
+        c.tool("metric_heat_add",**a,id=str(pid),fail=True)
+        assert export(c,"checkpoint_prepare")==before
+        assert c.tool("metric_heat_add",**a,id=str(pid),delta_mj=5332500000)["temperature_mc"]==40000
+        r=c.tool("metric_heat_step",dt_ms=1000)
+        cold=c.tool("metric_heat_cell",**b)
+        assert cold["heat_mj"]==30000 and r["total_mj"]=="5332500000" and r["residual_mj"]=="0"
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            enable=bind("vloodx_seeded_metric_heat_enable",C.c_uint32,U)
+            add=bind("vloodx_seeded_metric_heat_add",C.c_uint32,U,U,U,U,U,C.c_int64)
+            step=bind("vloodx_seeded_metric_heat_step",C.c_uint32,U,U)
+            cell=bind("vloodx_seeded_metric_heat_cell",U,U,U,U,U,P,N)
+            stats=bind("vloodx_seeded_metric_heat_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert enable(h)==1
+                assert add(h,6,6,10,pid+1,5332500000)==0
+                assert add(h,6,6,10,pid,5332500000)==1 and step(h,1000)==1
+                def receipt(fn,*args):
+                    length=fn(h,*args,None,0);buf=(C.c_uint8*length)()
+                    assert fn(h,*args,buf,length)==length
+                    return json.loads(bytes(buf))
+                assert receipt(cell,7,6,10)==cold and receipt(stats)==r
+                length=save(h,None,0);buf=(C.c_uint8*length)();assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS native metric solid heat C/MCP exact 0.5m capacity, 30J transfer, stale refusal and checkpoint")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def verify_liquid_thermal(server,sdk):
     c=Client(server)
     try:
@@ -916,6 +972,7 @@ def main():
     verify_metric_soil(args.server,args.sdk)
     verify_liquid_expansion(args.server,args.sdk)
     verify_liquid_reframe(args.server,args.sdk)
+    verify_metric_solid_heat(args.server,args.sdk)
     verify_liquid_thermal(args.server,args.sdk)
     verify_water_phase(args.server,args.sdk)
     verify_vapor_phase(args.server,args.sdk)

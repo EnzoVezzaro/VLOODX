@@ -7,6 +7,23 @@ namespace vloodx.chunks
 pub const THERMAL_MAX_RESIDENT_CHUNKS:u64=256
 pub const THERMAL_MAX_DT_MS:u64=1000
 pub const THERMAL_LEDGER_LIMIT:i64=1000000000000000000
+// Explicit 0.5 m cubic cell, separate from historical 1 g parcels.
+pub const METRIC_HEAT_CELL_BOUND:i64=60000000000
+pub fn metric_heat_enabled(w:World)->bool {w.metric_heat}
+// Only a quiescent unpaged thermal ledger can change interpretation.
+// Existing heat and moisture are never silently converted.
+pub fn enable_metric_heat(mut w:World)->bool {
+    if w.metric_heat {return true}
+    if w.paged.len()!=0 || w.heat_resident_mj!=0 || w.heat_input_mj!=0 || w.heat_removed_mj!=0 ||
+       w.moisture_resident_mg!=0 || w.moisture_added_mg!=0 || w.moisture_removed_mg!=0 || w.thermal_steps!=0 ||
+       w.dirty_version>=9223372036854775807 {return false}
+    // Aggregate zero is not proof that individual cells are ambient.
+    for key in w.chunks.keys() {
+        let .Some(c)=w.chunks.get_view(key) else {return false}
+        for cell in c.cells {if cell.heat_mj!=0 || cell.moisture_mg!=0 {return false}}
+    }
+    w.metric_heat=true;w.dirty_version+=1;true
+}
 
 @derive(Copy)
 priv struct ParcelProperties {
@@ -33,6 +50,20 @@ priv fn parcel_table()->Vec<ParcelProperties> {
     values
 }
 
+priv fn parcel_table_mode(metric:bool)->Vec<ParcelProperties> {
+    if !metric {return parcel_table()}
+    let catalog=vloodx.materials.defaults()
+    let values=parcel_table()
+    if values.len()!=13 {return []}
+    for id in 1..13 {
+        let .Some(m)=catalog.get(id.to_u16()) else {return []}
+        let p=values[id]
+        // density in g/m³ * volume 1/8 m³ * J/(kg K) = mJ/K.
+        p.cp_mj_k=m.density_g_m3.to_i64()*m.specific_heat_j_kg_k.to_i64()/8
+        values[id]=p
+    }
+    values
+}
 priv fn heat_capacity(p:ParcelProperties,c:Cell)->i64 {
     // Specific heat of retained liquid water: 4182 mJ/(g K).
     p.cp_mj_k+4182*c.moisture_mg.to_i64()/1000
@@ -51,6 +82,10 @@ pub fn temperature_mc(w:World,x:u64,y:u64,z:u64)->Option<i64> {
     if c.material==0 {return .None}
     let catalog=vloodx.materials.defaults()
     let .Some(p)=parcel_properties(catalog,c.material) else {return .None}
+    if w.metric_heat {
+        let .Some(m)=catalog.get(c.material.to_u16()) else {return .None}
+        p.cp_mj_k=m.density_g_m3.to_i64()*m.specific_heat_j_kg_k.to_i64()/8
+    }
     .Some(20000+c.heat_mj*1000/heat_capacity(p,c))
 }
 
@@ -85,11 +120,12 @@ pub fn thermal_stats(w:World)->ThermalStats {
 // bounds 0..80 C deliberately avoid material phase-change claims.
 pub fn add_heat(mut w:World,x:u64,y:u64,z:u64,delta_mj:i64)->bool {
     let .Some(c)=get(w,x,y,z) else {return false}
-    if c.material==0 || delta_mj< -1000000 || delta_mj>1000000 || w.dirty_version>=9223372036854775807 {return false}
+    let cap=if w.metric_heat {METRIC_HEAT_CELL_BOUND}else{1000000}
+    if c.material==0 || delta_mj< -cap || delta_mj>cap || w.dirty_version>=9223372036854775807 {return false}
     let input=w.heat_input_mj+delta_mj
     if input< -THERMAL_LEDGER_LIMIT || input>THERMAL_LEDGER_LIMIT {return false}
     c.heat_mj+=delta_mj
-    if !valid_thermal_cell(c,parcel_table()) || !write_cell(mut w,x,y,z,c) {return false}
+    if !valid_thermal_cell(c,parcel_table_mode(w.metric_heat)) || !write_cell(mut w,x,y,z,c) {return false}
     w.heat_input_mj=input
     true
 }
@@ -100,7 +136,7 @@ pub fn add_moisture(mut w:World,x:u64,y:u64,z:u64,amount_mg:u32)->bool {
     let .Some(c)=get(w,x,y,z) else {return false}
     if c.material==0 || amount_mg==0 || amount_mg>1000 || amount_mg.to_u64()>THERMAL_LEDGER_LIMIT.to_u64()-w.moisture_added_mg || w.dirty_version>=9223372036854775807 {return false}
     c.moisture_mg+=amount_mg
-    if !valid_thermal_cell(c,parcel_table()) || !write_cell(mut w,x,y,z,c) {return false}
+    if !valid_thermal_cell(c,parcel_table_mode(w.metric_heat)) || !write_cell(mut w,x,y,z,c) {return false}
     w.moisture_added_mg+=amount_mg.to_u64()
     true
 }
@@ -119,6 +155,22 @@ priv fn heat_pair(mut w:World,table:Vec<ParcelProperties>,x:u64,y:u64,z:u64,tx:u
     // Positive means energy should move from a into b. Limit the explicit
     // step by pair equilibration, preserving exact energy and preventing
     // overshoot even at the longest permitted time step.
+    if w.metric_heat {
+        // Two-point finite-volume flux across 0.25 m², distance 0.5 m.
+        // Avoid overflow of E_a*C_b. Bound the float equilibration cap
+        // inward by one mJ (far above rounding at the admitted scales).
+        let delta=a.heat_mj.to_f64()/ca.to_f64()-b.heat_mj.to_f64()/cb.to_f64()
+        let conductance=2.0*ka.to_f64()*kb.to_f64()/(ka+kb).to_f64()
+        let req=std.f64.abs(delta)*conductance*0.5*dt_ms.to_f64()/1000.0
+        let stop=std.f64.abs(delta)/(1.0/ca.to_f64()+1.0/cb.to_f64())
+        let amount=std.num.min(req,std.num.max(0.0,stop-1.0)).floor().to_i64()
+        if amount==0 {return false}
+        let q=if delta>0.0 {amount}else{-amount}
+        a.heat_mj-=q;b.heat_mj+=q
+        assert write_cell(mut w,x,y,z,a)
+        assert write_cell(mut w,tx,ty,tz,b)
+        return true
+    }
     let numerator=a.heat_mj*cb-b.heat_mj*ca
     let d_mc=numerator*1000/(ca*cb)
     let conductance=2*ka*kb/(ka+kb)
@@ -159,13 +211,16 @@ priv fn queue_heat_face(w:World,mut seen:Map<u64,bool>,mut faces:Vec<u64>,x:u64,
 // travel with the existing granular state on cell movement.
 pub fn step_heat(mut w:World,dt_ms:u64)->bool {
     if !thermal_ready(w,dt_ms) {return false}
-    let table=parcel_table()
+    let table=parcel_table_mode(w.metric_heat)
     if table.len()!=13 {return false}
     let keys=w.chunks.keys()
     let seen:Map<u64,bool>=Map.new()
     let faces:Vec<u64>=[]
     for key in keys {
         let .Some(chunk)=w.chunks.get_view(key) else {continue}
+        // Derived count, reconstructed from authoritative cell heat on
+        // restore; opposite signed sources cannot cancel this proof.
+        if w.metric_heat && chunk.heat_nonzero==0 {continue}
         for i in 0..CHUNK_CELLS {
             let c=chunk.cells[i]
             if c.material==0 || c.heat_mj==0 {continue}
