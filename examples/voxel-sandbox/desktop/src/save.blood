@@ -11,6 +11,7 @@ priv struct Expedition {
     slot:u64
 }
 priv fn encode_game(g:Game)->Option<str> {
+    if g.wild.len()!=0 {return pack_trail(g)}
     let .Some(world)=vloodx.voxel.save_world(g.world) else {return .None}
     let feet:Vec<f64>=Vec.filled(7,0.0)
     let stock=Vec.filled(14,0u32)
@@ -28,7 +29,7 @@ priv fn restore(s:str)->Option<Game> {
     if !vloodx.voxel.host_grid_active(world) || vloodx.voxel.host_material_count(world)!=31104 {return .None}
     let info=vloodx.voxel.snapshot(world)
     if info.width!=48 || info.depth!=36 || info.height!=18 || info.tick!=e.tick/4 || info.cell_mm!=500.0 || info.gravity_mm!=9810 {return .None}
-    let g=Game{world:move world,grid:Vec.filled(31104,0u8),feet:[0.0;7],stock:[0;14],yaw:e.yaw,pitch:e.pitch,tick:e.tick,slot:e.slot,target:0,cost:0,progress:0,harvested:false,notice:"",notice_until:0}
+    let g=Game{wild:[],world:move world,grid:Vec.filled(31104,0u8),feet:[0.0;7],stock:[0;14],yaw:e.yaw,pitch:e.pitch,tick:e.tick,slot:e.slot,target:0,cost:0,progress:0,harvested:false,notice:"",notice_until:0}
     for i in 0..7 {g.feet[i]=e.feet[i]}
     for i in 0..14 {g.stock[i]=e.stock[i]}
     sync(mut g)
@@ -38,10 +39,62 @@ priv fn restore(s:str)->Option<Game> {
 priv fn store(g:Game,home:str)->bool needs {std.sys.Fs} {
     if home=="" {return false}
     let .Some(s)=encode_game(g) else {return false}
+    if g.wild.len()!=0 {return try {std.sys.Fs.write("$home/.tidefall-trail-v1.save",std.bytes.of_str(s))?;true} catch {std.sys.IoError{..}=>false}}
     try {std.sys.Fs.write("$home/.tidefall-coral-v1.json",std.bytes.of_str(s))?;true} catch {std.sys.IoError{..}=>false}
 }
 priv fn load_save(home:str)->Option<Game> needs {std.sys.Fs} {
     if home=="" {return .None}
     let s=std.sys.Fs.read_text("$home/.tidefall-coral-v1.json") ?? {return .None}
     restore(s)
+}
+
+@derive(std.Json)
+priv struct Trail {
+    world:str
+    pages:Vec<vloodx.chunks.RegionPage>
+    bounds:vloodx.chunks.RegionBounds
+    player:vloodx.chunks.SeededPlayerState
+    yaw:f64
+    pitch:f64
+    tick:u64
+    stock:Vec<u32>
+    slot:u64
+}
+@derive(std.Json)
+priv struct Seal {sum:str,payload:str}
+priv fn pack_trail(g:Game)->Option<str> {
+    let .Some(world)=vloodx.chunks.seeded_session_save(g.wild[0].session) else {return .None}
+    let stock=Vec.filled(14,0u32)
+    for i in 0..14 {stock[i]=g.stock[i]}
+    let pages:Vec<vloodx.chunks.RegionPage>=[]
+    for page in g.wild[0].pages {pages.push(vloodx.chunks.RegionPage{coord:page.coord,packet:page.packet.clone()})}
+    let save=Trail{world,pages:move pages,bounds:g.wild[0].bounds,player:g.wild[0].body,yaw:g.yaw,pitch:g.pitch,tick:g.tick,stock:move stock,slot:g.slot}
+    let payload=std.json.encode(save)
+    if std.bytes.of_str(payload).len()>67108864 {return .None}
+    let sum=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload)))
+    .Some(std.json.encode(Seal{sum,payload}))
+}
+priv fn unpack_trail(text:str)->Option<Game> {
+    if std.bytes.of_str(text).len()>134217728 {return .None}
+    let seal=try {std.json.decode<Seal>(text)?} catch {std.json.Bad{..}=>return .None}
+    let payload=seal.payload
+    if std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload)))!=seal.sum {return .None}
+    let t=try {std.json.decode<Trail>(payload)?} catch {std.json.Bad{..}=>return .None}
+    if t.stock.len()!=14 || t.stock[0]>1 || t.stock[3]!=0 || t.stock[13]!=0 || t.slot>=11 || t.tick>std.u64.MAX-1000000000 {return .None}
+    if !std.f64.is_finite(t.yaw) || !std.f64.is_finite(t.pitch) || std.f64.abs(t.pitch)>1.52 {return .None}
+    let b=t.bounds
+    if b.x0>8190 || b.y0>8190 || b.z0>28 || b.x1!=b.x0+1 || b.y1!=b.y0+1 || b.z1!=b.z0+3 {return .None}
+    let .Some(session)=vloodx.chunks.seeded_session_load(t.world) else {return .None}
+    let recipe=vloodx.chunks.seeded_session_recipe(session)
+    if recipe.version!=2 || recipe.width!=131072 || recipe.depth!=131072 || recipe.height!=512 || recipe.seed!=849 {return .None}
+    let p=t.player
+    if vloodx.chunks.seeded_session_stats(session).tick!=t.tick/4 || vloodx.chunks.seeded_player_overlap(session,p.x,p.y,p.z)!=0 {return .None}
+    if vloodx.chunks.seeded_player_step(session,p,0.0,0.0,false,false) is .None {return .None}
+    if vloodx.chunks.seeded_session_get(session,b.x0*16,b.y0*16,b.z0*16) is .None || vloodx.chunks.seeded_session_get(session,b.x1*16,b.y1*16,b.z1*16) is .None {return .None}
+    let .Some(g)=begin() else {return .None}
+    for i in 0..14 {if t.stock[i]>99 {return .None};g.stock[i]=t.stock[i]}
+    g.slot=t.slot;g.tick=t.tick;g.pitch=t.pitch;g.yaw=t.yaw
+    g.wild.push(Frontier{session:move session,bounds:b,pages:move t.pages,body:p,pixels:Vec.filled(777600,0u64)})
+    locate(mut g)
+    .Some(move g)
 }
