@@ -342,25 +342,29 @@ pub fn seeded_checkpoint_stage_size_bound(s:SeededSession)->Option<u64> {
     checkpoint_size_bound(p)
 }
 pub fn seeded_session_switch_stage_mode(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>,mode:u8)->Option<RegionResult> {
-    seeded_session_switch_impl(mut s,b,expected_version,expected_tick,token,packets,mode,0u8)
+    seeded_session_switch_impl(mut s,b,expected_version,expected_tick,token,packets,mode,0u8,false)
 }
 // Opt-in streaming contract. When all physical water fits inside the
 // intersection, stage the smaller resident patch in the same transaction.
 // If not, preserve the original dormant fluid state exactly.
 pub fn seeded_session_switch_live(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>)->Option<RegionResult> {
-    seeded_session_switch_impl(mut s,b,expected_version,expected_tick,token,packets,if s.world.occupied<CHUNK_CELLS {4u8}else{3u8},1u8)
+    seeded_session_switch_live_optical_trial(mut s,b,expected_version,expected_tick,token,packets,true)
+}
+pub fn seeded_session_switch_live_optical_trial(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>,preseed:bool)->Option<RegionResult> {
+    seeded_session_switch_impl(mut s,b,expected_version,expected_tick,token,packets,if s.world.occupied<CHUNK_CELLS {4u8}else{3u8},1u8,preseed)
 }
 pub fn seeded_session_switch_live_reference(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>)->Option<RegionResult> {
-    seeded_session_switch_impl(mut s,b,expected_version,expected_tick,token,packets,if s.world.occupied<CHUNK_CELLS {4u8}else{3u8},2u8)
+    seeded_session_switch_impl(mut s,b,expected_version,expected_tick,token,packets,if s.world.occupied<CHUNK_CELLS {4u8}else{3u8},2u8,true)
 }
-priv fn seeded_session_switch_impl(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>,mode:u8,live_mode:u8)->Option<RegionResult> {
+priv fn seeded_session_switch_impl(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>,mode:u8,live_mode:u8,preseed:bool)->Option<RegionResult> {
     if mode>4 {return .None}
     let .Some(virgin)=seeded_session_virgin(s,b) else {return .None}
     let .Some(candidate)=if virgin.len()==0 {seeded_stage_copy(s.world)} else if mode!=0 && s.world.occupied>=CHUNK_CELLS {checkpoint_stage_local_trial(s.world,mode>=2)} else {
         let .Some(checkpoint)=save_checkpoint(s.world) else {return .None}
         load_checkpoint(checkpoint)
     } else {return .None}
-    let .Some(result)=switch_region(mut candidate,b,expected_version,expected_tick,token,packets) else {return .None}
+    let optical:Vec<ColdOpticalSeed>=[]
+    let .Some(result)=switch_region_optical(mut candidate,b,expected_version,expected_tick,token,packets,preseed,mut optical) else {return .None}
     for c in virgin {
         let .Some(cells)=terrain_chunk_trial(s.recipe,c,mode==4) else {return .None}
         for i in 0..CHUNK_CELLS {
@@ -390,6 +394,14 @@ priv fn seeded_session_switch_impl(mut s:SeededSession,b:RegionBounds,expected_v
     result.state=stream_stats(staged.world)
     s.world=move staged.world
     s.visited=move staged.visited
+    // Only publish the derived view cache after the entire seeded staged
+    // transaction has passed physical admission. Caller authorization is
+    // still checked at render time using the exact packet and digest.
+    for seed in move optical {
+        if s.world.paged.get_view(seed.key) is .Some(meta) {
+            if meta.sha256==seed.page.digest {seeded_cold_optical_install(mut s,seed.key,move seed.page)}
+        }
+    }
     if reframed {s.liquid=move staged.liquid}
     s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
     .Some(move result)

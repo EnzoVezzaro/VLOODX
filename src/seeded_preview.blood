@@ -147,6 +147,28 @@ priv struct ColdOpticalPage {
     empty_bricks:u64
 }
 priv const COLD_OPTICAL_PAGES:u64=32
+// Created only from the exact native outgoing eviction record in its
+// staged world; never from a caller packet or an unvalidated reservation.
+priv struct ColdOpticalSeed {key:u64,page:ColdOpticalPage}
+priv fn cold_optical_eviction(w:World,p:PreparedEviction)->Option<ColdOpticalSeed> {
+    let .Some(chunk)=w.chunks.get_view(p.key) else {return .None}
+    if chunk.cells.len()!=CHUNK_CELLS || chunk.occupied!=p.meta.occupied {return .None}
+    let bytes:Vec<u8>=Vec.with_capacity(CHUNK_CELLS)
+    let empty=std.u64.MAX
+    for j in 0..CHUNK_CELLS {
+        let m=chunk.cells[j].material
+        bytes.push(m)
+        if m!=0 {let k=(j%16)/4+4*((j/16)%16/4)+16*(j/256/4);empty=empty&(~(1u64<<k))}
+    }
+    .Some(ColdOpticalSeed{key:p.key,page:ColdOpticalPage{digest:p.meta.sha256.clone(),packet:p.packet.clone(),material:move bytes,empty_bricks:empty}})
+}
+priv fn seeded_cold_optical_install(mut s:SeededSession,key:u64,move page:ColdOpticalPage) {
+    if !s.cold_optical.contains(key) && s.cold_optical.len()>=COLD_OPTICAL_PAGES {
+        let keys=s.cold_optical.keys();keys.sort()
+        let _=s.cold_optical.remove(keys[0])
+    }
+    s.cold_optical.insert(key,move page)
+}
 pub fn seeded_preview_attach_pages(mut s:SeededSession,mut p:SeededPreviewIndex,pages:[RegionPage])->bool {
     let slots:Vec<u64>=Vec.filled(p.virgin.len(),0u64)
     let materials:Vec<u8>=[]
@@ -184,11 +206,8 @@ pub fn seeded_preview_attach_pages(mut s:SeededSession,mut p:SeededPreviewIndex,
             if m!=0 {let k=(j%16)/4+4*((j/16)%16/4)+16*(j/256/4);empty=empty&(~(1u64<<k))}
         }
         masks.push(empty)
-        if !s.cold_optical.contains(key) && s.cold_optical.len()>=COLD_OPTICAL_PAGES {
-            let keys=s.cold_optical.keys();keys.sort()
-            let _=s.cold_optical.remove(keys[0])
-        }
-        s.cold_optical.insert(key,ColdOpticalPage{digest:meta.sha256.clone(),packet:page.packet.clone(),material:move bytes,empty_bricks:empty})
+        let entry=ColdOpticalPage{digest:meta.sha256.clone(),packet:page.packet.clone(),material:move bytes,empty_bricks:empty}
+        seeded_cold_optical_install(mut s,key,move entry)
     }
     p.cold_slots=move slots;p.cold_material=move materials;p.cold_empty_bricks=move masks
     true
@@ -819,4 +838,66 @@ test "cold authenticated brick certificate preserves edited material, known empt
     let wrong=[RegionPage{coord:out.outgoing[0].coord,packet:"invalid"}]
     assert !seeded_preview_attach_pages(mut s,mut p,wrong)
     assert seeded_session_save(s)==.Some(cp)
+}
+
+test "native live switch optical preseed uses exact outgoing state only after admission" {
+    let r=TerrainRecipe{version:1,seed:7,width:64,depth:16,height:32}
+    let a=RegionBounds{x0:0,y0:0,z0:1,x1:1,y1:0,z1:1}
+    let b=RegionBounds{x0:2,y0:0,z0:1,x1:3,y1:0,z1:1}
+    let .Some(s)=seeded_session_new(r,a,4) else {assert false;return}
+    for z in 16..32 {for y in 0..16 {for x in 0..32 {
+        let .Some(c)=seeded_session_get(s,x,y,z) else {assert false;return}
+        if c.material!=0 {assert seeded_session_erase(mut s,x,y,z)}
+    }}}
+    assert seeded_session_put(mut s,8,4,20,1) && seeded_session_put(mut s,24,4,20,8)
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(control)=seeded_session_load(cp.clone()) else {assert false;return}
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    assert seeded_session_switch_live_optical_trial(mut s,b,plan.world_version,plan.tick,"bad",[],true).is_none()
+    assert s.cold_optical.len()==0 && seeded_session_save(s)==.Some(cp)
+    let .Some(old)=seeded_session_switch_live_optical_trial(mut control,b,plan.world_version,plan.tick,plan.token,[],false) else {assert false;return}
+    let .Some(next)=seeded_session_switch_live_optical_trial(mut s,b,plan.world_version,plan.tick,plan.token,[],true) else {assert false;return}
+    assert std.json.encode(old)==std.json.encode(next) && next.outgoing.len()==2
+    assert s.cold_optical.len()==2 && control.cold_optical.len()==0
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    assert seeded_session_save(control)==.Some(saved.clone())
+    for page in next.outgoing {
+        let .Some(key)=coord_key(s.world,page.coord) else {assert false;return}
+        let .Some(cached)=s.cold_optical.get_view(key) else {assert false;return}
+        let .Some(decoded)=prepare_restore(s.world,page.packet) else {assert false;return}
+        let .Some(meta)=s.world.paged.get_view(key) else {assert false;return}
+        assert cached.digest==meta.sha256 && cached.packet==page.packet
+        for i in 0..CHUNK_CELLS {assert cached.material[i]==decoded.chunk.cells[i].material}
+    }
+    let .Some(p)=seeded_preview_index(s,16,8,24,40) else {assert false;return}
+    // A cached internal snapshot is not authorization to view omitted or altered packets.
+    assert seeded_preview_attach_pages(mut s,mut p,[])
+    assert seeded_preview_cell(p,8,4,20).is_none()
+    let wrong=[RegionPage{coord:next.outgoing[0].coord,packet:"bad"}]
+    assert !seeded_preview_attach_pages(mut s,mut p,wrong)
+    assert seeded_preview_attach_pages(mut s,mut p,next.outgoing)
+    assert seeded_preview_cell(p,8,4,20)==.Some(1u8) && seeded_preview_cell(p,7,4,20)==.Some(0u8)
+    let .Some(copy)=seeded_session_load(saved.clone()) else {assert false;return}
+    assert copy.cold_optical.len()==0 && seeded_session_save(s)==.Some(saved)
+}
+
+test "native live switch optical cache stays bounded over many authenticated evictions" {
+    let r=TerrainRecipe{version:1,seed:7,width:544,depth:16,height:32}
+    let a=RegionBounds{x0:0,y0:0,z0:1,x1:0,y1:0,z1:1}
+    let .Some(s)=seeded_session_new(r,a,1) else {assert false;return}
+    for x in 0..33 {
+        let pos=x*16+8
+        let .Some(c)=seeded_session_get(s,pos,4,31) else {assert false;return}
+        if c.material!=0 {assert seeded_session_erase(mut s,pos,4,31)}
+        assert seeded_session_put(mut s,pos,4,31,1)
+        let b=RegionBounds{x0:x+1,y0:0,z0:1,x1:x+1,y1:0,z1:1}
+        let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+        let .Some(out)=seeded_session_switch_live_optical_trial(mut s,b,plan.world_version,plan.tick,plan.token,[],true) else {assert false;return}
+        assert out.outgoing.len()==1 && s.cold_optical.len()<=COLD_OPTICAL_PAGES
+        let .Some(key)=coord_key(s.world,out.outgoing[0].coord) else {assert false;return}
+        assert s.cold_optical.contains(key)
+    }
+    assert s.cold_optical.len()==32
+    let .Some(first)=coord_key(s.world,ChunkCoord{x:0,y:0,z:1}) else {assert false;return}
+    assert !s.cold_optical.contains(first) && s.world.paged.contains(first)
 }
