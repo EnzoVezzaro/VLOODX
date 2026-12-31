@@ -120,8 +120,8 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
     assert replies[10]["result"]["structuredContent"]["volume_q"]==2304
     assert all(not replies[i]["result"].get("isError") for i in range(11,19))
     schema=next(t["inputSchema"] for t in replies[2]["result"]["tools"] if t["name"]=="vloodx_world")
-    assert len(set(schema["properties"]["op"]["enum"]))==93
-    assert {"perspective_frame","perspective_pick","grid_put_batch","grid_put_batch_status","shallow_create_hydrostatic_pool","shallow_hydrostatic_body"}<=set(schema["properties"]["op"]["enum"])
+    assert len(schema["properties"]["op"]["enum"])==len(set(schema["properties"]["op"]["enum"]))==94
+    assert {"perspective_frame","perspective_pick","grid_put_batch","grid_put_batch_status","shallow_create_hydrostatic_pool","shallow_hydrostatic_body","owned_oriented_bond_components"}<=set(schema["properties"]["op"]["enum"])
     assert schema["properties"]["hydrostatic_case_id"]=={"type":"integer","minimum":0,"maximum":3}
     assert replies[18]["result"]["structuredContent"]["physics"]["id"]==34 and replies[18]["result"]["structuredContent"]["physics"]["water_volume_q"]==128
     frame=replies[14]["result"]["structuredContent"];hit=replies[15]["result"]["structuredContent"]["hit"]
@@ -146,6 +146,10 @@ with tempfile.TemporaryDirectory(prefix="vloodx-distribution-smoke-") as tmp:
             assert symbol+"(" in header and getattr(lib,symbol)
         for symbol in ("vloodx_session_shallow_hydrostatic_pool_create","vloodx_world_shallow_hydrostatic_body"):
             assert symbol+"(" in header and getattr(lib,symbol)
+        for symbol in ("vloodx_oriented_bond_components_v1","vloodx_world_owned_oriented_bond_components_v1"):
+            assert symbol+"(" in header and getattr(lib,symbol)
+        assert (dest/"docs/NATIVE-ORIENTED-CONNECTOR-FAILURE.md").is_file()
+        assert "owned_oriented_bond_components" in (dest/"agent/skills/vloodx-integrate/SKILL.md").read_text()
         assert (dest/"docs/NATIVE-SHALLOW-HYDROSTATIC-HOST.md").is_file()
         assert "shallow_create_hydrostatic_pool" in (dest/"agent/skills/vloodx-integrate/SKILL.md").read_text()
         assert (dest/"docs/NATIVE-SHALLOW-HOST.md").is_file()
