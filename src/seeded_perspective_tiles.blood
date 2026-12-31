@@ -736,7 +736,30 @@ test "native seeded projected virgin surfaces preserve directional depth at dive
 // same sorted candidate order, canonical slab interval and directional
 // ownership are used, but a projected bound visits only its intersected
 // pixels rather than each pixel scanning every candidate in the bin.
-priv fn seeded_raster_tile_hits(index:SeededTileIndex,stats:vloodx.chunks.Stats,v:PerspectiveView,tx:u64,ty:u64,rays:[PerspectiveRay],active:[u8],mut hits:[SeededViewHit]) {
+
+@derive(Copy)
+priv struct SeededRayAxisTerm {value:f64,offset:vloodx.contact3d.Vec3}
+priv struct SeededRayAxes {horizontal:Vec<SeededRayAxisTerm>,vertical:Vec<SeededRayAxisTerm>}
+priv fn seeded_ray_axes(v:PerspectiveView,b:PerspectiveBasis)->SeededRayAxes {
+    let horizontal:Vec<SeededRayAxisTerm>=Vec.with_capacity(v.width)
+    let vertical:Vec<SeededRayAxisTerm>=Vec.with_capacity(v.height)
+    for x in 0..v.width {
+        let u=(2.0*(x.to_f64()+0.5)/v.width.to_f64()-1.0)*b.half_x
+        horizontal.push(SeededRayAxisTerm{value:u,offset:vloodx.contact3d.mul(b.right,u)})
+    }
+    for y in 0..v.height {
+        let t=(1.0-2.0*(y.to_f64()+0.5)/v.height.to_f64())*b.half_y
+        vertical.push(SeededRayAxisTerm{value:t,offset:vloodx.contact3d.mul(b.up,t)})
+    }
+    SeededRayAxes{horizontal:move horizontal,vertical:move vertical}
+}
+priv fn seeded_axis_ray(b:PerspectiveBasis,axes:SeededRayAxes,x:u64,y:u64)->PerspectiveRay {
+    let a=axes.horizontal[x];let c=axes.vertical[y]
+    if a.value==0.0 && c.value==0.0 {return PerspectiveRay{q:b.forward,scale:1.0}}
+    let q=vloodx.contact3d.add(b.forward,vloodx.contact3d.add(a.offset,c.offset))
+    PerspectiveRay{q,scale:vloodx.contact3d.norm(q)}
+}
+priv fn seeded_raster_tile_hits_reference(index:SeededTileIndex,stats:vloodx.chunks.Stats,v:PerspectiveView,tx:u64,ty:u64,rays:[PerspectiveRay],active:[u8],mut hits:[SeededViewHit]) {
     let ox=tx*VIEW_TILE;let oy=ty*VIEW_TILE
     let end_x=std.num.min(v.width,ox+VIEW_TILE)-1
     let end_y=std.num.min(v.height,oy+VIEW_TILE)-1
@@ -764,10 +787,63 @@ priv fn seeded_raster_tile_hits(index:SeededTileIndex,stats:vloodx.chunks.Stats,
         }}
     }
 }
+priv fn seeded_raster_tile_hits_cutoff(index:SeededTileIndex,stats:vloodx.chunks.Stats,v:PerspectiveView,tx:u64,ty:u64,rays:[PerspectiveRay],active:[u8],mut hits:[SeededViewHit],active_count:u64) {
+    let ox=tx*VIEW_TILE;let oy=ty*VIEW_TILE
+    let end_x=std.num.min(v.width,ox+VIEW_TILE)-1
+    let end_y=std.num.min(v.height,oy+VIEW_TILE)-1
+    // Caller initialized every valid active pixel to a miss. The
+    // count is for this clipped tile only; stale fringe slots are excluded.
+    let remaining=active_count
+    let ceiling=v.far_m
+    if remaining==0 {return}
+    for key in index.bins[ty*index.width+tx] {
+        let depth=(key>>32).to_f64()/1024.0
+        if depth>ceiling {break}
+        let projected=index.cells[key&0xffffffff]
+        let x0=std.num.max(ox,projected.min_x);let x1=std.num.min(end_x,projected.max_x)
+        let y0=std.num.max(oy,projected.min_y);let y1=std.num.min(end_y,projected.max_y)
+        if x0>x1 || y0>y1 {continue}
+        for y in y0..y1+1 {for x in x0..x1+1 {
+            let k=(y-oy)*VIEW_TILE+x-ox
+            if active[k]==0 {continue}
+            let best=hits[k]
+            let far=if best.kind==0 {v.far_m}else{best.depth_m}
+            if depth>far {continue}
+            let ray=rays[k];let q=ray.q
+            if ray_box_interval(v.origin_m,q,projected.lo,projected.hi,v.near_m,far) is .Some(hit) {
+                if dda_entry_cell(v.origin_m.x,q.x,hit.enter,0.5,1,0,stats.width.to_i64()-1)!=projected.cell.x.to_i64() ||
+                    dda_entry_cell(v.origin_m.y,q.y,hit.enter,0.5,1,0,stats.depth.to_i64()-1)!=projected.cell.y.to_i64() ||
+                    dda_entry_cell(v.origin_m.z,q.z,hit.enter,0.5,1,0,stats.height.to_i64()-1)!=projected.cell.z.to_i64() {continue}
+                if best.kind==0 || hit.enter<far {
+                    hits[k]=SeededViewHit{kind:1,x:projected.cell.x,y:projected.cell.y,z:projected.cell.z,id:projected.cell.id,material:projected.cell.material,depth_m:hit.enter,distance_m:hit.enter*ray.scale,nx:hit.normal.x,ny:hit.normal.y,nz:hit.normal.z}
+                    if best.kind==0 && remaining!=0 {
+                        remaining-=1
+                        if remaining==0 {
+                            // Every active in-tile pixel now has an exact
+                            // hit. Subsequent replacements only decrease depth.
+                            let maximum=0.0
+                            for yy in oy..end_y+1 {for xx in ox..end_x+1 {
+                                let j=(yy-oy)*VIEW_TILE+xx-ox
+                                if active[j]!=0 {maximum=std.num.max(maximum,hits[j].depth_m)}
+                            }}
+                            ceiling=std.num.min(ceiling,maximum)
+                        }
+                    }
+                }
+            }
+        }}
+    }
+}
 pub fn seeded_perspective_preview_words_window_raster_tiles(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,mut output:[u64])->Option<SeededSkyViewReceipt> needs {std.tasks.Tasks} {
+    seeded_perspective_preview_words_window_raster_trial(mut s,v,mut output,0)
+}
+pub fn seeded_perspective_preview_words_window_raster_trial(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,mut output:[u64],mode:u8)->Option<SeededSkyViewReceipt> needs {std.tasks.Tasks} {
+    if mode>3 {return .None}
     if v.shadows || v.near_m<0.01 || output.len()!=v.width*v.height*6 ||
         std.f64.abs(v.origin_m.x)>1000000.0 || std.f64.abs(v.origin_m.y)>1000000.0 || std.f64.abs(v.origin_m.z)>1000000.0 {return .None}
     let .Some(b)=perspective_basis(v) else {return .None}
+    let axes:Option<SeededRayAxes>=if mode&2!=0 {.Some(seeded_ray_axes(v,b))}else{.None}
+    let cutoff=mode&1!=0
     let stats=vloodx.chunks.seeded_session_stats(s)
     let .Some(data)=seeded_window_preview_index(mut s,v,b,stats,3) else {return .None}
     let workers=std.num.min(data.tiles.height,std.tasks.Tasks.width())
@@ -787,19 +863,26 @@ pub fn seeded_perspective_preview_words_window_raster_tiles(mut s:vloodx.chunks.
         for ty in i*tile_rows..std.num.min(data.tiles.height,(i+1)*tile_rows) {for tx in 0..data.tiles.width {
             let ox=tx*VIEW_TILE;let oy=ty*VIEW_TILE
             let width=std.num.min(VIEW_TILE,v.width-ox);let height=std.num.min(VIEW_TILE,v.height-oy)
-            for y in 0..height {for x in 0..width {
-                let k=y*VIEW_TILE+x
-                rays[k]=perspective_ray(v,b,ox+x,oy+y);actual[k]=seeded_view_miss();optical[k]=seeded_view_miss();active[k]=1
-            }}
-            seeded_raster_tile_hits(data.tiles,stats,v,tx,ty,rays,active,mut actual)
+            if axes is .Some(a) {
+                for y in 0..height {for x in 0..width {
+                    let k=y*VIEW_TILE+x
+                    rays[k]=seeded_axis_ray(b,a,ox+x,oy+y);actual[k]=seeded_view_miss();optical[k]=seeded_view_miss();active[k]=1
+                }}
+            }else{
+                for y in 0..height {for x in 0..width {
+                    let k=y*VIEW_TILE+x
+                    rays[k]=perspective_ray(v,b,ox+x,oy+y);actual[k]=seeded_view_miss();optical[k]=seeded_view_miss();active[k]=1
+                }}
+            }
+            if cutoff {seeded_raster_tile_hits_cutoff(data.tiles,stats,v,tx,ty,rays,active,mut actual,width*height)}else{seeded_raster_tile_hits_reference(data.tiles,stats,v,tx,ty,rays,active,mut actual)}
             if data.projected is .Some(tiles) {
-                let any=false
+                let active_count=0u64
                 for y in 0..height {for x in 0..width {
                     let k=y*VIEW_TILE+x
                     active[k]=if actual[k].kind==0 {1u8}else{0u8}
-                    if active[k]!=0 {any=true}
+                    if active[k]!=0 {active_count+=1}
                 }}
-                if any {seeded_raster_tile_hits(tiles,stats,v,tx,ty,rays,active,mut optical)}
+                if active_count!=0 {if cutoff {seeded_raster_tile_hits_cutoff(tiles,stats,v,tx,ty,rays,active,mut optical,active_count)}else{seeded_raster_tile_hits_reference(tiles,stats,v,tx,ty,rays,active,mut optical)}}
             }
             for y in 0..height {for x in 0..width {
                 let k=y*VIEW_TILE+x;let ray=rays[k]
@@ -827,9 +910,15 @@ pub fn seeded_perspective_preview_words_window_raster_tiles(mut s:vloodx.chunks.
 }
 
 pub fn seeded_perspective_preview_rgb_window_raster_tiles(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,mut output:[u8])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    seeded_perspective_preview_rgb_window_raster_trial(mut s,v,mut output,if v.width*v.height>=2073600 {3u8}else{0u8})
+}
+pub fn seeded_perspective_preview_rgb_window_raster_trial(mut s:vloodx.chunks.SeededSession,v:PerspectiveView,mut output:[u8],mode:u8)->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    if mode>3 {return .None}
     if v.shadows || v.near_m<0.01 || output.len()!=v.width*v.height*3 ||
         std.f64.abs(v.origin_m.x)>1000000.0 || std.f64.abs(v.origin_m.y)>1000000.0 || std.f64.abs(v.origin_m.z)>1000000.0 {return .None}
     let .Some(b)=perspective_basis(v) else {return .None}
+    let axes:Option<SeededRayAxes>=if mode&2!=0 {.Some(seeded_ray_axes(v,b))}else{.None}
+    let cutoff=mode&1!=0
     let stats=vloodx.chunks.seeded_session_stats(s)
     let .Some(data)=seeded_window_preview_index(mut s,v,b,stats,3) else {return .None}
     let workers=std.num.min(data.tiles.height,std.tasks.Tasks.width())
@@ -849,19 +938,26 @@ pub fn seeded_perspective_preview_rgb_window_raster_tiles(mut s:vloodx.chunks.Se
         for ty in i*tile_rows..std.num.min(data.tiles.height,(i+1)*tile_rows) {for tx in 0..data.tiles.width {
             let ox=tx*VIEW_TILE;let oy=ty*VIEW_TILE
             let width=std.num.min(VIEW_TILE,v.width-ox);let height=std.num.min(VIEW_TILE,v.height-oy)
-            for y in 0..height {for x in 0..width {
-                let k=y*VIEW_TILE+x
-                rays[k]=perspective_ray(v,b,ox+x,oy+y);actual[k]=seeded_view_miss();optical[k]=seeded_view_miss();active[k]=1
-            }}
-            seeded_raster_tile_hits(data.tiles,stats,v,tx,ty,rays,active,mut actual)
+            if axes is .Some(a) {
+                for y in 0..height {for x in 0..width {
+                    let k=y*VIEW_TILE+x
+                    rays[k]=seeded_axis_ray(b,a,ox+x,oy+y);actual[k]=seeded_view_miss();optical[k]=seeded_view_miss();active[k]=1
+                }}
+            }else{
+                for y in 0..height {for x in 0..width {
+                    let k=y*VIEW_TILE+x
+                    rays[k]=perspective_ray(v,b,ox+x,oy+y);actual[k]=seeded_view_miss();optical[k]=seeded_view_miss();active[k]=1
+                }}
+            }
+            if cutoff {seeded_raster_tile_hits_cutoff(data.tiles,stats,v,tx,ty,rays,active,mut actual,width*height)}else{seeded_raster_tile_hits_reference(data.tiles,stats,v,tx,ty,rays,active,mut actual)}
             if data.projected is .Some(tiles) {
-                let any=false
+                let active_count=0u64
                 for y in 0..height {for x in 0..width {
                     let k=y*VIEW_TILE+x
                     active[k]=if actual[k].kind==0 {1u8}else{0u8}
-                    if active[k]!=0 {any=true}
+                    if active[k]!=0 {active_count+=1}
                 }}
-                if any {seeded_raster_tile_hits(tiles,stats,v,tx,ty,rays,active,mut optical)}
+                if active_count!=0 {if cutoff {seeded_raster_tile_hits_cutoff(tiles,stats,v,tx,ty,rays,active,mut optical,active_count)}else{seeded_raster_tile_hits_reference(tiles,stats,v,tx,ty,rays,active,mut optical)}}
             }
             for y in 0..height {for x in 0..width {
                 let k=y*VIEW_TILE+x;let ray=rays[k]
@@ -883,4 +979,80 @@ pub fn seeded_perspective_preview_rgb_window_raster_tiles(mut s:vloodx.chunks.Se
     let vc=0u64;let uc=0u64;let pc=0u64
     for i in 0..count {vc+=visible[i].load(std.sync.Ordering.Relaxed);uc+=unknown[i].load(std.sync.Ordering.Relaxed);pc+=provisional[i].load(std.sync.Ordering.Relaxed)}
     .Some(SeededViewReceipt{width:v.width,height:v.height,tick:stats.tick,visible:vc,unresolved:uc,preview:pc})
+}
+
+test "native seeded factored pixel rays match canonical rays bitwise" {
+    for width in [31u64,64,321,1920] {
+        let height=if width==31 {17u64}else if width==321 {181u64}else{width*9/16}
+        for angle in [0u64,1,2] {
+            let forward=if angle==0 {vloodx.contact3d.v(1.0,0.0,0.0)}else if angle==1 {vloodx.contact3d.v(0.764,-0.55,-0.140)}else{vloodx.contact3d.v(-0.1,0.988,0.3)}
+            let view=PerspectiveView{width,height,origin_m:vloodx.contact3d.v(32768.0,32768.0,195.0),forward,up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:65.0,near_m:0.05,far_m:45.0,surface_materials:true,shadows:false}
+            let .Some(b)=perspective_basis(view) else {assert false;return}
+            let axes=seeded_ray_axes(view,b)
+            for y in [0u64,height/2,height-1] {for x in 0..width {
+                let a=perspective_ray(view,b,x,y);let c=seeded_axis_ray(b,axes,x,y)
+                assert std.f64.to_bits(a.q.x)==std.f64.to_bits(c.q.x) && std.f64.to_bits(a.q.y)==std.f64.to_bits(c.q.y) && std.f64.to_bits(a.q.z)==std.f64.to_bits(c.q.z) && std.f64.to_bits(a.scale)==std.f64.to_bits(c.scale)
+            }}
+            for x in [0u64,width/2,width-1] {for y in 0..height {
+                let a=perspective_ray(view,b,x,y);let c=seeded_axis_ray(b,axes,x,y)
+                assert std.f64.to_bits(a.q.x)==std.f64.to_bits(c.q.x) && std.f64.to_bits(a.q.y)==std.f64.to_bits(c.q.y) && std.f64.to_bits(a.q.z)==std.f64.to_bits(c.q.z) && std.f64.to_bits(a.scale)==std.f64.to_bits(c.scale)
+            }}
+        }
+    }
+}
+
+test "native seeded tile depth cutoff retains exact visible hits and clipped masks" {
+    let recipe=vloodx.chunks.TerrainRecipe{version:1,seed:7,width:32,depth:16,height:16}
+    let bounds=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(s)=vloodx.chunks.seeded_session_new(recipe,bounds,2) else {assert false;return}
+    // Ordinary two stone walls, front and rear. Clear the known foreground.
+    for z in 1..16 {for y in 0..16 {for x in 0..13 {
+        let .Some(cell)=vloodx.chunks.seeded_session_get(s,x,y,z) else {assert false;return}
+        if cell.material!=0 {assert vloodx.chunks.seeded_session_erase(mut s,x,y,z)}
+        if x==8 || x==12 {assert vloodx.chunks.seeded_session_put(mut s,x,y,z,1)}
+    }}}
+    let v=PerspectiveView{width:33,height:19,origin_m:vloodx.contact3d.v(2.5,4.0,3.5),forward:vloodx.contact3d.v(1.0,0.0,0.0),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:40.0,near_m:0.05,far_m:5.0,surface_materials:true,shadows:false}
+    let .Some(b)=perspective_basis(v) else {assert false;return}
+    let stats=vloodx.chunks.seeded_session_stats(s)
+    let .Some(data)=seeded_window_preview_index(mut s,v,b,stats,3) else {assert false;return}
+    let .Some(before)=vloodx.chunks.seeded_session_save(s) else {assert false;return}
+    let witnessed=false
+    for ty in 0..data.tiles.height {for tx in 0..data.tiles.width {
+        let ox=tx*VIEW_TILE;let oy=ty*VIEW_TILE
+        let width=std.num.min(VIEW_TILE,v.width-ox);let height=std.num.min(VIEW_TILE,v.height-oy)
+        for masked in [false,true] {
+            let rays=Vec.filled(VIEW_TILE*VIEW_TILE,PerspectiveRay{q:b.forward,scale:1.0})
+            // Out-of-fringe scratch is deliberately marked active: correct
+            // iteration must stay inside the real clipped width and height.
+            let active=Vec.filled(VIEW_TILE*VIEW_TILE,1u8)
+            let reference=Vec.filled(VIEW_TILE*VIEW_TILE,seeded_view_miss())
+            let candidate=Vec.filled(VIEW_TILE*VIEW_TILE,seeded_view_miss())
+            let n=0u64
+            for y in 0..height {for x in 0..width {
+                let k=y*VIEW_TILE+x
+                rays[k]=perspective_ray(v,b,ox+x,oy+y)
+                active[k]=if masked && (x+y)%2==1 {0u8}else{1u8}
+                if active[k]!=0 {n+=1}
+            }}
+            seeded_raster_tile_hits_reference(data.tiles,stats,v,tx,ty,rays,active,mut reference)
+            seeded_raster_tile_hits_cutoff(data.tiles,stats,v,tx,ty,rays,active,mut candidate,n)
+            assert std.json.encode(reference)==std.json.encode(candidate)
+            if n>0 {
+                let complete=true;let ceiling=0.0
+                for y in 0..height {for x in 0..width {
+                    let k=y*VIEW_TILE+x
+                    if active[k]!=0 {
+                        if candidate[k].kind==0 {complete=false}
+                        else {ceiling=std.num.max(ceiling,candidate[k].depth_m)}
+                    }
+                }}
+                if complete {
+                    for key in data.tiles.bins[ty*data.tiles.width+tx] {
+                        if (key>>32).to_f64()/1024.0>ceiling {witnessed=true}
+                    }
+                }
+            }
+        }
+    }}
+    assert witnessed && vloodx.chunks.seeded_session_save(s)==.Some(before)
 }
