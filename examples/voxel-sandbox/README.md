@@ -184,8 +184,8 @@ game or default launcher.
 Add `--walk` to `seeded_survey.py` to use a real native 0.56 × 0.56 ×
 1.8 m colliding player box with fixed 120 Hz acceleration, gravity and
 jump. WASD and Shift walk/sprint, Space jumps, left click excavates.
-Right-click placement is disabled in walking mode until the native
-player-overlap placement guard is added. F5 and normal exit persist
+Right-click places a block only if its actual cell is available and empty
+and does not overlap the native player box. F5 and normal exit persist
 the last native player state alongside the region checkpoint; free-flight
 survey remains available without `--walk`. Unknown frontiers stop travel
 without acting as real ground. The host preloads a window containing the

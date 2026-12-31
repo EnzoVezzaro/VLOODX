@@ -136,12 +136,11 @@ def play(args):
                             point=tuple(hit[1:4])
                             if event.button==1:
                                 notice="Excavated" if world.erase(point,hit[4]) else "Edit refused"
-                            elif args.walk:
-                                notice="Placement while walking not yet enabled"
                             else:
                                 target=tuple(point[i]+int(normal[2+i]) for i in range(3))
                                 if target!=point and all(v>=0 for v in target):
-                                    notice="Placed" if world.put(target,material) else "Placement refused"
+                                    place=world.put_walk if args.walk else world.put
+                                    notice="Placed" if place(target,material) else "Placement refused"
                         elif hit[0]==2:
                             notice="Region not loaded"
                 if not running:
@@ -200,7 +199,7 @@ def play(args):
                 pg.draw.line(screen,(255,255,255),(sw//2,sh//2-7),(sw//2,sh//2+7),1)
                 lines=("TIDEFALL / WORLD SURVEY",f"{position[0]:.1f}, {position[1]:.1f}, {position[2]:.1f} m  |  tick {meta[2]}  |  {elapsed:.1f} ms",
                        f"Live {meta[3]}  /  Distant preview {meta[5]}  /  Unresolved {meta[4]}  |  pending ticks {debt//1_000_000_000}",
-                       ("WASD / Shift   Walk    Space   Jump    Mouse   Look    L click   Dig    F5   Save" if args.walk else "WASD / Space / Ctrl   Fly    Mouse   Look    L/R click   Edit    F5   Save"),notice)
+                       ("WASD / Shift   Walk    Space   Jump    Mouse   Look    L/R click   Edit    F5   Save" if args.walk else "WASD / Space / Ctrl   Fly    Mouse   Look    L/R click   Edit    F5   Save"),notice)
                 y=12
                 for line in lines:
                     if line:

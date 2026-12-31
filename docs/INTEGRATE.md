@@ -437,3 +437,5 @@ implementation supports the existing sparse granular solver, not continuous
 mixed-material physics or an unlimited active world. See
 [Tidefall open-world integration](TIDEFALL-OPEN-WORLD.md#native-seeded-host)
 and the [external C consumer](../examples/sdk/seeded_consumer.c).
+
+The seeded C SDK also exposes `vloodx_seeded_player_put`: provide the current caller-owned feet pose and target cell; one native session operation rejects occupied, unavailable or player-overlapping placement. Rejected edits leave the checkpoint unchanged. Moving granular matter does not yet have reciprocal player contact.

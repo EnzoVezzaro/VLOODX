@@ -115,6 +115,22 @@ class NativeSeededHost(unittest.TestCase):
                 w.save()
             with SeededWorld(root/"world") as w:
                 assert w.player_state==native and w.checkpoint()==before
+                x,y,z=native[:3]
+                inside=(int(x*2),int(y*2),int(z*2)+1)
+                assert w.inspect(inside)==(0,0,0)
+                assert not w.put_walk(inside,1) and w.checkpoint()==before
+                target=None
+                for dx in (3,-3,4,-4):
+                    candidate=(inside[0]+dx,inside[1],inside[2])
+                    if w.inspect(candidate)==(0,0,0):
+                        target=candidate
+                        break
+                assert target is not None and w.put_walk(target,1)
+                placed=w.inspect(target)
+                assert placed[0] and placed[1]==1 and w.player_probe(native[:3])==1
+                after=w.checkpoint()
+            with SeededWorld(root/"world") as w:
+                assert w.player_state==native and w.inspect(target)==placed and w.checkpoint()==after
 
 if __name__=="__main__":
     unittest.main()

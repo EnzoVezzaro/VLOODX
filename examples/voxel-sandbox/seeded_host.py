@@ -116,6 +116,7 @@ class SeededWorld:
         self.render_quality = bind("vloodx_seeded_perspective_render_quality_v2", H, H, U, U, P(D), N, U, P(H), N, P(H), N)
         self.render_native = bind("vloodx_seeded_perspective_render", H, H, U, U, P(D), N, P(H), N, P(H), N)
         self.player_probe_native = bind("vloodx_seeded_player_probe", U, H, D, D, D)
+        self.player_put_native = bind("vloodx_seeded_player_put", U, H, D, D, D, H, H, H, U)
         self.player_step_native = bind("vloodx_seeded_player_step", U, H, P(D), N, D, D, U, U, P(D), N)
         self.pick_native = bind("vloodx_seeded_perspective_pick", U, H, U, U, P(D), N, U, U, P(H), N, P(D), N)
 
@@ -301,6 +302,15 @@ class SeededWorld:
     def put(self, point, material):
         self._ensure_live()
         if not self.put_native(self.handle, *point, material):
+            return False
+        self.save()
+        return True
+
+    def put_walk(self, point, material):
+        self._ensure_live()
+        if self.player_state is None:
+            return False
+        if not self.player_put_native(self.handle, *self.player_state[:3], *point, material):
             return False
         self.save()
         return True

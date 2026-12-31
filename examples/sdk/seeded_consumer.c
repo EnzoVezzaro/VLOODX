@@ -208,6 +208,14 @@ int main(void) {
     assert(vloodx_seeded_player_step(walker,state,8,0,0,1,0,next,8) && next[2]>state[2] && next[5]>0.0);
     char *walk_after=checkpoint(walker,&unchanged_n);
     assert(unchanged_n==walk_size && memcmp(walk_before,walk_after,walk_size)==0);
+    assert(!vloodx_seeded_player_put(walker,state[0],state[1],state[2],2,4,1,1));
+    assert(!vloodx_seeded_player_put(walker,state[0],state[1],state[2],16,4,1,1));
+    char *refused=checkpoint(walker,&unchanged_n);
+    assert(unchanged_n==walk_size && memcmp(walk_before,refused,walk_size)==0);
+    free(refused);
+    assert(vloodx_seeded_player_put(walker,state[0],state[1],state[2],4,4,1,1));
+    assert(vloodx_seeded_inspect(walker,4,4,1,cell,3) && cell[0] && cell[1]==1);
+    assert(vloodx_seeded_player_probe(walker,state[0],state[1],state[2])==1);
     free(walk_before);free(walk_after);
     assert(vloodx_session_destroy(ctx));
     assert(!vloodx_seeded_inspect(a,16,0,0,cell,3));
