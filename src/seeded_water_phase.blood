@@ -150,7 +150,7 @@ test "native whole phase migration conserves actual mass energy and identity" {
 
 // Native bounded axis sweep over the same static sparse material and
 // current dynamic metric boxes. Reuse the dry body's impulse law for
-// ice/ice contacts. The phase admission tests still require clear geometry.
+// ice/ice and ice/dry contacts. The phase admission tests still require clear geometry.
 priv fn ice_axis_velocity(q:SeededIceBody,axis:u64)->f64 {
     if axis==0 {q.vx}else if axis==1 {q.vy}else{q.vz}
 }
@@ -171,17 +171,24 @@ priv fn ice_player_clear(q:SeededIceBody,player:Option<SeededPlayerState>)->bool
 priv fn ice_step_clear(s:SeededSession,p:SeededLiquidPatch,q:SeededIceBody,player:Option<SeededPlayerState>)->bool {
     ice_solid_clear(s,p,q) && ice_player_clear(q,player)
 }
-priv fn ice_contact_target(s:SeededSession,p:SeededLiquidPatch,q:SeededIceBody,player:Option<SeededPlayerState>)->Option<u64> {
-    if !ice_player_clear(q,player) || !ice_coarse_clear(s,p.bounds,q) {return .None}
+priv fn ice_contact_target(s:SeededSession,p:SeededLiquidPatch,q:SeededIceBody,player:Option<SeededPlayerState>)->u64 {
+    if !ice_player_clear(q,player) || !ice_coarse_clear(s,p.bounds,q) {return 0}
     let r=seeded_ice_edge()*0.5;let e=r*2.0
-    for f in s.fragments.pieces {if fragment_hits_box(f,q.x-r,q.y-r,q.z-r,e,e,e) {return .None}}
-    for i in 0..p.ice.len() {
-        let f=p.ice[i]
-        if f.identity.id!=q.identity.id && ice_box_hits(f,q.x-r,q.y-r,q.z-r,e,e,e) {return .Some(i)}
+    let id=0u64
+    for f in s.fragments.pieces {
+        if fragment_hits_box(f,q.x-r,q.y-r,q.z-r,e,e,e) {
+            if !fragment_resident(s.world,f) {return 0}
+            if id==0 || f.id<id {id=f.id}
+        }
     }
-    .None
+    for f in p.ice {
+        if f.identity.id!=q.identity.id && ice_box_hits(f,q.x-r,q.y-r,q.z-r,e,e,e) {
+            if id==0 || f.identity.id<id {id=f.identity.id}
+        }
+    }
+    id
 }
-priv fn ice_sweep(s:SeededSession,mut p:SeededLiquidPatch,mut q:SeededIceBody,axis:u64,player:Option<SeededPlayerState>)->bool {
+priv fn ice_sweep(mut s:SeededSession,mut p:SeededLiquidPatch,mut q:SeededIceBody,axis:u64,player:Option<SeededPlayerState>,catalog:vloodx.materials.Catalog)->bool {
     let speed=ice_axis_velocity(q,axis)
     let delta=speed/120.0
     if delta==0.0 {return false}
@@ -197,23 +204,36 @@ priv fn ice_sweep(s:SeededSession,mut p:SeededLiquidPatch,mut q:SeededIceBody,ax
         }
         let target=ice_contact_target(s,p,ice_shift(q,axis,part*hi),player)
         q=ice_set_velocity(ice_shift(q,axis,part*lo),axis,0.0)
-        if target is .Some(i) {
-            let other=p.ice[i];let v=ice_axis_velocity(other,axis)
-            if (speed-v)*speed>0.0 {
-                let impulse=fragment_pair_velocity(speed,v,15.625,15.625,0.0)
-                q=ice_set_velocity(q,axis,impulse[0])
-                p.ice[i]=ice_set_velocity(other,axis,impulse[1])
+        if target>=SEEDED_WATER_BASE {
+            if ice_index(p,target) is .Some(i) {
+                let other=p.ice[i];let v=ice_axis_velocity(other,axis)
+                if (speed-v)*speed>0.0 {
+                    let impulse=fragment_pair_velocity(speed,v,15.625,15.625,0.0)
+                    q=ice_set_velocity(q,axis,impulse[0]);p.ice[i]=ice_set_velocity(other,axis,impulse[1])
+                }
+            }
+        }else if target>=FRAGMENT_BASE {
+            for i in 0..s.fragments.pieces.len() {
+                let other=s.fragments.pieces[i]
+                if other.id!=target {continue}
+                let v=fragment_velocity(other,axis);let mb=fragment_mass_kg(other,catalog)
+                if mb>0.0 && (speed-v)*speed>0.0 {
+                    let impulse=fragment_pair_velocity(speed,v,15.625,mb,0.0)
+                    q=ice_set_velocity(q,axis,impulse[0]);s.fragments.pieces[i]=fragment_axis_velocity(other,axis,impulse[1])
+                }else{q=ice_set_velocity(q,axis,speed)}
+                break
             }
         }
         return true
     }
     false
 }
-priv fn ice_advance(s:SeededSession,mut p:SeededLiquidPatch,player:Option<SeededPlayerState>) {
+priv fn ice_advance(mut s:SeededSession,mut p:SeededLiquidPatch,player:Option<SeededPlayerState>) {
+    let catalog=vloodx.materials.defaults()
     for i in 0..p.ice.len() {
         let q=p.ice[i]
         q.vz=std.num.max(-20.0,q.vz-s.gravity_m_s2/120.0)
-        for axis in 0..3 {let _=ice_sweep(s,mut p,mut q,axis,player)}
+        for axis in 0..3 {let _=ice_sweep(mut s,mut p,mut q,axis,player,catalog)}
         p.ice[i]=q
     }
 }
@@ -620,4 +640,59 @@ test "native falling cold ice exchanges latent heat with live water through phys
     let .Some(saved)=seeded_session_save(s) else {assert false;return}
     let .Some(copy)=seeded_session_load(saved) else {assert false;return}
     assert seeded_session_save(copy)==.Some(saved)
+}
+
+// All other water parcels and stone siblings remain in their real owners;
+// place the two selected bodies in a clear test lane and measure one step.
+priv fn ice_dry_contact_fixture(dry_moves:bool)->Option<SeededSession> {
+    let .Some(s)=player_fixture() else {return .None}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    if !seeded_session_set_gravity(mut s,0.0) || !seeded_session_put(mut s,7,7,6,3) || !seeded_liquid_patch_open(mut s,b) ||
+       !seeded_water_phase_target(mut s,SEEDED_WATER_BASE+1,true) || !seeded_session_put(mut s,2,2,10,1) {return .None}
+    let .Some(a)=seeded_session_get(s,2,2,10) else {return .None}
+    if !seeded_fragment_break(mut s,2,2,10,a.id,1.0,0.0,0.0) {return .None}
+    for i in 0..s.fragments.pieces.len() {
+        let f=s.fragments.pieces[i];f.vx=0.0;f.vy=0.0;f.vz=0.0
+        if i==0 {f.x=3.0;f.y=3.0;f.z=5.0;f.vx=if dry_moves {2.0}else{0.0}}
+        s.fragments.pieces[i]=f
+    }
+    let .Some(p)=move s.liquid else {return .None}
+    let q=p.ice[0];q.x=3.255+seeded_ice_edge()*0.5;q.y=3.125;q.z=5.125
+    q.vx=if dry_moves {0.0}else{-2.0};q.vy=0.0;q.vz=0.0;p.ice[0]=q
+    s.liquid=.Some(move p)
+    if !fragment_state_valid(s) || seeded_session_save(s).is_none() {return .None}
+    .Some(move s)
+}
+
+test "native dry fragment transfers momentum to actual frozen water" {
+    let .Some(s)=ice_dry_contact_fixture(true) else {assert false;return}
+    let ca=vloodx.materials.defaults()
+    let ma=fragment_mass_kg(s.fragments.pieces[0],ca)
+    assert seeded_fragment_step(mut s,.None)
+    let .Some(p)=s.liquid else {assert false;return}
+    let f=s.fragments.pieces[0];let q=p.ice[0]
+    assert q.vx>0.0 && f.vx<2.0
+    assert std.f64.abs(ma*f.vx+15.625*q.vx-2.0*ma)<0.00000001
+    assert 0.5*(ma*f.vx*f.vx+15.625*q.vx*q.vx)<=2.0*ma
+    assert f.x+seeded_fragment_edge(f)<=q.x-seeded_ice_edge()*0.5+0.000000001
+    assert seeded_session_save(s).is_some()
+}
+
+test "native moving ice transfers momentum to actual dry fragment" {
+    let .Some(s)=ice_dry_contact_fixture(false) else {assert false;return}
+    let ca=vloodx.materials.defaults()
+    let ma=fragment_mass_kg(s.fragments.pieces[0],ca)
+    assert seeded_liquid_patch_step(mut s)
+    let .Some(p)=s.liquid else {assert false;return}
+    let f=s.fragments.pieces[0];let q=p.ice[0]
+    assert f.vx<0.0 && q.vx> -2.0
+    assert std.f64.abs(ma*f.vx+15.625*q.vx+31.25)<0.00000001
+    assert 0.5*(ma*f.vx*f.vx+15.625*q.vx*q.vx)<=31.25
+    assert f.x+seeded_fragment_edge(f)<=q.x-seeded_ice_edge()*0.5+0.000000001
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved.clone()) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(saved)
+    assert seeded_fragment_step(mut s,.None) && seeded_fragment_step(mut copy,.None)
+    assert seeded_liquid_patch_step(mut s) && seeded_liquid_patch_step(mut copy)
+    assert seeded_session_save(s)==seeded_session_save(copy)
 }
