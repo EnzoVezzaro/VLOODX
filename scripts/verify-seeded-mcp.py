@@ -864,6 +864,66 @@ def verify_metric_phase_solid_heat(server,sdk):
         finally:
             c.close()
 
+def verify_metric_fragment_heat(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for x in range(5,9):
+            for y in range(5,8):
+                for z in range(9,12):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]:c.tool("erase",**pos,id=cell["id"])
+        pos=dict(x=6,y=6,z=10);c.tool("put",**pos,material=1)
+        c.tool("metric_heat_enable")
+        sid=int(c.tool("metric_heat_cell",**pos)["id"])
+        c.tool("metric_heat_add",**pos,id=str(sid),delta_mj=5332500003)
+        initial=export(c,"checkpoint_prepare")
+        fid=9223372036854775809
+        c.tool("fragment_break",**pos,id=str(sid),normal=[1,0,0])
+        assert c.tool("fragment_temperature",id=str(fid))["temperature_mc"]==40000
+        c.tool("fragment_heat",id=str(fid),delta_mj=33328125)
+        c.tool("fragment_break",x=0,y=0,z=0,id=str(fid),normal=[1,0,0])
+        stale=export(c,"checkpoint_prepare")
+        c.tool("fragment_heat",id=str(fid),delta_mj=1,fail=True)
+        assert export(c,"checkpoint_prepare")==stale
+        for _ in range(12):c.tool("fragment_step")
+        thermal=c.tool("fragment_heat_stats")
+        receipt=c.tool("combined_heat_stats")
+        final=export(c,"checkpoint_prepare")
+        assert thermal["live_entries"]==15 and thermal["residual_mj"]=="0"
+        assert receipt["total_mj"]=="5365828128" and receipt["solid_removed_mj"]=="0" and receipt["residual_mj"]=="0"
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P,D=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8),C.c_double
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            cut=bind("vloodx_seeded_fragment_break",C.c_uint32,U,U,U,U,U,D,D,D)
+            add=bind("vloodx_seeded_fragment_heat",C.c_uint32,U,U,C.c_int64)
+            step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            stats=bind("vloodx_seeded_fragment_heat_stats",U,U,P,N)
+            total=bind("vloodx_seeded_combined_heat_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert cut(h,6,6,10,sid,1,0,0)==1
+                assert add(h,fid,33328125)==1 and cut(h,0,0,0,fid,1,0,0)==1
+                assert add(h,fid,1)==0
+                for _ in range(12):assert step(h)==1
+                def read(fn):
+                    length=fn(h,None,0);buf=(C.c_uint8*length)();assert fn(h,buf,length)==length
+                    return json.loads(bytes(buf))
+                assert read(stats)==thermal and read(total)==receipt
+                length=save(h,None,0);buf=(C.c_uint8*length)();assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS native metric warm fragment C/MCP exact signed enthalpy, subdivision, gravity, stale identity and V11 checkpoint")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def verify_liquid_thermal(server,sdk):
     c=Client(server)
     try:
@@ -1079,6 +1139,7 @@ def main():
     verify_metric_solid_heat(args.server,args.sdk)
     verify_metric_coupled_heat(args.server,args.sdk)
     verify_metric_phase_solid_heat(args.server,args.sdk)
+    verify_metric_fragment_heat(args.server,args.sdk)
     verify_liquid_thermal(args.server,args.sdk)
     verify_water_phase(args.server,args.sdk)
     verify_vapor_phase(args.server,args.sdk)

@@ -18,6 +18,7 @@ pub struct SeededSession {
     priv rgb_cache:Option<SeededRgbCache>
     priv rock_idle:Option<SeededRockIdleCertificate>
     priv fragments:SeededFragmentState
+    priv fragment_heat:FragmentHeatState
     priv liquid:Option<SeededLiquidPatch>
     priv ecology:EcologyState
 }
@@ -172,6 +173,13 @@ priv struct SeededSessionSaveV10 {
     ice:Vec<SeededIceBody>
     vapor:Vec<SeededVaporParcel>
 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SeededSessionSaveV11 {
+    version:u64
+    base_json_b64:str
+    fragment_heat:FragmentHeatState
+}
 pub fn seeded_session_gravity(s:SeededSession)->f64 {s.gravity_m_s2}
 priv fn seeded_gravity_valid(g:f64)->bool {std.f64.is_finite(g) && g>=0.0 && g<=100.0}
 pub fn seeded_session_set_gravity(mut s:SeededSession,g:f64)->bool {
@@ -195,7 +203,7 @@ pub fn seeded_session_new(r:TerrainRecipe,b:RegionBounds,max_chunks:u64)->Option
     for z in b.z0..b.z1+1 {for y in b.y0..b.y1+1 {for x in b.x0..b.x1+1 {
         visited.insert(chunk_key(w,x*16,y*16,z*16),true)
     }}}
-    .Some(SeededSession{recipe:r,gravity_m_s2:9.81,world:move w,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_empty(),liquid:.None,ecology:ecology_new()})
+    .Some(SeededSession{recipe:r,gravity_m_s2:9.81,world:move w,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_empty(),fragment_heat:fragment_heat_empty(),liquid:.None,ecology:ecology_new()})
 }
 
 pub fn seeded_session_get(s:SeededSession,x:u64,y:u64,z:u64)->Option<Cell> {get(s.world,x,y,z)}
@@ -356,7 +364,7 @@ priv fn seeded_session_switch_impl(mut s:SeededSession,b:RegionBounds,expected_v
     let visited:Map<u64,bool>=Map.new()
     for key in s.visited.keys() {visited.insert(key,true)}
     for c in virgin {visited.insert(chunk_key(candidate,c.x*16,c.y*16,c.z*16),true)}
-    let staged=SeededSession{recipe:s.recipe,gravity_m_s2:s.gravity_m_s2,world:move candidate,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_copy(s.fragments),liquid:liquid_copy(s.liquid),ecology:ecology_copy(s.ecology)}
+    let staged=SeededSession{recipe:s.recipe,gravity_m_s2:s.gravity_m_s2,world:move candidate,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_copy(s.fragments),fragment_heat:fragment_heat_copy(s.fragment_heat),liquid:liquid_copy(s.liquid),ecology:ecology_copy(s.ecology)}
     let reframed=false
     if live_mode!=0 {
         if staged.liquid is .Some(p) {
@@ -403,7 +411,7 @@ priv fn seeded_checkpoint_admit(s:SeededSession,certify:bool)->bool {
 // Read-only measurement of the proof; no change to the native authority.
 pub fn seeded_checkpoint_envelope_bound(s:SeededSession)->Option<u64> {seeded_checkpoint_size_bound(s)}
 pub fn seeded_session_save(s:SeededSession)->Option<str> {
-    if ((s.fragments.next>1 || s.liquid.is_some()) && s.world.next_id>FRAGMENT_BASE) || !liquid_patch_valid(s) {return .None}
+    if ((s.fragments.next>1 || s.liquid.is_some()) && s.world.next_id>FRAGMENT_BASE) || !liquid_patch_valid(s) || !fragment_heat_valid(s) {return .None}
     let .Some(world)=save_checkpoint(s.world) else {return .None}
     let keys=s.visited.keys();keys.sort()
     let payload=if s.liquid is .Some(p) {
@@ -431,6 +439,10 @@ pub fn seeded_session_save(s:SeededSession)->Option<str> {
         std.json.encode(SeededSessionSaveV2{version:2,recipe:s.recipe,visited:move keys,world:move world,
             fragments:fragment_copy(s.fragments),ecology:ecology_copy(s.ecology)})
     }else{std.json.encode(SeededSessionSave{version:1,recipe:s.recipe,visited:move keys,world:move world})}
+    if fragment_heat_extended(s.fragment_heat) {
+        let b64=std.enc.base64_str(std.bytes.of_str(payload),std.enc.Base64.Standard)
+        payload=std.json.encode(SeededSessionSaveV11{version:11,base_json_b64:move b64,fragment_heat:fragment_heat_copy(s.fragment_heat)})
+    }
     let result=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
     if std.bytes.of_str(result).len()>CHECKPOINT_BYTES*3 {return .None}
     .Some(move result)
@@ -440,16 +452,27 @@ pub fn seeded_session_load(text:str)->Option<SeededSession> {
     if std.bytes.of_str(text).len()>CHECKPOINT_BYTES*3 {return .None}
     let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
     if env.sha256!=checkpoint_digest(env.payload) {return .None}
-    let p=try {std.json.decode<SeededSessionSave>(env.payload)?} catch {std.json.Bad{..}=>{
-        let ext=try {std.json.decode<SeededSessionSaveV2>(env.payload)?} catch {std.json.Bad{..}=>{
-            let v3=try {std.json.decode<SeededSessionSaveV3>(env.payload)?} catch {std.json.Bad{..}=>{
-                let v4=try {std.json.decode<SeededSessionSaveV4>(env.payload)?} catch {std.json.Bad{..}=>{
-                    let v5=try {std.json.decode<SeededSessionSaveV5>(env.payload)?} catch {std.json.Bad{..}=>{
-                        let v6=try {std.json.decode<SeededSessionSaveV6>(env.payload)?} catch {std.json.Bad{..}=>{
-                            let v7=try {std.json.decode<SeededSessionSaveV7>(env.payload)?} catch {std.json.Bad{..}=>{
-                                let v8=try {std.json.decode<SeededSessionSaveV8>(env.payload)?} catch {std.json.Bad{..}=>{
-                                    let v9=try {std.json.decode<SeededSessionSaveV9>(env.payload)?} catch {std.json.Bad{..}=>{
-                                        let v10=try {std.json.decode<SeededSessionSaveV10>(env.payload)?} catch {std.json.Bad{..}=>return .None}
+    let wrapped=try {std.json.decode<SeededSessionSaveV11>(env.payload)?} catch {std.json.Bad{..}=>return seeded_session_load_base(env.payload)}
+    if wrapped.version!=11 || !fragment_heat_extended(wrapped.fragment_heat) {return .None}
+    let bytes=try {std.enc.base64_decode_vec(std.bytes.of_str(wrapped.base_json_b64),std.enc.Base64.Standard)?} catch {std.Malformed{..}=>return .None}
+    if std.enc.base64_str(bytes,std.enc.Base64.Standard)!=wrapped.base_json_b64 {return .None}
+    let payload=try {std.bytes.to_str_ascii(bytes)?} catch {std.Malformed{..}=>return .None}
+    let .Some(s)=seeded_session_load_base(payload) else {return .None}
+    s.fragment_heat=move wrapped.fragment_heat
+    if !fragment_heat_valid(s) {return .None}
+    .Some(move s)
+}
+priv fn seeded_session_load_base(payload:str)->Option<SeededSession> {
+    let p=try {std.json.decode<SeededSessionSave>(payload)?} catch {std.json.Bad{..}=>{
+        let ext=try {std.json.decode<SeededSessionSaveV2>(payload)?} catch {std.json.Bad{..}=>{
+            let v3=try {std.json.decode<SeededSessionSaveV3>(payload)?} catch {std.json.Bad{..}=>{
+                let v4=try {std.json.decode<SeededSessionSaveV4>(payload)?} catch {std.json.Bad{..}=>{
+                    let v5=try {std.json.decode<SeededSessionSaveV5>(payload)?} catch {std.json.Bad{..}=>{
+                        let v6=try {std.json.decode<SeededSessionSaveV6>(payload)?} catch {std.json.Bad{..}=>{
+                            let v7=try {std.json.decode<SeededSessionSaveV7>(payload)?} catch {std.json.Bad{..}=>{
+                                let v8=try {std.json.decode<SeededSessionSaveV8>(payload)?} catch {std.json.Bad{..}=>{
+                                    let v9=try {std.json.decode<SeededSessionSaveV9>(payload)?} catch {std.json.Bad{..}=>{
+                                        let v10=try {std.json.decode<SeededSessionSaveV10>(payload)?} catch {std.json.Bad{..}=>return .None}
                                         if v10.version!=10 || (v10.vapor.len()==0 && !thermal_has_vapor(v10.thermal)) || !seeded_gravity_valid(v10.gravity_m_s2) {return .None}
                                         let .Some(liquid)=liquid_load(v10.liquid) else {return .None}
                                         liquid.injected_roots=v10.injected_roots;liquid.active=move v10.active;liquid.retained=move v10.retained;liquid.credits=move v10.credits;liquid.wet_tick=v10.wet_tick;liquid.reframes=v10.reframes;liquid.thermal=.Some(move v10.thermal);liquid.ice=move v10.ice;liquid.vapor=move v10.vapor
@@ -510,7 +533,7 @@ priv fn seeded_session_restore(move p:SeededSessionSave,move fragments:SeededFra
     for z in b.z0..b.z1+1 {for y in b.y0..b.y1+1 {for x in b.x0..b.x1+1 {
         if !visited.contains(chunk_key(w,x*16,y*16,z*16)) {return .None}
     }}}
-    let s=SeededSession{recipe:p.recipe,gravity_m_s2,world:move w,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:move fragments,liquid:move liquid,ecology:move ecology}
+    let s=SeededSession{recipe:p.recipe,gravity_m_s2,world:move w,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:move fragments,fragment_heat:fragment_heat_empty(),liquid:move liquid,ecology:move ecology}
     if ((s.fragments.next>1 || s.liquid.is_some()) && s.world.next_id>FRAGMENT_BASE) || !liquid_patch_valid(s) || !fragment_state_valid(s) || !ecology_validate(s,s.ecology) {return .None}
     .Some(move s)
 }
