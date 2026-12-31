@@ -212,6 +212,21 @@ int main(void) {
         uint64_t color=fhd[i*6];
         assert(fhd_rgb[i*3]==(uint8_t)(color>>16) && fhd_rgb[i*3+1]==(uint8_t)(color>>8) && fhd_rgb[i*3+2]==(uint8_t)color);
     }
+    /* Memoization is explicit native RGB presentation, not a new tick.
+       First two identical requests admit the cache; the third must be
+       byte-exact, with metadata unchanged and no short-buffer writes. */
+    uint8_t *memo=malloc(fhd_pixels*3);
+    uint64_t memo_meta[6]={99,99,99,99,99,99};
+    assert(memo);
+    sentinel=123;
+    assert(vloodx_seeded_perspective_rgb_memoized_v1(c,1920,1080,camera,12,6,&sentinel,1,memo_meta,6)==fhd_pixels*3);
+    assert(sentinel==123 && memo_meta[0]==99);
+    for(int i=0;i<3;i++){
+        memset(memo,0xa5,fhd_pixels*3);
+        assert(vloodx_seeded_perspective_rgb_memoized_v1(c,1920,1080,camera,12,6,memo,fhd_pixels*3,memo_meta,6)==fhd_pixels*3);
+        assert(memcmp(memo,fhd_rgb,fhd_pixels*3)==0 && memcmp(memo_meta,rgb_meta,sizeof memo_meta)==0);
+    }
+    free(memo);
     free(fhd);free(fhd_rgb);
     double tilecam[12]={-8,8,12,1,0,-.35,0,0,1,65,.05,40};
     uint64_t refused_words[54],refused_meta[6];

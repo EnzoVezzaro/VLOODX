@@ -88,6 +88,7 @@ class SeededWorld:
         self.player_state = None
         self._words = (H * 0)()
         self._rgb = bytearray()
+        self._rgb_last_camera = None
         self._entered = False
         self._poisoned = False
         self._lock_file = None
@@ -114,6 +115,9 @@ class SeededWorld:
         self.plan_native = bind("vloodx_seeded_region_plan", H, H, *([H] * 6), P(B), N)
         self.switch_native = bind("vloodx_seeded_region_switch", H, H, c.c_char_p, N, P(B), N)
         self.render_rgb = bind("vloodx_seeded_perspective_rgb_v1", H, H, U, U, P(D), N, U, P(B), N, P(H), N)
+        self.render_rgb_memoized = None
+        if hasattr(self.lib, "vloodx_seeded_perspective_rgb_memoized_v1"):
+            self.render_rgb_memoized = bind("vloodx_seeded_perspective_rgb_memoized_v1", H, H, U, U, P(D), N, U, P(B), N, P(H), N)
         self.render_quality = bind("vloodx_seeded_perspective_render_quality_v2", H, H, U, U, P(D), N, U, P(H), N, P(H), N)
         self.render_native = bind("vloodx_seeded_perspective_render", H, H, U, U, P(D), N, P(H), N, P(H), N)
         self.player_probe_native = bind("vloodx_seeded_player_probe", U, H, D, D, D)
@@ -370,8 +374,15 @@ class SeededWorld:
             self._rgb = bytearray(n)
         pixels = (B * n).from_buffer(self._rgb)
         meta = (H * 6)()
-        if self.render_rgb(self.handle, width, height, (D * 12)(*camera), 12, quality, pixels, n, meta, 6) != n:
+        key = (width, height, quality, tuple(camera))
+        # Select only a native entry point. Native checks the exact world
+        # version, residency and camera bits; Python never caches pixels.
+        renderer = self.render_rgb
+        if width == 1920 and height == 1080 and key == self._rgb_last_camera and self.render_rgb_memoized is not None:
+            renderer = self.render_rgb_memoized
+        if renderer(self.handle, width, height, (D * 12)(*camera), 12, quality, pixels, n, meta, 6) != n:
             raise RuntimeError("Native RGB perspective failed")
+        self._rgb_last_camera = key
         return self._rgb, tuple(meta)
 
     def frame_reference(self, width, height, camera, quality=6):

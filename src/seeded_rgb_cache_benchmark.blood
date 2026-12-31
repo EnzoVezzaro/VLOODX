@@ -1,0 +1,69 @@
+namespace vloodx.seeded_rgb_cache_benchmark
+@derive(std.Json)
+priv struct Receipt {
+    scenario:str
+    uncached_ns:Vec<u64>
+    cached_ns:Vec<u64>
+    frame_sha256:str
+    checkpoint_sha256:str
+    tick:u64
+}
+priv fn view_for(top:u64)->vloodx.voxel.PerspectiveView {
+    vloodx.voxel.PerspectiveView{width:1920,height:1080,origin_m:vloodx.contact3d.v(32768.0,32768.0,top.to_f64()*0.5+3.0),forward:vloodx.contact3d.v(0.764,-0.55,-0.140),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:65.0,near_m:0.05,far_m:45.0,surface_materials:true,shadows:false}
+}
+pub fn main()->u8 needs {std.sys.Stdio} {
+    provide {std.tasks.PoolTasks} {
+        let recipe=vloodx.chunks.TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+        let .Some(top)=vloodx.chunks.terrain_height(recipe,65536,65536) else {return 1}
+        let z0=std.num.max(2,(top+6)/16)-2
+        let b=vloodx.chunks.RegionBounds{x0:4095,y0:4095,z0,x1:4096,y1:4096,z1:z0+3}
+        let .Some(initial)=vloodx.chunks.seeded_session_new(recipe,b,16) else {return 2}
+        let .Some(cp)=vloodx.chunks.seeded_session_save(initial) else {return 3}
+        let receipts:Vec<Receipt>=[]
+        for mode in [0u64,1,2] {
+            let .Some(a)=vloodx.chunks.seeded_session_load(cp) else {return 4}
+            let .Some(c)=vloodx.chunks.seeded_session_load(cp) else {return 4}
+            let out_a=Vec.filled(6220800,0u8);let out_c=Vec.filled(6220800,0u8)
+            let uncached_ns:Vec<u64>=[];let cached_ns:Vec<u64>=[]
+            let v=view_for(top)
+            let version=vloodx.chunks.seeded_session_stats(a).dirty_version
+            let frames=if mode==0 {12u64}else if mode==2 {9u64}else{8u64}
+            let pre_edit_sha=""
+            for i in 0..frames {
+                if mode==1 {v.origin_m.x=32768.0+i.to_f64()*0.12;v.origin_m.y=32768.0+i.to_f64()*0.06}
+                if mode==2 {
+                    // Eight requests: camera/quality flags, identical repeats,
+                    // followed by an actual visible edit after the cache is warm.
+                    v.origin_m.x=32768.0;v.origin_m.y=32768.0
+                    v.forward=vloodx.contact3d.v(0.2,0.1,-1.0)
+                    if i>=3 {v.surface_materials=false}
+                    if i==6 {
+                        let .Some(hit)=vloodx.voxel.seeded_perspective_pick(a,v,960,540) else {return 10}
+                        if hit.kind!=1 || !vloodx.chunks.seeded_session_erase(mut a,hit.x,hit.y,hit.z) || !vloodx.chunks.seeded_session_erase(mut c,hit.x,hit.y,hit.z) {return 11}
+                        let material=if hit.material==12 {1u8}else{12u8}
+                        if !vloodx.chunks.seeded_session_put(mut a,hit.x,hit.y,hit.z,material) || !vloodx.chunks.seeded_session_put(mut c,hit.x,hit.y,hit.z,material) {return 11}
+                    }
+                }
+                if !vloodx.chunks.seeded_session_step_granular(mut a) || !vloodx.chunks.seeded_session_step_granular(mut c) {return 5}
+                let ra:Option<vloodx.voxel.SeededViewReceipt>=.None;let rc:Option<vloodx.voxel.SeededViewReceipt>=.None
+                if i%2==0 {
+                    let t=std.perf.now_ns();ra=vloodx.voxel.seeded_perspective_rgb(mut a,v,true,mut out_a);uncached_ns.push(std.perf.now_ns()-t)
+                    let q=std.perf.now_ns();rc=vloodx.voxel.seeded_perspective_rgb_memoized(mut c,v,true,mut out_c);cached_ns.push(std.perf.now_ns()-q)
+                }else{
+                    let t=std.perf.now_ns();rc=vloodx.voxel.seeded_perspective_rgb_memoized(mut c,v,true,mut out_c);cached_ns.push(std.perf.now_ns()-t)
+                    let q=std.perf.now_ns();ra=vloodx.voxel.seeded_perspective_rgb(mut a,v,true,mut out_a);uncached_ns.push(std.perf.now_ns()-q)
+                }
+                let .Some(x)=ra else {return 6};let .Some(y)=rc else {return 6}
+                if x.tick!=i+1 || y.tick!=x.tick || x.visible!=y.visible || x.unresolved!=y.unresolved || x.preview!=y.preview || out_a!=out_c {return 7}
+                if vloodx.chunks.seeded_session_save(a)!=vloodx.chunks.seeded_session_save(c) {return 8}
+                if mode==2 && i==5 {pre_edit_sha=std.enc.hex_32(std.crypto.sha256(out_a))}
+                if mode==2 && i==6 && pre_edit_sha==std.enc.hex_32(std.crypto.sha256(out_a)) {return 13}
+                if mode<2 && (vloodx.chunks.seeded_session_stats(a).dirty_version!=version || vloodx.chunks.seeded_session_stats(c).dirty_version!=version) {return 9}
+            }
+            let .Some(final)=vloodx.chunks.seeded_session_save(c) else {return 12}
+            receipts.push(Receipt{scenario:if mode==0 {"stationary_idle_ticks"}else if mode==1 {"moving_camera"}else{"camera_quality_and_actual_edit"},uncached_ns:move uncached_ns,cached_ns:move cached_ns,frame_sha256:std.enc.hex_32(std.crypto.sha256(out_a)),checkpoint_sha256:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(final))),tick:frames})
+        }
+        std.sys.Stdio.write_out("${std.json.encode(receipts)}\n") ?? ()
+        0
+    }
+}
