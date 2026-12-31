@@ -1,0 +1,186 @@
+namespace vloodx.chunks
+
+// Prescribed horizontal ambient air, not a solved gas pressure field.
+// The open atmosphere supplies the reported impulse and kinetic work.
+// Use actual resident geometry to admit exposed water and vapor; the
+// external wind is supplied each physical step, not stored as matter.
+@derive(Copy,std.Json)
+pub struct SeededWindReceipt {
+    pub water_parcels:u64
+    pub vapor_parcels:u64
+    pub impulse_x_kg_m_s:f64
+    pub impulse_y_kg_m_s:f64
+    pub work_j:f64
+}
+priv fn wind_empty()->SeededWindReceipt {
+    SeededWindReceipt{water_parcels:0,vapor_parcels:0,impulse_x_kg_m_s:0.0,impulse_y_kg_m_s:0.0,work_j:0.0}
+}
+priv fn wind_valid(x:f64,y:f64)->bool {
+    std.f64.is_finite(x) && std.f64.is_finite(y) && x*x+y*y<=36.0
+}
+priv fn wind_exposed(s:SeededSession,p:SeededLiquidPatch,a:SeededVaporParcel,x:f64,y:f64)->bool {
+    let speed=(x*x+y*y).sqrt()
+    if speed==0.0 {return false}
+    let upstream=a
+    upstream.x-=x/speed*0.5;upstream.y-=y/speed*0.5
+    gas_segment_clear(s,p,a,upstream)
+}
+priv fn wind_column(q:vloodx.particle_fluid.Vec3,spacing:f64)->u64 {
+    (q.x/spacing).floor().to_u64() + 1024*(q.y/spacing).floor().to_u64()
+}
+priv fn wind_record(mut r:SeededWindReceipt,before_x:f64,before_y:f64,after_x:f64,after_y:f64,mass:f64) {
+    r.impulse_x_kg_m_s+=mass*(after_x-before_x)
+    r.impulse_y_kg_m_s+=mass*(after_y-before_y)
+    r.work_j+=0.5*mass*(after_x*after_x+after_y*after_y-before_x*before_x-before_y*before_y)
+}
+priv fn wind_after_step(s:SeededSession,mut p:SeededLiquidPatch,x:f64,y:f64)->SeededWindReceipt {
+    let receipt=wind_empty()
+    if p.active.len()==0 && p.vapor.len()==0 {return receipt}
+    let spacing=vloodx.particle_fluid.spacing(p.fluid)
+    let top:Map<u64,u64>=Map.new()
+    for i in 0..p.active.len() {
+        let .Some(q)=vloodx.particle_fluid.position_at(p.fluid,i) else {continue}
+        let k=wind_column(q,spacing)
+        let j=top.get(k) ?? std.u64.MAX
+        if j!=std.u64.MAX {
+            let .Some(old)=vloodx.particle_fluid.position_at(p.fluid,j) else {continue}
+            if q.z>old.z || (q.z==old.z && p.active[i].id<p.active[j].id) {top.insert(k,i)}
+        }else{top.insert(k,i)}
+    }
+    let mass=vloodx.particle_fluid.parcel_mass(p.fluid)
+    let ox=p.bounds.x0.to_f64()*8.0;let oy=p.bounds.y0.to_f64()*8.0;let oz=p.bounds.z0.to_f64()*8.0
+    for i in 0..p.active.len() {
+        let .Some(q)=vloodx.particle_fluid.position_at(p.fluid,i) else {continue}
+        if (top.get(wind_column(q,spacing)) ?? std.u64.MAX)!=i {continue}
+        let a=SeededVaporParcel{identity:p.active[i],x:q.x+ox,y:q.y+oy,z:q.z+oz+spacing*0.35,vx:0.0,vy:0.0,vz:0.0}
+        let above=a;above.z+=spacing
+        if !gas_segment_clear(s,p,a,above) || !wind_exposed(s,p,a,x,y) {continue}
+        let .Some(v)=vloodx.particle_fluid.velocity_at(p.fluid,i) else {continue}
+        // Illustrative open-water aerodynamic drag stress rho_air * Cd *
+        // |u_air-u_water| * (u_air-u_water). Area is one parcel column.
+        let dx=x-v.x;let dy=y-v.y
+        let scale=1.2*0.0013*spacing*spacing*(dx*dx+dy*dy).sqrt()/(mass*120.0)
+        let .Some(after)=vloodx.particle_fluid.apply_horizontal_velocity_delta(mut p.fluid,i,dx*scale,dy*scale) else {continue}
+        wind_record(mut receipt,v.x,v.y,after.x,after.y,mass)
+        receipt.water_parcels+=1
+    }
+    for i in 0..p.vapor.len() {
+        let a=p.vapor[i]
+        if !wind_exposed(s,p,a,x,y) {continue}
+        // The normal vapor update already applies the -2/s still-air
+        // drag. Add its prescribed ambient-velocity term, preserving z.
+        let q=a;q.vx+=x*(2.0/120.0);q.vy+=y*(2.0/120.0)
+        let limit=std.num.max(0.0,36.0-q.vz*q.vz)
+        let horizontal=q.vx*q.vx+q.vy*q.vy
+        if horizontal>limit {let ratio=(limit/horizontal).sqrt();q.vx*=ratio;q.vy*=ratio}
+        wind_record(mut receipt,a.vx,a.vy,q.vx,q.vy,15.625)
+        p.vapor[i]=q;receipt.vapor_parcels+=1
+    }
+    receipt
+}
+pub fn seeded_liquid_patch_wind_step(mut s:SeededSession,x:f64,y:f64)->Option<SeededWindReceipt> {
+    seeded_liquid_patch_wind_step_player(mut s,x,y,.None)
+}
+pub fn seeded_liquid_patch_wind_step_player(mut s:SeededSession,x:f64,y:f64,player:Option<SeededPlayerState>)->Option<SeededWindReceipt> {
+    if !wind_valid(x,y) {return .None}
+    let .Some(p)=s.liquid else {return .None}
+    if !liquid_resident(s,p.bounds) {return .None}
+    if !liquid_step_owner(mut s,7,player) {return .None}
+    if x==0.0 && y==0.0 {return .Some(wind_empty())}
+    let .Some(p)=move s.liquid else {s.liquid=.None;return .None}
+    s.liquid=.None
+    let receipt=wind_after_step(s,mut p,x,y)
+    s.liquid=.Some(move p)
+    .Some(receipt)
+}
+
+test "native prescribed wind transfers real water and vapor momentum and preserves checkpoint continuation" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_set_gravity(mut s,0.0)
+    assert seeded_session_put(mut s,7,7,6,3) && seeded_liquid_patch_open(mut s,b)
+    let id=SEEDED_WATER_BASE+1
+    assert seeded_vapor_phase_target(mut s,id,true)
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(calm)=seeded_session_load(cp) else {assert false;return}
+    let .Some(zero)=seeded_session_load(cp) else {assert false;return}
+    assert seeded_liquid_patch_wind_step(mut s,7.0,0.0).is_none() && seeded_session_save(s)==.Some(cp)
+    let water=0u64;let gas=0u64;let impulse=0.0
+    for _ in 0..120 {
+        assert seeded_liquid_patch_step(mut calm)
+        let .Some(n)=seeded_liquid_patch_wind_step(mut zero,0.0,0.0) else {assert false;return}
+        assert n.water_parcels==0 && n.vapor_parcels==0 && n.work_j==0.0
+        let .Some(r)=seeded_liquid_patch_wind_step(mut s,4.0,0.0) else {assert false;return}
+        water+=r.water_parcels;gas+=r.vapor_parcels;impulse+=r.impulse_x_kg_m_s
+        assert std.f64.is_finite(r.work_j)
+    }
+    assert seeded_session_save(calm)==seeded_session_save(zero)
+    assert water>0 && gas==120 && impulse>0.0
+    let .Some(a)=seeded_vapor_view(s,0) else {assert false;return}
+    let .Some(c)=seeded_vapor_view(calm,0) else {assert false;return}
+    assert a.id==id && a.x>c.x+1.0 && a.z==c.z
+    let .Some(w)=seeded_liquid_patch_stats(s) else {assert false;return}
+    let .Some(t)=seeded_liquid_thermal_stats(s) else {assert false;return}
+    assert w.mass_kg==125.0 && t.total_energy_mj==VAPOR_ZERO_MJ && t.residual_mj==0
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved) else {assert false;return}
+    for _ in 0..24 {
+        let .Some(a)=seeded_liquid_patch_wind_step(mut s,-2.0,0.0) else {assert false;return}
+        let .Some(b)=seeded_liquid_patch_wind_step(mut copy,-2.0,0.0) else {assert false;return}
+        assert std.json.encode(a)==std.json.encode(b)
+    }
+    assert seeded_session_save(s)==seeded_session_save(copy)
+}
+
+test "native ambient wind does not inject through an actual shelter wall and roof" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_set_gravity(mut s,0.0)
+    assert seeded_session_put(mut s,7,7,6,3)
+    for y in 7..9 {for z in 5..9 {assert seeded_session_put(mut s,6,y,z,1)}}
+    for y in 7..9 {for x in 7..9 {assert seeded_session_put(mut s,x,y,7,1)}}
+    assert seeded_liquid_patch_open(mut s,b)
+    assert seeded_vapor_phase_target(mut s,SEEDED_WATER_BASE+1,true)
+    let .Some(p)=move s.liquid else {assert false;return}
+    s.liquid=.None
+    let q=p.vapor[0]
+    assert !wind_exposed(s,p,q,4.0,0.0)
+    let r=wind_after_step(s,mut p,4.0,0.0)
+    assert r.vapor_parcels==0 && r.water_parcels==0 && r.impulse_x_kg_m_s==0.0
+    s.liquid=.Some(move p)
+    assert seeded_session_save(s).is_some()
+}
+
+test "native wind receipt equals actual horizontal momentum and kinetic work changes" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_set_gravity(mut s,0.0)
+    assert seeded_session_put(mut s,7,7,6,3) && seeded_liquid_patch_open(mut s,b)
+    assert seeded_vapor_phase_target(mut s,SEEDED_WATER_BASE+1,true)
+    let .Some(p)=move s.liquid else {assert false;return}
+    s.liquid=.None
+    let before:Vec<vloodx.particle_fluid.Vec3>=[]
+    for i in 0..p.active.len() {
+        let .Some(v)=vloodx.particle_fluid.velocity_at(p.fluid,i) else {assert false;return}
+        before.push(v)
+    }
+    let gas=p.vapor[0]
+    let r=wind_after_step(s,mut p,4.0,0.0)
+    let dx=0.0;let dy=0.0;let energy=0.0;let moved=0u64
+    for i in 0..p.active.len() {
+        let .Some(v)=vloodx.particle_fluid.velocity_at(p.fluid,i) else {assert false;return}
+        let a=before[i]
+        assert v.z==a.z
+        if v.x!=a.x || v.y!=a.y {moved+=1}
+        dx+=15.625*(v.x-a.x);dy+=15.625*(v.y-a.y)
+        energy+=0.5*15.625*(v.x*v.x+v.y*v.y-a.x*a.x-a.y*a.y)
+    }
+    let q=p.vapor[0]
+    assert q.identity.id==gas.identity.id && q.z==gas.z && q.vz==gas.vz
+    dx+=15.625*(q.vx-gas.vx);dy+=15.625*(q.vy-gas.vy)
+    energy+=0.5*15.625*(q.vx*q.vx+q.vy*q.vy-gas.vx*gas.vx-gas.vy*gas.vy)
+    assert moved==r.water_parcels && moved<=4 && moved>0 && r.vapor_parcels==1
+    assert dx==r.impulse_x_kg_m_s && dy==r.impulse_y_kg_m_s && energy==r.work_j
+    s.liquid=.Some(move p)
+    assert seeded_session_save(s).is_some()
+}
