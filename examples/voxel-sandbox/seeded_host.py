@@ -110,6 +110,7 @@ class SeededWorld:
         self.stats_native = bind("vloodx_seeded_stats", H, H, P(H), N)
         self.plan_native = bind("vloodx_seeded_region_plan", H, H, *([H] * 6), P(B), N)
         self.switch_native = bind("vloodx_seeded_region_switch", H, H, c.c_char_p, N, P(B), N)
+        self.render_quality = bind("vloodx_seeded_perspective_render_quality_v1", H, H, U, U, P(D), N, U, P(H), N, P(H), N)
         self.render_native = bind("vloodx_seeded_perspective_render", H, H, U, U, P(D), N, P(H), N, P(H), N)
         self.pick_native = bind("vloodx_seeded_perspective_pick", U, H, U, U, P(D), N, U, U, P(H), N, P(D), N)
 
@@ -322,14 +323,14 @@ class SeededWorld:
             self._poisoned = True
             raise
 
-    def frame(self, width, height, camera):
+    def frame(self, width, height, camera, quality=2):
         self._ensure_live()
         n = width * height * 6
         if len(self._words) != n:
             self._words = (H * n)()
         meta = (H * 5)()
         camera = (D * 12)(*camera)
-        if self.render_native(self.handle, width, height, camera, 12, self._words, n, meta, 5) != n:
+        if self.render_quality(self.handle, width, height, camera, 12, quality, self._words, n, meta, 5) != n:
             raise RuntimeError("Native perspective failed")
         # Presentation only: copy the native RGB word's bytes. No geometry
         # or lighting is reconstructed by Python.
