@@ -76,3 +76,33 @@ The second frame contains 4,364 visible fragment-owned pixels at native resoluti
 ![Soil after the water pour](screenshots/tidefall/grass-wet.png)
 
 The orange surface indicates native burning state, not a volumetric flame solver. The wet target records 345 mg from a representative water parcel and is no longer burning. Forty camera frames during normal and returned-region views reported zero unresolved pixels. The exact timings and native evidence counters are recorded in [the replay log](../benchmarks/results/cloud-tidefall-native-replay-2026-12-31.log).
+
+### Reciprocal fragment contacts
+
+Native ordinary fragment-to-fragment collisions now use a mass-weighted normal impulse, with restitution taken from the material catalogue; the equal and opposite impulses replace a unilateral velocity reset. The unequal-mass stone/wood zero-gravity test preserves normal linear momentum and checks no positive-volume intersection. This is still an axis-aligned, ordered contact path, not a general angular solver or calibrated impact fracture.
+
+A swept-axis candidate list is prepared once and reused across contact and bisection queries. Eight interleaved runs of 128 actual fragments over 120 native steps produced identical physical checkpoint SHA-256, 8,192 volume units and 3,300 kg. Median-of-run p50: 0.597 → 0.323 ms (1.85×); median p95: 1.182 → 0.678 ms. [Raw receipts](../benchmarks/results/cloud-tidefall-fragment-contact-2026-12-31.json).
+
+### Continuous water transfer
+
+The existing Blood pressure solver now accepts a native read-only lattice boundary and explicit gravity vector. Static boundary collisions use swept particle contact, not duplicate active solids. No-boundary checkpoint parity, aperture flow, and opening a hole in the same physical state pass. This is a post-pressure boundary projection, not a complete two-phase pressure solve.
+
+A bounded seeded-region transfer replaces each actual coarse water cell (0.5 m) with eight 0.25 m native parcels. The original cell is retired atomically. The one-cell test conserves 0.125 m³/125 kg, drains through an edited terrain hole, and resumes with exact V4 checkpoint identity. Coarse occupancy stays authoritative for solids; a derived mask of native chunk revisions is used by the fluid boundary. Native water particle geometry, visibility and selection match the scalar/indexed oracle; the small voxel surface normal determines the active water's sky reflection.
+
+The headless game has a continuous-water trial path using its actual starting basin, player and native tick/render routines. This is not the default game yet: general moving boundaries, calibrated buoyancy, region streaming, real metric infiltration/thermal transfer and weather still require integration and measured performance. Unlike the earlier representative-gram soil model, this liquid transfer uses physical metric volume and mass.
+
+In the controlled native Tidefall basin trial, 415 transferred source cells become 3,320 actual particles with 51.875 m³ and 51,875 kg total water. The gameplay draw/step/save path runs against that state. In the initial 12-frame Cloud replay, median physics tick was 8.50 ms and median draw 48.22 ms, with substantial tails; these are not production frame-rate numbers. [Raw replay](../benchmarks/results/cloud-tidefall-continuous-water-replay-2026-12-31.log).
+
+![Water parcel geometry at initial transfer](screenshots/tidefall/liquid-before.png)
+![Native continuous water after twelve steps](screenshots/tidefall/liquid-after.png)
+
+The images are the initial physical-liquid trial, not a quality or performance target. The newer compact CSR bins and surface-normal estimates derive from current parcel positions, not a scripted wave animation. An opt-in continuous gameplay trial remains separate from the default start until the remaining interactions are verified.
+
+Reciprocal coupling uses the existing native sphere/cube contact solver to transfer the real fragment poses and velocities into and out of the contact stage; static occupancy is checked again after projection. A bounded iterative residual gate rejects nonconvergent coupling instead of silently accepting intersection. A controlled 360-step tank test retains 8,000 kg of water, with the wood fragment above 1.25m and the stone below 1.25m; it demonstrates differential density behavior, not a calibrated equilibrium or generalized flotation guarantee.
+
+The full native suite passed 702 tests. All five external C SDK consumers and the local MCP integration passed on the same source, including opening a 125 kg native patch, rejecting a second open, advancing it via both SDK and MCP, and comparing exact subsequent checkpoint bytes. [API test output](../benchmarks/results/cloud-tidefall-liquid-sdk-mcp-2026-12-31.log).
+
+The updated replay passed all 21 game/controller tests, 40 ordinary camera frames and 12 continuous-water frames with zero unresolved pixels. Eight interleaved Cloud runs comparing the two actual replay binaries had identical per-frame water-owned pixel counts and water mass; captures are repeatable within each version. The updated shading deliberately changes the RGB image. Median-of-run draw p50 for the 12-frame basin was 34.64 → 27.57 ms (1.26×); step p50 was 6.82 → 5.73 ms. Nearest-rank p95 draw was 48.74 → 34.53 ms. These short, noisy CPU tests are not a claim of 60/120 FPS or a calibrated equilibrium. [Raw receipts](../benchmarks/results/cloud-tidefall-water-optics-abba-2026-12-31.json), [latest replay](../benchmarks/results/cloud-tidefall-continuous-water-replay-v5-2026-12-31.log).
+
+![Actual initial water geometry with updated native shading](screenshots/tidefall/liquid-before-v5.png)
+![Actual water geometry after twelve native steps](screenshots/tidefall/liquid-after-v5.png)

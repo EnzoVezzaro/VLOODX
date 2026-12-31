@@ -101,10 +101,11 @@ priv fn fragment_coarse_clear(s:SeededSession,f:SeededFragment)->bool {
     }
     true
 }
-priv fn fragment_clear(s:SeededSession,f:SeededFragment,player:Option<SeededPlayerState>)->bool {
+priv fn fragment_clear(s:SeededSession,f:SeededFragment,player:Option<SeededPlayerState>,near:[u64])->bool {
     if !fragment_coarse_clear(s,f) {return false}
     let e=seeded_fragment_edge(f)
-    for q in s.fragments.pieces {
+    for i in near {
+        let q=s.fragments.pieces[i]
         if q.id!=f.id && fragment_hits_box(q,f.x,f.y,f.z,e,e,e) {return false}
     }
     if player is .Some(p) {
@@ -122,29 +123,106 @@ priv fn fragment_shift(f:SeededFragment,axis:u64,d:f64)->SeededFragment {
 priv fn fragment_velocity(f:SeededFragment,axis:u64)->f64 {
     if axis==0 {f.vx}else if axis==1 {f.vy}else{f.vz}
 }
-priv fn fragment_stop(f:SeededFragment,axis:u64)->SeededFragment {
+priv fn fragment_axis_velocity(f:SeededFragment,axis:u64,v:f64)->SeededFragment {
     SeededFragment{id:f.id,root:f.root,parent:f.parent,material:f.material,units:f.units,x:f.x,y:f.y,z:f.z,
-        vx:if axis==0 {0.0}else{f.vx},vy:if axis==1 {0.0}else{f.vy},vz:if axis==2 {0.0}else{f.vz}}
+        vx:if axis==0 {v}else{f.vx},vy:if axis==1 {v}else{f.vy},vz:if axis==2 {v}else{f.vz}}
+}
+@derive(Copy)
+priv struct FragmentSweep {free:bool,other:u64,approach:f64}
+
+// Find a real body at the first blocked position. A static cell,
+// unavailable region, or player takes precedence; those contacts
+// cannot be converted into an impulse on a different fragment.
+priv fn fragment_contact_target(s:SeededSession,q:SeededFragment,player:Option<SeededPlayerState>,near:[u64])->u64 {
+    if !fragment_coarse_clear(s,q) {return 0}
+    if player is .Some(p) {if fragment_hits_box(q,p.x-0.28,p.y-0.28,p.z,0.56,0.56,1.8) {return 0}}
+    let edge=seeded_fragment_edge(q)
+    let id=0u64
+    for i in near {
+        let other=s.fragments.pieces[i]
+        if other.id!=q.id && fragment_hits_box(other,q.x,q.y,q.z,edge,edge,edge) {
+            if !fragment_resident(s.world,other) {return 0}
+            if id==0 || other.id<id {id=other.id}
+        }
+    }
+    id
 }
 // Sweep in increments smaller than half the moving piece's own edge;
 // a positive-volume obstacle cannot be passed between two clear samples.
-priv fn fragment_sweep(s:SeededSession,mut f:SeededFragment,axis:u64,player:Option<SeededPlayerState>)->bool {
-    let delta=fragment_velocity(f,axis)/120.0
-    if delta==0.0 {return true}
+priv fn fragment_sweep(s:SeededSession,mut f:SeededFragment,axis:u64,player:Option<SeededPlayerState>,mut near:Vec<u64>)->FragmentSweep {
+    let speed=fragment_velocity(f,axis)
+    let delta=speed/120.0
+    if delta==0.0 {return FragmentSweep{free:true,other:0,approach:0.0}}
+    // One conservative candidate list per axis. Other pieces do not move
+    // during this sweep. Numerical padding is only broad-phase admission;
+    // the narrow-phase contact geometry and bisection stay unchanged.
+    near.clear()
+    let edge=seeded_fragment_edge(f)
+    let end=fragment_shift(f,axis,delta)
+    let pad=0.00000001
+    let x=std.num.min(f.x,end.x)-pad;let y=std.num.min(f.y,end.y)-pad;let z=std.num.min(f.z,end.z)-pad
+    let w=std.f64.abs(f.x-end.x)+edge+2.0*pad;let d=std.f64.abs(f.y-end.y)+edge+2.0*pad;let h=std.f64.abs(f.z-end.z)+edge+2.0*pad
+    for i in 0..s.fragments.pieces.len() {
+        let other=s.fragments.pieces[i]
+        if other.id!=f.id && fragment_hits_box(other,x,y,z,w,d,h) {near.push(i)}
+    }
     let count=std.num.max(1u64,(std.f64.abs(delta)/(seeded_fragment_edge(f)*0.5)).ceil().to_u64())
     let part=delta/count.to_f64()
     for _ in 0..count {
         let q=fragment_shift(f,axis,part)
-        if fragment_clear(s,q,player) {f=q;continue}
+        if fragment_clear(s,q,player,near) {f=q;continue}
         let lo=0.0;let hi=1.0
         for _ in 0..24 {
             let mid=(lo+hi)*0.5
-            if fragment_clear(s,fragment_shift(f,axis,part*mid),player) {lo=mid}else{hi=mid}
+            if fragment_clear(s,fragment_shift(f,axis,part*mid),player,near) {lo=mid}else{hi=mid}
         }
-        f=fragment_stop(fragment_shift(f,axis,part*lo),axis)
-        return false
+        let other=fragment_contact_target(s,fragment_shift(f,axis,part*hi),player,near)
+        f=fragment_axis_velocity(fragment_shift(f,axis,part*lo),axis,0.0)
+        return FragmentSweep{free:false,other,approach:speed}
     }
-    true
+    FragmentSweep{free:true,other:0,approach:speed}
+}
+priv fn fragment_mass_kg(f:SeededFragment,catalog:vloodx.materials.Catalog)->f64 {
+    let .Some(m)=catalog.get(f.material.to_u16()) else {return 0.0}
+    fragment_root_volume(f).to_f64()/4096.0*m.density_g_m3.to_f64()/1000.0
+}
+// One normal-axis contact impulse. An equal and opposite impulse is
+// applied to the two actual masses, not a frame-level velocity reset.
+priv fn fragment_pair_velocity(a:f64,b:f64,ma:f64,mb:f64,restitution:f64)->[f64;2] {
+    let inv_a=1.0/ma;let inv_b=1.0/mb
+    let j=-(1.0+restitution)*(a-b)/(inv_a+inv_b)
+    let va=a+j*inv_a;let vb=b-j*inv_b
+    // Keep the bounded simulation's admitted speed without clipping
+    // momentum: fall back to the common perfectly inelastic velocity.
+    if std.f64.abs(va)>20.0 || std.f64.abs(vb)>20.0 {
+        let common=(ma*a+mb*b)/(ma+mb)
+        return [common,common]
+    }
+    [va,vb]
+}
+priv fn fragment_resolve_pair(mut s:SeededSession,mut f:SeededFragment,axis:u64,contact:FragmentSweep,catalog:vloodx.materials.Catalog)->bool {
+    if contact.other==0 {return false}
+    for j in 0..s.fragments.pieces.len() {
+        let other=s.fragments.pieces[j]
+        if other.id!=contact.other {continue}
+        let speed=fragment_velocity(other,axis)
+        if (contact.approach-speed)*contact.approach<=0.0 {
+            // Bodies separating in the candidate direction do not
+            // exchange an artificial impulse. Retain the admitted speed.
+            f=fragment_axis_velocity(f,axis,contact.approach)
+            return false
+        }
+        let ma=fragment_mass_kg(f,catalog);let mb=fragment_mass_kg(other,catalog)
+        let .Some(a)=catalog.get(f.material.to_u16()) else {return false}
+        let .Some(b)=catalog.get(other.material.to_u16()) else {return false}
+        if ma<=0.0 || mb<=0.0 {return false}
+        let e=std.num.min(a.restitution_permille,b.restitution_permille).to_f64()/1000.0
+        let v=fragment_pair_velocity(contact.approach,speed,ma,mb,e)
+        f=fragment_axis_velocity(f,axis,v[0])
+        s.fragments.pieces[j]=fragment_axis_velocity(other,axis,v[1])
+        return true
+    }
+    false
 }
 priv fn fragment_piece_id(next:u64)->u64 {FRAGMENT_BASE+next}
 priv fn fragment_children(parent:SeededFragment,next:u64,nx:f64,ny:f64,nz:f64)->Vec<SeededFragment> {
@@ -168,7 +246,7 @@ priv fn fragment_children(parent:SeededFragment,next:u64,nx:f64,ny:f64,nz:f64)->
     move children
 }
 pub fn seeded_fragment_break(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,nx:f64,ny:f64,nz:f64)->bool {
-    if id==0 || (id<FRAGMENT_BASE && z==0) || s.world.dirty_version>=9223372036854775807 || s.fragments.next>9223372036854775799 ||
+    if id==0 || (id<FRAGMENT_BASE && z==0) || s.world.dirty_version>=9223372036854775807 || s.fragments.next>4611686018427387895 ||
         !(std.f64.abs(nx)+std.f64.abs(ny)+std.f64.abs(nz)==1.0) {return false}
     let slot=FRAGMENT_LIMIT
     if id>=FRAGMENT_BASE {
@@ -231,15 +309,22 @@ pub fn seeded_fragment_step_gravity(mut s:SeededSession,player:Option<SeededPlay
     if s.fragments.pieces.len()==0 {return true}
     if s.fragments.ticks==std.u64.MAX || s.world.dirty_version>=9223372036854775807 {return false}
     let changed=false
+    let catalog=vloodx.materials.defaults()
+    let near:Vec<u64>=Vec.with_capacity(s.fragments.pieces.len())
     for i in 0..s.fragments.pieces.len() {
         let old=s.fragments.pieces[i]
         if !fragment_resident(s.world,old) {continue}
         let f=old
         f.vz=std.num.max(-20.0,f.vz-gravity_m_s2/120.0)
-        let _=fragment_sweep(s,mut f,0,player)
-        let _=fragment_sweep(s,mut f,1,player)
-        let free=fragment_sweep(s,mut f,2,player)
-        if !free && old.vz<=0.0 {
+        let support=false
+        for axis in 0..3 {
+            let contact=fragment_sweep(s,mut f,axis,player,mut near)
+            if !contact.free && contact.other!=0 {
+                if fragment_resolve_pair(mut s,mut f,axis,contact,catalog) {changed=true}
+            }
+            if axis==2 && !contact.free && contact.other==0 {support=true}
+        }
+        if support && old.vz<=0.0 {
             // Bounded dissipative support friction for an ordinary game
             // material. No angular/restitution solver claim here.
             f.vx*=0.85;f.vy*=0.85
@@ -273,7 +358,7 @@ pub fn seeded_fragment_stats(s:SeededSession)->SeededFragmentStats {
 }
 priv fn fragment_state_valid(s:SeededSession)->bool {
     let a=s.fragments
-    if a.pieces.len()>FRAGMENT_LIMIT || a.roots.len()>FRAGMENT_LIMIT/8 || a.next<1 || a.next>9223372036854775807 {return false}
+    if a.pieces.len()>FRAGMENT_LIMIT || a.roots.len()>FRAGMENT_LIMIT/8 || a.next<1 || a.next>=4611686018427387904 {return false}
     if a.pieces.len()==0 {return a.roots.len()==0 && (a.next>1 || a.ticks==0)}
     for i in 0..a.roots.len() {
         let r=a.roots[i]
@@ -347,4 +432,38 @@ test "native fractured mineral falls, conserves all volume and restores smaller 
     let .Some(collected)=seeded_session_save(copy) else {assert false;return}
     let .Some(restored)=seeded_session_load(collected.clone()) else {assert false;return}
     assert seeded_session_save(restored)==.Some(collected)
+}
+
+test "native unequal-mass fragment collision conserves normal momentum in zero gravity" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    assert seeded_session_set_gravity(mut s,0.0)
+    assert seeded_session_put(mut s,2,2,10,1) && seeded_session_put(mut s,13,13,10,12)
+    let .Some(a)=seeded_session_get(s,2,2,10) else {assert false;return}
+    let .Some(b)=seeded_session_get(s,13,13,10) else {assert false;return}
+    assert seeded_fragment_break(mut s,2,2,10,a.id,1.0,0.0,0.0)
+    assert seeded_fragment_break(mut s,13,13,10,b.id,1.0,0.0,0.0)
+    // Move two test bodies into a clear lane, keeping the other fourteen
+    // sibling pieces and both original volume ledgers unchanged.
+    for i in 0..16 {
+        let f=s.fragments.pieces[i]
+        f.vx=0.0;f.vy=0.0;f.vz=0.0
+        if i==0 {f.x=3.0;f.y=3.0;f.z=3.0;f.vx=2.0}
+        if i==8 {f.x=3.4;f.y=3.0;f.z=3.0;f.vx= -1.0}
+        s.fragments.pieces[i]=f
+    }
+    assert fragment_state_valid(s)
+    let ca=vloodx.materials.defaults()
+    let ma=fragment_mass_kg(s.fragments.pieces[0],ca)
+    let mb=fragment_mass_kg(s.fragments.pieces[8],ca)
+    assert ma>mb && mb>0.0
+    let before=ma*2.0-mb
+    let energy_before=0.5*(ma*4.0+mb)
+    for _ in 0..16 {assert seeded_fragment_step(mut s,.None)}
+    let f=s.fragments.pieces[0];let g=s.fragments.pieces[8]
+    let after=ma*f.vx+mb*g.vx
+    let energy_after=0.5*(ma*f.vx*f.vx+mb*g.vx*g.vx)
+    assert std.f64.abs(after-before)<0.00000001 && energy_after<=energy_before+0.00000001
+    assert f.vx<2.0 && g.vx> -1.0 && f.vx<g.vx
+    assert f.x+seeded_fragment_edge(f)<=g.x && fragment_state_valid(s)
+    assert seeded_fragment_stats(s).volume_units==1024
 }

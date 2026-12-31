@@ -1,0 +1,153 @@
+namespace vloodx.particle_fluid
+
+// Native sparse-lattice boundary for the existing pressure solver. The
+// occupancy callback is read-only, so static terrain never has a second
+// active physical copy. This is a post-pressure swept contact model;
+// distributed boundary pressure and dynamic solid coupling remain separate.
+
+priv fn lattice_blocked(p:Vec3,r:f64,pitch:f64,solid:(i64,i64,i64)->bool from {solid})->bool {
+    let lo=[((p.x-r)/pitch).floor().to_i64(),((p.y-r)/pitch).floor().to_i64(),((p.z-r)/pitch).floor().to_i64()]
+    let hi=[((p.x+r)/pitch).floor().to_i64(),((p.y+r)/pitch).floor().to_i64(),((p.z+r)/pitch).floor().to_i64()]
+    for z in lo[2]..hi[2]+1 {for y in lo[1]..hi[1]+1 {for x in lo[0]..hi[0]+1 {
+        if !solid(x,y,z) {continue}
+        let ax=x.to_f64()*pitch;let ay=y.to_f64()*pitch;let az=z.to_f64()*pitch
+        let dx=p.x-std.num.max(ax,std.num.min(ax+pitch,p.x))
+        let dy=p.y-std.num.max(ay,std.num.min(ay+pitch,p.y))
+        let dz=p.z-std.num.max(az,std.num.min(az+pitch,p.z))
+        if dx*dx+dy*dy+dz*dz<r*r {return true}
+    }}}
+    false
+}
+priv fn lattice_axis(p:Vec3,axis:u64,delta:f64)->Vec3 {
+    vec(p.x+(if axis==0 {delta}else{0.0}),p.y+(if axis==1 {delta}else{0.0}),p.z+(if axis==2 {delta}else{0.0}))
+}
+priv fn lattice_velocity(v:Vec3,axis:u64)->Vec3 {
+    vec(if axis==0 {0.0}else{v.x},if axis==1 {0.0}else{v.y},if axis==2 {0.0}else{v.z})
+}
+pub fn static_lattice_contact_free(f:Fluid,pitch:f64,solid:(i64,i64,i64)->bool from {solid})->bool {
+    if !(pitch>=f.radius && pitch<=2.0) || !std.f64.is_finite(pitch) {return false}
+    for p in f.positions {if lattice_blocked(p,f.radius,pitch,solid) {return false}}
+    true
+}
+// Exactly one 120 Hz native pressure tick, with known occupied lattice
+// cells as immutable box boundaries. Unknown pages should be returned
+// solid by the caller. Revalidate density after the contact projection.
+pub fn step_static_lattice(mut f:Fluid,pitch:f64,gravity:Vec3,solid:(i64,i64,i64)->bool from {solid})->Option<u64> {
+    if !(pitch>=f.radius && pitch<=2.0) || !std.f64.is_finite(pitch) || !finite(gravity) || magnitude(gravity)>100.0 ||
+        f.tick==std.u64.MAX || !static_lattice_contact_free(f,pitch,solid) {return .None}
+    let previous=f.positions.clone()
+    tick_gravity(mut f,gravity)
+    .Some(project_static_lattice(mut f,previous,pitch,solid))
+}
+pub fn project_static_lattice(mut f:Fluid,previous:Vec<Vec3>,pitch:f64,solid:(i64,i64,i64)->bool from {solid})->u64 {
+    if previous.len()!=f.positions.len() || !(pitch>=f.radius && pitch<=2.0) {return 0}
+    let hits=0u64
+    for i in 0..f.positions.len() {
+        let target=f.positions[i]
+        let p=previous[i]
+        let v=f.velocities[i]
+        let touched=false
+        let delta=[target.x-p.x,target.y-p.y,target.z-p.z]
+        for axis in 0..3 {
+            if delta[axis]==0.0 {continue}
+            let count=std.num.max(1u64,(std.f64.abs(delta[axis])/(f.radius*0.5)).ceil().to_u64())
+            let part=delta[axis]/count.to_f64()
+            for _ in 0..count {
+                let q=lattice_axis(p,axis,part)
+                if !lattice_blocked(q,f.radius,pitch,solid) {p=q;continue}
+                let lo=0.0;let hi=1.0
+                for _ in 0..24 {
+                    let mid=(lo+hi)*0.5
+                    if lattice_blocked(lattice_axis(p,axis,part*mid),f.radius,pitch,solid) {hi=mid}else{lo=mid}
+                }
+                p=lattice_axis(p,axis,part*lo)
+                v=lattice_velocity(v,axis);hits+=1;touched=true
+                break
+            }
+        }
+        // Untouched particles keep the exact original native tick result.
+        if touched {
+            f.positions[i]=p
+            f.velocities[i]=damp_walls(f,p,v)
+        }
+    }
+    if hits>0 {refresh_contact_density(mut f)}
+    hits
+}
+
+test "native water flows through an ordinary voxel aperture and not a solid wall" {
+    let .Some(f)=new(vec(3.0,2.0,2.0),0.25) else {assert false;return}
+    // A wall at x=1.5..2.0; open the bottom two grid rows in the
+    // center later. No source or removal of parcels is permitted.
+    let solid:fn(i64,i64,i64)->bool={x,y,z => x==3 && y>=0 && y<4 && z>=0 && z<4}
+    assert add(mut f,vec(1.1,0.75,0.75),vec(1.8,0.0,0.0))
+    assert add(mut f,vec(1.1,1.0,0.75),vec(1.8,0.0,0.0))
+    let volume=stats(f).nominal_volume_m3
+    for _ in 0..50 {
+        assert step_static_lattice(mut f,0.5,vec(0.0,0.0,0.0),|x,y,z| {solid(x,y,z)}).is_some()
+        assert static_lattice_contact_free(f,0.5,|x,y,z| {solid(x,y,z)})
+        for p in f.positions {assert p.x<=1.5-f.radius+0.00000001}
+    }
+    // Use a second fixture with precisely the aperture present. Test
+    // crossing the physical open voxel, not deleting any boundary contact.
+    let .Some(g)=new(vec(3.0,2.0,2.0),0.25) else {assert false;return}
+    let open:fn(i64,i64,i64)->bool={x,y,z => x==3 && y>=0 && y<4 && z>=0 && z<4 && !(y>=1 && y<=2 && z==1)}
+    assert add(mut g,vec(1.1,0.75,0.75),vec(1.8,0.0,0.0))
+    assert add(mut g,vec(1.1,1.0,0.75),vec(1.8,0.0,0.0))
+    for _ in 0..80 {
+        assert step_static_lattice(mut g,0.5,vec(0.0,0.0,0.0),|x,y,z| {open(x,y,z)}).is_some()
+        assert static_lattice_contact_free(g,0.5,|x,y,z| {open(x,y,z)})
+    }
+    assert g.positions[0].x>2.0 && g.positions[1].x>2.0 && stats(f).nominal_volume_m3==volume && stats(g).nominal_volume_m3==volume
+}
+
+test "native water falls through a voxel hole opened in the same physical state" {
+    let .Some(f)=new(vec(3.0,3.0,3.0),0.25) else {assert false;return}
+    let closed:fn(i64,i64,i64)->bool={x,y,z => z==2 && x>=0 && x<6 && y>=0 && y<6}
+    let open:fn(i64,i64,i64)->bool={x,y,z => z==2 && x>=0 && x<6 && y>=0 && y<6 && !(x==2 && y==2)}
+    assert add(mut f,vec(1.25,1.25,2.1),vec(0.0,0.0,0.0))
+    let volume=stats(f).nominal_volume_m3
+    for _ in 0..90 {
+        assert step_static_lattice(mut f,0.5,vec(0.0,0.0,-9.81),|x,y,z| {closed(x,y,z)}).is_some()
+        assert static_lattice_contact_free(f,0.5,|x,y,z| {closed(x,y,z)})
+    }
+    assert f.positions[0].z>=1.5+f.radius-0.00000001
+    for _ in 0..90 {
+        assert step_static_lattice(mut f,0.5,vec(0.0,0.0,-9.81),|x,y,z| {open(x,y,z)}).is_some()
+        assert static_lattice_contact_free(f,0.5,|x,y,z| {open(x,y,z)})
+    }
+    assert f.positions[0].z<1.0-f.radius && stats(f).nominal_volume_m3==volume && stats(f).ticks==180
+}
+test "native empty lattice path preserves every ordinary fluid checkpoint bit" {
+    let .Some(a)=new(vec(2.0,2.0,2.0),0.25) else {assert false;return}
+    assert add(mut a,vec(0.75,0.75,1.25),vec(0.1,0.0,0.0))
+    let .Some(b)=restore_checkpoint(checkpoint(a)) else {assert false;return}
+    for _ in 0..12 {
+        assert step(mut a,1)
+        assert step_static_lattice(mut b,0.5,vec(0.0,0.0,-9.81),|_x,_y,_z| {false})==.Some(0u64)
+    }
+    assert std.json.encode(checkpoint(a))==std.json.encode(checkpoint(b))
+}
+
+pub fn parcel_overlaps_box(f:Fluid,x:f64,y:f64,z:f64,edge:f64)->bool {
+    for p in f.positions {
+        let dx=p.x-std.num.max(x,std.num.min(x+edge,p.x))
+        let dy=p.y-std.num.max(y,std.num.min(y+edge,p.y))
+        let dz=p.z-std.num.max(z,std.num.min(z+edge,p.z))
+        if dx*dx+dy*dy+dz*dz<f.radius*f.radius {return true}
+    }
+    false
+}
+
+// Post-coupling residual against the actual axis-aligned fragment collider.
+pub fn parcel_box_penetration(f:Fluid,x:f64,y:f64,z:f64,edge:f64)->f64 {
+    let depth=0.0
+    for p in f.positions {
+        let dx=p.x-std.num.max(x,std.num.min(x+edge,p.x))
+        let dy=p.y-std.num.max(y,std.num.min(y+edge,p.y))
+        let dz=p.z-std.num.max(z,std.num.min(z+edge,p.z))
+        let distance2=dx*dx+dy*dy+dz*dz
+        if distance2<f.radius*f.radius {depth=std.num.max(depth,f.radius-distance2.sqrt())}
+    }
+    depth
+}

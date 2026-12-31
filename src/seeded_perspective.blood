@@ -86,6 +86,7 @@ priv fn seeded_view_trace_from(s:vloodx.chunks.SeededSession,stats:vloodx.chunks
     let ty=boundary_time(origin.y,q.y,y,pitch,1)
     let tz=boundary_time(origin.z,q.z,z,pitch,1)
     let traversed_preview=false
+    let has_liquid=vloodx.chunks.seeded_liquid_count(s)>0
     // A bounded camera ray traverses at most 3*2000+3 half-metre cells.
     // This does not scan the full logical world.
     for _ in 0..6003 {
@@ -122,6 +123,30 @@ priv fn seeded_view_trace_from(s:vloodx.chunks.SeededSession,stats:vloodx.chunks
             }
         }
         if kind==1 && material==3 && view.surface_materials && vloodx.chunks.seeded_liquid_eye(s,origin.x,origin.y,origin.z) {kind=0}
+        if kind==0 && has_liquid {
+            let ax=x.to_u64();let ay=y.to_u64();let az=z.to_u64()
+            let count=if index is .Some(ix) {vloodx.chunks.seeded_view_liquid_count(ix,ax,ay,az)}else{vloodx.chunks.seeded_liquid_count(s)}
+            let next=std.num.min(tx,std.num.min(ty,tz))
+            let nearest=std.num.min(domain.leave,next)
+            let water_hit=seeded_view_miss()
+            if count>0 {
+                let submerged=if index is .Some(ix) {vloodx.chunks.seeded_view_liquid_eye(ix,origin.x,origin.y,origin.z)}else{vloodx.chunks.seeded_liquid_contains_point(s,origin.x,origin.y,origin.z)}
+                if !submerged || !view.surface_materials {
+                    for i in 0..count {
+                        let .Some(parcel)=if index is .Some(ix) {vloodx.chunks.seeded_view_liquid_at(ix,ax,ay,az,i)}else{vloodx.chunks.seeded_liquid_voxel(s,i)} else {continue}
+                        if !parcel.resident && preview.is_none() {continue}
+                        if index.is_none() && !vloodx.chunks.seeded_liquid_cell_overlaps(parcel,ax,ay,az) {continue}
+                        let .Some(part)=ray_box_interval(origin,q,parcel.lo,parcel.hi,view.near_m,nearest) else {continue}
+                        if part.enter<nearest || (part.enter==nearest && water_hit.kind==0) {
+                            nearest=part.enter
+                            water_hit=SeededViewHit{kind:if parcel.resident {1u8}else{3u8},x:ax,y:ay,z:az,id:if parcel.resident {parcel.id}else{0u64},material:3,
+                                depth_m:part.enter,distance_m:part.enter*ray.scale,nx:part.normal.x,ny:part.normal.y,nz:part.normal.z}
+                        }
+                    }
+                    if water_hit.kind!=0 {return water_hit}
+                }
+            }
+        }
         if kind==0 && skip_size!=0 {
             let edge=4i64
             let empty_brick=false
@@ -205,10 +230,29 @@ pub fn seeded_perspective_pick(s:vloodx.chunks.SeededSession,view:PerspectiveVie
     .Some(seeded_view_trace(s,vloodx.chunks.seeded_session_stats(s),.None,.None,0,view,ray))
 }
 
+priv fn seeded_water_top_at(s:vloodx.chunks.SeededSession,index:Option<vloodx.chunks.SeededViewIndex>,x:i64,y:i64)->f64 {
+    if index is .Some(ix) {vloodx.chunks.seeded_view_water_top(ix,x,y)}else{vloodx.chunks.seeded_liquid_surface_top(s,x,y)}
+}
 priv fn seeded_view_pixel(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stats,index:Option<vloodx.chunks.SeededViewIndex>,preview:Option<vloodx.chunks.SeededPreviewIndex>,skip_size:u64,view:PerspectiveView,b:PerspectiveBasis,x:u64,y:u64)->SeededViewPixel {
     let ray=perspective_ray(view,b,x,y)
     let hit=seeded_view_trace(s,stats,index,preview,skip_size,view,ray)
-    let pixel=seeded_hit_pixel(view,ray,hit)
+    let optical=hit
+    if hit.material==3 && hit.id>=vloodx.chunks.SEEDED_WATER_BASE && hit.nz>0.0 && view.surface_materials {
+        let point=vloodx.contact3d.add(view.origin_m,vloodx.contact3d.mul(ray.q,hit.depth_m))
+        let x=(point.x*4.0).floor().to_i64();let y=(point.y*4.0).floor().to_i64()
+        let center=seeded_water_top_at(s,index,x,y)
+        if center>=0.0 {
+            let left=seeded_water_top_at(s,index,x-1,y);let right=seeded_water_top_at(s,index,x+1,y)
+            let back=seeded_water_top_at(s,index,x,y-1);let front=seeded_water_top_at(s,index,x,y+1)
+            let dx=((if right<0.0 {center}else{right})-(if left<0.0 {center}else{left}))*2.0
+            let dy=((if front<0.0 {center}else{front})-(if back<0.0 {center}else{back}))*2.0
+            let inv=1.0/(1.0+dx*dx+dy*dy).sqrt()
+            // Optical slope inferred from the actual topmost parcels.
+            // Geometry ownership, picking and depth are unchanged.
+            optical.nx= -dx*inv;optical.ny= -dy*inv;optical.nz=inv
+        }
+    }
+    let pixel=seeded_hit_pixel(view,ray,optical)
     if hit.kind==1 && hit.material==8 {
         if index is .Some(ix) {
             if vloodx.chunks.seeded_view_surface(ix,hit.x,hit.y,hit.z,hit.id) is .Some(e) {
@@ -263,6 +307,21 @@ priv fn seeded_hit_pixel(view:PerspectiveView,ray:PerspectiveRay,hit:SeededViewH
         let sunlight=vloodx.contact3d.v(-0.58,-0.36,0.730616178)
         let diffuse=std.num.max(0.0,vloodx.contact3d.dot(normal,sunlight))
         let lit=tint(rgb,164+(92.0*diffuse).to_u64())
+        // For real liquid voxels, reflect the environment about the
+        // actual native hit normal. No independent animated wave map.
+        if hit.material==3 && hit.id>=vloodx.chunks.SEEDED_WATER_BASE && view.surface_materials {
+            let direction=vloodx.contact3d.mul(ray.q,1.0/ray.scale)
+            let dot=vloodx.contact3d.dot(direction,normal)
+            let reflected=vloodx.contact3d.sub(direction,vloodx.contact3d.mul(normal,2.0*dot))
+            let sky=perspective_sky(reflected)
+            let c=1.0-std.num.max(0.0,std.num.min(1.0,-dot))
+            let f=(0.02037+0.97963*c*c*c*c*c)*256.0
+            let amount=std.num.min(256u64,f.to_u64())
+            let r=((lit>>16)*(256-amount)+(sky>>16)*amount)/256
+            let g=((lit>>8&255)*(256-amount)+(sky>>8&255)*amount)/256
+            let b=((lit&255)*(256-amount)+(sky&255)*amount)/256
+            lit=(r<<16)+(g<<8)+b
+        }
         if hit.kind==3 {
             let amount=(std.num.min(0.45,hit.distance_m/160.0)*256.0).to_u64()
             let haze=0xb7d3dfu64
@@ -443,7 +502,7 @@ pub fn seeded_perspective_rgb(mut s:vloodx.chunks.SeededSession,view:Perspective
     // Full-HD only: actual and provisional optical tiles with exact fallback when the
     // certified near rectangle lies inside the current known-empty window.
     // Unsupported views fall through to the original macro DDA.
-    if show_preview && view.width*view.height>=2073600 && vloodx.chunks.seeded_fragment_count(s)==0 && !vloodx.chunks.seeded_session_has_visual_ecology(s) {
+    if show_preview && view.width*view.height>=2073600 && vloodx.chunks.seeded_fragment_count(s)==0 && vloodx.chunks.seeded_liquid_count(s)==0 && !vloodx.chunks.seeded_session_has_visual_ecology(s) {
         if seeded_perspective_preview_rgb_window_raster_tiles(mut s,view,mut output) is .Some(receipt) {return .Some(receipt)}
         if seeded_perspective_preview_rgb_window_projected(mut s,view,mut output) is .Some(receipt) {return .Some(receipt)}
     }
@@ -698,5 +757,32 @@ test "native fragment optical index matches scalar and preserves dormant fragmen
         assert words[center*6+1]==3 && words[center*6+2]==0 && words[center*6+3]==1 && words[center*6+4]==std.f64.to_bits(hit.depth_m)
         let .Some(pick)=seeded_perspective_pick(s,v,15,10) else {assert false;return}
         assert pick.kind==2 && pick.id==0
+    }
+}
+
+test "native liquid parcel geometry matches scalar and indexed depth ownership" {
+    provide {std.tasks.PoolTasks} {
+        let r=vloodx.chunks.TerrainRecipe{version:1,seed:7,width:32,depth:16,height:16}
+        let a=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+        let .Some(s)=vloodx.chunks.seeded_session_new(r,a,2) else {assert false;return}
+        for y in 5..10 {for x in 6..12 {for z in 9..12 {
+            if vloodx.chunks.seeded_session_get(s,x,y,z) is .Some(c) {if c.material!=0 {assert vloodx.chunks.seeded_session_erase(mut s,x,y,z)}}
+        }}}
+        assert vloodx.chunks.seeded_session_put(mut s,8,7,10,3)
+        assert vloodx.chunks.seeded_liquid_patch_open(mut s,a)
+        let v=PerspectiveView{width:31,height:21,origin_m:vloodx.contact3d.v(3.75,3.625,5.125),forward:vloodx.contact3d.v(1.0,0.0,0.0),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:50.0,near_m:0.0,far_m:5.0,surface_materials:true,shadows:false}
+        let .Some(before)=vloodx.chunks.seeded_session_save(s) else {assert false;return}
+        let .Some(base)=seeded_perspective_reference(s,v) else {assert false;return}
+        let .Some(indexed)=seeded_perspective_parallel(s,v) else {assert false;return}
+        let words=Vec.filled(v.width*v.height*6,0u64)
+        assert seeded_perspective_preview_words_journal(mut s,v,[],mut words).is_some()
+        let center=10u64*31+15
+        let hit=base.pixels[center]
+        assert hit.kind==1 && hit.material==3 && hit.owner_id>=vloodx.chunks.SEEDED_WATER_BASE && hit.depth_m==0.25
+        let .Some(p)=seeded_perspective_pick(s,v,15,10) else {assert false;return}
+        assert p.id==hit.owner_id && p.depth_m==hit.depth_m
+        for i in 0..base.pixels.len() {assert seeded_pixel_equal(base.pixels[i],indexed.pixels[i])}
+        assert words[center*6+2]==hit.owner_id && words[center*6+4]==std.f64.to_bits(hit.depth_m)
+        assert vloodx.chunks.seeded_session_save(s)==.Some(before)
     }
 }

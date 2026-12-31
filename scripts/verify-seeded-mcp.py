@@ -396,6 +396,15 @@ def verify_living_matter(server, sdk):
         assert c.tool("inspect",**xyz)["material"]==0
         assert c.tool("fragment_step")["ticks"]=="1"
         assert c.tool("fragment_stats")["volume_units"]==512
+        water_xyz=dict(x=12,y=12,z=12)
+        old=c.tool("inspect",**water_xyz)
+        if old["material"]: c.tool("erase",**water_xyz,id=old["id"])
+        c.tool("put",**water_xyz,material=3)
+        liquid=c.tool("liquid_open",bounds=b)
+        assert liquid["roots"]==1 and liquid["parcels"]==8 and liquid["mass_kg"]==125
+        assert c.tool("inspect",**water_xyz)["material"]==0
+        c.tool("liquid_open",bounds=b,fail=True)
+        assert c.tool("liquid_step")["tick"]=="1"
         packet=export(c,"checkpoint_prepare")
         if sdk:
             lib=C.CDLL(str(sdk.resolve()))
@@ -409,6 +418,8 @@ def verify_living_matter(server, sdk):
             setgrav=bind("vloodx_seeded_gravity_set",C.c_uint32,U,C.c_double)
             inspect=bind("vloodx_seeded_fragment_stats",U,U,C.POINTER(U),N)
             step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            liquid_step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            liquid_stats=bind("vloodx_seeded_liquid_stats",U,U,C.POINTER(U),N)
             destroy=bind("vloodx_session_destroy",C.c_uint32,U)
             ctx=create(1,262144)
             assert ctx
@@ -424,6 +435,9 @@ def verify_living_matter(server, sdk):
                 receipt=(U*4)()
                 assert inspect(h,receipt,4)==4 and tuple(receipt)==(1,8,512,1)
                 assert step(h)==1 and c.tool("fragment_step")["ticks"]=="2"
+                liquid_receipt=(U*6)()
+                assert liquid_stats(h,liquid_receipt,6)==6 and tuple(liquid_receipt[:4])==(1,8,1,1)
+                assert liquid_step(h)==1 and c.tool("liquid_step")["tick"]=="2"
                 n=save(h,None,0)
                 data=(C.c_uint8*n)()
                 assert save(h,data,n)==n
