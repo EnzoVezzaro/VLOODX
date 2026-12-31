@@ -11,13 +11,16 @@ priv struct Game {
     target:u64
     progress:u32
     cost:u32
+    harvested:bool
+    notice:str
+    notice_until:u64
 }
 priv fn sync(mut g:Game) {
     for i in 0..31104 {g.grid[i]=vloodx.voxel.host_material_at(g.world,i)}
 }
 priv fn begin()->Option<Game> {
     let .Some(world)=coast() else {return .None}
-    let g=Game{world:move world,grid:Vec.filled(31104,0u8),feet:[4.25,7.25,2.0,0.0,0.0,0.0,0.0],yaw:0.22,pitch:-0.04,tick:0,stock:[0;14],slot:0,target:0,progress:0,cost:0}
+    let g=Game{world:move world,grid:Vec.filled(31104,0u8),feet:[4.25,7.25,2.0,0.0,0.0,0.0,0.0],yaw:0.22,pitch:-0.04,tick:0,stock:[0;14],slot:0,target:0,progress:0,cost:0,harvested:false,notice:"",notice_until:0}
     sync(mut g)
     .Some(move g)
 }
@@ -28,22 +31,27 @@ priv fn camera(g:Game)->vloodx.voxel.PerspectiveView {
         up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:67.0,near_m:0.01,far_m:40.0,surface_materials:true,shadows:true}
 }
 priv fn material(slot:u64)->u64 {
-    let ids=[1u64,12,2,4,9,6,8,11,5]
+    let ids=[1u64,12,2,4,9,6,8,11,5,7,10]
     ids[slot]
 }
 priv fn edit(mut g:Game,build:bool)->bool {
+    if build {
+        g.progress=0
+        notify(mut g,"AIM AT A NEARBY FACE")
+    }
     let .Some(h)=vloodx.voxel.perspective_pick(g.world,camera(g),240,135) else {g.progress=0;return false}
     if h.distance_m>6.0 || h.id==0 {g.progress=0;return false}
     let x=((h.x_m-h.nx*0.000001)*2.0).floor().to_i64()
     let y=((h.y_m-h.ny*0.000001)*2.0).floor().to_i64()
     let z=((h.z_m-h.nz*0.000001)*2.0).floor().to_i64()
     let .Some(cell)=vloodx.voxel.at(g.world,x,y,z) else {g.progress=0;return false}
-    if cell.id!=h.id || z==0 {g.progress=0;return false}
+    if cell.id!=h.id || (!build && z==0) {g.progress=0;return false}
     let next=g.stock
     if build {
         g.progress=0
         let m=material(g.slot).to_u32()
-        if tidefall.bag(mut next,2,m)==0 {return false}
+        if tidefall.bag(mut next,2,m)==0 {notify(mut g,"MINE THIS MATERIAL FIRST");return false}
+        notify(mut g,"NO SPACE HERE")
         let a=x+h.nx.to_i64()
         let b=y+h.ny.to_i64()
         let c=z+h.nz.to_i64()
@@ -61,9 +69,13 @@ priv fn edit(mut g:Game,build:bool)->bool {
         g.progress+=1
         if g.progress<g.cost {return false}
         g.progress=0
-        if tidefall.bag(mut next,1,h.material.to_u32())==0 || !vloodx.voxel.erase(mut g.world,x,y,z) {return false}
-        for i in 0..9 {if material(i)==h.material.to_u64() {g.slot=i}}
+        if tidefall.bag(mut next,1,h.material.to_u32())==0 {notify(mut g,"STACK FULL");return false}
+        if !vloodx.voxel.erase(mut g.world,x,y,z) {return false}
+        g.harvested=true
+        for i in 0..11 {if material(i)==h.material.to_u64() {g.slot=i}}
     }
+    let name=block_name(if build {material(g.slot)} else {h.material.to_u64()})
+    notify(mut g,if build {"PLACED  $name"} else if h.material==25 && next[13]==3 {"QUARRY PICK UNLOCKED"} else {"COLLECTED  $name"})
     g.stock=next
     sync(mut g)
     true
@@ -72,6 +84,7 @@ priv fn axis(a:bool,b:bool)->f64 {
     if a==b {0.0} else if a {1.0} else {-1.0}
 }
 priv fn tick(mut g:Game,keys:[bool],mine:bool)->bool {
+    g.harvested=false
     let f=axis(keys[13],keys[1])
     let l=axis(keys[0],keys[2])
     let norm=if f*l!=0.0 {0.7071067811865475} else {1.0}
@@ -85,40 +98,6 @@ priv fn tick(mut g:Game,keys:[bool],mine:bool)->bool {
 }
 priv fn draw(g:Game,mut words:[u64],mut p:[u32])->bool needs {std.tasks.Tasks} {
     if vloodx.voxel.perspective_render_words_into_parallel(g.world,camera(g),mut words) is .None {return false}
-    for y in 0..270 {for x in 0..480 {
-        let i=y*1920+2*x
-        let color=(words[(480*y+x)*5]&16777215).to_u32()|0xff000000
-        p[i]=color
-        p[i+1]=color
-        p[i+960]=color
-        p[i+961]=color
-    }}
-    ink(mut p,468,270,25,3,0xffffff)
-    ink(mut p,479,259,3,25,0xffffff)
-    if g.progress>0 {ink(mut p,445,294,70,5,0x211825);ink(mut p,445,294,(70*g.progress/g.cost).to_i64(),5,0xff493d)}
-    plate(mut p,20,20,306,44,false)
-    let q=g.stock[13]
-    text(mut p,35,36,if q==3 {"QUARRY PICK UNLOCKED"} else {"FIND QUARTZ  $q / 3"},2,0xffedce)
-    hotbar(mut p,g.slot,g.stock)
-    if g.stock[0]==1 {tidefall.tool(mut p)}
+    compose_hud(g,words,mut p)
     true
-}
-
-priv fn hotbar(mut p:[u32],slot:u64,stock:[u32]) {
-    let colors=[0x898296u32,0xaa6532,0xfcc476,0xbe5942,0xf97442,0x91cce4,0x834223,0x47712b,0xebd9ba]
-    ink(mut p,259,464,443,58,0x0a0911)
-    for j in 0..9 {
-        let x=262+49*j.to_i64()
-        let c=colors[j]
-        let n=stock[material(j)]
-        ink(mut p,x,467,47,51,if j==slot {0xf9f6e7} else {0x645f5c})
-        ink(mut p,x+3,470,41,45,0x191b1b)
-        for i in 0i64..24 {
-            let a=std.num.max(i-12,12-i)
-            let u=x+10+i
-            ink(mut p,u,476+a/2,1,17,if n==0 {0x453e36} else if i<12 {c} else {(c&0xfefefe)/2})
-            ink(mut p,u,474+a/2,1,12-a,if n==0 {0x796956} else {((c&0xfefefe)/2)+0x797878})
-        }
-        if n>0 {text(mut p,x+20,499,"$n",2,0xffffff)}
-    }
 }
