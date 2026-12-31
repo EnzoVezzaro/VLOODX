@@ -207,6 +207,57 @@ priv fn apply_sparse(m:Model,p:Vec<f64>,mut out:Vec<f64>,indices:Vec<u64>,faces:
         out[face.low]+=term;out[face.high]-=term
     }
 }
+// Modified incomplete Cholesky of the nearest-neighbor fluid graph,
+// using the full diagonal including rigid contribution. The full
+// reciprocal rigid operator still drives every CG matrix-vector product.
+// Cartesian face adjacency has no triangles. The modification compensates
+// for dropped upper-neighbor fill (0.97); an unsafe pivot falls back to the
+// original positive diagonal. L L^T is SPD on the active unknowns.
+priv struct MicFactor {x:Vec<f64>,y:Vec<f64>,z:Vec<f64>,pivot:Vec<f64>}
+priv fn mic_factor(m:Model)->Option<MicFactor> {
+    let count=m.rows.len();let nx=m.geo.nx;let plane=nx*m.geo.ny
+    let x:Vec<f64>=Vec.filled(count,0.0);let y:Vec<f64>=Vec.filled(count,0.0);let z:Vec<f64>=Vec.filled(count,0.0);let pivot:Vec<f64>=Vec.filled(count,0.0);let upper:Vec<f64>=Vec.filled(count,0.0)
+    for f in m.faces {
+        let a= -sq(f.area)/f.mass
+        upper[f.low]+=a
+        if f.axis==0 {x[f.high]=a}else if f.axis==1 {y[f.high]=a}else{z[f.high]=a}
+    }
+    for i in 0..count {
+        if m.volume[i]<=0.0 {continue}
+        let correction=0.0
+        if x[i]!=0.0 {let a=x[i];let j=i-1;correction+=a*(upper[j]-a)*sq(pivot[j]);x[i]=a*pivot[j]}
+        if y[i]!=0.0 {let a=y[i];let j=i-nx;correction+=a*(upper[j]-a)*sq(pivot[j]);y[i]=a*pivot[j]}
+        if z[i]!=0.0 {let a=z[i];let j=i-plane;correction+=a*(upper[j]-a)*sq(pivot[j]);z[i]=a*pivot[j]}
+        let d=m.diagonal[i]-sq(x[i])-sq(y[i])-sq(z[i])-0.97*correction
+        if d<0.25*m.diagonal[i] {d=m.diagonal[i]}
+        if !finite(d) || d<=0.0 {return .None}
+        pivot[i]=1.0/std.f64.sqrt(d)
+    }
+    .Some(MicFactor{x:move x,y:move y,z:move z,pivot:move pivot})
+}
+priv fn mic_solve(m:Model,f:MicFactor,r:Vec<f64>,mut out:Vec<f64>)->f64 {
+    let count=m.rows.len();let nx=m.geo.nx;let plane=nx*m.geo.ny
+    for i in 0..count {
+        if m.volume[i]<=0.0 {out[i]=0.0;continue}
+        let q=r[i]
+        if f.x[i]!=0.0 {q-=f.x[i]*out[i-1]}
+        if f.y[i]!=0.0 {q-=f.y[i]*out[i-nx]}
+        if f.z[i]!=0.0 {q-=f.z[i]*out[i-plane]}
+        out[i]=q*f.pivot[i]
+    }
+    for j in 0..count {
+        let i=count-1-j
+        if m.volume[i]<=0.0 {continue}
+        let q=out[i]
+        if i+1<count && f.x[i+1]!=0.0 {q-=f.x[i+1]*out[i+1]}
+        if i+nx<count && f.y[i+nx]!=0.0 {q-=f.y[i+nx]*out[i+nx]}
+        if i+plane<count && f.z[i+plane]!=0.0 {q-=f.z[i+plane]*out[i+plane]}
+        out[i]=q*f.pivot[i]
+    }
+    let rz=0.0
+    for i in 0..count {rz+=r[i]*out[i]}
+    rz
+}
 priv fn kinetic(m:Model,u:Vec<f64>,q:vloodx.vof_cube_cutcell.Generalized)->f64 {
     let e=0.5*(m.mass*dot(q.translation,q.translation)+m.inertia*dot(q.rotation,q.rotation))
     for i in 0..m.faces.len() { e+=0.5*m.faces[i].mass*sq(u[i]) }
@@ -216,6 +267,14 @@ pub fn project(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generaliz
     project_sparse_trial(m,predicted,body,dt,m.geo.nx>=32)
 }
 pub fn project_sparse_trial(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generalized,dt:f64,sparse:bool)->Option<Projection> {
+    project_mic_impl(m,predicted,body,dt,sparse,false)
+}
+// Explicit research reference; the default solver keeps its existing
+// Jacobi iteration path and exact continuation behavior.
+pub fn project_mic_reference(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generalized,dt:f64)->Option<Projection> {
+    project_mic_impl(m,predicted,body,dt,m.geo.nx>=32,true)
+}
+priv fn project_mic_impl(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generalized,dt:f64,sparse:bool,mic:bool)->Option<Projection> {
     if predicted.len()!=m.faces.len() || !valid(body.translation) || !valid(body.rotation) || !finite(dt) || dt<=0.0 || dt>0.02 { return .None }
     if m.vertical_guide && (body.translation.x!=0.0 || body.translation.y!=0.0 || norm(body.rotation)!=0.0) { return .None }
     for speed in predicted { if !finite(speed) { return .None } }
@@ -234,15 +293,31 @@ pub fn project_sparse_trial(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutc
     let ap:Vec<f64>=Vec.filled(count,0.0)
     let rr:f64=0.0
     let rz:f64=0.0
-    for i in 0..count {
-        if m.volume[i]<=0.0 { continue }
-        rhs[i]=-(before[i]-mean)/dt
-        r[i]=rhs[i]
-        d[i]=r[i]/m.diagonal[i]
-        rr+=sq(r[i])
-        rz+=r[i]*d[i]
+    if mic {
+        for i in 0..count {
+            if m.volume[i]<=0.0 {continue}
+            rhs[i]=-(before[i]-mean)/dt
+            r[i]=rhs[i]
+            rr+=sq(r[i])
+        }
+    }else{
+        for i in 0..count {
+            if m.volume[i]<=0.0 { continue }
+            rhs[i]=-(before[i]-mean)/dt
+            r[i]=rhs[i]
+            d[i]=r[i]/m.diagonal[i]
+            rr+=sq(r[i])
+            rz+=r[i]*d[i]
+        }
     }
     let target=m.active.to_f64()*sq(1e-11*m.geo.dx_m*m.geo.dx_m*m.geo.dx_m/dt)
+    let factor=MicFactor{x:[],y:[],z:[],pivot:[]}
+    let preconditioned:Vec<f64>=if mic && rr>target {Vec.filled(count,0.0)}else{[]}
+    if mic && rr>target {
+        let .Some(f)=mic_factor(m) else {return .None}
+        factor=move f
+        rz=mic_solve(m,factor,r,mut d)
+    }
     let compact=sparse && rr>target && finite(rr) && finite(rz)
     let indices:Vec<u64>=if compact {nonzero_rows(m)}else{[]}
     let op_faces:Vec<OperatorFace>=if compact {Vec.with_capacity(m.faces.len())}else{[]}
@@ -256,16 +331,30 @@ pub fn project_sparse_trial(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutc
         let alpha=rz/denom
         let nr:f64=0.0
         let nz:f64=0.0
-        for i in 0..count {
-            if m.volume[i]<=0.0 { continue }
-            p[i]+=alpha*d[i]
-            r[i]-=alpha*ap[i]
-            nr+=sq(r[i])
-            nz+=sq(r[i])/m.diagonal[i]
+        if mic {
+            for i in 0..count {
+                if m.volume[i]<=0.0 {continue}
+                p[i]+=alpha*d[i]
+                r[i]-=alpha*ap[i]
+                nr+=sq(r[i])
+            }
+        }else{
+            for i in 0..count {
+                if m.volume[i]<=0.0 { continue }
+                p[i]+=alpha*d[i]
+                r[i]-=alpha*ap[i]
+                nr+=sq(r[i])
+                nz+=sq(r[i])/m.diagonal[i]
+            }
         }
-        if !finite(nr) || !finite(nz) { return .None }
+        if mic {nz=mic_solve(m,factor,r,mut preconditioned)}
+        if !finite(nr) || !finite(nz) || (mic && nz<0.0) { return .None }
         let beta=nz/rz
-        for i in 0..count { if m.volume[i]>0.0 { d[i]=r[i]/m.diagonal[i]+beta*d[i] } }
+        if mic {
+            for i in 0..count {if m.volume[i]>0.0 {d[i]=preconditioned[i]+beta*d[i]}}
+        }else{
+            for i in 0..count { if m.volume[i]>0.0 { d[i]=r[i]/m.diagonal[i]+beta*d[i] } }
+        }
         rr=nr
         rz=nz
         it+=1
@@ -640,4 +729,27 @@ test "compact cut-cell operator matches dense projection at enabled resolution" 
     }
     let bad=vloodx.vof_cube_cutcell.Generalized{translation:v(0.0,0.0,0.0),rotation:zero()}
     assert project(m,u,bad,0.0).is_none()
+}
+
+test "modified incomplete Cholesky converges to the same coupled pressure solution" {
+    for density in [100.0f64,390.732,1800.0] {
+        let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.221,0.172,0.285),edge_m:0.082}
+        let .Some(m)=new(16,cube,density,if density==1800.0 {0.4}else{0.28}) else {assert false;return}
+        let u:Vec<f64>=Vec.filled(m.faces.len(),0.0)
+        let body=vloodx.vof_cube_cutcell.Generalized{translation:v(0.02,-0.04,0.1),rotation:v(0.2,-0.3,0.1)}
+        let .Some(a)=project(m,u,body,1.0/120.0) else {assert false;return}
+        let .Some(b)=project_mic_reference(m,u,body,1.0/120.0) else {assert false;return}
+        assert a.pressure_pa.len()==b.pressure_pa.len() && a.face_velocity_ms.len()==b.face_velocity_ms.len()
+        for i in 0..a.pressure_pa.len() {assert abs(a.pressure_pa[i]-b.pressure_pa[i])<1e-6}
+        for i in 0..a.face_velocity_ms.len() {assert abs(a.face_velocity_ms[i]-b.face_velocity_ms[i])<1e-8}
+        assert norm(minus(a.body.translation,b.body.translation))<1e-8 && norm(minus(a.body.rotation,b.body.rotation))<1e-8
+        assert norm(minus(a.pressure_force_n,b.pressure_force_n))<1e-7 && norm(minus(a.pressure_torque_nm,b.pressure_torque_nm))<1e-7
+        assert b.divergence_max_s1<1e-8 && b.energy_projection_error_j<1e-9 && b.impulse_error_kg_ms<1e-10 && b.angular_impulse_error_kg_m2_s<1e-10
+        assert b.iterations<a.iterations
+        let rest=vloodx.vof_cube_cutcell.Generalized{translation:zero(),rotation:zero()}
+        let .Some(c)=project(m,u,rest,1.0/120.0) else {assert false;return}
+        let .Some(d)=project_mic_reference(m,u,rest,1.0/120.0) else {assert false;return}
+        assert c.iterations==0 && std.json.encode(c)==std.json.encode(d)
+        assert project_mic_reference(m,u,rest,0.0).is_none()
+    }
 }
