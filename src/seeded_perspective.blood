@@ -108,7 +108,7 @@ priv fn seeded_view_trace_from(s:vloodx.chunks.SeededSession,stats:vloodx.chunks
         if kind==2 {
             if preview is .Some(distant) {
                 if skip_size>=64 {
-                    if vloodx.chunks.seeded_preview_cell_with_edge(distant,x.to_u64(),y.to_u64(),z.to_u64()) is .Some(cell) {
+                    if (if skip_size>=128 && !has_liquid {vloodx.chunks.seeded_preview_cell_with_edge_trial(distant,x.to_u64(),y.to_u64(),z.to_u64(),true)}else{vloodx.chunks.seeded_preview_cell_with_edge(distant,x.to_u64(),y.to_u64(),z.to_u64())}) is .Some(cell) {
                         traversed_preview=true;current_preview=true;current_preview_edge=cell.empty_edge
                         material=cell.material
                         kind=if material==0 {0u8}else{3u8}
@@ -431,13 +431,16 @@ pub fn seeded_perspective_preview_words_macro(mut s:vloodx.chunks.SeededSession,
 // Caller-owned cold packets supply optical state only. Physics and picking
 // continue to reject nonresident cells.
 pub fn seeded_perspective_preview_words_journal(mut s:vloodx.chunks.SeededSession,view:PerspectiveView,pages:[vloodx.chunks.RegionPage],mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    seeded_perspective_preview_words_journal_trial(mut s,view,pages,false,mut output)
+}
+pub fn seeded_perspective_preview_words_journal_trial(mut s:vloodx.chunks.SeededSession,view:PerspectiveView,pages:[vloodx.chunks.RegionPage],cold:bool,mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
     if view.shadows || output.len()!=view.width*view.height*6 {return .None}
     let .Some(b)=perspective_basis(view) else {return .None}
     let radius=(view.far_m*(1.0+b.half_x*b.half_x+b.half_y*b.half_y).sqrt()*2.0).ceil().to_u64()+2
     if radius>192 {return .None}
     let .Some(p)=vloodx.chunks.seeded_preview_index_cached(mut s,(view.origin_m.x*2.0).floor().to_i64(),(view.origin_m.y*2.0).floor().to_i64(),(view.origin_m.z*2.0).floor().to_i64(),radius) else {return .None}
     if !vloodx.chunks.seeded_preview_attach_pages(mut s,mut p,pages) {return .None}
-    seeded_perspective_words_impl(s,view,.Some(move p),64,mut output)
+    seeded_perspective_words_impl(s,view,.Some(move p),if cold {128u64}else{64u64},mut output)
 }
 priv fn seeded_perspective_preview_words_cached_impl(mut s:vloodx.chunks.SeededSession,view:PerspectiveView,skip_size:u64,mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
     if view.shadows {return .None}
@@ -759,6 +762,8 @@ test "native fragment optical index matches scalar and preserves dormant fragmen
         let .Some(eviction)=vloodx.chunks.seeded_session_switch(mut s,a,plan.world_version,plan.tick,plan.token,[]) else {assert false;return}
         let words=Vec.filled(v.width*v.height*6,0u64)
         assert seeded_perspective_preview_words_journal(mut s,v,eviction.outgoing,mut words).is_some()
+        let control=Vec.filled(v.width*v.height*6,0u64)
+        assert seeded_perspective_preview_words_journal_trial(mut s,v,eviction.outgoing,true,mut control).is_some() && control==words
         assert words[center*6+1]==3 && words[center*6+2]==0 && words[center*6+3]==1 && words[center*6+4]==std.f64.to_bits(hit.depth_m)
         let .Some(pick)=seeded_perspective_pick(s,v,15,10) else {assert false;return}
         assert pick.kind==2 && pick.id==0
@@ -819,6 +824,8 @@ test "native cold water remains optical but cannot be picked and resumes exact V
         assert vloodx.chunks.seeded_liquid_patch_step(mut s) && vloodx.chunks.seeded_session_save(s)==.Some(coldstate.clone())
         let cold=Vec.filled(6,0u64)
         assert seeded_perspective_preview_words_journal(mut s,v,out.outgoing,mut cold).is_some()
+        let control=Vec.filled(6,0u64)
+        assert seeded_perspective_preview_words_journal_trial(mut s,v,out.outgoing,true,mut control).is_some() && cold==control
         assert cold[1]==3 && cold[2]==0 && cold[3]==3 && cold[4]==live[4] && cold[5]==live[5]
         let .Some(pick)=seeded_perspective_pick(s,v,0,0) else {assert false;return}
         assert pick.kind==2 && pick.id==0
@@ -920,5 +927,36 @@ test "native vapor concentration diagnostic keeps exact solid ownership and scal
         }}
         assert changed>0 && seeded_vapor_pick(s,view,20,15)==.Some(id)
         assert vloodx.chunks.seeded_session_save(s)==.Some(state)
+    }
+}
+
+test "cold authenticated brick traversal matches journal scalar cells and exact frame receipts" {
+    provide {std.tasks.PoolTasks} {
+        let r=vloodx.chunks.TerrainRecipe{version:1,seed:7,width:55,depth:16,height:32}
+        let a=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:1,x1:1,y1:0,z1:1}
+        let b=vloodx.chunks.RegionBounds{x0:2,y0:0,z0:1,x1:2,y1:0,z1:1}
+        let .Some(s)=vloodx.chunks.seeded_session_new(r,a,3) else {assert false;return}
+        for z in 16..32 {for y in 0..16 {for x in 0..32 {
+            let .Some(c)=vloodx.chunks.seeded_session_get(s,x,y,z) else {assert false;return}
+            if c.material!=0 {assert vloodx.chunks.seeded_session_erase(mut s,x,y,z)}
+        }}}
+        assert vloodx.chunks.seeded_session_put(mut s,8,4,20,1)
+        let .Some(plan)=vloodx.chunks.seeded_session_prepare(s,b) else {assert false;return}
+        let .Some(out)=vloodx.chunks.seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]) else {assert false;return}
+        let .Some(cp)=vloodx.chunks.seeded_session_save(s) else {assert false;return}
+        let views=[PerspectiveView{width:33,height:21,origin_m:vloodx.contact3d.v(0.25,2.25,10.25),forward:vloodx.contact3d.v(1.0,0.0,0.0),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:55.0,near_m:0.0,far_m:24.0,surface_materials:true,shadows:false},PerspectiveView{width:33,height:21,origin_m:vloodx.contact3d.v(12.0,2.25,10.25),forward:vloodx.contact3d.v(-1.0,0.0,0.0),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:55.0,near_m:0.0,far_m:24.0,surface_materials:true,shadows:false}]
+        for view in views {
+            let old=Vec.filled(view.width*view.height*6,0u64);let next=Vec.filled(view.width*view.height*6,0u64)
+            let .Some(a)=seeded_perspective_preview_words_journal_trial(mut s,view,out.outgoing,false,mut old) else {assert false;return}
+            let .Some(b)=seeded_perspective_preview_words_journal_trial(mut s,view,out.outgoing,true,mut next) else {assert false;return}
+            assert old==next && a.width==b.width && a.height==b.height && a.tick==b.tick && a.visible==b.visible && a.unresolved==b.unresolved && a.preview==b.preview
+            let center=(10u64*33+16)*6
+            assert next[center+1]==3 && next[center+2]==0 && next[center+3]==1
+            let .Some(pick)=seeded_perspective_pick(s,view,16,10) else {assert false;return}
+            assert pick.kind==2 && pick.id==0
+            assert seeded_perspective_preview_words_journal_trial(mut s,view,[],false,mut old).is_some()
+            assert seeded_perspective_preview_words_journal_trial(mut s,view,[],true,mut next).is_some() && old==next && next[center+1]==2
+        }
+        assert vloodx.chunks.seeded_session_save(s)==.Some(cp)
     }
 }

@@ -65,6 +65,7 @@ pub struct SeededPreviewIndex {
     // Optical-only snapshots of verified cold pages; no physical owners.
     priv cold_slots:Vec<u64>
     priv cold_material:Vec<u8>
+    priv cold_empty_bricks:Vec<u64>
 }
 pub fn seeded_preview_index(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64)->Option<SeededPreviewIndex> {
     seeded_preview_index_batch_trial(s,cx,cy,cz,radius,true)
@@ -124,7 +125,7 @@ pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,rad
         if preview_full_block(px,py,pz,32,x0,y0,z0,x1+1,y1+1,z1+1) && preview_macro_clear(macro32,gx,gy,gz,2) {largest_empty[i]=32}
         if preview_full_block(px,py,pz,64,x0,y0,z0,x1+1,y1+1,z1+1) && preview_macro_clear(macro64,gx,gy,gz,4) {largest_empty[i]=64}
     }}}
-    .Some(SeededPreviewIndex{x0,y0,z0,width,depth,height,cx0,cy0,cz0,chunk_width:cw,chunk_depth:cd,chunk_height:ch,heights:move heights,virgin:move virgin,brick_x0:bx0,brick_y0:by0,brick_width:bw,brick_depth:bd,brick_top:move brick_top,chunk_top:move chunk_top,largest_empty:move largest_empty,cold_slots:[],cold_material:[]})
+    .Some(SeededPreviewIndex{x0,y0,z0,width,depth,height,cx0,cy0,cz0,chunk_width:cw,chunk_depth:cd,chunk_height:ch,heights:move heights,virgin:move virgin,brick_x0:bx0,brick_y0:by0,brick_width:bw,brick_depth:bd,brick_top:move brick_top,chunk_top:move chunk_top,largest_empty:move largest_empty,cold_slots:[],cold_material:[],cold_empty_bricks:[]})
 }
 // Only the opt-in journal path may display a previously visited chunk.
 // Slot 0 is unavailable, slot 1 is known empty, and >=2 indexes a
@@ -143,11 +144,13 @@ priv struct ColdOpticalPage {
     digest:str
     packet:str
     material:Vec<u8>
+    empty_bricks:u64
 }
 priv const COLD_OPTICAL_PAGES:u64=32
 pub fn seeded_preview_attach_pages(mut s:SeededSession,mut p:SeededPreviewIndex,pages:[RegionPage])->bool {
     let slots:Vec<u64>=Vec.filled(p.virgin.len(),0u64)
     let materials:Vec<u8>=[]
+    let masks:Vec<u64>=[]
     // Visited, nonresident chunks without a page or occupied storage
     // were empty on eviction: never regenerate their original terrain.
     for z in 0..p.chunk_height {for y in 0..p.chunk_depth {for x in 0..p.chunk_width {
@@ -166,6 +169,7 @@ pub fn seeded_preview_attach_pages(mut s:SeededSession,mut p:SeededPreviewIndex,
         if s.cold_optical.get_view(key) is .Some(cached) {
             if cached.digest==meta.sha256 && cached.packet==page.packet {
                 for m in cached.material {materials.push(m)}
+                masks.push(cached.empty_bricks)
                 continue
             }
         }
@@ -173,14 +177,20 @@ pub fn seeded_preview_attach_pages(mut s:SeededSession,mut p:SeededPreviewIndex,
         let .Some(decoded)=prepare_restore(s.world,page.packet) else {return false}
         if decoded.key!=key {return false}
         let bytes:Vec<u8>=Vec.with_capacity(CHUNK_CELLS)
-        for cell in decoded.chunk.cells {bytes.push(cell.material);materials.push(cell.material)}
+        let empty=std.u64.MAX
+        for j in 0..CHUNK_CELLS {
+            let m=decoded.chunk.cells[j].material
+            bytes.push(m);materials.push(m)
+            if m!=0 {let k=(j%16)/4+4*((j/16)%16/4)+16*(j/256/4);empty=empty&(~(1u64<<k))}
+        }
+        masks.push(empty)
         if !s.cold_optical.contains(key) && s.cold_optical.len()>=COLD_OPTICAL_PAGES {
             let keys=s.cold_optical.keys();keys.sort()
             let _=s.cold_optical.remove(keys[0])
         }
-        s.cold_optical.insert(key,ColdOpticalPage{digest:meta.sha256.clone(),packet:page.packet.clone(),material:move bytes})
+        s.cold_optical.insert(key,ColdOpticalPage{digest:meta.sha256.clone(),packet:page.packet.clone(),material:move bytes,empty_bricks:empty})
     }
-    p.cold_slots=move slots;p.cold_material=move materials
+    p.cold_slots=move slots;p.cold_material=move materials;p.cold_empty_bricks=move masks
     true
 }
 pub fn seeded_preview_cell(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Option<u8> {
@@ -238,6 +248,31 @@ pub fn seeded_preview_cell_with_edge(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Op
     .Some(SeededPreviewCell{material:m,empty_edge:edge})
 }
 
+// The calling traversal must separately certify that no liquid or ice can
+// occupy a cold block; the mask describes authenticated coarse matter only.
+pub fn seeded_preview_cell_with_edge_trial(p:SeededPreviewIndex,x:u64,y:u64,z:u64,cold:bool)->Option<SeededPreviewCell> {
+    if !cold {return seeded_preview_cell_with_edge(p,x,y,z)}
+    if x<p.x0 || x>=p.x0+p.width || y<p.y0 || y>=p.y0+p.depth || z<p.z0 || z>=p.z0+p.height {return .None}
+    let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
+    if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height {return .None}
+    let i=(cz*p.chunk_depth+cy)*p.chunk_width+cx
+    if p.virgin[i]==0 {
+        let .Some(m)=preview_cold_cell(p,i,x,y,z) else {return .None}
+        let edge=0u8
+        if m==0 {
+            let slot=p.cold_slots[i]
+            let mask=if slot==1 {std.u64.MAX}else{p.cold_empty_bricks[slot-2]}
+            if mask==std.u64.MAX && preview_full_block(x,y,z,16,p.x0,p.y0,p.z0,p.x0+p.width,p.y0+p.depth,p.z0+p.height) {edge=16}
+            else if preview_full_block(x,y,z,4,p.x0,p.y0,p.z0,p.x0+p.width,p.y0+p.depth,p.z0+p.height) {
+                let k=(x%16)/4+4*((y%16)/4)+16*((z%16)/4)
+                if mask&(1u64<<k)!=0 {edge=4}
+            }
+        }
+        return .Some(SeededPreviewCell{material:m,empty_edge:edge})
+    }
+    seeded_preview_cell_with_edge(p,x,y,z)
+}
+
 // Cache only optical recipe heights/provenance. The visited set can only
 // grow in one live session; load creates a cold cache. A quantized center
 // carries enough padding for every actual camera position in its 16-cell
@@ -253,7 +288,7 @@ priv struct SeededPreviewCache {
 priv fn copy_preview(p:SeededPreviewIndex)->SeededPreviewIndex {
     SeededPreviewIndex{x0:p.x0,y0:p.y0,z0:p.z0,width:p.width,depth:p.depth,height:p.height,
         cx0:p.cx0,cy0:p.cy0,cz0:p.cz0,chunk_width:p.chunk_width,chunk_depth:p.chunk_depth,chunk_height:p.chunk_height,
-        heights:p.heights.clone(),virgin:p.virgin.clone(),brick_x0:p.brick_x0,brick_y0:p.brick_y0,brick_width:p.brick_width,brick_depth:p.brick_depth,brick_top:p.brick_top.clone(),chunk_top:p.chunk_top.clone(),largest_empty:p.largest_empty.clone(),cold_slots:p.cold_slots.clone(),cold_material:p.cold_material.clone()}
+        heights:p.heights.clone(),virgin:p.virgin.clone(),brick_x0:p.brick_x0,brick_y0:p.brick_y0,brick_width:p.brick_width,brick_depth:p.brick_depth,brick_top:p.brick_top.clone(),chunk_top:p.chunk_top.clone(),largest_empty:p.largest_empty.clone(),cold_slots:p.cold_slots.clone(),cold_material:p.cold_material.clone(),cold_empty_bricks:p.cold_empty_bricks.clone()}
 }
 priv fn preview_tile_center(x:i64)->i64 {
     (x.to_f64()/16.0).floor().to_i64()*16+8
@@ -735,4 +770,53 @@ test "batched preview index preserves clipped bounds and visited provenance" {
         assert cold.heights==after.heights && cold.virgin==after.virgin && cold.largest_empty==after.largest_empty
         assert seeded_session_save(restored)==.Some(cp)
     }
+}
+
+// A full authenticated brick is a certificate, not an optical guess.
+test "cold authenticated brick certificate preserves edited material, known empty and unknown pages" {
+    let r=TerrainRecipe{version:1,seed:7,width:55,depth:16,height:32}
+    let a=RegionBounds{x0:0,y0:0,z0:1,x1:1,y1:0,z1:1}
+    let b=RegionBounds{x0:2,y0:0,z0:1,x1:2,y1:0,z1:1}
+    let .Some(s)=seeded_session_new(r,a,3) else {assert false;return}
+    for z in 16..32 {for y in 0..16 {for x in 0..32 {
+        let .Some(c)=seeded_session_get(s,x,y,z) else {assert false;return}
+        if c.material!=0 {assert seeded_session_erase(mut s,x,y,z)}
+    }}}
+    assert seeded_session_put(mut s,8,4,20,1)
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    let .Some(out)=seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]) else {assert false;return}
+    assert out.outgoing.len()==1
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(p)=seeded_preview_index(s,16,8,24,40) else {assert false;return}
+    assert seeded_preview_attach_pages(mut s,mut p,[])
+    assert seeded_preview_cell_with_edge_trial(p,0,0,16,true).is_none()
+    let .Some(empty)=seeded_preview_cell_with_edge_trial(p,16,0,16,true) else {assert false;return}
+    assert empty.material==0 && empty.empty_edge==16
+    assert seeded_preview_attach_pages(mut s,mut p,out.outgoing)
+    let certified=0u64
+    for z in 16..32 {for y in 0..16 {for x in 0..32 {
+        let .Some(c)=seeded_preview_cell_with_edge_trial(p,x,y,z,true) else {assert false;return}
+        let .Some(old)=seeded_preview_cell_with_edge_trial(p,x,y,z,false) else {assert false;return}
+        assert c.material==old.material && old.empty_edge==0
+        if c.empty_edge!=0 {
+            let e=c.empty_edge.to_u64();certified+=1
+            for k in z/e*e..z/e*e+e {for j in y/e*e..y/e*e+e {for i in x/e*e..x/e*e+e {
+                assert seeded_preview_cell(p,i,j,k)==.Some(0u8)
+            }}}
+        }
+    }}}
+    assert certified==8192-64
+    let .Some(occupied)=seeded_preview_cell_with_edge_trial(p,8,4,20,true) else {assert false;return}
+    assert occupied.material==1 && occupied.empty_edge==0
+    // Only the overlapping view interval is certified, not the entire
+    // physical extent of a cached page outside that interval.
+    let .Some(partial)=seeded_preview_index(s,19,8,24,5) else {assert false;return}
+    assert seeded_preview_attach_pages(mut s,mut partial,out.outgoing)
+    let .Some(low)=seeded_preview_cell_with_edge_trial(partial,14,8,24,true) else {assert false;return}
+    assert low.material==0 && low.empty_edge==0
+    let .Some(whole)=seeded_preview_cell_with_edge_trial(partial,16,8,24,true) else {assert false;return}
+    assert whole.material==0 && whole.empty_edge==4
+    let wrong=[RegionPage{coord:out.outgoing[0].coord,packet:"invalid"}]
+    assert !seeded_preview_attach_pages(mut s,mut p,wrong)
+    assert seeded_session_save(s)==.Some(cp)
 }
