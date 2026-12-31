@@ -1241,6 +1241,108 @@ def verify_vapor_phase(server,sdk):
         c.close();replay.close()
 
 
+def verify_material_fracture(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=32,depth=16,height=16),bounds=b,max_chunks=2)
+        cells=native_resident_cells(export(c,"checkpoint_prepare"))
+        for (x,y,z),cell in sorted(cells.items(),key=lambda row:(row[0][2],row[0][1],row[0][0])):
+            if z: c.tool("erase",x=x,y=y,z=z,id=str(cell["id"]))
+        c.tool("metric_heat_enable")
+        for y in range(6,10):
+            for x in range(6,10):c.tool("put",x=x,y=y,z=4,material=8)
+        c.tool("put",x=7,y=7,z=5,material=3);c.tool("liquid_open",bounds=b)
+        for _ in range(40):c.tool("liquid_step")
+        host=dict(x=7,y=7,z=4);pid=c.tool("liquid_contact",**host)["id"]
+        assert pid!="0"
+        c.tool("liquid_absorb",**host,id=pid)
+        sid=c.tool("inspect",**host)["id"]
+        c.tool("metric_heat_add",**host,id=sid,delta_mj=130000000)
+        c.tool("liquid_heat",id=pid,delta_mj=65375000)
+        initial=export(c,"checkpoint_prepare")
+        c.tool("fragment_break",**host,id=sid,normal=[0,0,1])
+        for _ in range(10):
+            for _ in range(12):
+                c.tool("fragment_step");c.tool("liquid_step")
+            c.tool("liquid_thermal_step",dt_ms=100)
+        final=export(c,"checkpoint_prepare")
+        total=c.tool("combined_heat_stats");r=c.tool("fragment_stats");w=c.tool("liquid_stats")
+        assert total["total_mj"]=="195375000" and total["residual_mj"]=="0"
+        assert r["volume_units"]==512 and r["mass_kg"]==162.5 and w["mass_kg"]==125
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P,D=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8),C.c_double
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            cut=bind("vloodx_seeded_fragment_break",C.c_uint32,U,U,U,U,U,D,D,D)
+            fstep=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            lstep=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert cut(h,7,7,4,int(sid),0,0,1)==1
+                n=(U*1)()
+                for _ in range(10):
+                    for _ in range(12):assert fstep(h)==1 and lstep(h)==1
+                    assert thermal(h,100,n,1)==1
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS wet-soil fracture and 120 mixed ticks C/MCP exact checkpoint",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_dry_material_fracture(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        c.tool("metric_heat_enable")
+        roots=[]
+        for x,m in zip((3,6,9,12),(2,7,8,11)):
+            pos=dict(x=x,y=7,z=12)
+            old=c.tool("inspect",**pos)
+            if old["material"]:c.tool("erase",**pos,id=old["id"])
+            c.tool("put",**pos,material=m)
+            sid=c.tool("inspect",**pos)["id"]
+            c.tool("metric_heat_add",**pos,id=sid,delta_mj=8000000)
+            roots.append((pos,sid))
+        initial=export(c,"checkpoint_prepare")
+        for pos,sid in roots:c.tool("fragment_break",**pos,id=sid,normal=[1,0,0])
+        for _ in range(120):c.tool("fragment_step")
+        stats=c.tool("fragment_stats");heat=c.tool("combined_heat_stats")
+        final=export(c,"checkpoint_prepare")
+        assert stats["pieces"]==32 and stats["volume_units"]==2048 and stats["mass_kg"]==818.75
+        assert heat["total_mj"]=="32000000" and heat["residual_mj"]=="0"
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P,D=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8),C.c_double
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            cut=bind("vloodx_seeded_fragment_break",C.c_uint32,U,U,U,U,U,D,D,D)
+            step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                for pos,sid in roots:assert cut(h,pos["x"],pos["y"],pos["z"],int(sid),1,0,0)==1
+                for _ in range(120):assert step(h)==1
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS sand asphalt soil leaves C/MCP exact material fragments",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -1256,6 +1358,8 @@ def main():
     verify_metric_fragment_heat(args.server,args.sdk)
     verify_metric_fragment_contact_heat(args.server,args.sdk)
     verify_metric_fragment_water_heat(args.server,args.sdk)
+    verify_material_fracture(args.server,args.sdk)
+    verify_dry_material_fracture(args.server,args.sdk)
     verify_liquid_thermal(args.server,args.sdk)
     verify_water_phase(args.server,args.sdk)
     verify_vapor_phase(args.server,args.sdk)

@@ -1,0 +1,83 @@
+namespace vloodx.seeded_material_fracture_benchmark
+@derive(std.Json)
+priv struct Receipt {
+    case_name:str, roots:u64, pieces:u64, ticks:u64, mass_kg:f64, water_kg:f64, energy_mj:str, residual_mj:str,
+    checkpoint_sha:str, break_ns:Vec<u64>, physics_total_ns:Vec<u64>, physics_max_ns:Vec<u64>, thermal_ns:Vec<u64>
+}
+priv fn empty()->Option<vloodx.chunks.SeededSession> {
+    let r=vloodx.chunks.TerrainRecipe{version:1,seed:7,width:16,depth:16,height:16}
+    let b=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    let .Some(s)=vloodx.chunks.seeded_session_new(r,b,1) else {return .None}
+    if !vloodx.chunks.seeded_session_enable_metric_heat(mut s) {return .None}
+    for z in 1..16 {for y in 0..16 {for x in 0..16 {
+        let .Some(c)=vloodx.chunks.seeded_session_get(s,x,y,z) else {return .None}
+        if c.material!=0 && !vloodx.chunks.seeded_session_erase(mut s,x,y,z) {return .None}
+    }}}
+    .Some(move s)
+}
+priv fn dry_fixture(n:u64)->Option<str> {
+    let .Some(s)=empty() else {return .None}
+    let materials=[2u8,7u8,8u8,11u8]
+    for i in 0..n {
+        let x=2+(i%6)*2;let y=2+(i/6)*2
+        if !vloodx.chunks.seeded_session_put(mut s,x,y,10,materials[i%4]) ||
+           !vloodx.chunks.seeded_session_metric_heat_add(mut s,x,y,10,8000000) {return .None}
+    }
+    vloodx.chunks.seeded_session_save(s)
+}
+priv fn wet_fixture()->Option<str> {
+    let .Some(s)=empty() else {return .None}
+    let b=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    for y in 6..10 {for x in 6..10 {if !vloodx.chunks.seeded_session_put(mut s,x,y,4,8) {return .None}}}
+    if !vloodx.chunks.seeded_session_put(mut s,7,7,5,3) || !vloodx.chunks.seeded_liquid_patch_open(mut s,b) {return .None}
+    for _ in 0..40 {if !vloodx.chunks.seeded_liquid_patch_step(mut s) {return .None}}
+    let .Some(id)=vloodx.chunks.seeded_metric_contact(s,7,7,4) else {return .None}
+    if !vloodx.chunks.seeded_liquid_patch_absorb(mut s,id,7,7,4) ||
+       !vloodx.chunks.seeded_session_metric_heat_add(mut s,7,7,4,130000000) ||
+       !vloodx.chunks.seeded_liquid_apply_heat(mut s,id,65375000) {return .None}
+    vloodx.chunks.seeded_session_save(s)
+}
+priv fn receipt(s:vloodx.chunks.SeededSession,mut r:Receipt)->bool {
+    let pieces=vloodx.chunks.seeded_fragment_stats(s)
+    let .Some(heat)=vloodx.chunks.seeded_combined_heat(s) else {return false}
+    let .Some(cp)=vloodx.chunks.seeded_session_save(s) else {return false}
+    let sha=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(cp)))
+    if r.checkpoint_sha!="" && r.checkpoint_sha!=sha {return false}
+    r.checkpoint_sha=sha;r.energy_mj=heat.total_mj;r.residual_mj=heat.residual_mj;r.mass_kg=pieces.mass_kg
+    if vloodx.chunks.seeded_liquid_patch_stats(s) is .Some(w) {r.water_kg=w.mass_kg}
+    r.residual_mj=="0" && pieces.pieces==r.pieces && pieces.volume_units==r.roots*512
+}
+pub fn main()->u8 needs {std.sys.Stdio} {
+    for scenario in 0..4 {
+        let wet=scenario==3
+        let n=if scenario==0 || wet {1u64}else if scenario==1 {8u64}else{16u64}
+        let .Some(cp)=if wet {wet_fixture()}else{dry_fixture(n)} else {return 1}
+        let r=Receipt{case_name:if wet {"confined_wet_soil"}else{"dry_catalog"},roots:n,pieces:n*8,ticks:120,mass_kg:0.0,water_kg:0.0,energy_mj:"",residual_mj:"",checkpoint_sha:"",break_ns:[],physics_total_ns:[],physics_max_ns:[],thermal_ns:[]}
+        for _ in 0..6 {
+            let .Some(s)=vloodx.chunks.seeded_session_load(cp) else {return 2}
+            let start=std.perf.now_ns()
+            for k in 0..n {
+                let x=if wet {7u64}else{2+(k%6)*2};let y=if wet {7u64}else{2+(k/6)*2};let z=if wet {4u64}else{10u64}
+                let .Some(c)=vloodx.chunks.seeded_session_get(s,x,y,z) else {return 3}
+                if !vloodx.chunks.seeded_fragment_break(mut s,x,y,z,c.id,if wet {0.0}else{1.0},0.0,if wet {1.0}else{0.0}) {return 4}
+            }
+            r.break_ns.push(std.perf.now_ns()-start)
+            let physics=0u64;let max_ns=0u64;let thermal=0u64
+            for k in 0..120 {
+                let start=std.perf.now_ns()
+                if !vloodx.chunks.seeded_fragment_step(mut s,.None) || (wet && !vloodx.chunks.seeded_liquid_patch_step(mut s)) {return 5}
+                let elapsed=std.perf.now_ns()-start
+                physics+=elapsed;max_ns=std.num.max(max_ns,elapsed)
+                if wet && (k+1)%12==0 {
+                    let start=std.perf.now_ns()
+                    if vloodx.chunks.seeded_liquid_thermal_step(mut s,100).is_none() {return 6}
+                    thermal+=std.perf.now_ns()-start
+                }
+            }
+            r.physics_total_ns.push(physics);r.physics_max_ns.push(max_ns);r.thermal_ns.push(thermal)
+            if !receipt(s,mut r) || r.energy_mj!=(if wet {"195375000"}else{"${8000000*n}"}) || (wet && r.water_kg!=125.0) {return 7}
+        }
+        std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? ()
+    }
+    0
+}

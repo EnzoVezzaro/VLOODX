@@ -50,7 +50,7 @@ pub fn seeded_fragment(s:SeededSession,i:u64)->Option<SeededFragment> {
     .Some(s.fragments.pieces[i])
 }
 pub fn seeded_fragment_edge(f:SeededFragment)->f64 {f.units.to_f64()/16.0}
-pub fn fragment_material(m:u8)->bool {m==1 || m==4 || m==5 || m==6 || m==9 || m==10 || m==12}
+pub fn fragment_material(m:u8)->bool {m>=1 && m<=12 && m!=3}
 priv fn fragment_root_volume(f:SeededFragment)->u64 {f.units*f.units*f.units}
 priv fn fragment_hits_box(f:SeededFragment,x:f64,y:f64,z:f64,w:f64,d:f64,h:f64)->bool {
     let e=seeded_fragment_edge(f)
@@ -275,6 +275,22 @@ priv fn fragment_children(parent:SeededFragment,next:u64,nx:f64,ny:f64,nz:f64)->
     move children
 }
 pub fn seeded_fragment_break(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,nx:f64,ny:f64,nz:f64)->bool {
+    if id<FRAGMENT_BASE && seeded_has_metric_water(s) {
+        let .Some(c)=get(s.world,x,y,z) else {return false}
+        if c.id==id && c.material==8 && seeded_metric_water_count(s,id)>0 {
+            return seeded_fragment_break_wet_soil(mut s,x,y,z,id,nx,ny,nz)
+        }
+    }
+    seeded_fragment_break_dry(mut s,x,y,z,id,nx,ny,nz)
+}
+// No existing compressed/deformed or reactive surface record can be
+// represented by eight uniform cubes yet. Do not erase it or manufacture
+// volume/chemistry as a side effect of a fracture.
+priv fn fragment_soil_surface_clear(s:SeededSession,c:Cell)->bool {
+    if c.material!=8 {return true}
+    ecology_record(s.ecology,c.id).is_none()
+}
+priv fn seeded_fragment_break_dry(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,nx:f64,ny:f64,nz:f64)->bool {
     if s.world.next_id>FRAGMENT_BASE || id==0 || (id<FRAGMENT_BASE && z==0) || s.world.dirty_version>=9223372036854775807 || s.fragments.next>4611686018427387895 ||
         !(std.f64.abs(nx)+std.f64.abs(ny)+std.f64.abs(nz)==1.0) {return false}
     let slot=FRAGMENT_LIMIT
@@ -293,14 +309,17 @@ pub fn seeded_fragment_break(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,nx:f64
     }else {
         if s.fragments.pieces.len()+8>FRAGMENT_LIMIT || s.fragments.roots.len()>=FRAGMENT_LIMIT/8 {return false}
         let .Some(c)=get(s.world,x,y,z) else {return false}
-        // Only the explicit metric model supports hot fragments.
-        // Wet material still requires a real separate moisture transfer.
-        if c.id!=id || !fragment_material(c.material) || (c.heat_mj!=0 && !s.world.metric_heat) || c.moisture_mg!=0 {return false}
+        // Only the explicit metric model supports hot fragments. The wet
+        // soil transaction must first move all real retained water owners.
+        // Legacy representative moisture and surface ecology remain guarded.
+        if c.id!=id || !fragment_material(c.material) || (c.heat_mj!=0 && !s.world.metric_heat) || c.moisture_mg!=0 ||
+            (c.material==8 && seeded_metric_water_count(s,id)>0) || !fragment_soil_surface_clear(s,c) {return false}
         let source=s.fragment_heat.from_cells_mj+c.heat_mj
         if c.heat_mj!=0 && (s.fragment_heat.events>=THERMAL_LEDGER_LIMIT.to_u64() || source< -THERMAL_LEDGER_LIMIT || source>THERMAL_LEDGER_LIMIT) {return false}
         let parent=SeededFragment{id,root:id,parent:0,material:c.material,units:8,x:x.to_f64()*0.5,y:y.to_f64()*0.5,z:z.to_f64()*0.5,vx:0.0,vy:0.0,vz:0.0}
         let pieces=fragment_children(parent,s.fragments.next,nx,ny,nz)
         if !fragment_heat_split_valid(pieces,c.heat_mj) || !erase(mut s.world,x,y,z) {return false}
+        if c.material==8 {seeded_metric_clear_credit(mut s,c.id)}
         if c.heat_mj!=0 {
             s.fragment_heat.from_cells_mj=source
             fragment_heat_split(mut s.fragment_heat,id,pieces,c.heat_mj)
@@ -310,6 +329,45 @@ pub fn seeded_fragment_break(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,nx:f64
         s.fragments.next+=8
     }
     s.rock_idle=.None;s.rgb_hint=.None;s.rgb_cache=.None
+    true
+}
+// Bounded wet soil excavation by fracture: a full set of dry material
+// pieces occupies the original bulk volume, so water cannot be released
+// into that same occupied volume. Release each whole retained parcel from
+// rest to a genuinely free adjacent cell (downward, then lateral, then up).
+// All releases and the split are one staged transaction. No invented pore
+// retention in moving pieces or overwritten representative moisture.
+priv fn seeded_fragment_break_wet_soil(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,nx:f64,ny:f64,nz:f64)->bool {
+    if z==0 || s.fragments.pieces.len()+8>FRAGMENT_LIMIT || s.fragments.roots.len()>=FRAGMENT_LIMIT/8 {return false}
+    let .Some(c)=get(s.world,x,y,z) else {return false}
+    if c.id!=id || c.material!=8 || c.moisture_mg!=0 || !fragment_soil_surface_clear(s,c) {return false}
+    let .Some(p)=s.liquid else {return false}
+    if !liquid_resident(s,p.bounds) || !seeded_liquid_patch_contains(s,x,y,z) {return false}
+    let ids:Vec<u64>=[]
+    for row in p.retained {if row.host==id {ids.push(row.identity.id)}}
+    if ids.len()==0 || ids.len()>seeded_soil_capacity() || s.world.dirty_version>9223372036854775806u64-ids.len() {return false}
+    ids.sort()
+    let .Some(world)=seeded_stage_copy(s.world) else {return false}
+    let .Some(patch)=liquid_copy(s.liquid) else {return false}
+    let visited:Map<u64,bool>=Map.new()
+    for key in s.visited.keys() {visited.insert(key,true)}
+    let candidate=SeededSession{recipe:s.recipe,gravity_m_s2:s.gravity_m_s2,world:move world,visited:move visited,
+        surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,
+        fragments:fragment_copy(s.fragments),fragment_heat:fragment_heat_copy(s.fragment_heat),fragment_contact_heat:fragment_contact_heat_copy(s.fragment_contact_heat),liquid:.Some(move patch),ecology:ecology_copy(s.ecology)}
+    let offsets:[[i64;3];6]=[[0,0,-1],[-1,0,0],[1,0,0],[0,-1,0],[0,1,0],[0,0,1]]
+    for water in ids {
+        let released=false
+        for d in offsets {
+            let px=x.to_i64()+d[0];let py=y.to_i64()+d[1];let pz=z.to_i64()+d[2]
+            if px<0 || py<0 || pz<0 {continue}
+            if seeded_liquid_patch_release(mut candidate,water,px.to_u64(),py.to_u64(),pz.to_u64()) {released=true;break}
+        }
+        if !released {return false}
+    }
+    if !seeded_fragment_break_dry(mut candidate,x,y,z,id,nx,ny,nz) || seeded_session_save(candidate).is_none() {return false}
+    s.world=move candidate.world;s.fragments=move candidate.fragments;s.fragment_heat=move candidate.fragment_heat
+    s.fragment_contact_heat=move candidate.fragment_contact_heat;s.liquid=move candidate.liquid;s.ecology=move candidate.ecology
+    s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
     true
 }
 // An explicit game inventory transfer, never part of the mining action.
@@ -508,4 +566,115 @@ test "native unequal-mass fragment collision conserves normal momentum in zero g
     assert f.vx<2.0 && g.vx> -1.0 && f.vx<g.vx
     assert f.x+seeded_fragment_edge(f)<=g.x && fragment_state_valid(s)
     assert seeded_fragment_stats(s).volume_units==1024
+}
+
+test "native dry sand asphalt soil and leaf mining preserves catalog material volume mass and heat" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    assert seeded_session_enable_metric_heat(mut s)
+    let materials=[2u8,7u8,8u8,11u8]
+    for i in 0..materials.len() {
+        let x=2+i*3;let m=materials[i]
+        assert seeded_session_put(mut s,x,5,10,m)
+        let .Some(c)=get(s.world,x,5,10) else {assert false;return}
+        assert seeded_session_metric_heat_add(mut s,x,5,10,8000000)
+        assert seeded_fragment_break(mut s,x,5,10,c.id,1.0,0.0,0.0)
+        for j in 0..8 {
+            let .Some(f)=seeded_fragment(s,i*8+j) else {assert false;return}
+            assert f.material==m && f.root==c.id && f.units==4
+        }
+    }
+    let a=seeded_fragment_stats(s)
+    assert a.roots==4 && a.pieces==32 && a.volume_units==2048 && a.mass_kg==818.75
+    let .Some(f)=seeded_fragment(s,16) else {assert false;return}
+    assert seeded_fragment_break(mut s,8,5,10,f.id,1.0,0.0,0.0)
+    assert seeded_fragment_stats(s).volume_units==2048 && seeded_fragment_stats(s).pieces==39
+    for _ in 0..120 {assert seeded_fragment_step(mut s,.None)}
+    let .Some(q)=seeded_combined_heat(s) else {assert false;return}
+    assert q.total_mj=="32000000" && q.residual_mj=="0" && fragment_state_valid(s)
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(cp.clone()) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(cp)
+    assert !fragment_material(3) && !fragment_material(13)
+}
+
+test "native soil fracture rejects deformed ecology and representative moisture without deleting either" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    assert seeded_session_put(mut s,4,4,4,8) && seeded_session_put(mut s,9,9,4,8)
+    assert seeded_session_footfall(mut s,4,4,4)
+    assert add_moisture(mut s.world,9,9,4,100)
+    let .Some(a)=get(s.world,4,4,4) else {assert false;return}
+    let .Some(b)=get(s.world,9,9,4) else {assert false;return}
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_fragment_break(mut s,4,4,4,a.id,0.0,0.0,1.0) && seeded_session_save(s)==.Some(before.clone())
+    assert !seeded_fragment_break(mut s,9,9,4,b.id,0.0,0.0,1.0) && seeded_session_save(s)==.Some(before)
+}
+
+test "native metric wet soil fracture releases retained water into real adjacent void and preserves enthalpy" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_enable_metric_heat(mut s)
+    for y in 6..10 {for x in 6..10 {assert seeded_session_put(mut s,x,y,4,8)}}
+    assert seeded_session_put(mut s,7,7,5,3) && seeded_liquid_patch_open(mut s,b)
+    for _ in 0..40 {assert seeded_liquid_patch_step(mut s)}
+    let found=0u64;let hx=0u64;let hy=0u64
+    for i in 0..seeded_liquid_count(s) {
+        let .Some(q)=seeded_liquid_voxel(s,i) else {continue}
+        for y in 6..10 {for x in 6..10 {
+            if found==0 && seeded_liquid_patch_absorb(mut s,q.id,x,y,4) {found=q.id;hx=x;hy=y}
+        }}
+        if found!=0 {break}
+    }
+    assert found!=0
+    let .Some(host)=get(s.world,hx,hy,4) else {assert false;return}
+    assert seeded_metric_water_count(s,host.id)==1
+    assert seeded_session_metric_heat_add(mut s,hx,hy,4,130000000)
+    assert seeded_liquid_apply_heat(mut s,found,65375000)
+    let .Some(heat)=seeded_liquid_temperature(s,found) else {assert false;return}
+    // First seal every otherwise empty, accessible face to prove the
+    // failure neither drains water nor removes the host. Then reopen below.
+    let faces=[[hx,hy,3u64],[hx-1,hy,4u64],[hx+1,hy,4u64],[hx,hy-1,4u64],[hx,hy+1,4u64],[hx,hy,5u64]]
+    for f in faces {
+        let .Some(c)=get(s.world,f[0],f[1],f[2]) else {assert false;return}
+        if c.material==0 && !seeded_liquid_overlap_cell(s,f[0],f[1],f[2]) {assert seeded_session_put(mut s,f[0],f[1],f[2],1)}
+    }
+    let .Some(blocked)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_fragment_break(mut s,hx,hy,4,host.id,0.0,0.0,1.0) && seeded_session_save(s)==.Some(blocked)
+    assert seeded_session_erase(mut s,hx,hy,3)
+    assert seeded_fragment_break(mut s,hx,hy,4,host.id,0.0,0.0,1.0)
+    let .Some(water)=seeded_liquid_patch_stats(s) else {assert false;return}
+    let fragments=seeded_fragment_stats(s)
+    let .Some(total)=seeded_combined_heat(s) else {assert false;return}
+    assert water.mass_kg==125.0 && water.parcels==8 && water.retained_parcels==0
+    assert fragments.pieces==8 && fragments.volume_units==512 && fragments.mass_kg==162.5
+    assert total.total_mj=="195375000" && total.residual_mj=="0"
+    let .Some(restored_heat)=seeded_liquid_temperature(s,found) else {assert false;return}
+    assert restored_heat.energy_mj==heat.energy_mj
+    let seen=false
+    for i in 0..seeded_liquid_count(s) {let .Some(q)=seeded_liquid_voxel(s,i) else {continue};if q.id==found {seen=true;assert q.lo.z>=1.5 && q.hi.z<=2.0}}
+    assert seen && seeded_metric_water_count(s,host.id)==0 && liquid_patch_valid(s) && fragment_state_valid(s)
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved.clone()) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(saved.clone())
+    let .Some(repeat)=seeded_session_load(saved) else {assert false;return}
+    for i in 0..120 {
+        assert seeded_fragment_step(mut copy,.None)
+        if !seeded_liquid_patch_step(mut copy) {
+            let .Some(p)=copy.liquid else {assert false;return}
+            assert p.last_failure!=1
+            assert p.last_failure!=2
+            assert p.last_failure!=3
+            assert p.last_failure!=4
+            assert p.last_failure!=5
+            assert p.last_failure!=6
+            assert p.last_failure!=7
+            assert false
+        }
+        assert seeded_fragment_step(mut repeat,.None) && seeded_liquid_patch_step_trial(mut repeat,0)
+        if (i+1)%12==0 {assert seeded_liquid_thermal_step(mut copy,100).is_some() && seeded_liquid_thermal_step(mut repeat,100).is_some()}
+        assert seeded_session_save(copy)==seeded_session_save(repeat) && seeded_session_save(copy).is_some()
+    }
+    let .Some(after)=seeded_combined_heat(copy) else {assert false;return}
+    let .Some(w)=seeded_liquid_patch_stats(copy) else {assert false;return}
+    assert after.total_mj=="195375000" && after.residual_mj=="0" && w.mass_kg==125.0 && seeded_fragment_stats(copy).volume_units==512
+    assert liquid_patch_valid(copy) && fragment_state_valid(copy)
 }

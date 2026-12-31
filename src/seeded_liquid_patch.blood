@@ -419,7 +419,59 @@ priv fn liquid_dry_canonical(f:SeededFragment,ox:f64,oy:f64,oz:f64)->SeededFragm
     q.x=(f.x-ox+r)-r+ox;q.y=(f.y-oy+r)-r+oy;q.z=(f.z-oz+r)-r+oz
     q
 }
+// Bounded fallback for a fluid contact trapped under a stack of dry
+// fragments: a unilateral contact correction can propagate through the
+// actual contacting bodies, rather than resetting each blocked fragment to
+// the pre-contact pose. No static/unknown boundary is moved. The caller
+// tests the exact coupled residual afterwards and rolls back on failure.
+priv fn liquid_dry_push_chain(s:SeededSession,p:SeededLiquidPatch,mut pieces:Vec<SeededFragment>,mut goals:Vec<SeededFragment>,slots:[u64],i:u64,axis:u64,part:f64,player:Option<SeededPlayerState>,catalog:vloodx.materials.Catalog)->bool {
+    let ox=p.bounds.x0.to_f64()*8.0;let oy=p.bounds.y0.to_f64()*8.0;let oz=p.bounds.z0.to_f64()*8.0
+    let moving:Vec<bool>=Vec.filled(pieces.len(),false)
+    let queue:Vec<u64>=Vec.with_capacity(pieces.len())
+    moving[i]=true;queue.push(i)
+    let at=0u64
+    while at<queue.len() {
+        let k=queue[at];at+=1
+        let f=pieces[k]
+        // A collateral body may be smaller than the originating clod.
+        // Limit each chain displacement to half its own edge.
+        if std.f64.abs(part)>seeded_fragment_edge(f)*0.5 {return false}
+        let target=liquid_dry_canonical(fragment_shift(f,axis,part),ox,oy,oz)
+        if !liquid_dry_static_clear(s,p,target,player) {return false}
+        let edge=seeded_fragment_edge(f)
+        for j in 0..pieces.len() {
+            if moving[j] || !fragment_hits_box(pieces[j],target.x,target.y,target.z,edge,edge,edge) {continue}
+            if slots[j]==std.u64.MAX {return false}
+            moving[j]=true;queue.push(j)
+        }
+    }
+    if queue.len()<2 {return false}
+    let trial=pieces.clone()
+    let mass=0.0;let momentum=0.0
+    for k in queue {
+        let f=pieces[k];let m=fragment_mass_kg(f,catalog)
+        if m<=0.0 {return false}
+        // Existing contact impulses remain authoritative; when their
+        // geometric corrections are blocked by a dry contact chain, the
+        // inelastic normal group velocity conserves projected momentum.
+        mass+=m;momentum+=m*fragment_velocity(goals[k],axis)
+        trial[k]=liquid_dry_canonical(fragment_shift(f,axis,part),ox,oy,oz)
+    }
+    for k in queue {if !liquid_dry_clear(s,p,trial[k],trial,player) {return false}}
+    let v=momentum/mass
+    if !std.f64.is_finite(v) || std.f64.abs(v)>20.0 {return false}
+    for k in queue {
+        let f=trial[k]
+        f.vx=goals[k].vx;f.vy=goals[k].vy;f.vz=goals[k].vz
+        f=fragment_axis_velocity(f,axis,v)
+        pieces[k]=f;goals[k]=f
+    }
+    true
+}
 priv fn liquid_project_dry(s:SeededSession,p:SeededLiquidPatch,mut cubes:Vec<vloodx.contact3d.CubeBody>,player:Option<SeededPlayerState>)->bool {
+    liquid_project_dry_mode(s,p,mut cubes,player,.None)
+}
+priv fn liquid_project_dry_mode(s:SeededSession,p:SeededLiquidPatch,mut cubes:Vec<vloodx.contact3d.CubeBody>,player:Option<SeededPlayerState>,prior:Option<Vec<SeededFragment>>)->bool {
     if s.fragments.pieces.len()==0 {return true}
     let ox=p.bounds.x0.to_f64()*8.0;let oy=p.bounds.y0.to_f64()*8.0;let oz=p.bounds.z0.to_f64()*8.0
     let goals=s.fragments.pieces.clone()
@@ -430,7 +482,8 @@ priv fn liquid_project_dry(s:SeededSession,p:SeededLiquidPatch,mut cubes:Vec<vlo
     let valid=true
     for i in 0..goals.len() {if slots[i]!=std.u64.MAX && !liquid_dry_clear(s,p,goals[i],goals,player) {valid=false;break}}
     if valid {return true}
-    let pieces=s.fragments.pieces.clone()
+    let chain=prior.is_some()
+    let pieces=prior ?? s.fragments.pieces.clone()
     let catalog=vloodx.materials.defaults()
     for i in 0..pieces.len() {
         if slots[i]==std.u64.MAX {continue}
@@ -446,6 +499,10 @@ priv fn liquid_project_dry(s:SeededSession,p:SeededLiquidPatch,mut cubes:Vec<vlo
             for _ in 0..count {
                 let target=liquid_dry_canonical(fragment_shift(q,axis,part),ox,oy,oz)
                 if liquid_dry_clear(s,p,target,pieces,player) {q=target;continue}
+                if chain {
+                    pieces[i]=q
+                    if liquid_dry_push_chain(s,p,mut pieces,mut goals,slots,i,axis,part,player,catalog) {q=pieces[i];continue}
+                }
                 let lo=0.0;let hi=1.0
                 for _ in 0..24 {
                     let mid=(lo+hi)*0.5
@@ -553,15 +610,26 @@ priv fn liquid_step_owner(mut s:SeededSession,mode:u8,player:Option<SeededPlayer
     let failure=if ok {0u8}else{1u8}
     if ok && cubes.len()>0 {
         let converged=false
-        for _ in 0..16 {
+        for iteration in 0..48 {
+            if iteration>=16 && (s.fragments.pieces.len()==0 || !vloodx.particle_fluid.lattice_contact_fallback_admissible(p.fluid,cubes.len())) {break}
+            // Preserve every previously converged trajectory: the
+            // stack-aware solver is only used after the original budget.
+            let prior:Option<Vec<SeededFragment>>=if iteration>=16 {
+                let a=s.fragments.pieces.clone()
+                let ox=b.x0.to_f64()*8.0;let oy=b.y0.to_f64()*8.0;let oz=b.z0.to_f64()*8.0
+                for c in cubes {for i in 0..a.len() {if a[i].id==c.id {a[i]=liquid_dry_pose(a[i],c,ox,oy,oz);break}}}
+                .Some(move a)
+            }else{.None}
             let previous=vloodx.particle_fluid.boundary_centers(p.fluid)
-            let contacts=if delayed {vloodx.particle_fluid.couple_cubes_deferred(mut p.fluid,mut cubes)}
+            let contacts=if iteration>=16 {vloodx.particle_fluid.couple_cubes_lattice_supported_deferred(mut p.fluid,mut cubes,0.5,|x,y,z| {liquid_mask_at(mask,width,depth,height,x,y,z)})}
+                else if delayed {vloodx.particle_fluid.couple_cubes_deferred(mut p.fluid,mut cubes)}
                 else {vloodx.particle_fluid.couple_cubes(mut p.fluid,mut cubes)}
             let .Some(n)=contacts else {ok=false;failure=2;break}
-            if !ice_project_cubes(s,mut p,mut cubes,player) || !liquid_project_dry(s,p,mut cubes,player) {ok=false;failure=6;break}
+            if !ice_project_cubes(s,mut p,mut cubes,player) || !liquid_project_dry_mode(s,p,mut cubes,player,prior) {ok=false;failure=6;break}
             let moved=if delayed {vloodx.particle_fluid.project_static_lattice_deferred(mut p.fluid,previous,0.5,|x,y,z| {liquid_mask_at(mask,width,depth,height,x,y,z)})}
                 else {vloodx.particle_fluid.project_static_lattice(mut p.fluid,previous,0.5,|x,y,z| {liquid_mask_at(mask,width,depth,height,x,y,z)})}
             if n>0 || moved>0 {needs_refresh=true}
+            if iteration>=16 && !delayed && n>0 && moved==0 {vloodx.particle_fluid.refresh_contact_density(mut p.fluid)}
             if !vloodx.particle_fluid.static_lattice_contact_free(p.fluid,0.5,|x,y,z| {liquid_mask_at(mask,width,depth,height,x,y,z)}) {ok=false;failure=3;break}
             let residual=0.0
             let bounds:Option<vloodx.particle_fluid.ParcelCenterBounds>=if mode&4!=0 {vloodx.particle_fluid.parcel_center_bounds(p.fluid)}else{.None}
@@ -1065,4 +1133,37 @@ test "seeded dry pressure projection resolves overlap with reciprocal normal mom
     assert s.fragments.pieces[0].id!=s.fragments.pieces[1].id
     s.liquid=.Some(move p)
     assert seeded_session_save(s).is_some()
+}
+
+test "bounded dry contact chain transfers normal momentum without crossing a fixed wall" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,13,13,10,1) && seeded_session_put(mut s,7,7,6,3)
+    let .Some(root)=seeded_session_get(s,13,13,10) else {assert false;return}
+    assert seeded_fragment_break(mut s,13,13,10,root.id,1.0,0.0,0.0)
+    assert seeded_liquid_patch_open(mut s,b)
+    for i in 0..8 {
+        let f=s.fragments.pieces[i];f.vx=0.0;f.vy=0.0;f.vz=0.0
+        if i==0 {f.x=2.0;f.y=2.0;f.z=3.0}
+        if i==1 {f.x=2.25;f.y=2.0;f.z=3.0}
+        s.fragments.pieces[i]=f
+    }
+    let pieces=s.fragments.pieces.clone();let goals=pieces.clone()
+    goals[0].vx=1.0;goals[1].vy=0.3
+    let slots=[0u64,1,2,3,4,5,6,7]
+    let catalog=vloodx.materials.defaults()
+    let .Some(p)=s.liquid else {assert false;return}
+    assert liquid_dry_push_chain(s,p,mut pieces,mut goals,slots,0,0,0.03125,.None,catalog)
+    assert pieces[0].x==2.03125 && pieces[1].x==2.28125
+    assert pieces[0].vx==0.5 && pieces[1].vx==0.5 && pieces[1].vy==0.3
+    assert liquid_dry_clear(s,p,pieces[0],pieces,.None) && liquid_dry_clear(s,p,pieces[1],pieces,.None)
+    // A wall exactly at the original second piece's outer face prevents
+    // the whole proposed chain translation; no candidate pose changes.
+    assert seeded_session_put(mut s,5,4,6,1)
+    let .Some(q)=s.liquid else {assert false;return}
+    let blocked=s.fragments.pieces.clone();let trial=blocked.clone()
+    trial[0].vx=1.0
+    let before=std.json.encode(blocked);let targets=std.json.encode(trial)
+    assert !liquid_dry_push_chain(s,q,mut blocked,mut trial,slots,0,0,0.03125,.None,catalog)
+    assert std.json.encode(blocked)==before && std.json.encode(trial)==targets
 }

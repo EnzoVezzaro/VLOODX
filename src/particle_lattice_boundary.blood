@@ -86,6 +86,69 @@ pub fn project_static_lattice_deferred(mut f:Fluid,previous:Vec<Vec3>,pitch:f64,
     hits
 }
 
+// Active static support on an axis-aligned sphere/box contact. Only
+// admit zero normal velocity and an actual wall immediately behind the
+// parcel; the wall supplies the reaction, so geometric correction belongs
+// to the solid, not the parcel. All free/oblique contacts use the existing
+// reciprocal solver. This bounded fallback is used only after the normal
+// coupled iteration has failed to reach its residual.
+priv fn lattice_supported_pair(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>,i:u64,j:u64,pitch:f64,solid:(i64,i64,i64)->bool from {solid})->bool {
+    let pos=f.positions[i];let vel=f.velocities[i];let center=cubes[j].body.position;let r=cubes[j].body.radius
+    let d=[pos.x-center.x,pos.y-center.y,pos.z-center.z]
+    let v=[vel.x,vel.y,vel.z]
+    let axis=3u64
+    for k in 0..3 {
+        if std.f64.abs(d[k])>r {
+            if axis!=3 || std.f64.abs(d[k])>=r+f.radius {return false}
+            axis=k
+        }
+    }
+    if axis==3 || std.f64.abs(v[axis])>0.000001 {return false}
+    let outward=if d[axis]>0.0 {1.0}else{-1.0}
+    let q=lattice_axis(pos,axis,outward*0.0000001)
+    if q.x>=f.radius && q.y>=f.radius && q.z>=f.radius && q.x<=f.bounds.x-f.radius && q.y<=f.bounds.y-f.radius && q.z<=f.bounds.z-f.radius && !lattice_blocked(q,f.radius,pitch,solid) {return false}
+    let .Some(body)=vloodx.contact3d.sphere(vloodx.contact3d.v(pos.x,pos.y,pos.z),vloodx.contact3d.v(vel.x,vel.y,vel.z),f.radius,f.volume*1000.0) else {return false}
+    body.inv_mass=0.0;body.inv_inertia=0.0
+    let .Some(hit)=vloodx.contact3d.sphere_cube(body,cubes[j],0.0,0.0) else {return false}
+    cubes[j]=move hit.cube
+    true
+}
+pub fn lattice_contact_fallback_admissible(f:Fluid,cubes:u64)->bool {
+    cubes>0 && cubes<=256 && f.positions.len()<=liquid_capacity()
+}
+// Union of current candidate support boxes. Expand monotonically after
+// every actual contact so an earlier cube move cannot hide a later pair.
+// A small local-metre rounding margin keeps exact touching cases admitted.
+priv fn lattice_contact_bounds_extend(mut low:Vec3,mut high:Vec3,c:vloodx.contact3d.CubeBody,radius:f64) {
+    let p=c.body.position;let reach=c.body.radius+radius+0.0000001
+    low=vec(std.num.min(low.x,p.x-reach),std.num.min(low.y,p.y-reach),std.num.min(low.z,p.z-reach))
+    high=vec(std.num.max(high.x,p.x+reach),std.num.max(high.y,p.y+reach),std.num.max(high.z,p.z+reach))
+}
+pub fn couple_cubes_lattice_supported_deferred(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>,pitch:f64,solid:(i64,i64,i64)->bool from {solid})->Option<u64> {
+    if !lattice_contact_fallback_admissible(f,cubes.len()) || !static_lattice_contact_free(f,pitch,|x,y,z| {solid(x,y,z)}) {return .None}
+    let contacts=0u64;let mass=f.volume*1000.0
+    // Fallback only: retain exact deterministic pair order. The full
+    // patch may be large, but only parcels inside the conservative union
+    // consume the bounded narrow-phase candidate budget.
+    for _ in 0..2 {
+        let low=vec(1000000.0,1000000.0,1000000.0);let high=vec(-1000000.0,-1000000.0,-1000000.0)
+        for cube in cubes {lattice_contact_bounds_extend(mut low,mut high,cube,f.radius)}
+        let candidates=0u64
+        for i in 0..f.positions.len() {
+            let p=f.positions[i]
+            if p.x<low.x || p.y<low.y || p.z<low.z || p.x>high.x || p.y>high.y || p.z>high.z {continue}
+            if candidates>4096-cubes.len() {return .None}
+            candidates+=cubes.len()
+            for j in 0..cubes.len() {
+                if lattice_supported_pair(mut f,mut cubes,i,j,pitch,|x,y,z| {solid(x,y,z)}) || couple_pair(mut f,mut cubes,i,j,mass) {
+                    contacts+=1;lattice_contact_bounds_extend(mut low,mut high,cubes[j],f.radius)
+                }
+            }
+        }
+    }
+    .Some(contacts)
+}
+
 test "native water flows through an ordinary voxel aperture and not a solid wall" {
     let .Some(f)=new(vec(3.0,2.0,2.0),0.25) else {assert false;return}
     // A wall at x=1.5..2.0; open the bottom two grid rows in the
@@ -187,4 +250,54 @@ pub fn parcel_box_bounds_contact(f:Fluid,b:ParcelCenterBounds,x:f64,y:f64,z:f64,
     let dy=if b.hi.y<y {b.hi.y-y}else if b.lo.y>y+edge {b.lo.y-(y+edge)}else{0.0}
     let dz=if b.hi.z<z {b.hi.z-z}else if b.lo.z>z+edge {b.lo.z-(z+edge)}else{0.0}
     dx*dx+dy*dy+dz*dz<f.radius*f.radius
+}
+
+test "axis contact uses actual static reaction only when the water parcel is supported" {
+    let .Some(f)=new(vec(2.0,2.0,2.0),0.25) else {assert false;return}
+    let center=vec(0.75,0.75,0.5+f.radius)
+    assert add(mut f,center,vec(0.0,0.0,0.0))
+    let .Some(c)=vloodx.contact3d.dry_cube_body(9,8,vloodx.contact3d.v(0.75,0.75,0.75),vloodx.contact3d.v(0.0,0.0,-1.0),0.25,1300.0) else {assert false;return}
+    let cubes:Vec<vloodx.contact3d.CubeBody>=[vloodx.contact3d.copy_cube(c)]
+    let floor:fn(i64,i64,i64)->bool={_x,_y,z=>z==0}
+    assert static_lattice_contact_free(f,0.5,|x,y,z| {floor(x,y,z)})
+    assert lattice_supported_pair(mut f,mut cubes,0,0,0.5,|x,y,z| {floor(x,y,z)})
+    assert f.positions[0].z==center.z && f.velocities[0].z==0.0
+    assert std.f64.abs(cubes[0].body.position.z-(center.z+f.radius+0.125))<0.000000000001
+    assert std.f64.abs(cubes[0].body.velocity.z)<0.000000000001
+    let free:Vec<vloodx.contact3d.CubeBody>=[vloodx.contact3d.copy_cube(c)]
+    assert !lattice_supported_pair(mut f,mut free,0,0,0.5,|_x,_y,_z| {false})
+    assert couple_pair(mut f,mut free,0,0,f.volume*1000.0)
+    assert f.positions[0].z<center.z && f.velocities[0].z<0.0
+    assert std.f64.abs(f.velocities[0].z*(f.volume*1000.0)+free[0].body.velocity.z/free[0].body.inv_mass+1.0/c.body.inv_mass)<0.000000000001
+    assert !lattice_contact_fallback_admissible(f,257) && !lattice_contact_fallback_admissible(f,0)
+}
+
+
+test "bounded static-support fallback excludes distant parcels without changing exhaustive contact order" {
+    let .Some(f)=new(vec(8.0,8.0,8.0),0.25) else {assert false;return}
+    let floor:fn(i64,i64,i64)->bool={_x,_y,z=>z==0}
+    assert add(mut f,vec(0.75,0.75,0.5+f.radius),vec(0.0,0.0,0.0))
+    for i in 0..600 {
+        assert add(mut f,vec(2.0+(i%15).to_f64()*0.25,2.0+((i/15)%10).to_f64()*0.25,2.0+(i/150).to_f64()*0.25),vec(0.0,0.0,0.0))
+    }
+    let .Some(reference)=restore_checkpoint(checkpoint(f)) else {assert false;return}
+    let cubes:Vec<vloodx.contact3d.CubeBody>=[]
+    let expected:Vec<vloodx.contact3d.CubeBody>=[]
+    for i in 0..8 {
+        let .Some(c)=vloodx.contact3d.dry_cube_body(i+1,8,vloodx.contact3d.v(0.75,0.75,0.75+0.25*i.to_f64()),vloodx.contact3d.v(0.0,0.0,-1.0),0.25,1300.0) else {assert false;return}
+        expected.push(vloodx.contact3d.copy_cube(c));cubes.push(move c)
+    }
+    let touches=0u64;let mass=f.volume*1000.0
+    for _ in 0..2 {for i in 0..reference.positions.len() {for j in 0..expected.len() {
+        if lattice_supported_pair(mut reference,mut expected,i,j,0.5,|x,y,z| {floor(x,y,z)}) || couple_pair(mut reference,mut expected,i,j,mass) {touches+=1}
+    }}}
+    assert f.positions.len()*cubes.len()>4096 && touches>0
+    let result=couple_cubes_lattice_supported_deferred(mut f,mut cubes,0.5,|x,y,z| {floor(x,y,z)})
+    assert result==.Some(touches)
+    assert std.json.encode(checkpoint(f))==std.json.encode(checkpoint(reference))
+    for i in 0..cubes.len() {
+        let a=cubes[i].body;let b=expected[i].body
+        assert a.position.x==b.position.x && a.position.y==b.position.y && a.position.z==b.position.z
+        assert a.velocity.x==b.velocity.x && a.velocity.y==b.velocity.y && a.velocity.z==b.velocity.z
+    }
 }
