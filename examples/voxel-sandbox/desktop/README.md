@@ -13,6 +13,8 @@ Alternatively set BLOOD to an absolute compiler path. Rebuild after source chang
 
 ## Play Coral Reach
 
+The illustrated title uses native Blood drawing routines and two 960 × 540 buffers (about 3.96 MiB together) outside benchmark mode. Intro motion, replay and menu selection do not advance the world. The static scene is composed once, then reused on selection changes. Mouse hit areas and keyboard focus use the same seven rows. Click Replay Intro to watch the 3.24-second opening again.
+
 Press Enter to skip the opening, then Play. Move with WASD, sprint with Shift, jump with Space and look with the mouse. Hold the left button over a block within six metres to mine. Change slots with 1–9 or the wheel and place with the right button. Craft a quarry pick with C after collecting two stone and one wood. Alternatively collect quartz at the market, pier and headland. E opens inventory. Escape opens the pause menu and releases the mouse. Use arrows and Enter or click. Save World overwrites the single native slot at ~/.tidefall-coral-v1.json. Load World replaces the in-memory session. Quit does not autosave. Reference saves are separate.
 
 The current map is one 48 × 36 × 18 grid at 0.5 m per cell. No streaming, multiplayer or procedural-world qualification here. Collision samples the world one way. The character is not a dynamic rigid body. The world advances at 30 Hz and player movement at 120 Hz. A gap of a second or longer suspends catch-up. Title art is a procedural illustration, separate from game physics. The nine-slot bar exposes a subset of collected materials. The GameController path and contact sound cues require device testing.
