@@ -1,0 +1,349 @@
+namespace vloodx.chunks
+
+// Bounded ordinary fractured stone in the same seeded session. The coarse
+// lattice owns intact cells; a retired cell transfers its entire volume to
+// independent metric axis-aligned children. The ID namespace is disjoint
+// from coarse allocation. Active resident pieces use 120 Hz gravity and
+// swept axis contact; nonresident pieces retain position and velocity.
+pub const FRAGMENT_BASE:u64=9223372036854775808
+priv const FRAGMENT_LIMIT:u64=256
+@derive(Copy,std.Json)
+pub struct SeededFragment {
+    pub id:u64
+    pub root:u64
+    pub parent:u64
+    pub material:u8
+    // Edge in 1/16 m units: 4, 2 or 1 for 25, 12.5 or 6.25 cm.
+    pub units:u64
+    // Lower corner of the actual collider and velocity in SI units.
+    pub x:f64
+    pub y:f64
+    pub z:f64
+    pub vx:f64
+    pub vy:f64
+    pub vz:f64
+}
+@derive(Copy,std.Json)
+priv struct FragmentRoot {
+    id:u64
+    material:u8
+    x:u64
+    y:u64
+    z:u64
+}
+@derive(std.Json)
+pub struct SeededFragmentState {
+    priv next:u64
+    priv ticks:u64
+    priv roots:Vec<FragmentRoot>
+    priv pieces:Vec<SeededFragment>
+}
+priv fn fragment_empty()->SeededFragmentState {
+    SeededFragmentState{next:1,ticks:0,roots:[],pieces:[]}
+}
+priv fn fragment_copy(a:SeededFragmentState)->SeededFragmentState {
+    SeededFragmentState{next:a.next,ticks:a.ticks,roots:a.roots.clone(),pieces:a.pieces.clone()}
+}
+pub fn seeded_fragment_count(s:SeededSession)->u64 {s.fragments.pieces.len()}
+pub fn seeded_fragment(s:SeededSession,i:u64)->Option<SeededFragment> {
+    if i>=s.fragments.pieces.len() {return .None}
+    .Some(s.fragments.pieces[i])
+}
+pub fn seeded_fragment_edge(f:SeededFragment)->f64 {f.units.to_f64()/16.0}
+pub fn fragment_material(m:u8)->bool {m==1 || m==4 || m==5 || m==6 || m==9 || m==10 || m==12}
+priv fn fragment_root_volume(f:SeededFragment)->u64 {f.units*f.units*f.units}
+priv fn fragment_hits_box(f:SeededFragment,x:f64,y:f64,z:f64,w:f64,d:f64,h:f64)->bool {
+    let e=seeded_fragment_edge(f)
+    f.x<x+w && f.x+e>x && f.y<y+d && f.y+e>y && f.z<z+h && f.z+e>z
+}
+pub fn seeded_fragments_overlap(s:SeededSession,x:f64,y:f64,z:f64,w:f64,d:f64,h:f64)->bool {
+    for f in s.fragments.pieces {if fragment_hits_box(f,x,y,z,w,d,h) {return true}}
+    false
+}
+priv fn fragment_cell_overlap(s:SeededSession,x:u64,y:u64,z:u64)->bool {
+    seeded_fragments_overlap(s,x.to_f64()*0.5,y.to_f64()*0.5,z.to_f64()*0.5,0.5,0.5,0.5)
+}
+priv fn fragment_valid(w:World,f:SeededFragment)->bool {
+    let e=seeded_fragment_edge(f)
+    (f.units==1 || f.units==2 || f.units==4) && fragment_material(f.material) &&
+        std.f64.is_finite(f.x) && std.f64.is_finite(f.y) && std.f64.is_finite(f.z) &&
+        f.x>=0.0 && f.y>=0.0 && f.z>=0.0 && f.x+e<=w.width.to_f64()*0.5 &&
+        f.y+e<=w.depth.to_f64()*0.5 && f.z+e<=w.height.to_f64()*0.5 &&
+        std.f64.abs(f.vx)<=20.0 && std.f64.abs(f.vy)<=20.0 && std.f64.abs(f.vz)<=20.0
+}
+priv fn fragment_resident(w:World,f:SeededFragment)->bool {
+    if !fragment_valid(w,f) {return false}
+    let e=seeded_fragment_edge(f)
+    for z in (f.z*2.0).floor().to_u64()..((f.z+e)*2.0).ceil().to_u64() {
+        for y in (f.y*2.0).floor().to_u64()..((f.y+e)*2.0).ceil().to_u64() {
+            for x in (f.x*2.0).floor().to_u64()..((f.x+e)*2.0).ceil().to_u64() {
+                if get(w,x,y,z).is_none() {return false}
+            }
+        }
+    }
+    true
+}
+priv fn fragment_coarse_clear(s:SeededSession,f:SeededFragment)->bool {
+    if !fragment_valid(s.world,f) {return false}
+    let e=seeded_fragment_edge(f)
+    for z in (f.z*2.0).floor().to_u64()..((f.z+e)*2.0).ceil().to_u64() {
+        for y in (f.y*2.0).floor().to_u64()..((f.y+e)*2.0).ceil().to_u64() {
+            for x in (f.x*2.0).floor().to_u64()..((f.x+e)*2.0).ceil().to_u64() {
+                let .Some(c)=get(s.world,x,y,z) else {return false}
+                // Mineral fragments can sink through a liquid cell. This
+                // bounded contact path does not claim reciprocal flow.
+                if c.material!=0 && c.material!=3 {
+                    let top=(z+1).to_f64()*0.5-if c.material==8 {seeded_session_depression(s,x,y,z)}else{0.0}
+                    if f.z<top {return false}
+                }
+            }
+        }
+    }
+    true
+}
+priv fn fragment_clear(s:SeededSession,f:SeededFragment,player:Option<SeededPlayerState>)->bool {
+    if !fragment_coarse_clear(s,f) {return false}
+    let e=seeded_fragment_edge(f)
+    for q in s.fragments.pieces {
+        if q.id!=f.id && fragment_hits_box(q,f.x,f.y,f.z,e,e,e) {return false}
+    }
+    if player is .Some(p) {
+        if fragment_hits_box(f,p.x-0.28,p.y-0.28,p.z,0.56,0.56,1.8) {return false}
+    }
+    true
+}
+priv fn fragment_same(a:SeededFragment,b:SeededFragment)->bool {
+    a.x==b.x && a.y==b.y && a.z==b.z && a.vx==b.vx && a.vy==b.vy && a.vz==b.vz
+}
+priv fn fragment_shift(f:SeededFragment,axis:u64,d:f64)->SeededFragment {
+    SeededFragment{id:f.id,root:f.root,parent:f.parent,material:f.material,units:f.units,
+        x:f.x+(if axis==0 {d}else{0.0}),y:f.y+(if axis==1 {d}else{0.0}),z:f.z+(if axis==2 {d}else{0.0}),vx:f.vx,vy:f.vy,vz:f.vz}
+}
+priv fn fragment_velocity(f:SeededFragment,axis:u64)->f64 {
+    if axis==0 {f.vx}else if axis==1 {f.vy}else{f.vz}
+}
+priv fn fragment_stop(f:SeededFragment,axis:u64)->SeededFragment {
+    SeededFragment{id:f.id,root:f.root,parent:f.parent,material:f.material,units:f.units,x:f.x,y:f.y,z:f.z,
+        vx:if axis==0 {0.0}else{f.vx},vy:if axis==1 {0.0}else{f.vy},vz:if axis==2 {0.0}else{f.vz}}
+}
+// Sweep in increments smaller than half the moving piece's own edge;
+// a positive-volume obstacle cannot be passed between two clear samples.
+priv fn fragment_sweep(s:SeededSession,mut f:SeededFragment,axis:u64,player:Option<SeededPlayerState>)->bool {
+    let delta=fragment_velocity(f,axis)/120.0
+    if delta==0.0 {return true}
+    let count=std.num.max(1u64,(std.f64.abs(delta)/(seeded_fragment_edge(f)*0.5)).ceil().to_u64())
+    let part=delta/count.to_f64()
+    for _ in 0..count {
+        let q=fragment_shift(f,axis,part)
+        if fragment_clear(s,q,player) {f=q;continue}
+        let lo=0.0;let hi=1.0
+        for _ in 0..24 {
+            let mid=(lo+hi)*0.5
+            if fragment_clear(s,fragment_shift(f,axis,part*mid),player) {lo=mid}else{hi=mid}
+        }
+        f=fragment_stop(fragment_shift(f,axis,part*lo),axis)
+        return false
+    }
+    true
+}
+priv fn fragment_piece_id(next:u64)->u64 {FRAGMENT_BASE+next}
+priv fn fragment_children(parent:SeededFragment,next:u64,nx:f64,ny:f64,nz:f64)->Vec<SeededFragment> {
+    let children:Vec<SeededFragment>=Vec.with_capacity(8)
+    let units=parent.units/2
+    let e=units.to_f64()/16.0
+    // Ordinary mining supplies a bounded external separation impulse.
+    // Opposite octants receive opposite deviations; the common outward
+    // component is tool work, not spontaneous energy/momentum creation.
+    for i in 0..8 {
+        let a=i%2;let b=i/2%2;let c=i/4
+        let sx=if a==0 {-0.32}else{0.32}
+        let sy=if b==0 {-0.32}else{0.32}
+        let sz=if c==0 {-0.32}else{0.32}
+        children.push(SeededFragment{id:fragment_piece_id(next+i),root:parent.root,parent:parent.id,material:parent.material,units,
+            x:parent.x+a.to_f64()*e,y:parent.y+b.to_f64()*e,z:parent.z+c.to_f64()*e,
+            vx:std.num.max(-20.0,std.num.min(20.0,parent.vx+nx*0.6+sx)),
+            vy:std.num.max(-20.0,std.num.min(20.0,parent.vy+ny*0.6+sy)),
+            vz:std.num.max(-20.0,std.num.min(20.0,parent.vz+nz*0.6+sz))})
+    }
+    move children
+}
+pub fn seeded_fragment_break(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,nx:f64,ny:f64,nz:f64)->bool {
+    if id==0 || (id<FRAGMENT_BASE && z==0) || s.world.dirty_version>=9223372036854775807 || s.fragments.next>9223372036854775799 ||
+        !(std.f64.abs(nx)+std.f64.abs(ny)+std.f64.abs(nz)==1.0) {return false}
+    let slot=FRAGMENT_LIMIT
+    if id>=FRAGMENT_BASE {
+        for i in 0..s.fragments.pieces.len() {if s.fragments.pieces[i].id==id {slot=i;break}}
+        if slot==FRAGMENT_LIMIT || s.fragments.pieces.len()+7>FRAGMENT_LIMIT {return false}
+        let f=s.fragments.pieces[slot]
+        if f.units<=1 || !fragment_resident(s.world,f) {return false}
+        let pieces=fragment_children(f,s.fragments.next,nx,ny,nz)
+        let _=s.fragments.pieces.swap_remove(slot) ?? f
+        for p in pieces {s.fragments.pieces.push(p)}
+        s.fragments.next+=8;s.world.dirty_version+=1
+    }else {
+        if s.fragments.pieces.len()+8>FRAGMENT_LIMIT || s.fragments.roots.len()>=FRAGMENT_LIMIT/8 {return false}
+        let .Some(c)=get(s.world,x,y,z) else {return false}
+        // This first dry-mineral authority has no fragment heat or
+        // moisture transport; reject a wet/hot cell without mutation.
+        if c.id!=id || !fragment_material(c.material) || c.heat_mj!=0 || c.moisture_mg!=0 {return false}
+        let parent=SeededFragment{id,root:id,parent:0,material:c.material,units:8,x:x.to_f64()*0.5,y:y.to_f64()*0.5,z:z.to_f64()*0.5,vx:0.0,vy:0.0,vz:0.0}
+        let pieces=fragment_children(parent,s.fragments.next,nx,ny,nz)
+        if !erase(mut s.world,x,y,z) {return false}
+        s.fragments.roots.push(FragmentRoot{id,material:c.material,x,y,z})
+        for p in pieces {s.fragments.pieces.push(p)}
+        s.fragments.next+=8
+    }
+    s.rock_idle=.None;s.rgb_hint=.None;s.rgb_cache=.None
+    true
+}
+// An explicit game inventory transfer, never part of the mining action.
+// All fragments from one original 0.5m cell must still be accessible to
+// collect a full block's material. The caller checks its inventory capacity.
+pub fn seeded_fragment_collect_root(mut s:SeededSession,id:u64,px:f64,py:f64,pz:f64,reach:f64)->Option<u8> {
+    if id<FRAGMENT_BASE || !std.f64.is_finite(px) || !std.f64.is_finite(py) || !std.f64.is_finite(pz) ||
+        !std.f64.is_finite(reach) || reach<=0.0 || reach>6.0 || s.world.dirty_version>=9223372036854775807 {return .None}
+    let root=0u64;let material=0u8
+    for f in s.fragments.pieces {if f.id==id {root=f.root;material=f.material;break}}
+    if root==0 {return .None}
+    let total=0u64
+    let keep:Vec<SeededFragment>=[]
+    for f in s.fragments.pieces {
+        if f.root!=root {keep.push(f);continue}
+        let e=seeded_fragment_edge(f)*0.5
+        let dx=f.x+e-px;let dy=f.y+e-py;let dz=f.z+e-pz
+        if !fragment_resident(s.world,f) || dx*dx+dy*dy+dz*dz>reach*reach || f.material!=material {return .None}
+        total+=fragment_root_volume(f)
+    }
+    if total!=512 {return .None}
+    let roots:Vec<FragmentRoot>=[]
+    for r in s.fragments.roots {if r.id!=root {roots.push(r)}}
+    if roots.len()+1!=s.fragments.roots.len() {return .None}
+    s.fragments.roots=move roots;s.fragments.pieces=move keep
+    s.world.dirty_version+=1;s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
+    .Some(material)
+}
+pub fn seeded_fragment_step(mut s:SeededSession,player:Option<SeededPlayerState>)->bool {
+    seeded_fragment_step_gravity(mut s,player,9.81)
+}
+pub fn seeded_fragment_step_gravity(mut s:SeededSession,player:Option<SeededPlayerState>,gravity_m_s2:f64)->bool {
+    if !std.f64.is_finite(gravity_m_s2) || gravity_m_s2<0.0 || gravity_m_s2>100.0 {return false}
+    if s.fragments.pieces.len()==0 {return true}
+    if s.fragments.ticks==std.u64.MAX || s.world.dirty_version>=9223372036854775807 {return false}
+    let changed=false
+    for i in 0..s.fragments.pieces.len() {
+        let old=s.fragments.pieces[i]
+        if !fragment_resident(s.world,old) {continue}
+        let f=old
+        f.vz=std.num.max(-20.0,f.vz-gravity_m_s2/120.0)
+        let _=fragment_sweep(s,mut f,0,player)
+        let _=fragment_sweep(s,mut f,1,player)
+        let free=fragment_sweep(s,mut f,2,player)
+        if !free && old.vz<=0.0 {
+            // Bounded dissipative support friction for an ordinary game
+            // material. No angular/restitution solver claim here.
+            f.vx*=0.85;f.vy*=0.85
+            if std.f64.abs(f.vx)<0.001 {f.vx=0.0}
+            if std.f64.abs(f.vy)<0.001 {f.vy=0.0}
+        }
+        if !fragment_same(f,old) {changed=true;s.fragments.pieces[i]=f}
+    }
+    s.fragments.ticks+=1
+    if changed {s.world.dirty_version+=1;s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None}
+    true
+}
+@derive(std.Json)
+pub struct SeededFragmentStats {
+    pub roots:u64
+    pub pieces:u64
+    pub volume_units:u64
+    pub volume_m3:f64
+    pub mass_kg:f64
+    pub ticks:u64
+}
+pub fn seeded_fragment_stats(s:SeededSession)->SeededFragmentStats {
+    let units=0u64;let mass=0.0
+    let catalog=vloodx.materials.defaults()
+    for f in s.fragments.pieces {
+        units+=fragment_root_volume(f)
+        if catalog.get(f.material.to_u16()) is .Some(m) {mass+=fragment_root_volume(f).to_f64()/4096.0*m.density_g_m3.to_f64()/1000.0}
+    }
+    SeededFragmentStats{roots:s.fragments.roots.len(),pieces:s.fragments.pieces.len(),volume_units:units,
+        volume_m3:units.to_f64()/4096.0,mass_kg:mass,ticks:s.fragments.ticks}
+}
+priv fn fragment_state_valid(s:SeededSession)->bool {
+    let a=s.fragments
+    if a.pieces.len()>FRAGMENT_LIMIT || a.roots.len()>FRAGMENT_LIMIT/8 || a.next<1 || a.next>9223372036854775807 {return false}
+    if a.pieces.len()==0 {return a.roots.len()==0 && (a.next>1 || a.ticks==0)}
+    for i in 0..a.roots.len() {
+        let r=a.roots[i]
+        if r.id==0 || r.id>=s.world.next_id || !fragment_material(r.material) || !in_bounds(s.world,r.x,r.y,r.z) {return false}
+        if get(s.world,r.x,r.y,r.z) is .Some(c) {if c.id==r.id {return false}}
+        for j in 0..i {if a.roots[j].id==r.id {return false}}
+        let total=0u64
+        for f in a.pieces {if f.root==r.id {if f.material!=r.material {return false};total+=fragment_root_volume(f)}}
+        if total!=512 {return false}
+    }
+    for i in 0..a.pieces.len() {
+        let f=a.pieces[i]
+        if f.id<FRAGMENT_BASE || f.id>=fragment_piece_id(a.next) || !fragment_valid(s.world,f) || f.parent>=f.id || f.root>f.parent {return false}
+        let known=false
+        for r in a.roots {if r.id==f.root {known=true;break}}
+        if !known || (f.parent!=f.root && f.parent<FRAGMENT_BASE) {return false}
+        if fragment_resident(s.world,f) && !fragment_coarse_clear(s,f) {return false}
+        let e=seeded_fragment_edge(f)
+        for j in 0..i {
+            let g=a.pieces[j]
+            if g.id==f.id || fragment_hits_box(g,f.x,f.y,f.z,e,e,e) {return false}
+        }
+    }
+    true
+}
+
+// Dormant pieces are saved but not rendered as authoritative matter in an
+// unavailable page. Visible pieces fit within the current resident window.
+pub fn seeded_fragment_visible(s:SeededSession,i:u64)->Option<SeededFragment> {
+    let .Some(f)=seeded_fragment(s,i) else {return .None}
+    let .Some(b)=s.world.window else {return .None}
+    let e=seeded_fragment_edge(f)
+    if f.x<b.x0.to_f64()*8.0 || f.y<b.y0.to_f64()*8.0 || f.z<b.z0.to_f64()*8.0 ||
+       f.x+e>(b.x1+1).to_f64()*8.0 || f.y+e>(b.y1+1).to_f64()*8.0 || f.z+e>(b.z1+1).to_f64()*8.0 {return .None}
+    .Some(f)
+}
+
+test "native fractured mineral falls, conserves all volume and restores smaller pieces" {
+    let r=TerrainRecipe{version:1,seed:7,width:16,depth:16,height:16}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,b,1) else {assert false;return}
+    for z in 0..16 {for y in 0..16 {for x in 0..16 {
+        if seeded_session_get(s,x,y,z) is .Some(c) {if c.material!=0 {assert seeded_session_erase(mut s,x,y,z)}}
+    }}}
+    for y in 0..16 {for x in 0..16 {assert seeded_session_put(mut s,x,y,0,1)}}
+    assert seeded_session_put(mut s,8,8,6,1)
+    let .Some(c)=seeded_session_get(s,8,8,6) else {assert false;return}
+    assert seeded_fragment_break(mut s,8,8,6,c.id,1.0,0.0,0.0)
+    let a=seeded_fragment_stats(s)
+    assert a.pieces==8 && a.volume_units==512 && a.volume_m3==0.125
+    let .Some(f)=seeded_fragment(s,0) else {assert false;return}
+    assert seeded_fragment_break(mut s,8,8,6,f.id,1.0,0.0,0.0)
+    let b=seeded_fragment_stats(s)
+    assert b.pieces==15 && b.volume_units==512 && std.f64.abs(b.mass_kg-a.mass_kg)<0.000000001
+    let lowest=100.0
+    for _ in 0..240 {assert seeded_fragment_step(mut s,.None)}
+    for i in 0..seeded_fragment_count(s) {
+        let .Some(piece)=seeded_fragment(s,i) else {assert false;return}
+        lowest=std.num.min(lowest,piece.z)
+        assert piece.z>=0.5 && piece.z<3.5
+    }
+    assert lowest<0.501 && fragment_state_valid(s)
+    let .Some(save)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(save.clone()) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(save)
+    assert seeded_fragment_stats(copy).volume_units==512
+    let .Some(piece)=seeded_fragment(copy,0) else {assert false;return}
+    assert seeded_fragment_collect_root(mut copy,piece.id,0.0,0.0,0.0,0.2).is_none()
+    assert seeded_fragment_collect_root(mut copy,piece.id,4.0,4.0,1.0,6.0)==.Some(1u8)
+    assert seeded_fragment_count(copy)==0 && fragment_state_valid(copy)
+    let .Some(collected)=seeded_session_save(copy) else {assert false;return}
+    let .Some(restored)=seeded_session_load(collected.clone()) else {assert false;return}
+    assert seeded_session_save(restored)==.Some(collected)
+}

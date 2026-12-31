@@ -1,0 +1,100 @@
+namespace vloodx.chunks
+
+// Resident connected wood and foliage. The first support transaction
+// translates an unsupported assembly downward as one coarse lattice
+// shape. This is not yet the continuous angular, bonded-body solver.
+priv fn organic_material(m:u8)->bool {m==11 || m==12}
+pub fn seeded_organic_relax(mut s:SeededSession,gravity_m_s2:f64,player:Option<SeededPlayerState>)->Option<u64> {
+    if !std.f64.is_finite(gravity_m_s2) || gravity_m_s2<0.0 || gravity_m_s2>100.0 {return .None}
+    if gravity_m_s2==0.0 {return .Some(0u64)}
+    let all:Vec<u64>=[]
+    // Stable order; no world-sized traversal, only the resident chunks.
+    let keys=s.world.chunks.keys();keys.sort()
+    for key in keys {
+        let .Some(c)=s.world.chunks.get_view(key) else {return .None}
+        for i in 0..CHUNK_CELLS {
+            if organic_material(c.cells[i].material) {
+                let (x,y,z)=local_coordinates(s.world,key,i)
+                all.push(linear_key(s.world,x,y,z))
+            }
+        }
+    }
+    if all.len()==0 {return .Some(0u64)}
+    all.sort()
+    let seen:Map<u64,bool>=Map.new()
+    let candidates:Vec<u64>=[]
+    for first in all {
+        if seen.contains(first) {continue}
+        let queue:Vec<u64>=[first]
+        seen.insert(first,true)
+        let cursor=0u64;let blocked=false
+        while cursor<queue.len() {
+            let key=queue[cursor];cursor+=1
+            let p=rock_xyz(s.world,key)
+            let x=p[0];let y=p[1];let z=p[2]
+            if z==0 {blocked=true}
+            for face in 0..6 {
+                if (face==0 && x==0)||(face==1 && x+1==s.world.width)||(face==2 && y==0)||(face==3 && y+1==s.world.depth)||(face==4 && z==0)||(face==5 && z+1==s.world.height) {continue}
+                let nx=if face==0 {x-1}else if face==1 {x+1}else{x}
+                let ny=if face==2 {y-1}else if face==3 {y+1}else{y}
+                let nz=if face==4 {z-1}else if face==5 {z+1}else{z}
+                let .Some(c)=get(s.world,nx,ny,nz) else {blocked=true;continue}
+                if organic_material(c.material) {
+                    let k=linear_key(s.world,nx,ny,nz)
+                    if !seen.contains(k) {
+                        if queue.len()>=4096 {return .None}
+                        seen.insert(k,true);queue.push(k)
+                    }
+                }else if face==4 && c.material!=0 {blocked=true}
+            }
+            if z>0 {
+                if fragment_cell_overlap(s,x,y,z-1) {blocked=true}
+                if player is .Some(b) {
+                    let a=x.to_f64()*0.5;let d=y.to_f64()*0.5;let h=(z-1).to_f64()*0.5
+                    if b.x-0.28<a+0.5 && b.x+0.28>a && b.y-0.28<d+0.5 && b.y+0.28>d && b.z<h+0.5 && b.z+1.8>h {blocked=true}
+                }
+            }
+        }
+        if !blocked {for key in queue {candidates.push(key)}}
+    }
+    if candidates.len()==0 {return .Some(0u64)}
+    if s.world.dirty_version>9223372036854775807u64-candidates.len()*2 {return .None}
+    candidates.sort()
+    let .Some(staged)=seeded_stage_copy(s.world) else {return .None}
+    let heat=staged.heat_resident_mj;let water=staged.moisture_resident_mg;let occupied=staged.occupied;let next=staged.next_id
+    for key in candidates {
+        let p=rock_xyz(staged,key)
+        if !move_cell(mut staged,p[0],p[1],p[2],p[0],p[1],p[2]-1) {return .None}
+    }
+    if staged.heat_resident_mj!=heat || staged.moisture_resident_mg!=water || staged.occupied!=occupied || staged.next_id!=next {return .None}
+    let moved=candidates.len()
+    s.world=move staged
+    s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
+    .Some(moved)
+}
+
+test "cut tree conserves wood and foliage IDs, no motion in a zero field" {
+    let r=TerrainRecipe{version:1,seed:7,width:16,depth:16,height:16}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,b,1) else {assert false;return}
+    for z in 0..16 {for y in 0..16 {for x in 0..16 {
+        if seeded_session_get(s,x,y,z) is .Some(c) {if c.material!=0 {assert seeded_session_erase(mut s,x,y,z)}}
+    }}}
+    assert seeded_session_put(mut s,7,7,0,8)
+    assert seeded_session_put(mut s,7,7,1,12)
+    assert seeded_session_put(mut s,7,7,2,12)
+    assert seeded_session_put(mut s,7,7,3,12)
+    assert seeded_session_put(mut s,8,7,3,11)
+    let .Some(wood)=seeded_session_get(s,7,7,2) else {assert false;return}
+    let .Some(leaf)=seeded_session_get(s,8,7,3) else {assert false;return}
+    assert seeded_organic_relax(mut s,9.81,.None)==.Some(0u64)
+    assert seeded_session_erase(mut s,7,7,1)
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    assert seeded_organic_relax(mut s,0.0,.None)==.Some(0u64)
+    assert seeded_session_save(s)==.Some(before)
+    assert seeded_organic_relax(mut s,9.81,.None)==.Some(3u64)
+    let .Some(new_wood)=seeded_session_get(s,7,7,1) else {assert false;return}
+    let .Some(new_leaf)=seeded_session_get(s,8,7,2) else {assert false;return}
+    assert new_wood.id==wood.id && new_wood.material==12 && new_leaf.id==leaf.id && new_leaf.material==11
+    assert seeded_organic_relax(mut s,9.81,.None)==.Some(0u64)
+}

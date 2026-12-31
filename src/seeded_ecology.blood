@@ -1,0 +1,337 @@
+namespace vloodx.chunks
+
+// Bounded, deterministic game ecology attached to authoritative sparse soil
+// IDs. The grass layer represents a small dry-fuel parcel on exposed soil;
+// it is not a separate collision voxel or scientific combustion chemistry.
+// The native thermal model uses representative grams (not a 0.5m cube of
+// water); internal infiltration moves one such gram from liquid to soil.
+pub const ECOLOGY_MAX_RECORDS:u64=4096
+pub const ECOLOGY_FUEL_MG:u64=100
+pub const ECOLOGY_WATER_MG:u64=1000
+pub const ECOLOGY_MAX_DEPRESSION_UM:u64=20000
+
+@derive(Copy,std.Json,std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct EcologySurface {
+    pub id:u64
+    pub x:u64
+    pub y:u64
+    pub z:u64
+    pub depression_um:u64
+    pub fuel_mg:u64
+    pub char_mg:u64
+    pub emissions_mg:u64
+    pub burn_remainder_ms:u64
+    pub burning:bool
+    pub detached:bool
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EcologyState {
+    pub revision:u64
+    pub records:Vec<EcologySurface>
+    pub infiltrated_water_mg:u64
+    pub water_parcels:u64
+    pub soil_heat_mj:u64
+    pub environment_heat_mj:u64
+}
+
+pub fn ecology_new()->EcologyState {
+    EcologyState{revision:0,records:[],infiltrated_water_mg:0,water_parcels:0,soil_heat_mj:0,environment_heat_mj:0}
+}
+
+priv fn ecology_record(e:EcologyState,id:u64)->Option<u64> {
+    for i in 0..e.records.len() {if e.records[i].id==id {return .Some(i)}}
+    .None
+}
+
+// Exposed native soil supplies the initial grass layer. Flooded grass is
+// accessible for moisture but cannot ignite. Missing/paged cells aren't air.
+priv fn ecology_soil(s:SeededSession,x:u64,y:u64,z:u64)->Option<Cell> {
+    let .Some(c)=get(s.world,x,y,z) else {return .None}
+    let .Some(above)=get(s.world,x,y,z+1) else {return .None}
+    if c.material!=8 || (above.material!=0 && above.material!=3) {return .None}
+    .Some(c)
+}
+
+priv fn ecology_default(c:Cell,x:u64,y:u64,z:u64)->EcologySurface {
+    EcologySurface{id:c.id,x,y,z,depression_um:0,fuel_mg:ECOLOGY_FUEL_MG,char_mg:0,emissions_mg:0,burn_remainder_ms:0,burning:false,detached:false}
+}
+
+pub fn ecology_validate(s:SeededSession,e:EcologyState)->bool {
+    if e.records.len()>ECOLOGY_MAX_RECORDS || e.revision>THERMAL_LEDGER_LIMIT.to_u64() || e.water_parcels>THERMAL_LEDGER_LIMIT.to_u64()/ECOLOGY_WATER_MG {return false}
+    if e.infiltrated_water_mg!=e.water_parcels*ECOLOGY_WATER_MG || e.infiltrated_water_mg>s.world.moisture_added_mg {return false}
+    let seen:Map<u64,bool>=Map.new()
+    let burned=0u64
+    for r in e.records {
+        if r.id==0 || r.id>=s.world.next_id || r.x>=s.world.width || r.y>=s.world.depth || r.z>=s.world.height || seen.contains(r.id) {return false}
+        seen.insert(r.id,true)
+        if r.depression_um>ECOLOGY_MAX_DEPRESSION_UM || r.fuel_mg>ECOLOGY_FUEL_MG || r.char_mg>ECOLOGY_FUEL_MG || r.emissions_mg>ECOLOGY_FUEL_MG || r.burn_remainder_ms>=100 {return false}
+        if r.fuel_mg+r.char_mg+r.emissions_mg!=ECOLOGY_FUEL_MG || r.char_mg!=(ECOLOGY_FUEL_MG-r.fuel_mg)/4 {return false}
+        if r.burning && (r.fuel_mg==0 || r.detached) {return false}
+        if !r.burning && r.burn_remainder_ms!=0 {return false}
+        burned+=ECOLOGY_FUEL_MG-r.fuel_mg
+    }
+    // The game heat budget is accounted separately from sensible thermal
+    // heat already admitted into the existing world ledger.
+    let released=burned*200
+    e.soil_heat_mj<=released && e.environment_heat_mj==released-e.soil_heat_mj
+}
+
+pub fn seeded_ecology_surface(s:SeededSession,e:EcologyState,x:u64,y:u64,z:u64)->Option<EcologySurface> {
+    let .Some(c)=get(s.world,x,y,z) else {return .None}
+    if c.material!=8 {return .None}
+    if ecology_record(e,c.id) is .Some(i) {
+        let r=e.records[i]
+        if r.x==x && r.y==y && r.z==z && !r.detached {return .Some(r)}
+    }
+    .None
+}
+
+pub fn seeded_ecology_depression_m(s:SeededSession,e:EcologyState,x:u64,y:u64,z:u64)->f64 {
+    let .Some(r)=seeded_ecology_surface(s,e,x,y,z) else {return 0.0}
+    r.depression_um.to_f64()/1000000.0
+}
+
+pub fn seeded_ecology_footfall(s:SeededSession,mut e:EcologyState,x:u64,y:u64,z:u64)->bool {
+    let .Some(c)=ecology_soil(s,x,y,z) else {return false}
+    if e.revision>=THERMAL_LEDGER_LIMIT.to_u64() {return false}
+    let step=if c.moisture_mg>0 {4000u64}else{1500u64}
+    if ecology_record(e,c.id) is .Some(i) {
+        let r=e.records[i]
+        if r.detached || r.x!=x || r.y!=y || r.z!=z {return false}
+        let next=std.num.min(ECOLOGY_MAX_DEPRESSION_UM,r.depression_um+step)
+        if next==r.depression_um {return true}
+        r.depression_um=next
+        e.records[i]=r
+    }else{
+        if e.records.len()>=ECOLOGY_MAX_RECORDS {return false}
+        let r=ecology_default(c,x,y,z);r.depression_um=step
+        e.records.push(r)
+    }
+    e.revision+=1
+    true
+}
+
+priv fn ecology_dry(s:SeededSession,c:Cell,x:u64,y:u64,z:u64)->bool {
+    let .Some(above)=get(s.world,x,y,z+1) else {return false}
+    above.material==0 && c.moisture_mg<50 && c.heat_mj>=0
+}
+
+pub fn seeded_ecology_ignite(s:SeededSession,mut e:EcologyState,x:u64,y:u64,z:u64)->bool {
+    let .Some(c)=ecology_soil(s,x,y,z) else {return false}
+    if !ecology_dry(s,c,x,y,z) || e.revision>=THERMAL_LEDGER_LIMIT.to_u64() {return false}
+    if ecology_record(e,c.id) is .Some(i) {
+        let r=e.records[i]
+        if r.detached || r.x!=x || r.y!=y || r.z!=z || r.fuel_mg==0 {return false}
+        if r.burning {return true}
+        r.burning=true;e.records[i]=r
+    }else{
+        if e.records.len()>=ECOLOGY_MAX_RECORDS {return false}
+        let r=ecology_default(c,x,y,z);r.burning=true;e.records.push(r)
+    }
+    e.revision+=1
+    true
+}
+
+// Advance only the explicit vegetation frontier. Wet or buried grass
+// extinguishes; cold/paged records wait rather than burning unseen terrain.
+// Residue remains native vegetation state above the same dry soil parcel.
+// Combustion uses conservative game mass accounting, not reactive chemistry.
+pub fn seeded_ecology_step(mut s:SeededSession,mut e:EcologyState,dt_ms:u64)->bool {
+    if dt_ms<1 || dt_ms>1000 || e.revision>=THERMAL_LEDGER_LIMIT.to_u64() {return false}
+    let changed=false
+    let active=false
+    for record in e.records {if record.burning {active=true;break}}
+    if !active {return true}
+    let table=parcel_table()
+    for i in 0..e.records.len() {
+        let r=e.records[i]
+        if !r.burning {continue}
+        let .Some(c)=get(s.world,r.x,r.y,r.z) else {continue}
+        if c.id!=r.id || c.material!=8 {
+            // An explicit edit has removed/replaced the original vegetation.
+            // Keep its accounting record, but don't apply it to replacement.
+            r.detached=true;r.burning=false;r.burn_remainder_ms=0
+            e.records[i]=r;changed=true;continue
+        }
+        let .Some(above)=get(s.world,r.x,r.y,r.z+1) else {continue}
+        if above.material!=0 || !ecology_dry(s,c,r.x,r.y,r.z) {
+            r.burning=false;r.burn_remainder_ms=0
+            e.records[i]=r;changed=true;continue
+        }
+        let clock=r.burn_remainder_ms+dt_ms
+        let consumed=std.num.min(r.fuel_mg,clock/100)
+        r.fuel_mg-=consumed
+        r.char_mg=(ECOLOGY_FUEL_MG-r.fuel_mg)/4
+        r.emissions_mg=ECOLOGY_FUEL_MG-r.fuel_mg-r.char_mg
+        r.burn_remainder_ms=clock%100
+        if r.fuel_mg==0 {r.burning=false;r.burn_remainder_ms=0}
+        let generated=consumed*200
+        if generated>0 && table.len()==13 {
+            let cap=60*heat_capacity(table[8],c)-c.heat_mj
+            let heat=std.num.min(generated,std.num.max(0,cap).to_u64())
+            let admitted=0u64
+            if heat>0 && add_heat(mut s.world,r.x,r.y,r.z,heat.to_i64()) {admitted=heat}
+            e.soil_heat_mj+=admitted;e.environment_heat_mj+=generated-admitted
+        }else{e.environment_heat_mj+=generated}
+        e.records[i]=r;changed=true
+    }
+    if changed {e.revision+=1}
+    true
+}
+
+@derive(Copy)
+priv struct EcologyWetTarget {x:u64,y:u64,z:u64,cell:Cell}
+@derive(Copy)
+priv struct EcologyWetNode {x:u64,y:u64,z:u64,depth:u64}
+
+// Native water parcel (material 3, ambient) becomes retained water in real
+// adjacent native soil. Refuse partial/no-capacity or unknown-region moves;
+// don't create water, count external rain, or erase unaccounted heat.
+pub fn seeded_ecology_infiltrate(mut s:SeededSession,mut e:EcologyState,x:u64,y:u64,z:u64)->u64 {
+    if e.revision>=THERMAL_LEDGER_LIMIT.to_u64() || e.infiltrated_water_mg>THERMAL_LEDGER_LIMIT.to_u64()-ECOLOGY_WATER_MG || s.world.moisture_added_mg>THERMAL_LEDGER_LIMIT.to_u64()-ECOLOGY_WATER_MG || s.world.dirty_version>9223372036854775800 {return 0}
+    let .Some(water)=get(s.world,x,y,z) else {return 0}
+    if water.material!=3 || water.heat_mj!=0 || water.moisture_mg!=0 {return 0}
+    let table=parcel_table()
+    if table.len()!=13 {return 0}
+    let targets:Vec<EcologyWetTarget>=[]
+    let pending=ECOLOGY_WATER_MG
+    // Stable order: gravity first, four horizontal faces, then upper face.
+    let dx:Vec<i64>=[0,-1,1,0,0,0]
+    let dy:Vec<i64>=[0,0,0,-1,1,0]
+    let dz:Vec<i64>=[-1,0,0,0,0,1]
+    // Two face-connected soil hops model a local infiltration/wicking
+    // footprint. This allows water on ordinary flat land to enter the
+    // surface and its neighboring subsurface parcels without crossing air.
+    let seen:Map<u64,bool>=Map.new()
+    seen.insert(linear_key(s.world,x,y,z),true)
+    let queue:Vec<EcologyWetNode>=[EcologyWetNode{x,y,z,depth:0}]
+    let cursor=0u64
+    while cursor<queue.len() && pending>0 {
+        let node=queue[cursor];cursor+=1
+        for i in 0..6 {
+            if pending==0 {break}
+            let tx=node.x.to_i64()+dx[i];let ty=node.y.to_i64()+dy[i];let tz=node.z.to_i64()+dz[i]
+            if tx<0 || ty<0 || tz<0 {continue}
+            let ux=tx.to_u64();let uy=ty.to_u64();let uz=tz.to_u64()
+            let .Some(c)=get(s.world,ux,uy,uz) else {continue}
+            let key=linear_key(s.world,ux,uy,uz)
+            if seen.contains(key) {continue}
+            seen.insert(key,true)
+            if c.material!=8 || !valid_thermal_cell(c,table) {continue}
+            if node.depth==0 {queue.push(EcologyWetNode{x:ux,y:uy,z:uz,depth:1})}
+            let amount=std.num.min(pending,(table[8].moisture_limit_mg-c.moisture_mg).to_u64())
+            if amount==0 {continue}
+            c.moisture_mg+=amount.to_u32()
+            if !valid_thermal_cell(c,table) {continue}
+            targets.push(EcologyWetTarget{x:ux,y:uy,z:uz,cell:c})
+            pending-=amount
+        }
+    }
+    if pending!=0 {return 0}
+    // Preflight complete. All targets and source are existing resident
+    // records; writes cannot allocate or enter an unavailable region.
+    assert erase(mut s.world,x,y,z)
+    for t in targets {assert write_cell(mut s.world,t.x,t.y,t.z,t.cell)}
+    s.world.moisture_added_mg+=ECOLOGY_WATER_MG
+    e.infiltrated_water_mg+=ECOLOGY_WATER_MG;e.water_parcels+=1;e.revision+=1
+    ECOLOGY_WATER_MG
+}
+
+test "seeded native ecology retains footprints and distinguishes wet and dry vegetation" {
+    let r=TerrainRecipe{version:1,seed:4,width:16,depth:16,height:16}
+    let .Some(s)=seeded_session_new(r,RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0},1) else {assert false;return}
+    let e=ecology_new()
+    // Create a small deliberately controlled native test patch.
+    for x in 4..10 {for y in 4..10 {for z in 12..16 {
+        if get(s.world,x,y,z) is .Some(c) {if c.material!=0 {assert erase(mut s.world,x,y,z)}}
+    }}}
+    assert put(mut s.world,5,5,13,8) && put(mut s.world,6,5,13,8) && put(mut s.world,7,5,13,8)
+    let .Some(original)=get(s.world,5,5,13) else {assert false;return}
+    assert seeded_ecology_footfall(s,mut e,5,5,13)
+    assert seeded_ecology_depression_m(s,e,5,5,13)>0.0
+    assert add_moisture(mut s.world,6,5,13,100)
+    assert seeded_ecology_ignite(s,mut e,5,5,13)
+    assert !seeded_ecology_ignite(s,mut e,6,5,13)
+    assert seeded_ecology_step(mut s,mut e,1000)
+    let .Some(grass)=seeded_ecology_surface(s,e,5,5,13) else {assert false;return}
+    assert grass.id==original.id && grass.burning && grass.fuel_mg==90
+    assert grass.fuel_mg+grass.char_mg+grass.emissions_mg==ECOLOGY_FUEL_MG
+    assert (get(s.world,5,5,13) ?? original).heat_mj>0
+    assert add_moisture(mut s.world,5,5,13,100)
+    assert seeded_ecology_step(mut s,mut e,1000)
+    let .Some(wet)=seeded_ecology_surface(s,e,5,5,13) else {assert false;return}
+    assert !wet.burning && wet.fuel_mg==90 && ecology_validate(s,e)
+    let payload=std.json.encode(e)
+    let ec=try {std.json.decode<EcologyState>(payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    assert ecology_validate(s,ec) && std.json.encode(ec)==payload
+    assert thermal_stats(s.world).residual_heat_mj==0
+}
+
+test "seeded soil infiltration consumes a real liquid parcel only with sufficient adjacent capacity" {
+    let r=TerrainRecipe{version:1,seed:4,width:16,depth:16,height:16}
+    let .Some(s)=seeded_session_new(r,RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0},1) else {assert false;return}
+    let e=ecology_new()
+    for x in 4..10 {for y in 4..10 {for z in 12..16 {
+        if get(s.world,x,y,z) is .Some(c) {if c.material!=0 {assert erase(mut s.world,x,y,z)}}
+    }}}
+    assert put(mut s.world,6,6,14,3) && put(mut s.world,6,6,13,8)
+    assert seeded_ecology_infiltrate(mut s,mut e,6,6,14)==0
+    assert put(mut s.world,5,6,14,8) && put(mut s.world,7,6,14,8)
+    assert seeded_ecology_infiltrate(mut s,mut e,6,6,14)==1000
+    let .Some(empty)=get(s.world,6,6,14) else {assert false;return}
+    assert empty.material==0 && e.infiltrated_water_mg==1000 && e.water_parcels==1
+    assert thermal_stats(s.world).total_moisture_mg==1000
+    assert thermal_stats(s.world).residual_moisture_mg==0 && ecology_validate(s,e)
+    assert seeded_ecology_infiltrate(mut s,mut e,6,6,14)==0
+}
+
+// Native session entrypoints. Move the sole owned ecology state out only
+// for the operation, then return it. Rendering and saving read the same
+// committed record; the client never owns a second simulation.
+pub fn seeded_session_ecology_surface(s:SeededSession,x:u64,y:u64,z:u64)->Option<EcologySurface> {
+    if s.ecology.records.len()==0 {return .None}
+    seeded_ecology_surface(s,s.ecology,x,y,z)
+}
+pub fn seeded_session_depression(s:SeededSession,x:u64,y:u64,z:u64)->f64 {
+    if s.ecology.records.len()==0 {return 0.0}
+    seeded_ecology_depression_m(s,s.ecology,x,y,z)
+}
+pub fn seeded_session_has_ecology(s:SeededSession)->bool {s.ecology.revision>0}
+pub fn seeded_session_footfall(mut s:SeededSession,x:u64,y:u64,z:u64)->bool {
+    if s.world.dirty_version>=9223372036854775807 {return false}
+    let e=move s.ecology;s.ecology=ecology_new()
+    let before=e.revision
+    let ok=seeded_ecology_footfall(s,mut e,x,y,z)
+    if e.revision!=before {s.world.dirty_version+=1;s.rgb_hint=.None;s.rgb_cache=.None}
+    s.ecology=move e
+    ok
+}
+pub fn seeded_session_ignite(mut s:SeededSession,x:u64,y:u64,z:u64)->bool {
+    if s.world.dirty_version>=9223372036854775807 {return false}
+    let e=move s.ecology;s.ecology=ecology_new()
+    let before=e.revision
+    let ok=seeded_ecology_ignite(s,mut e,x,y,z)
+    if e.revision!=before {s.world.dirty_version+=1;s.rgb_hint=.None;s.rgb_cache=.None}
+    s.ecology=move e
+    ok
+}
+pub fn seeded_session_ecology_step(mut s:SeededSession,dt_ms:u64)->bool {
+    if s.ecology.records.len()==0 {return true}
+    if s.world.dirty_version>9223372036854775807-ECOLOGY_MAX_RECORDS-1 {return false}
+    let e=move s.ecology;s.ecology=ecology_new()
+    let before=e.revision
+    let ok=seeded_ecology_step(mut s,mut e,dt_ms)
+    if e.revision!=before {s.world.dirty_version+=1;s.rgb_hint=.None;s.rgb_cache=.None}
+    s.ecology=move e
+    ok
+}
+pub fn seeded_session_infiltrate(mut s:SeededSession,x:u64,y:u64,z:u64)->u64 {
+    let e=move s.ecology;s.ecology=ecology_new()
+    let result=seeded_ecology_infiltrate(mut s,mut e,x,y,z)
+    s.ecology=move e
+    result
+}
+pub fn seeded_session_ecology_state(s:SeededSession)->EcologyState {ecology_copy(s.ecology)}

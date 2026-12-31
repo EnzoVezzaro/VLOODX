@@ -128,7 +128,9 @@ priv fn conduct_contacts(mut w:World,near:vloodx.particle_fluid.NeighborGraph) {
     let tolerance=0.0005
     let radius=edge*0.35+tolerance
     // Water-water exchange uses the same exact native support neighborhood.
-    let index=vloodx.cube_broadphase.build(w.solids,radius,tolerance)
+    let index=move w.thermal_index
+    w.thermal_index=vloodx.cube_broadphase.empty_index()
+    let _=vloodx.cube_broadphase.refresh(mut index,w.solids,radius,tolerance)
     for i in 0..w.water_ids.len() {
         let .Some(p)=vloodx.particle_fluid.position_at(w.water,i) else {continue}
         for k in vloodx.particle_fluid.neighbor_start(near,i)..vloodx.particle_fluid.neighbor_end(near,i) {
@@ -161,6 +163,9 @@ priv fn conduct_contacts(mut w:World,near:vloodx.particle_fluid.NeighborGraph) {
             }
         }
     }
+    // Sparse empty-query keys can grow while solids remain still. Enforce
+    // the retention ceiling after every sweep, including unchanged membership.
+    if vloodx.cube_broadphase.thermal_index_retainable(index) {w.thermal_index=move index}
 }
 
 priv fn conduct_water_solid(mut w:World,i:u64,j:u64,p:vloodx.particle_fluid.Vec3,radius:f64,edge:f64) {
@@ -407,4 +412,67 @@ test "stable mixed identity index follows both swap-removals and routes heat to 
     assert next.solids[1].id==102 && next.solids[1].enthalpy_j==done.solids[1].enthalpy_j+10.0
     assert w.identity_slots.len()==5 && !apply_heat(mut w,999,10.0)
     assert std.f64.abs(next.mass_residual_kg)<0.000000001 && std.f64.abs(next.energy_residual_j)<0.000001
+}
+
+test "thermal broadphase reuse matches detached rebuild after movement phase and restore" {
+    let .Some(a)=new(vloodx.contact3d.v(3.0,3.0,3.0),0.1) else{assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    for y in 0..8 {for x in 0..8 {
+        let id=1+y*8+x
+        assert add_solid(mut a,id,4,vloodx.contact3d.v(0.5+x.to_f64()*0.1001,0.5+y.to_f64()*0.1001,0.05),zero,0.1,1900.0)
+        assert add_water(mut a,100+id,vloodx.contact3d.v(0.5+x.to_f64()*0.1001,0.5+y.to_f64()*0.1001,0.25),zero)
+    }}
+    assert apply_heat(mut a,1,-1000.0)
+    let .Some(initial)=save_checkpoint(a) else{assert false;return}
+    let .Some(b)=load_checkpoint(initial) else{assert false;return}
+    let saw_compact=false
+    for tick in 0..36 {
+        if tick==10 {
+            let v=snapshot(a)
+            assert apply_heat(mut a,v.water[0].id,-v.water[0].enthalpy_j-10000.0*v.water[0].mass_kg)
+            assert apply_heat(mut b,v.water[0].id,-v.water[0].enthalpy_j-10000.0*v.water[0].mass_kg)
+        }
+        if tick==24 {
+            let .Some(cp)=save_checkpoint(a) else{assert false;return}
+            let .Some(restored)=load_checkpoint(cp) else{assert false;return}
+            a=move restored
+        }
+        b.thermal_index=vloodx.cube_broadphase.empty_index()
+        assert step(mut a,1) && step(mut b,1)
+        if vloodx.cube_broadphase.compact_index(a.thermal_index) {saw_compact=true}
+        let .Some(ca)=save_checkpoint(a) else{assert false;return}
+        let .Some(cb)=save_checkpoint(b) else{assert false;return}
+        assert ca==cb
+    }
+    let result=snapshot(a)
+    assert result.thermal_contacts>0 && result.freeze_count>0
+    assert saw_compact
+}
+
+
+test "thermal sparse broadphase retains bounded rows and drops over-cap stationary queries" {
+    let .Some(w)=new(vloodx.contact3d.v(80.0,80.0,3.0),0.1) else{assert false;return}
+    let zero=vloodx.contact3d.v(0.0,0.0,0.0)
+    for y in 0..8 {for x in 0..8 {
+        assert add_solid(mut w,1+y*8+x,4,vloodx.contact3d.v(1.0+x.to_f64()*8.0,1.0+y.to_f64()*8.0,0.05),zero,0.1,1900.0)
+    }}
+    assert add_water(mut w,100,vloodx.contact3d.v(1.0,1.0,0.15),zero)
+    assert apply_heat(mut w,1,-1000.0)
+    assert step(mut w,1)
+    assert !vloodx.cube_broadphase.compact_index(w.thermal_index)
+    assert vloodx.cube_broadphase.thermal_index_retainable(w.thermal_index)
+    let span=vloodx.cube_broadphase.candidate_span(mut w.thermal_index,w.solids[0].body.position)
+    assert span.start<span.end
+    // Populate distinct nearby-empty sparse rows without changing bodies.
+    for y in 0..48 {for x in 0..48 {
+        let _=vloodx.cube_broadphase.candidate_span(mut w.thermal_index,vloodx.contact3d.v(2.0+x.to_f64()*0.2,2.0+y.to_f64()*0.2,0.05))
+    }}
+    assert !vloodx.cube_broadphase.thermal_index_retainable(w.thermal_index)
+    let near=vloodx.particle_fluid.thermal_neighbors(mut w.water)
+    conduct_contacts(mut w,near)
+    assert !vloodx.cube_broadphase.thermal_index_retainable(w.thermal_index)
+    let discarded=vloodx.cube_broadphase.candidate_span(mut w.thermal_index,w.solids[0].body.position)
+    assert discarded.start==discarded.end
+    assert step(mut w,1)
+    assert vloodx.cube_broadphase.thermal_index_retainable(w.thermal_index)
 }

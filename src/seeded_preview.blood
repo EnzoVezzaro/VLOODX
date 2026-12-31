@@ -62,6 +62,9 @@ pub struct SeededPreviewIndex {
     priv brick_top:Vec<u64>
     priv chunk_top:Vec<u64>
     priv largest_empty:Vec<u8>
+    // Optical-only snapshots of verified cold pages; no physical owners.
+    priv cold_slots:Vec<u64>
+    priv cold_material:Vec<u8>
 }
 pub fn seeded_preview_index(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64)->Option<SeededPreviewIndex> {
     seeded_preview_index_batch_trial(s,cx,cy,cz,radius,true)
@@ -121,12 +124,71 @@ pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,rad
         if preview_full_block(px,py,pz,32,x0,y0,z0,x1+1,y1+1,z1+1) && preview_macro_clear(macro32,gx,gy,gz,2) {largest_empty[i]=32}
         if preview_full_block(px,py,pz,64,x0,y0,z0,x1+1,y1+1,z1+1) && preview_macro_clear(macro64,gx,gy,gz,4) {largest_empty[i]=64}
     }}}
-    .Some(SeededPreviewIndex{x0,y0,z0,width,depth,height,cx0,cy0,cz0,chunk_width:cw,chunk_depth:cd,chunk_height:ch,heights:move heights,virgin:move virgin,brick_x0:bx0,brick_y0:by0,brick_width:bw,brick_depth:bd,brick_top:move brick_top,chunk_top:move chunk_top,largest_empty:move largest_empty})
+    .Some(SeededPreviewIndex{x0,y0,z0,width,depth,height,cx0,cy0,cz0,chunk_width:cw,chunk_depth:cd,chunk_height:ch,heights:move heights,virgin:move virgin,brick_x0:bx0,brick_y0:by0,brick_width:bw,brick_depth:bd,brick_top:move brick_top,chunk_top:move chunk_top,largest_empty:move largest_empty,cold_slots:[],cold_material:[]})
+}
+// Only the opt-in journal path may display a previously visited chunk.
+// Slot 0 is unavailable, slot 1 is known empty, and >=2 indexes a
+// digest-validated, compact 4096-byte optical material snapshot.
+priv fn preview_cold_cell(p:SeededPreviewIndex,i:u64,x:u64,y:u64,z:u64)->Option<u8> {
+    if p.cold_slots.len()==0 {return .None}
+    let slot=p.cold_slots[i]
+    if slot==0 {return .None}
+    if slot==1 {return .Some(0u8)}
+    .Some(p.cold_material[(slot-2)*CHUNK_CELLS+local_index(x,y,z)])
+}
+// Derived and bounded: the raw packet is retained solely to avoid
+// reparsing the identical caller-owned journal string. The authoritative
+// reservation digest must still match; this cache is never serialized.
+priv struct ColdOpticalPage {
+    digest:str
+    packet:str
+    material:Vec<u8>
+}
+priv const COLD_OPTICAL_PAGES:u64=32
+pub fn seeded_preview_attach_pages(mut s:SeededSession,mut p:SeededPreviewIndex,pages:[RegionPage])->bool {
+    let slots:Vec<u64>=Vec.filled(p.virgin.len(),0u64)
+    let materials:Vec<u8>=[]
+    // Visited, nonresident chunks without a page or occupied storage
+    // were empty on eviction: never regenerate their original terrain.
+    for z in 0..p.chunk_height {for y in 0..p.chunk_depth {for x in 0..p.chunk_width {
+        let i=(z*p.chunk_depth+y)*p.chunk_width+x
+        let key=((z+p.cz0)*s.world.chunks_y+y+p.cy0)*s.world.chunks_x+x+p.cx0
+        if p.virgin[i]==0 && !s.world.paged.contains(key) && !s.world.chunks.contains(key) {slots[i]=1}
+    }}}
+    for page in pages {
+        let c=page.coord
+        if c.x<p.cx0 || c.x>=p.cx0+p.chunk_width || c.y<p.cy0 || c.y>=p.cy0+p.chunk_depth || c.z<p.cz0 || c.z>=p.cz0+p.chunk_height {continue}
+        let i=((c.z-p.cz0)*p.chunk_depth+c.y-p.cy0)*p.chunk_width+c.x-p.cx0
+        let .Some(key)=coord_key(s.world,c) else {return false}
+        if p.virgin[i]!=0 || slots[i]!=0 || !s.world.paged.contains(key) {return false}
+        let .Some(meta)=s.world.paged.get_view(key) else {return false}
+        slots[i]=materials.len()/CHUNK_CELLS+2
+        if s.cold_optical.get_view(key) is .Some(cached) {
+            if cached.digest==meta.sha256 && cached.packet==page.packet {
+                for m in cached.material {materials.push(m)}
+                continue
+            }
+        }
+        // Reuse the authority's normal admission and digest check on miss.
+        let .Some(decoded)=prepare_restore(s.world,page.packet) else {return false}
+        if decoded.key!=key {return false}
+        let bytes:Vec<u8>=Vec.with_capacity(CHUNK_CELLS)
+        for cell in decoded.chunk.cells {bytes.push(cell.material);materials.push(cell.material)}
+        if !s.cold_optical.contains(key) && s.cold_optical.len()>=COLD_OPTICAL_PAGES {
+            let keys=s.cold_optical.keys();keys.sort()
+            let _=s.cold_optical.remove(keys[0])
+        }
+        s.cold_optical.insert(key,ColdOpticalPage{digest:meta.sha256.clone(),packet:page.packet.clone(),material:move bytes})
+    }
+    p.cold_slots=move slots;p.cold_material=move materials
+    true
 }
 pub fn seeded_preview_cell(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Option<u8> {
     if x<p.x0 || x>=p.x0+p.width || y<p.y0 || y>=p.y0+p.depth || z<p.z0 || z>=p.z0+p.height {return .None}
     let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
-    if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height || p.virgin[(cz*p.chunk_depth+cy)*p.chunk_width+cx]==0 {return .None}
+    if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height {return .None}
+    let i=(cz*p.chunk_depth+cy)*p.chunk_width+cx
+    if p.virgin[i]==0 {return preview_cold_cell(p,i,x,y,z)}
     .Some(terrain_column_material(p.heights[(y-p.y0)*p.width+x-p.x0],z))
 }
 
@@ -160,7 +222,10 @@ pub fn seeded_preview_cell_with_edge(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Op
     let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
     if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height {return .None}
     let i=(cz*p.chunk_depth+cy)*p.chunk_width+cx
-    if p.virgin[i]==0 {return .None}
+    if p.virgin[i]==0 {
+        let .Some(m)=preview_cold_cell(p,i,x,y,z) else {return .None}
+        return .Some(SeededPreviewCell{material:m,empty_edge:0})
+    }
     let m=terrain_column_material(p.heights[(y-p.y0)*p.width+x-p.x0],z)
     let edge=0u8
     if m==0 {
@@ -188,7 +253,7 @@ priv struct SeededPreviewCache {
 priv fn copy_preview(p:SeededPreviewIndex)->SeededPreviewIndex {
     SeededPreviewIndex{x0:p.x0,y0:p.y0,z0:p.z0,width:p.width,depth:p.depth,height:p.height,
         cx0:p.cx0,cy0:p.cy0,cz0:p.cz0,chunk_width:p.chunk_width,chunk_depth:p.chunk_depth,chunk_height:p.chunk_height,
-        heights:p.heights.clone(),virgin:p.virgin.clone(),brick_x0:p.brick_x0,brick_y0:p.brick_y0,brick_width:p.brick_width,brick_depth:p.brick_depth,brick_top:p.brick_top.clone(),chunk_top:p.chunk_top.clone(),largest_empty:p.largest_empty.clone()}
+        heights:p.heights.clone(),virgin:p.virgin.clone(),brick_x0:p.brick_x0,brick_y0:p.brick_y0,brick_width:p.brick_width,brick_depth:p.brick_depth,brick_top:p.brick_top.clone(),chunk_top:p.chunk_top.clone(),largest_empty:p.largest_empty.clone(),cold_slots:p.cold_slots.clone(),cold_material:p.cold_material.clone()}
 }
 priv fn preview_tile_center(x:i64)->i64 {
     (x.to_f64()/16.0).floor().to_i64()*16+8

@@ -40,6 +40,8 @@ pub struct World {
     // contact pass revalidates it against live poses (refresh), exactly
     // as consecutive ticks inside one multi-step call already do.
     priv contact_index:vloodx.cube_broadphase.Index
+    // Thermal queries use a different reach/tolerance; never mix the two caches.
+    priv thermal_index:vloodx.cube_broadphase.Index
     priv solids:Vec<vloodx.contact3d.CubeBody>
     priv solid_energy:Vec<f64>
     priv materials:vloodx.materials.Catalog
@@ -118,7 +120,7 @@ priv fn pvec(p:vloodx.contact3d.Vec3)->vloodx.particle_fluid.Vec3 {
 
 pub fn new(bounds:vloodx.contact3d.Vec3,spacing:f64)->Option<World> {
     let .Some(water)=vloodx.particle_fluid.new(pvec(bounds),spacing) else {return .None}
-    .Some(World {bounds,baffle:.None,baffle_contacts:0,identity_slots:Map.new(),seed_bins:Map.new(),seed_pitch:0.0,seed_valid:false,water:move water,water_ids:[],water_energy:[],vapor:[],moisture:[],absorbed_count:0,moisture_transfers:0,drained_count:0,drain_credits:[],max_soil_edge:0.0,vaporized_count:0,condensed_count:0,ambient_heat_j:0.0,ground_scratch:[],contact_index:vloodx.cube_broadphase.empty_index(),solids:[],solid_energy:[],materials:vloodx.materials.defaults(),thermal_active:false,placed_energy_j:0.0,external_heat_j:0.0,resize_energy_j:0.0,freeze_count:0,thaw_count:0,thermal_contacts:0,ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
+    .Some(World {bounds,baffle:.None,baffle_contacts:0,identity_slots:Map.new(),seed_bins:Map.new(),seed_pitch:0.0,seed_valid:false,water:move water,water_ids:[],water_energy:[],vapor:[],moisture:[],absorbed_count:0,moisture_transfers:0,drained_count:0,drain_credits:[],max_soil_edge:0.0,vaporized_count:0,condensed_count:0,ambient_heat_j:0.0,ground_scratch:[],contact_index:vloodx.cube_broadphase.empty_index(),thermal_index:vloodx.cube_broadphase.empty_index(),solids:[],solid_energy:[],materials:vloodx.materials.defaults(),thermal_active:false,placed_energy_j:0.0,external_heat_j:0.0,resize_energy_j:0.0,freeze_count:0,thaw_count:0,thermal_contacts:0,ticks:0,edit_mass_kg:0.0,initial_mass_kg:0.0,solid_contacts:0,fluid_contacts:0})
 }
 
 priv fn contains_id(w:World,id:u64)->bool {id==0 || w.identity_slots.contains(id)}
@@ -422,11 +424,18 @@ priv fn step_core_ticks(mut w:World,steps:u64,profile:bool,mut timing:TickPhases
         let absorbed=if w.max_soil_edge>0.0 {moisture_step(mut w)} else {false}
         if profile {let now=clock();timing.vapor_moisture_ns+=now-mark;mark=now}
         if w.thermal_active {
-            let near=vloodx.particle_fluid.thermal_neighbors(mut w.water)
+            let near=vloodx.particle_fluid.take_thermal_neighbors(mut w.water)
             let phase_moved=thermal_step(mut w,near)
             if profile {let now=clock();timing.conduction_phase_ns+=now-mark;mark=now}
-            if phase_moved {vloodx.particle_fluid.refresh_contact_density(mut w.water)}
-            else if touched || absorbed {vloodx.particle_fluid.refresh_contact_density_from(mut w.water,near)}
+            if phase_moved {
+                // Phase changes invalidate the borrowed rows. Return their
+                // capacity before the fresh density pass borrows it again.
+                vloodx.particle_fluid.reclaim_thermal_neighbors(mut w.water,move near)
+                vloodx.particle_fluid.refresh_contact_density(mut w.water)
+            } else {
+                if touched || absorbed {vloodx.particle_fluid.refresh_contact_density_from(mut w.water,near)}
+                vloodx.particle_fluid.reclaim_thermal_neighbors(mut w.water,move near)
+            }
         } else if touched {vloodx.particle_fluid.refresh_contact_density(mut w.water)}
         w.ticks+=1
         if profile {timing.diagnostics_ns=clock()-mark}

@@ -27,6 +27,8 @@ are neither read nor overwritten.
 | Hold left, right | Mine or disturb the spring, place |
 | 1–9, 0, R, E | Select material, open inventory |
 | C, Q | Craft a pick from two stone and one wood, drop the selected block |
+| F | Collect a complete mineral/wood fragment group in reach |
+| G, H | Pour water on soil; heat exposed vegetation |
 | T, Y | Toggle local rain with wind, or pulses on the spring |
 | Escape | Pause or return |
 

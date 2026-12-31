@@ -776,7 +776,14 @@ pub fn step_with_cubes_deferred_cached(mut f:Fluid,mut cubes:Vec<vloodx.contact3
     couple_cubes_deferred_cached(mut f,mut cubes,mut index)
 }
 
-pub fn refresh_contact_density(mut f:Fluid) {f.region_capture=false;f.pressure_after=density(f).mean_compression}
+pub fn refresh_contact_density(mut f:Fluid) {
+    f.region_capture=false
+    // Final contact positions are authoritative. Borrow storage, not
+    // stale row contents; the shared builder revalidates the superset.
+    let near=take_thermal_neighbors(mut f)
+    f.pressure_after=density_from(f,near).mean_compression
+    reclaim_thermal_neighbors(mut f,move near)
+}
 pub fn refresh_contact_density_from(mut f:Fluid,near:NeighborGraph) {f.region_capture=false;f.pressure_after=density_from(f,near).mean_compression}
 
 // Additional shared contact projection without a second gravity/density tick.
@@ -888,22 +895,39 @@ pub fn take_at(mut f:Fluid,i:u64)->Option<ParcelPose> {
     .Some(move result)
 }
 
-// Read-only exact support-radius neighbor graph for shared thermal exchange.
-pub fn thermal_neighbors(mut f:Fluid)->NeighborGraph {
-    // Reuse the retained pressure superset when it applies; otherwise the
-    // original exact grid build. Both produce the same ascending r<h rows.
+// Exact support-radius graph for shared thermal exchange. All paths
+// refresh the ordered rows from current geometry regardless of capacity.
+priv fn thermal_neighbors_into(mut f:Fluid,mut g:NeighborGraph) {
     let skin=pressure_skin(f.h)
     let margin=skin*0.499
-    if f.positions.len()<512 || f.pressure_scratch.pitch!=f.h+skin || f.pressure_scratch.limit2!=margin*margin {return neighbors(f)}
-    // A thermal query consumes one graph. If the shell expired, build just
-    // the exact rows and let the next prediction refresh its own candidates.
-    let g=empty_graph(f.positions.len())
+    if f.positions.len()<512 || f.pressure_scratch.pitch!=f.h+skin || f.pressure_scratch.limit2!=margin*margin {
+        rebuild_neighbors(f,mut g);return
+    }
     if pressure_reuse(f,f.pressure_scratch) {filter_pressure_rows(f,f.pressure_scratch,mut g)}
     else {
         let pitch=f.h
         rebuild_cached_grid(mut f,mut g,pitch)
     }
+}
+pub fn thermal_neighbors(mut f:Fluid)->NeighborGraph {
+    let g=empty_graph(f.positions.len())
+    thermal_neighbors_into(mut f,mut g)
     move g
+}
+// The owning scheduler has finished pressure and may lend its existing
+// disposable CSR capacity to thermal conduction until the last reader.
+// No second retained graph or geometry cache is introduced.
+pub fn take_thermal_neighbors(mut f:Fluid)->NeighborGraph {
+    let g=move f.neighbor_scratch
+    f.neighbor_scratch=empty_graph(0)
+    thermal_neighbors_into(mut f,mut g)
+    move g
+}
+pub fn reclaim_thermal_neighbors(mut f:Fluid,move g:NeighborGraph) {
+    let n=f.positions.len()
+    // Phase changes can shrink the fluid after this graph was read. Only
+    // capacity is reused, and the existing pathological graph cap applies.
+    if n>0 && g.high_water<=std.num.max(4096,n*128) {f.neighbor_scratch=move g}
 }
 
 pub fn count(f:Fluid)->u64 {f.positions.len()}
@@ -1409,4 +1433,43 @@ test "hoisted Poly6 constants preserve scalar kernel and density bits" {
         assert std.f64.to_bits(d.mean_compression)==std.f64.to_bits(compression/n)
         assert std.f64.to_bits(d.max_compression)==std.f64.to_bits(peak)
     }
+}
+
+test "thermal borrows and returns existing CSR capacity without stale rows" {
+    let .Some(f)=tank(8,8,8) else{assert false;return}
+    assert step(mut f,3)
+    let expected=thermal_neighbors(mut f)
+    let g=take_thermal_neighbors(mut f)
+    assert g.offsets==expected.offsets && g.indices==expected.indices
+    assert f.neighbor_scratch.indices.len()==0
+    reclaim_thermal_neighbors(mut f,move g)
+    let allocs=std.perf.heap_allocs();let bytes=std.perf.heap_bytes()
+    let recycled=take_thermal_neighbors(mut f)
+    assert recycled.offsets==expected.offsets && recycled.indices==expected.indices
+    reclaim_thermal_neighbors(mut f,move recycled)
+    assert std.perf.heap_allocs()==allocs && std.perf.heap_bytes()==bytes
+    let .Some(_removed)=take_at(mut f,12) else{assert false;return}
+    let after=thermal_neighbors(mut f)
+    let again=take_thermal_neighbors(mut f)
+    assert again.offsets==after.offsets && again.indices==after.indices
+    again.high_water=std.num.max(4096,f.positions.len()*128)+1
+    reclaim_thermal_neighbors(mut f,move again)
+    assert f.neighbor_scratch.indices.len()==0 && f.neighbor_scratch.high_water==0
+    let rebuilt=take_thermal_neighbors(mut f)
+    assert rebuilt.offsets==after.offsets && rebuilt.indices==after.indices
+    reclaim_thermal_neighbors(mut f,move rebuilt)
+}
+
+test "fresh contact density refresh borrows warm rows and preserves scalar density" {
+    let .Some(f)=tank(8,8,8) else {assert false;return}
+    assert step(mut f,4)
+    f.positions[0].x+=0.02
+    let expected=density(f).mean_compression
+    refresh_contact_density(mut f)
+    assert std.f64.to_bits(f.pressure_after)==std.f64.to_bits(expected)
+    let allocs=std.perf.heap_allocs()
+    let bytes=std.perf.heap_bytes()
+    refresh_contact_density(mut f)
+    assert std.perf.heap_allocs()==allocs && std.perf.heap_bytes()==bytes
+    assert std.f64.to_bits(f.pressure_after)==std.f64.to_bits(expected)
 }
