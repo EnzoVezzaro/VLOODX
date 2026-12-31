@@ -1,0 +1,349 @@
+"""Tidefall's native seeded-world host. Python handles durable page I/O only."""
+import ctypes as c
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+U, H, B, D, N = c.c_uint32, c.c_uint64, c.c_uint8, c.c_double, c.c_size_t
+P = c.POINTER
+CHECKPOINT_MAX = 48 * 1024 * 1024
+PAGE_MAX = 1024 * 1024
+REGION_MAX = 16 * 1024 * 1024
+WORLD = (131072, 131072, 512)
+KEY = re.compile(r"^\d+:\d+:\d+$")
+SHA = re.compile(r"^[0-9a-f]{64}$")
+
+
+def encoded(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def durable_replace(path, data):
+    """Publish a new file only after its content is durable."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".pending-", delete=False) as f:
+        pending = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            pending.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(pending, path)
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def coordinate_key(coord):
+    return ":".join(str(coord[k]) for k in ("x", "y", "z"))
+
+
+def native_manifest(cp):
+    outer = json.loads(cp)
+    payload = json.loads(outer["payload"])
+    world = json.loads(json.loads(payload["world"])["payload"])
+    return payload["recipe"], world["window"], world["pages"]
+
+
+def window_at(size, cell):
+    counts = tuple((n + 15) // 16 for n in size)
+    span = (2, 2, 4)
+    lo = tuple(max(0, min(counts[i] - min(span[i], counts[i]), cell[i] // 16 - span[i] // 2)) for i in range(3))
+    hi = tuple(lo[i] + min(span[i], counts[i]) - 1 for i in range(3))
+    return (*lo, *hi)
+
+
+class SeededWorld:
+    def __init__(self, folder, seed=849, size=WORLD, bounds=None, quota=16):
+        if os.environ.get("TIDE_LOCAL_BUILD") != "1":
+            raise RuntimeError("Seeded Tidefall requires the current local Vloodx SDK, not the older pinned release.")
+        root = Path(os.environ["TIDE_SDK"]).resolve()
+        ext = "dylib" if sys.platform == "darwin" else "so"
+        self.lib = c.CDLL(str(root / "lib" / ("libvloodx." + ext)))
+        self.folder = Path(folder)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.pages = self.folder / "pages"
+        self.pages.mkdir(exist_ok=True)
+        self.manifest = self.folder / "world.json"
+        self.seed, self.size, self.bounds, self.quota = seed, size, bounds, quota
+        self.handle = self.context = 0
+        self.page_index = {}
+        self._words = (H * 0)()
+        self._rgb = bytearray()
+        self._entered = False
+        self._poisoned = False
+        self._lock_file = None
+
+        def bind(name, result, *args):
+            f = getattr(self.lib, name)
+            f.restype, f.argtypes = result, args
+            return f
+
+        self.enter = bind("blood_thread_enter", c.c_int32)
+        self.leave = bind("blood_thread_leave", None)
+        self.genesis_height = bind("vloodx_seeded_genesis_height", H, *([H] * 6))
+        self.context_create = bind("vloodx_session_create", H, U, H)
+        self.context_destroy = bind("vloodx_session_destroy", U, H)
+        self.create = bind("vloodx_session_seeded_create", H, *([H] * 12))
+        self.load = bind("vloodx_session_seeded_load", H, H, c.c_char_p, N)
+        self.save_native = bind("vloodx_seeded_checkpoint", H, H, P(B), N)
+        self.inspect_native = bind("vloodx_seeded_inspect", U, H, H, H, H, P(H), N)
+        self.available_native = bind("vloodx_seeded_availability", U, H, H, H, H)
+        self.erase_native = bind("vloodx_seeded_erase", U, H, H, H, H, H)
+        self.put_native = bind("vloodx_seeded_put", U, H, H, H, H, U)
+        self.step_native = bind("vloodx_seeded_step", U, H)
+        self.stats_native = bind("vloodx_seeded_stats", H, H, P(H), N)
+        self.plan_native = bind("vloodx_seeded_region_plan", H, H, *([H] * 6), P(B), N)
+        self.switch_native = bind("vloodx_seeded_region_switch", H, H, c.c_char_p, N, P(B), N)
+        self.render_native = bind("vloodx_seeded_perspective_render", H, H, U, U, P(D), N, P(H), N, P(H), N)
+        self.pick_native = bind("vloodx_seeded_perspective_pick", U, H, U, U, P(D), N, U, U, P(H), N, P(D), N)
+
+    def _ensure_live(self):
+        if self._poisoned or not self.handle:
+            raise RuntimeError("Close and reopen the last durable seeded world.")
+
+    def _read_native(self, fn, *args, limit):
+        self._ensure_live()
+        size = fn(self.handle, *args, None, 0)
+        if not 0 < size <= limit:
+            raise RuntimeError(fn.__name__)
+        out = (B * size)()
+        if fn(self.handle, *args, out, size) != size:
+            raise RuntimeError("Incomplete native response")
+        return bytes(out)
+
+    def checkpoint(self):
+        return self._read_native(self.save_native, limit=CHECKPOINT_MAX)
+
+    def _page(self, record):
+        if not isinstance(record, dict):
+            raise ValueError("Invalid page record")
+        sha = record.get("file")
+        if not isinstance(sha, str) or not SHA.fullmatch(sha):
+            raise ValueError("Invalid page hash")
+        path = self.pages / sha
+        if not 0 < path.stat().st_size <= PAGE_MAX:
+            raise ValueError("Invalid cold page size")
+        data = path.read_bytes()
+        if digest(data) != sha:
+            raise ValueError("Corrupt cold page")
+        text = data.decode("utf-8")
+        if json.loads(text)["sha256"] != record["native"]:
+            raise ValueError("Page reservation mismatch")
+        return text
+
+    def _persist_page(self, packet):
+        data = packet.encode("utf-8")
+        if not 0 < len(data) <= PAGE_MAX:
+            raise ValueError("Invalid native page")
+        sha = digest(data)
+        native_sha = json.loads(packet)["sha256"]
+        if not SHA.fullmatch(native_sha):
+            raise ValueError("Invalid native page digest")
+        record = {"file": sha, "native": native_sha}
+        path = self.pages / sha
+        if path.exists():
+            self._page(record)
+        else:
+            durable_replace(path, data)
+        return record
+
+    def _validate_pages(self, cp, mapping, verify_contents=False):
+        recipe, window, reservations = native_manifest(cp)
+        cx, cy = (recipe["width"] + 15) // 16, (recipe["depth"] + 15) // 16
+        expected = {}
+        for r in reservations:
+            key = r["key"]
+            name = f"{key % cx}:{key // cx % cy}:{key // (cx * cy)}"
+            expected[name] = r["sha256"]
+        if not isinstance(mapping, dict) or set(mapping) != set(expected) or any(not KEY.fullmatch(k) for k in mapping):
+            raise ValueError("Page manifest disagrees with native reservations")
+        for key in expected:
+            record = mapping[key]
+            if not isinstance(record, dict) or record.get("native") != expected[key] or not SHA.fullmatch(record.get("file", "")):
+                raise ValueError("Page is not the reserved native packet")
+            if verify_contents:
+                self._page(record)
+        return recipe, window
+
+    def _commit_manifest(self, mapping):
+        cp = self.checkpoint()
+        self._validate_pages(cp, mapping)
+        durable_replace(self.manifest, encoded({"version": 1, "checkpoint": cp.decode("utf-8"), "pages": mapping}))
+        self.page_index = mapping
+
+    def __enter__(self):
+        self._lock_file = (self.folder / ".lock").open("a+b")
+        try:
+            fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self._lock_file.close()
+            self._lock_file = None
+            raise RuntimeError("Seeded world is already open.")
+        try:
+            if self.enter() != 0:
+                raise RuntimeError("Native thread registration failed")
+            self._entered = True
+            self.context = self.context_create(1, 262144)
+            if not self.context:
+                raise RuntimeError("Native context allocation failed")
+            if self.manifest.exists():
+                if self.manifest.stat().st_size > 96 * 1024 * 1024:
+                    raise ValueError("Manifest too large")
+                data = json.loads(self.manifest.read_bytes())
+                if data.get("version") != 1:
+                    raise ValueError("Unsupported seeded save")
+                cp = data["checkpoint"].encode("utf-8")
+                if not 0 < len(cp) <= CHECKPOINT_MAX:
+                    raise ValueError("Invalid checkpoint size")
+                recipe, b = self._validate_pages(cp, data["pages"], verify_contents=True)
+                self.handle = self.load(self.context, cp, len(cp))
+                self.seed = recipe["seed"]
+                self.size = tuple(recipe[k] for k in ("width", "depth", "height"))
+                self.bounds = tuple(b[k] for k in ("x0", "y0", "z0", "x1", "y1", "z1"))
+                self.page_index = data["pages"]
+            else:
+                if self.bounds is None:
+                    x, y = self.size[0] // 2, self.size[1] // 2
+                    top = self.genesis_height(self.seed, *self.size, x, y)
+                    if not top:
+                        raise ValueError("Invalid genesis recipe")
+                    self.bounds = window_at(self.size, (x, y, min(top + 6, self.size[2] - 1)))
+                self.handle = self.create(self.context, self.seed, *self.size, self.quota, *self.bounds)
+                if self.handle:
+                    self._commit_manifest({})
+            if not self.handle:
+                raise RuntimeError("Native seeded allocation/load failed")
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, *exc):
+        try:
+            if self.context and not self.context_destroy(self.context):
+                raise RuntimeError("Native context release failed")
+        finally:
+            self.context = self.handle = 0
+            if self._entered:
+                self.leave()
+                self._entered = False
+            if self._lock_file is not None:
+                self._lock_file.close()
+                self._lock_file = None
+
+    def stats(self):
+        self._ensure_live()
+        out = (H * 12)()
+        if self.stats_native(self.handle, out, 12) != 12:
+            raise RuntimeError("Seeded stats failed")
+        return tuple(out)
+
+    def inspect(self, point):
+        self._ensure_live()
+        out = (H * 3)()
+        if not self.inspect_native(self.handle, *point, out, 3):
+            return None
+        return tuple(out)
+
+    def erase(self, point, identity):
+        self._ensure_live()
+        if not self.erase_native(self.handle, *point, identity):
+            return False
+        self.save()
+        return True
+
+    def put(self, point, material):
+        self._ensure_live()
+        if not self.put_native(self.handle, *point, material):
+            return False
+        self.save()
+        return True
+
+    def step(self):
+        self._ensure_live()
+        if not self.step_native(self.handle):
+            raise RuntimeError("Native granular step failed")
+
+    def save(self):
+        self._ensure_live()
+        try:
+            self._commit_manifest(self.page_index.copy())
+        except BaseException:
+            self._poisoned = True
+            raise
+
+    def travel(self, bounds):
+        self._ensure_live()
+        if bounds == self.bounds:
+            return
+        plan = json.loads(self._read_native(self.plan_native, *bounds, limit=REGION_MAX))
+        staged = self.page_index.copy()
+        incoming = []
+        for coord in plan["incoming"]:
+            key = coordinate_key(coord)
+            incoming.append(self._page(staged.pop(key)))
+        for page in plan["outgoing"]:
+            key = coordinate_key(page["coord"])
+            staged[key] = self._persist_page(page["packet"])
+        request = encoded({"schema_version": 1, "bounds": plan["bounds"], "world_version": plan["world_version"],
+                           "tick": plan["tick"], "token": plan["token"], "packets": incoming})
+        need = self.switch_native(self.handle, request, len(request), None, 0)
+        if not 0 < need <= REGION_MAX:
+            raise RuntimeError("Seeded region preflight rejected")
+        out = (B * need)()
+        actual = self.switch_native(self.handle, request, len(request), out, need)
+        if not 0 < actual <= need:
+            raise RuntimeError("Seeded region commit rejected")
+        try:
+            result = json.loads(bytes(out[:actual]))
+            if result["outgoing"] != plan["outgoing"]:
+                raise RuntimeError("Native region receipt disagrees with durable preview")
+            # Immutable packets are already durable. If publication fails,
+            # the prior manifest and pages still represent the old save.
+            self._commit_manifest(staged)
+            self.bounds = bounds
+        except BaseException:
+            self._poisoned = True
+            raise
+
+    def frame(self, width, height, camera):
+        self._ensure_live()
+        n = width * height * 6
+        if len(self._words) != n:
+            self._words = (H * n)()
+        meta = (H * 5)()
+        camera = (D * 12)(*camera)
+        if self.render_native(self.handle, width, height, camera, 12, self._words, n, meta, 5) != n:
+            raise RuntimeError("Native perspective failed")
+        # Presentation only: copy the native RGB word's bytes. No geometry
+        # or lighting is reconstructed by Python.
+        words = memoryview(self._words).cast("B")
+        count = width * height
+        if len(self._rgb) != count * 3:
+            self._rgb = bytearray(count * 3)
+        for k in range(3):
+            self._rgb[k::3] = words[2-k::48]
+        return self._rgb, tuple(meta)
+
+    def pick(self, width, height, camera, x, y):
+        self._ensure_live()
+        meta, geometry = (H * 6)(), (D * 5)()
+        if not self.pick_native(self.handle, width, height, (D * 12)(*camera), 12, x, y, meta, 6, geometry, 5):
+            raise RuntimeError("Native pick failed")
+        return tuple(meta), tuple(geometry)

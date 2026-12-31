@@ -142,3 +142,36 @@ Occupancy, player collision and edits still operate on grid cells. The
 fractional ray path excludes linked microgrids. Horizontal motion, diagonal
 grain relaxation on slopes, liquids and non-metric fixtures retain their
 existing rules. This is not a continuous general rigid-body solver.
+
+## Experimental seeded world survey
+
+The new native seeded-world SDK supports a 65.536 km square logical world
+with a bounded resident volume. This separate survey mode has free-flight
+camera controls, ordinary voxel edits, durable travel and restart. It does
+not replace Coral Reach or claim player-body physics, quests, mixed fluids
+or seamless distant rendering. An unloaded frontier remains visibly gray;
+that space is not interpreted as empty or selectable.
+
+Build the current branch's SDK (the pinned release does not have these
+exports):
+
+```sh
+# From the repository root
+./scripts/build-sdk.sh
+mkdir -p build/lib
+ln -sf ../libvloodx.so build/lib/libvloodx.so  # Linux; use .dylib on macOS
+export TIDE_SDK="$PWD/build" TIDE_LOCAL_BUILD=1
+cd examples/voxel-sandbox
+python3 -m unittest -v test_seeded_host
+python3 seeded_survey.py --folder "$HOME/.local/share/tidefall/seeded-world"
+```
+
+Use WASD, Space/Ctrl and mouse to fly; left click excavates the selected
+physical voxel, right click places a material (1–8 selects it), F5 saves,
+Esc exits. The native engine owns the region, geometry and granular
+step. The host writes immutable cold page files before atomically replacing
+the save manifest, locks out a second writer and recovers the previous
+durable state if publication fails. The optional `--snapshot FILE.png`
+captures the presented view; the headless CI screenshot is a smoke test,
+not a display-performance benchmark. No changes to the pinned-release
+game or default launcher.

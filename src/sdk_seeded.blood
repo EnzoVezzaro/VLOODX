@@ -133,29 +133,40 @@ pub fn seeded_surface_packet(handle:u64,mut output:[u64])->u64 {
     }) ?? 0
 }
 
-// Scalar native perspective oracle over the half-metre seeded lattice.
+// Native perspective over the half-metre seeded lattice; exact buffers
+// are written by disjoint native row tasks.
 // Six words per pixel: RGB, kind, physical ID, material, axial/radial bits.
 // Unknown frontier is explicit. No shadow/detail options are claimed here.
 @export("vloodx_seeded_perspective_render")
 pub fn seeded_perspective_render(handle:u64,width:u32,height:u32,camera:[f64],mut output:[u64],mut metadata:[u64])->u64 {
     let .Some(v)=camera_view(width,height,camera,0) else {return 0}
     let required=v.width*v.height*6
-    std.hot.try_with_box<vloodx.chunks.SeededSession,u64>(handle,|s| {
-        if output.len()<required {return required}
-        if metadata.len()<5 {return 0u64}
-        let .Some(frame)=vloodx.voxel.seeded_perspective_frame(s,v) else {return 0u64}
-        let visible=0u64;let unknown=0u64
-        for i in 0..frame.pixels.len() {
-            let p=frame.pixels[i]
-            let k=i*6
-            output[k]=p.rgb;output[k+1]=p.kind.to_u64();output[k+2]=p.owner_id;output[k+3]=p.material.to_u64()
-            output[k+4]=std.f64.to_bits(p.depth_m);output[k+5]=std.f64.to_bits(p.distance_m)
-            if p.kind==1 {visible+=1}
-            if p.kind==2 {unknown+=1}
-        }
-        metadata[0]=frame.width;metadata[1]=frame.height;metadata[2]=frame.tick;metadata[3]=visible;metadata[4]=unknown
-        required
-    }) ?? 0
+    let live=std.hot.try_with_box<vloodx.chunks.SeededSession,bool>(handle,|_| {true}) ?? false
+    if !live {return 0}
+    if output.len()<required {return required}
+    if metadata.len()<5 {return 0}
+    let .Some(s)=std.hot.try_box_take<vloodx.chunks.SeededSession>(handle) else {return 0}
+    if output.len()==required {
+        let result=provide {std.tasks.PoolTasks} {vloodx.voxel.seeded_perspective_words_into_parallel(s,v,mut output)}
+        if std.hot.try_box_put<vloodx.chunks.SeededSession>(handle,move s).is_some() {return 0}
+        let .Some(receipt)=result else {return 0}
+        metadata[0]=receipt.width;metadata[1]=receipt.height;metadata[2]=receipt.tick;metadata[3]=receipt.visible;metadata[4]=receipt.unresolved
+        return required
+    }
+    let result=provide {std.tasks.PoolTasks} {vloodx.voxel.seeded_perspective_parallel(s,v)}
+    if std.hot.try_box_put<vloodx.chunks.SeededSession>(handle,move s).is_some() {return 0}
+    let .Some(frame)=result else {return 0}
+    let visible=0u64;let unknown=0u64
+    for i in 0..frame.pixels.len() {
+        let p=frame.pixels[i]
+        let k=i*6
+        output[k]=p.rgb;output[k+1]=p.kind.to_u64();output[k+2]=p.owner_id;output[k+3]=p.material.to_u64()
+        output[k+4]=std.f64.to_bits(p.depth_m);output[k+5]=std.f64.to_bits(p.distance_m)
+        if p.kind==1 {visible+=1}
+        if p.kind==2 {unknown+=1}
+    }
+    metadata[0]=frame.width;metadata[1]=frame.height;metadata[2]=frame.tick;metadata[3]=visible;metadata[4]=unknown
+    required
 }
 // Complete read-only classification. Metadata [kind,x,y,z,id,material],
 // geometry [axial metres,radial metres,normal x,normal y,normal z].
@@ -169,4 +180,11 @@ pub fn seeded_perspective_pick(handle:u64,width:u32,height:u32,camera:[f64],x:u3
         geometry[0]=p.depth_m;geometry[1]=p.distance_m;geometry[2]=p.nx;geometry[3]=p.ny;geometry[4]=p.nz
         1u32
     }) ?? 0
+}
+
+// Pure recipe query for selecting an initial resident window. It is not the
+// live height of edited terrain; clients must pick/inspect actual cells.
+@export("vloodx_seeded_genesis_height")
+pub fn seeded_genesis_height(seed:u64,width:u64,depth:u64,height:u64,x:u64,y:u64)->u64 {
+    vloodx.chunks.terrain_height(vloodx.chunks.TerrainRecipe{version:1,seed,width,depth,height},x,y) ?? 0
 }

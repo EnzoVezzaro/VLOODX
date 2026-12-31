@@ -121,6 +121,102 @@ priv fn seeded_perspective_frame_impl(s:vloodx.chunks.SeededSession,view:Perspec
 pub fn seeded_perspective_frame(s:vloodx.chunks.SeededSession,view:PerspectiveView)->Option<SeededViewFrame> {seeded_perspective_frame_impl(s,view,true)}
 pub fn seeded_perspective_reference(s:vloodx.chunks.SeededSession,view:PerspectiveView)->Option<SeededViewFrame> {seeded_perspective_frame_impl(s,view,false)}
 
+// All tasks read the same fresh derived index and write disjoint rows.
+// The native world stays borrowed and is not stepped or edited.
+pub fn seeded_perspective_parallel(s:vloodx.chunks.SeededSession,view:PerspectiveView)->Option<SeededViewFrame> needs {std.tasks.Tasks} {
+    if view.shadows || view.surface_materials {return .None}
+    let .Some(b)=perspective_basis(view) else {return .None}
+    let .Some(idx)=vloodx.chunks.seeded_view_index(s) else {return .None}
+    let index:Option<vloodx.chunks.SeededViewIndex>=.Some(move idx)
+    let stats=vloodx.chunks.seeded_session_stats(s)
+    let blank=SeededViewPixel{rgb:0,kind:0,owner_id:0,material:0,depth_m:-1.0,distance_m:-1.0}
+    let pixels=Vec.filled(view.width*view.height,blank)
+    let workers=std.num.min(view.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(view.height,workers*4))
+    let rows=(view.height+target-1)/target
+    std.tasks.par_for_chunks_mut(mut pixels,view.width*rows,|i,mut strip|{
+        for k in 0..strip.len() {
+            strip[k]=seeded_view_pixel(s,stats,index,view,b,k%view.width,i*rows+k/view.width)
+        }
+    })
+    .Some(SeededViewFrame{width:view.width,height:view.height,tick:stats.tick,pixels:move pixels})
+}
+
+@derive(Copy)
+pub struct SeededViewReceipt {
+    pub width:u64
+    pub height:u64
+    pub tick:u64
+    pub visible:u64
+    pub unresolved:u64
+}
+// Exact-sized caller buffers can be filled in disjoint strips without a
+// second native framebuffer or a post-render copy. Counts are published
+// once per strip and summed only after all scoped tasks have joined.
+pub fn seeded_perspective_words_into_parallel(s:vloodx.chunks.SeededSession,view:PerspectiveView,mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    if view.shadows || view.surface_materials {return .None}
+    let .Some(b)=perspective_basis(view) else {return .None}
+    if output.len()!=view.width*view.height*6 {return .None}
+    let .Some(idx)=vloodx.chunks.seeded_view_index(s) else {return .None}
+    let index:Option<vloodx.chunks.SeededViewIndex>=.Some(move idx)
+    let stats=vloodx.chunks.seeded_session_stats(s)
+    let workers=std.num.min(view.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(view.height,workers*4))
+    let rows=(view.height+target-1)/target
+    let count=(view.height+rows-1)/rows
+    let visible:Vec<std.sync.Atomic<u64>>=[];let unknown:Vec<std.sync.Atomic<u64>>=[]
+    for _ in 0..count {visible.push(std.sync.Atomic.new(0u64));unknown.push(std.sync.Atomic.new(0u64))}
+    std.tasks.par_for_chunks_mut(mut output,view.width*rows*6,|i,mut strip|{
+        let vcount=0u64;let ucount=0u64
+        for k in 0..strip.len()/6 {
+            let p=seeded_view_pixel(s,stats,index,view,b,k%view.width,i*rows+k/view.width)
+            let j=k*6
+            strip[j]=p.rgb;strip[j+1]=p.kind.to_u64();strip[j+2]=p.owner_id;strip[j+3]=p.material.to_u64()
+            strip[j+4]=std.f64.to_bits(p.depth_m);strip[j+5]=std.f64.to_bits(p.distance_m)
+            if p.kind==1 {vcount+=1}
+            if p.kind==2 {ucount+=1}
+        }
+        visible[i].store(vcount,std.sync.Ordering.Relaxed)
+        unknown[i].store(ucount,std.sync.Ordering.Relaxed)
+    })
+    let vcount=0u64;let ucount=0u64
+    for i in 0..count {vcount+=visible[i].load(std.sync.Ordering.Relaxed);ucount+=unknown[i].load(std.sync.Ordering.Relaxed)}
+    .Some(SeededViewReceipt{width:view.width,height:view.height,tick:stats.tick,visible:vcount,unresolved:ucount})
+}
+
+priv fn seeded_pixel_equal(a:SeededViewPixel,b:SeededViewPixel)->bool {
+    a.rgb==b.rgb && a.kind==b.kind && a.owner_id==b.owner_id && a.material==b.material &&
+    std.f64.to_bits(a.depth_m)==std.f64.to_bits(b.depth_m) && std.f64.to_bits(a.distance_m)==std.f64.to_bits(b.distance_m)
+}
+test "native seeded perspective parallel rows preserve complete scalar geometry and optical output" {
+    provide {std.tasks.PoolTasks} {
+        let r=vloodx.chunks.TerrainRecipe{version:1,seed:849,width:48,depth:32,height:33}
+        let a=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:1,z1:2}
+        let .Some(s)=vloodx.chunks.seeded_session_new(r,a,12) else {assert false;return}
+        for turn in 0..3 {
+            let view=PerspectiveView{width:37,height:23,origin_m:vloodx.contact3d.v(4.25+turn.to_f64(),4.25,16.25),forward:vloodx.contact3d.v(0.5,0.2,-1.0),up:vloodx.contact3d.v(0.0,1.0,0.0),vertical_fov_deg:65.0,near_m:0.0,far_m:16.25,surface_materials:false,shadows:false}
+            let .Some(before)=vloodx.chunks.seeded_session_save(s) else {assert false;return}
+            let .Some(reference)=seeded_perspective_reference(s,view) else {assert false;return}
+            let .Some(parallel)=seeded_perspective_parallel(s,view) else {assert false;return}
+            assert parallel.pixels.len()==reference.pixels.len() && parallel.tick==reference.tick
+            let words=Vec.filled(view.width*view.height*6,0u64)
+            let .Some(receipt)=seeded_perspective_words_into_parallel(s,view,mut words) else {assert false;return}
+            let visible=0u64;let unknown=0u64
+            for i in 0..reference.pixels.len() {
+                let p=reference.pixels[i]
+                assert seeded_pixel_equal(p,parallel.pixels[i])
+                assert words[i*6]==p.rgb && words[i*6+1]==p.kind.to_u64() && words[i*6+2]==p.owner_id && words[i*6+3]==p.material.to_u64()
+                assert words[i*6+4]==std.f64.to_bits(p.depth_m) && words[i*6+5]==std.f64.to_bits(p.distance_m)
+                if p.kind==1 {visible+=1}
+                if p.kind==2 {unknown+=1}
+            }
+            assert receipt.visible==visible && receipt.unresolved==unknown && receipt.tick==reference.tick
+            assert vloodx.chunks.seeded_session_save(s)==.Some(before)
+            let .Some(pick)=seeded_perspective_pick(s,view,18,11) else {assert false;return}
+            if pick.kind==1 {assert vloodx.chunks.seeded_session_erase(mut s,pick.x,pick.y,pick.z)}
+        }
+    }
+}
 test "native seeded perspective selection and frame share the authoritative frontier" {
     let r=vloodx.chunks.TerrainRecipe{version:1,seed:849,width:48,depth:32,height:33}
     let a=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:1,z1:2}

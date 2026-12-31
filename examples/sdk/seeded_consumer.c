@@ -145,11 +145,14 @@ int main(void) {
     const uint64_t c=vloodx_session_seeded_create(ctx,849,48,32,33,12,0,0,0,1,1,2);
     assert(c);
     double camera[12]={4.25,4.25,16.25,0,0,-1,0,1,0,60,0,16.25};
-    uint64_t pixels[54],meta[5],hit[6],guard=UINT64_C(0x123456789abcdef0);
+    uint64_t pixels[54],oversized[55],meta[5],other_meta[5],hit[6],guard=UINT64_C(0x123456789abcdef0);
     double geometric[5],depth;
     assert(vloodx_seeded_perspective_render(c,3,3,camera,12,&guard,1,meta,5)==54);
     assert(guard==UINT64_C(0x123456789abcdef0));
     assert(vloodx_seeded_perspective_render(c,3,3,camera,12,pixels,54,meta,5)==54);
+    oversized[54]=UINT64_C(0x123456789abcdef0);
+    assert(vloodx_seeded_perspective_render(c,3,3,camera,12,oversized,55,other_meta,5)==54);
+    assert(oversized[54]==UINT64_C(0x123456789abcdef0) && memcmp(pixels,oversized,sizeof pixels)==0 && memcmp(meta,other_meta,sizeof meta)==0);
     assert(vloodx_seeded_perspective_pick(c,3,3,camera,12,1,1,hit,6,geometric,5));
     memcpy(&depth,&pixels[28],sizeof depth);
     assert(hit[0]==1 && pixels[25]==1 && pixels[26]==hit[4] && depth==geometric[0]);
