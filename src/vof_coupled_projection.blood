@@ -433,3 +433,167 @@ test "coupled cube projection light upward heavy downward and neutral refinement
         assert light.divergence_max_s1<1e-8 && heavy.divergence_max_s1<1e-8
     }
 }
+
+// Fixed flat-interface hydrostatic reconstruction reference. The pressure
+// is split into hydrostatic background plus the existing coupled pressure
+// deviation. In this exact rest background, gravity and hydrostatic
+// gradient cancel in the fluid. Integrate the actual solid patches
+// for the background force and torque, including a piecewise-linear
+// pressure crossing the flat interface on each vertical rectangle.
+// This is deliberately not the moving-interface solver or an extra force
+// added after projection. The deviation still uses the same C M^-1 C^T
+// and actual reciprocal fluid/body pressure update.
+@derive(std.Json)
+pub struct FlatHydrostaticReference {
+    pub n:u64
+    pub density_kg_m3:f64
+    pub water_height_m:f64
+    pub displaced_water_m3:f64
+    pub analytical_background_force_n:f64
+    pub integrated_background_force_n:f64
+    pub background_lateral_force_n:f64
+    pub background_torque_nm:f64
+    pub dynamic_force_z_n:f64
+    pub total_force_z_n:f64
+    pub body_z_velocity_ms:f64
+    pub unconstrained_z_velocity_ms:f64
+    pub fluid_max_speed_ms:f64
+    pub max_divergence_s1:f64
+    pub dynamic_energy_error_j:f64
+    pub total_body_impulse_error_kg_ms:f64
+    pub total_angular_impulse_error_kg_m2_s:f64
+    pub water_volume_m3:f64
+    pub dynamic_iterations:u64
+}
+priv fn flat_pressure(z:f64,height:f64)->f64 {9.81*(1.2*(0.6-z)+998.8*max(0.0,height-z))}
+// Integrate p(z) on each actual rectangular patch. The horizontal face
+// pressure is uniform. For a vertical face, the pressure and its first
+// moment about the patch center integrate exactly on the single wet and
+// dry linear pieces. No cell-center approximation of the background.
+priv fn flat_background_reaction(g:vloodx.vof_cube_cutcell.Geometry,height:f64)->vloodx.vof_cube_cutcell.Generalized {
+    let force=zero();let torque=zero()
+    let half=g.cube.edge_m*0.5;let bottom=g.cube.center.z-half;let top=g.cube.center.z+half
+    for cell in g.cells {for patch in cell.patches {
+        let n=patch.normal_out_of_solid
+        let impulse=zero();let extra=zero()
+        if n.z!=0.0 {
+            impulse=scale(n,-patch.area_m2*flat_pressure(patch.center_m.z,height))
+        }else{
+            let lo=max(bottom,cell.z.to_f64()*g.dx_m);let hi=min(top,(cell.z+1).to_f64()*g.dx_m)
+            let span=hi-lo
+            if span<=0.0 {continue}
+            let mid=patch.center_m.z;let wet=max(0.0,min(hi,height)-lo);let wm=lo+wet*0.5
+            let air_integral=1.2*(0.6-mid)*span
+            let wet_integral=998.8*(height-wm)*wet
+            let air_moment= -1.2*span*span*span/12.0
+            let wet_moment=998.8*((wm-mid)*(height-wm)*wet-wet*wet*wet/12.0)
+            let width=patch.area_m2/span
+            impulse=scale(n,-9.81*width*(air_integral+wet_integral))
+            extra=cross(v(0.0,0.0,1.0),scale(n,-9.81*width*(air_moment+wet_moment)))
+        }
+        force=plus(force,impulse)
+        torque=plus(torque,plus(cross(minus(patch.center_m,g.cube.center),impulse),extra))
+    }}
+    vloodx.vof_cube_cutcell.Generalized{translation:force,rotation:torque}
+}
+// Explicit initial-state pressure reconstruction result. Projection fields
+// belong to the dynamic deviation, not the total hydrostatic background.
+@derive(std.Json)
+pub struct FlatHydrostaticProjection {
+    pub dynamic:Projection
+    pub background_pressure_pa:Vec<f64>
+    pub total_pressure_pa:Vec<f64>
+    pub background_force_n:vloodx.vof_cube_cutcell.Vec3
+    pub background_torque_nm:vloodx.vof_cube_cutcell.Vec3
+    pub total_force_n:vloodx.vof_cube_cutcell.Vec3
+    pub total_torque_nm:vloodx.vof_cube_cutcell.Vec3
+    pub predicted:vloodx.vof_cube_cutcell.Generalized
+}
+priv fn flat_reference_project(m:Model,height:f64,dt:f64)->Option<FlatHydrostaticProjection> {
+    if !finite(dt) || dt<=0.0 || dt>0.02 {return .None}
+    let background=flat_background_reaction(m.geo,height)
+    let predicted=vloodx.vof_cube_cutcell.Generalized{translation:scale(plus(scale(background.translation,1.0/m.mass),v(0.0,0.0,-9.81)),dt),rotation:scale(background.rotation,dt/m.inertia)}
+    let .Some(dynamic)=project(m,Vec.filled(m.faces.len(),0.0),predicted,dt) else {return .None}
+    let background_pressure_pa:Vec<f64>=Vec.filled(m.volume.len(),0.0)
+    let total_pressure_pa:Vec<f64>=Vec.filled(m.volume.len(),0.0)
+    for i in 0..m.volume.len() {
+        if m.volume[i]<=0.0 {continue}
+        let z=((i/(m.geo.nx*m.geo.ny)).to_f64()+0.5)*m.geo.dx_m
+        background_pressure_pa[i]=flat_pressure(z,height)
+        total_pressure_pa[i]=background_pressure_pa[i]+dynamic.pressure_pa[i]
+    }
+    let total_force_n=plus(background.translation,dynamic.pressure_force_n)
+    let total_torque_nm=plus(background.rotation,dynamic.pressure_torque_nm)
+    .Some(FlatHydrostaticProjection{dynamic:move dynamic,background_pressure_pa:move background_pressure_pa,total_pressure_pa:move total_pressure_pa,background_force_n:background.translation,background_torque_nm:background.rotation,total_force_n,total_torque_nm,predicted})
+}
+// Creates its own flat rest state. Arbitrary transported phase, moving
+// geometry, rotation and ongoing world ticks are deliberately not admitted.
+pub fn flat_hydrostatic_reference(n:u64,cube:vloodx.vof_cube_cutcell.Cube,density:f64,height:f64,dt:f64)->Option<FlatHydrostaticProjection> {
+    let .Some(m)=new(n,cube,density,height) else {return .None}
+    flat_reference_project(m,height,dt)
+}
+pub fn measure_flat_hydrostatic_reference(n:u64,cube:vloodx.vof_cube_cutcell.Cube,density:f64,height:f64)->Option<FlatHydrostaticReference> {
+    let .Some(m)=new(n,cube,density,height) else {return .None}
+    let half=cube.edge_m*0.5
+    let submerged=max(0.0,min(cube.center.z+half,height)-(cube.center.z-half))
+    let wet=cube.edge_m*cube.edge_m*submerged
+    let volume=cube.edge_m*cube.edge_m*cube.edge_m
+    let analytical=9.81*(1000.0*wet+1.2*(volume-wet))
+    let dt=1.0/120.0
+    let .Some(r)=flat_reference_project(m,height,dt) else {return .None}
+    let p=r.dynamic
+    let predicted_z=r.predicted.translation.z
+    let speed=0.0
+    for u in p.face_velocity_ms {speed=max(speed,abs(u))}
+    let total=r.total_force_n
+    let torque=r.total_torque_nm
+    let impulse_error=norm(minus(scale(p.body.translation,m.mass),scale(plus(total,v(0.0,0.0,-m.mass*9.81)),dt)))
+    let angular_error=norm(minus(scale(p.body.rotation,m.inertia),scale(torque,dt)))
+    .Some(FlatHydrostaticReference{n,density_kg_m3:density,water_height_m:height,displaced_water_m3:wet,analytical_background_force_n:analytical,integrated_background_force_n:r.background_force_n.z,background_lateral_force_n:norm(v(r.background_force_n.x,r.background_force_n.y,0.0)),background_torque_nm:norm(r.background_torque_nm),dynamic_force_z_n:p.pressure_force_n.z,total_force_z_n:total.z,body_z_velocity_ms:p.body.translation.z,unconstrained_z_velocity_ms:predicted_z,fluid_max_speed_ms:speed,max_divergence_s1:p.divergence_max_s1,dynamic_energy_error_j:p.energy_projection_error_j,total_body_impulse_error_kg_ms:impulse_error,total_angular_impulse_error_kg_m2_s:angular_error,water_volume_m3:m.water,dynamic_iterations:p.iterations})
+}
+
+priv fn flat_hydrostatic_ledger_valid(q:FlatHydrostaticReference)->bool {
+    abs(q.integrated_background_force_n-q.analytical_background_force_n)<1e-10 && q.max_divergence_s1<1e-8 && q.dynamic_energy_error_j<1e-10 && q.total_body_impulse_error_kg_ms<1e-10 && q.total_angular_impulse_error_kg_m2_s<1e-10 && q.background_lateral_force_n<1e-10 && q.background_torque_nm<1e-10 && abs(q.water_volume_m3-0.04761)<1e-12
+}
+
+test "flat hydrostatic reference integrates actual patch force and balances neutral density" {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1}
+    for n in [4u64,8u64,12u64,24u64] {
+        let .Some(neutral)=measure_flat_hydrostatic_reference(n,cube,390.732,0.3) else {assert false;return}
+        let .Some(light)=measure_flat_hydrostatic_reference(n,cube,100.0,0.3) else {assert false;return}
+        let .Some(heavy)=measure_flat_hydrostatic_reference(n,cube,1800.0,0.3) else {assert false;return}
+        assert flat_hydrostatic_ledger_valid(neutral) && flat_hydrostatic_ledger_valid(light) && flat_hydrostatic_ledger_valid(heavy)
+        assert abs(neutral.body_z_velocity_ms)<1e-10 && neutral.fluid_max_speed_ms<1e-10
+        assert light.body_z_velocity_ms>0.0 && light.body_z_velocity_ms<light.unconstrained_z_velocity_ms
+        assert heavy.body_z_velocity_ms<0.0 && heavy.body_z_velocity_ms>heavy.unconstrained_z_velocity_ms
+    }
+}
+
+test "flat hydrostatic reconstruction is independent of partial immersion grid alignment" {
+    for cube in [vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1},vloodx.vof_cube_cutcell.Cube{center:v(0.221,0.172,0.285),edge_m:0.082}] {
+        for height in [0.28f64,0.32,0.4] {
+            let bottom=cube.center.z-cube.edge_m*0.5
+            let wet=max(0.0,min(cube.edge_m,height-bottom))
+            let density=1.2+998.8*wet/cube.edge_m
+            for n in [8u64,12u64,24u64] {
+                let .Some(r)=measure_flat_hydrostatic_reference(n,cube,density,height) else {assert false;return}
+                assert abs(r.integrated_background_force_n-r.analytical_background_force_n)<1e-10
+                assert r.background_lateral_force_n<1e-10 && r.background_torque_nm<1e-10
+                assert abs(r.body_z_velocity_ms)<1e-10 && r.fluid_max_speed_ms<1e-10 && r.max_divergence_s1<1e-8
+                assert r.total_body_impulse_error_kg_ms<1e-10 && r.total_angular_impulse_error_kg_m2_s<1e-10
+                assert r.dynamic_energy_error_j<1e-10 && abs(r.water_volume_m3-(0.16*height-cube.edge_m*cube.edge_m*wet))<1e-12
+            }
+        }
+    }
+}
+
+test "flat hydrostatic initial projection returns the total pressure field without spurious neutral flow" {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1}
+    let .Some(r)=flat_hydrostatic_reference(12,cube,390.732,0.3,1.0/120.0) else {assert false;return}
+    assert r.background_pressure_pa.len()==r.total_pressure_pa.len() && r.total_pressure_pa.len()==r.dynamic.pressure_pa.len()
+    for i in 0..r.total_pressure_pa.len() {assert r.total_pressure_pa[i]==r.background_pressure_pa[i]+r.dynamic.pressure_pa[i] && abs(r.dynamic.pressure_pa[i])<1e-8}
+    assert r.background_pressure_pa[0]>r.background_pressure_pa[r.background_pressure_pa.len()-1]
+    assert norm(r.dynamic.body.translation)<1e-10 && norm(r.dynamic.body.rotation)<1e-10
+    for u in r.dynamic.face_velocity_ms {assert abs(u)<1e-10}
+    assert flat_hydrostatic_reference(12,cube,390.732,0.3,0.0).is_none()
+}
