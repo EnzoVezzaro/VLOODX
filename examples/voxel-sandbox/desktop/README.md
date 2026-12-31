@@ -45,3 +45,13 @@ Numeric rows contain submission index, cumulative player ticks, simulation ns, r
 | Instrumented interval including receipt polling | 16.622 | 16.925 |
 
 This does not establish 120 FPS, normal uninstrumented frame times, moving-camera throughput or whole-engine coverage. The raster and HUD alone exceed 8.33 ms at the median. Keep the same camera, sample count, shading, ID and depth outputs for comparisons.
+
+## Coastal material interactions
+
+Switch World on the pause menu keeps the other session and its fractional clock in RAM. Save each world separately before quitting. A new coast has a parked cart on the road east of the market. Mine its wheels, chassis, roof and glazing individually. Removing all four mounts releases the unsupported cells. These are ordinary reciprocal support bonds, without a drivetrain, suspension or dynamic rigid joints.
+
+Press Q with a collected material to release one parcel 1.25 m ahead in clear space. Look across the channel and compare wood and stone. The ordinary engine uses full-cell exchange and two effective density classes. This is not the separate fractional hydrostatic body solver. Avoid dropping a parcel into your own walking path. Dynamic matter does not collide with the player in both directions.
+
+Rain on the market garden wets soil. Every five simulation seconds each viable column can add one shoot, up to four cells high. The engine checks its existing shadow ray, positive soil heat, moisture, free space and support, then transfers 1/1024 parcel of soil water to vapour. The shoot is an external biomass input. Carbon fixation, nutrient depletion and species growth rates are unmodelled. A breeze begins every twelve simulation seconds. Selected palm tips have two supported positions with a four-cell shelter check. They keep their cell ID and change actual occupancy. This is a discrete response to the engine wind setting, without a solved 3D air velocity field.
+
+The new Blood source helpers in vloodx.voxel (put_group, put_loose, grow_tip and flex_tip) are opt-in operations for ordinary unlinked grids. They do not add foreign ABI or MCP commands. The existing material-enabled grid perspective now selects through liquid when the eye is in water. Geometry queries used for solid placement still stop at water. Linked microgrids keep their existing selection semantics.

@@ -1,0 +1,88 @@
+namespace vloodx.voxel
+
+// One authored group. Contacts with other owners do not side-weld.
+// Bottom-up insertion lets the base seat on the supporting terrain.
+pub fn put_group(mut w:World,cells:[GridPutCell])->bool {
+    if w.author!=0 {return false}
+    let .Some(plan)=grid_put_batch_prepare(w,cells,w.tick,w.next_id) else {return false}
+    w.author=w.next_id
+    let ok=grid_put_batch_commit(mut w,move plan)
+    w.author=0
+    ok
+}
+
+// Hand drop from rest, without an initial attachment to neighbours.
+pub fn put_loose(mut w:World,x:i64,y:i64,z:i64,m:u8)->bool {
+    if !grid_put_batch_supported(w) || !solid(m) || !put(mut w,x,y,z,m) {return false}
+    release_cell(mut w,ix(w,x,y,z),0,0,0)
+    true
+}
+
+// Bounded gameplay growth event. Biomass is an authored input. Transpiration
+// moves actual retained soil water to the atmospheric account, never a
+// second moisture store. Caller owns plant layout, cadence and exclusion.
+pub fn grow_tip(mut w:World,x:i64,y:i64,z:i64,root_z:i64)->bool {
+    if !grid_put_batch_supported(w) || !in_bounds(w,x,y,z) || root_z<0 || root_z>=z || z-root_z>8 {return false}
+    let root=ix(w,x,y,root_z)
+    let dose=std.num.max(1u64,parcel_nl(w)/1024)
+    if w.cells[root].material!=8 || w.cells[root].heat<=0 || w.cells[root].moisture<dose ||
+        w.env.report.soil_nl<dose || w.env.report.air_nl>std.u64.MAX-dose || w.env.report.weather_evaporated_nl>std.u64.MAX-dose {return false}
+    for i in root_z+1..z {
+        let c=w.cells[ix(w,x,y,i)]
+        if !authored(c) || (c.material!=11 && c.material!=12) {return false}
+    }
+    if occluded(w,x.to_u64(),y.to_u64(),z.to_u64()) || !put(mut w,x,y,z,11) {return false}
+    w.cells[root].moisture-=dose
+    w.env.report.soil_nl-=dose
+    w.env.report.air_nl+=dose
+    w.env.report.weather_vapor_nl+=dose
+    w.env.report.weather_evaporated_nl+=dose
+    true
+}
+
+// A two-position frond on a compliant support. Sample the active +X
+// weather forcing, with local shelter. Only terminal leaves may flex.
+// This lattice rule does not solve continuous beam mechanics or air CFD.
+pub fn flex_tip(mut w:World,x:i64,y:i64,z:i64)->bool {
+    if !grid_put_batch_supported(w) || z<1 || !in_bounds(w,x,y,z) || !in_bounds(w,x+1,y,z) {return false}
+    let a=ix(w,x,y,z)
+    let b=a+1
+    let plane=w.width*w.depth
+    for k in a..b+1 {
+        let support=w.cells[k-plane]
+        if support.material!=11 || !authored(support) {return false}
+    }
+    let wind=w.env.breeze>0 || (w.env.report.weather_ticks>0 && (w.env.report.weather_mode==2 || w.env.report.weather_mode==3 || w.env.report.weather_mode==10))
+    if wind {
+        for d in 1i64..5 {
+            if x<d {break}
+            if w.cells[ix(w,x-d,y,z)].material!=0 {wind=false;break}
+        }
+    }
+    let i=if wind {a}else{b}
+    let j=if wind {b}else{a}
+    let c=w.cells[i]
+    if !authored(c) || c.material!=11 || c.bonds!=32 || w.cells[j].material!=0 ||
+        c.owner!=w.cells[j-plane].owner || (w.cells[j-plane].bonds&16)!=0 {return false}
+    clear_bonds(mut w,i)
+    invalidate(mut w,i);invalidate(mut w,j)
+    w.cells[j]=c
+    w.cells[j].moved=w.tick
+    w.cells[j-plane].bonds|=16
+    w.cells[i]=empty()
+    w.dirty=true
+    w.last_moves+=1
+    true
+}
+
+test "habitat invalid group and obstructed drop preserve ordinary state" {
+    let .Some(w)=new(8,8,8) else {assert false;return}
+    assert configure_edge(mut w,5000,9810)
+    let part=GridPutCell{x:1,y:1,z:0,material:12}
+    assert put_group(mut w,[part])
+    let .Some(before)=save_world(w) else {assert false;return}
+    assert !put_group(mut w,[GridPutCell{x:2,y:1,z:0,material:1},part])
+    assert !put_loose(mut w,1,1,0,1)
+    assert !grow_tip(mut w,1,1,1,0) && !flex_tip(mut w,1,1,1)
+    assert save_world(w)==.Some(before)
+}
