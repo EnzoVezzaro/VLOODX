@@ -135,6 +135,39 @@ def sdk_continue(path, packet):
         assert destroy(ctx)==1
 
 
+def sdk_rock_relax(path,packet,probe,x,y,z):
+    """Prove the C SDK uses the identical whole-component transaction."""
+    lib=C.CDLL(str(path.resolve()))
+    U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+    def bind(name,result,*args):
+        f=getattr(lib,name);f.restype=result;f.argtypes=args;return f
+    create=bind("vloodx_session_create",U,C.c_uint32,U)
+    load=bind("vloodx_session_seeded_load",U,U,P,N)
+    save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+    inspect=bind("vloodx_seeded_rock_probe_v1",U,*([U]*6),P,N)
+    relax=bind("vloodx_seeded_rock_relax_v1",U,*([U]*8),C.POINTER(U),N)
+    destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+    ctx=create(1,262144);assert ctx
+    try:
+        data=packet.encode("ascii")
+        h=load(ctx,(C.c_uint8*len(data)).from_buffer_copy(data),len(data));assert h
+        def text(fn,*args):
+            n=fn(*args,None,0);assert 0<n<=50331648
+            out=(C.c_uint8*n)();assert fn(*args,out,n)==n
+            return bytes(out).decode("ascii")
+        assert text(save,h)==packet
+        sid=int(probe["seed_id"]);v=int(probe["world_version"]);t=int(probe["tick"])
+        actual=json.loads(text(inspect,h,x,y,z,sid,8))
+        assert actual["can_relax"] and [str(c["id"]) for c in actual["cells"]]==[c["id"] for c in probe["cells"]]
+        assert relax(h,x,y,z,sid,v,t,8,None,0)==4 and text(save,h)==packet
+        out=(U*4)()
+        assert relax(h,x,y,z,sid,v+1,t,8,out,4)==0 and text(save,h)==packet
+        assert relax(h,x,y,z,sid,v,t,8,out,4)==4 and out[2]==3 and out[3]==sid
+        return text(save,h)
+    finally:
+        assert destroy(ctx)==1
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -207,9 +240,40 @@ def main():
         assert unknown["unresolved"]==1 and unknown["samples"][0]["kind"]==2 and unknown["samples"][0]["owner_id"]=="0"
 
         assert first.tool("status")["stats"]["tick"] == 0
+        # A detached, three-cell stone mass in known, cleared space moves
+        # as one explicit lattice relaxation. No per-voxel visual effect.
+        for z in range(10,16):
+            for y in range(4,8):
+                for x in range(4,8):
+                    cell=first.tool("inspect",x=x,y=y,z=z)
+                    if cell["id"]!="0":
+                        first.tool("erase",x=x,y=y,z=z,id=cell["id"])
+        for x,y,z in ((5,5,13),(5,5,14),(6,5,14)):
+            first.tool("put",x=x,y=y,z=z,material=1)
+        sid=first.tool("inspect",x=5,y=5,z=13)["id"]
+        first.tool("rock_probe",x=5,y=5,z=13,id=sid,max_cells=2,fail=True)
+        probe=first.tool("rock_probe",x=5,y=5,z=13,id=sid,max_cells=8)
+        assert probe["can_relax"] and len(probe["cells"])==3
+        rock_before=export(first,"checkpoint_prepare")
+        first.tool("rock_relax",x=5,y=5,z=13,id=sid,max_cells=8,world_version=str(int(probe["world_version"])+1),tick=probe["tick"],fail=True)
+        assert export(first,"checkpoint_prepare")==rock_before
+        moved=first.tool("rock_relax",x=5,y=5,z=13,id=sid,max_cells=8,world_version=probe["world_version"],tick=probe["tick"])
+        assert moved["moved"]==3 and moved["translation_z_m"]==-.5
+        for member in probe["cells"]:
+            assert first.tool("inspect",x=member["x"],y=member["y"],z=member["z"]-1)["id"]==member["id"]
+        rock_after=export(first,"checkpoint_prepare")
+        if args.sdk:
+            assert sdk_rock_relax(args.sdk,rock_before,probe,5,5,13)==rock_after
+            print("PASS exact C/MCP whole-rock lattice relaxation.")
+        first.tool("put",x=5,y=5,z=11,material=8)
+        blocked=first.tool("rock_probe",x=5,y=5,z=12,id=sid,max_cells=8)
+        assert blocked["blocked_below"] and not blocked["can_relax"]
+        blocked_before=export(first,"checkpoint_prepare")
+        first.tool("rock_relax",x=5,y=5,z=12,id=sid,max_cells=8,world_version=blocked["world_version"],tick=blocked["tick"],fail=True)
+        assert export(first,"checkpoint_prepare")==blocked_before
         first.tool("step")
         before = export(first,"checkpoint_prepare")
-        assert first.tool("status")["stats"]["tick"] == 1
+        assert first.tool("status")["stats"]["tick"] == 2
         # Transfer locks mutations, and invalid close/readback is non-destructive.
         exp = first.tool("checkpoint_prepare")
         first.tool("step",fail=True)

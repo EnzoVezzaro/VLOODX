@@ -291,3 +291,11 @@ The local `vloodx_seeded` tool operates one separate native seeded sparse world.
 - To restart: export/verify/save the checkpoint; `close` requires SHA-256 of the exact current checkpoint and refuses a mismatch. A fresh process admits `checkpoint_import_begin`, aligned `import_append`, then `checkpoint_import_commit`. It refuses overwriting a live world, invalid checksums, malformed native packets and resident quotas above 16. Abort an incomplete transfer with its ID.
 
 The release roster may be older; discover `vloodx_seeded` via `tools/list` and `vloodx_capabilities`. The tool is not part of the published v0.8.1 binary until a later release ships it.
+
+### Bounded native stone connectivity and lattice relaxation
+
+The new `rock_probe` operation recognizes one actual face-connected stone component (material 1), not a general authored bond graph. Supply `x,y,z`, an exact decimal-string stone `id`, and optionally `max_cells` (1–4096). It returns actual cell coordinates/IDs, world version, tick, and separate floor, blocked-below and unresolved-frontier flags. A component that reaches unknown space or exceeds the requested bound is never assumed detached.
+
+`rock_relax` is an explicit experimental discrete terrain operation. Supply the same seed cell, ID and bound plus the exact decimal-string `world_version` and `tick` returned by the probe. It stages one ordinary native granular tick, then moves every admitted stone cell together by exactly 0.5 m down, preserving material, stable ID, thermal/moisture ledgers and matter count. If a moving grain obstructs the destination, a contact blocks it, or any version/identity is stale, the entire transaction is rejected and the checkpoint remains unchanged. No automatic rock settling, continuous acceleration, rotation, material stress, crack propagation or rock-to-sand fragmentation is claimed by this coarse lattice path.
+
+C SDK: `vloodx_seeded_rock_probe_v1` returns native JSON; `vloodx_seeded_rock_relax_v1` writes four u64 words (tick, world version, moved rock count, seed ID). Short output does not mutate. The same native transaction is exposed through MCP.

@@ -180,3 +180,7 @@ Three matched native processes, six moving camera triplets each, corrected basel
 ### Native agent access
 
 The development-local `vloodx_seeded` MCP exposes the same bounded native seeded authority as the C SDK. The actual stdio test edits a stable voxel, carves and walks a physical pocket, verifies pick/frame ID and depth, rejects stale or corrupt transfers, travels out and back through caller-owned native pages, and exports a checkpoint into a fresh MCP process and the managed C SDK. All three continue to the exact same checkpoint. Caller-owned storage and player pose are explicit; no active fluid or unrestricted fracture claim. See the [MCP transport contract](../agent/mcp/README.md#seeded-open-world-mcp-development-source).
+
+### Bounded stone support topology
+
+The actual native seeded world now supports a conservative bounded stone connectivity probe and explicit whole-component lattice relaxation. Unknown frontiers, contact and stale identity/version reject before publication; one staged granular step and the downward 0.5 m rock motion share a native tick. Native tests preserve individual cell IDs and heat, verify deterministic continuation, and demonstrate atomic rejection when ordinary falling sand would obstruct the whole component. This is a discrete coarse terrain mechanism, not a continuous fracture or material degradation model. Native C and local MCP expose the same transaction.
