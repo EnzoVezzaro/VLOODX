@@ -183,12 +183,39 @@ priv fn apply(m:Model,p:Vec<f64>,mut out:Vec<f64>) {
         out[face.high]-=term
     }
 }
+// The generalized rigid boundary has nonzero rows only at the
+// cube surface. Preserve ascending row order and the face loop order.
+priv fn nonzero_rows(m:Model)->Vec<u64> {
+    let list:Vec<u64>=[]
+    for i in 0..m.rows.len() {
+        let r=m.rows[i]
+        if r.t.x!=0.0 || r.t.y!=0.0 || r.t.z!=0.0 || r.r.x!=0.0 || r.r.y!=0.0 || r.r.z!=0.0 {list.push(i)}
+    }
+    move list
+}
+@derive(Copy)
+priv struct OperatorFace {low:u64,high:u64,area_sq:f64,mass:f64}
+priv fn apply_sparse(m:Model,p:Vec<f64>,mut out:Vec<f64>,indices:Vec<u64>,faces:Vec<OperatorFace>) {
+    let t=zero();let r=zero()
+    for i in indices {t=plus(t,scale(m.rows[i].t,p[i]));r=plus(r,scale(m.rows[i].r,p[i]))}
+    let acc=vloodx.vof_cube_cutcell.Generalized{translation:scale(t,1.0/m.mass),rotation:scale(r,1.0/m.inertia)}
+    if !valid(acc.translation) || !valid(acc.rotation) {apply(m,p,mut out);return}
+    for i in 0..out.len() {out[i]=0.0}
+    for i in indices {out[i]=qdot(m.rows[i],acc)}
+    for face in faces {
+        let term=face.area_sq*(p[face.low]-p[face.high])/face.mass
+        out[face.low]+=term;out[face.high]-=term
+    }
+}
 priv fn kinetic(m:Model,u:Vec<f64>,q:vloodx.vof_cube_cutcell.Generalized)->f64 {
     let e=0.5*(m.mass*dot(q.translation,q.translation)+m.inertia*dot(q.rotation,q.rotation))
     for i in 0..m.faces.len() { e+=0.5*m.faces[i].mass*sq(u[i]) }
     e
 }
 pub fn project(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generalized,dt:f64)->Option<Projection> {
+    project_sparse_trial(m,predicted,body,dt,m.geo.nx>=32)
+}
+pub fn project_sparse_trial(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generalized,dt:f64,sparse:bool)->Option<Projection> {
     if predicted.len()!=m.faces.len() || !valid(body.translation) || !valid(body.rotation) || !finite(dt) || dt<=0.0 || dt>0.02 { return .None }
     if m.vertical_guide && (body.translation.x!=0.0 || body.translation.y!=0.0 || norm(body.rotation)!=0.0) { return .None }
     for speed in predicted { if !finite(speed) { return .None } }
@@ -216,9 +243,13 @@ pub fn project(m:Model,predicted:Vec<f64>,body:vloodx.vof_cube_cutcell.Generaliz
         rz+=r[i]*d[i]
     }
     let target=m.active.to_f64()*sq(1e-11*m.geo.dx_m*m.geo.dx_m*m.geo.dx_m/dt)
+    let compact=sparse && rr>target && finite(rr) && finite(rz)
+    let indices:Vec<u64>=if compact {nonzero_rows(m)}else{[]}
+    let op_faces:Vec<OperatorFace>=if compact {Vec.with_capacity(m.faces.len())}else{[]}
+    if compact {for face in m.faces {op_faces.push(.{low:face.low,high:face.high,area_sq:sq(face.area),mass:face.mass})}}
     let it:u64=0
     while rr>target && it<64*(m.geo.nx+m.geo.ny+m.geo.nz) {
-        apply(m,d,mut ap)
+        if compact {apply_sparse(m,d,mut ap,indices,op_faces)}else{apply(m,d,mut ap)}
         let denom:f64=0.0
         for i in 0..count { denom+=d[i]*ap[i] }
         if denom<=0.0 || !finite(denom) || rz<=0.0 { return .None }
@@ -596,4 +627,17 @@ test "flat hydrostatic initial projection returns the total pressure field witho
     assert norm(r.dynamic.body.translation)<1e-10 && norm(r.dynamic.body.rotation)<1e-10
     for u in r.dynamic.face_velocity_ms {assert abs(u)<1e-10}
     assert flat_hydrostatic_reference(12,cube,390.732,0.3,0.0).is_none()
+}
+
+test "compact cut-cell operator matches dense projection at enabled resolution" {
+    let cube=vloodx.vof_cube_cutcell.Cube{center:v(0.197,0.183,0.311),edge_m:0.1}
+    let .Some(m)=new(32,cube,390.732,0.3) else {assert false;return}
+    let u:Vec<f64>=Vec.filled(m.faces.len(),0.0)
+    for body in [vloodx.vof_cube_cutcell.Generalized{translation:v(0.02,0.01,0.1),rotation:v(0.3,0.1,0.2)},vloodx.vof_cube_cutcell.Generalized{translation:zero(),rotation:zero()}] {
+        let .Some(a)=project_sparse_trial(m,u,body,1.0/120.0,false) else {assert false;return}
+        let .Some(b)=project(m,u,body,1.0/120.0) else {assert false;return}
+        assert std.json.encode(a)==std.json.encode(b)
+    }
+    let bad=vloodx.vof_cube_cutcell.Generalized{translation:v(0.0,0.0,0.0),rotation:zero()}
+    assert project(m,u,bad,0.0).is_none()
 }
