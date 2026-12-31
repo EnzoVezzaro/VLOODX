@@ -760,6 +760,58 @@ def verify_metric_solid_heat(server,sdk):
     finally:
         c.close()
 
+def verify_metric_coupled_heat(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(6,10):
+            for x in range(6,10):
+                for z in range(4,9):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=1)
+        c.tool("put",x=7,y=7,z=5,material=3)
+        assert c.tool("liquid_open",bounds=b)["mass_kg"]==125
+        assert c.tool("metric_heat_enable")["enabled"]
+        pos=dict(x=7,y=7,z=4);pid=int(c.tool("metric_heat_cell",**pos)["id"])
+        initial=export(c,"checkpoint_prepare")
+        assert c.tool("metric_heat_add",**pos,id=str(pid),delta_mj=5332500000)["temperature_mc"]==40000
+        for _ in range(10):
+            for _ in range(12): c.tool("liquid_step")
+            c.tool("liquid_thermal_step",dt_ms=100)
+        receipt=c.tool("combined_heat_stats")
+        assert int(receipt["water_mj"])>0 and receipt["total_mj"]=="5332500000" and receipt["residual_mj"]=="0"
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            add=bind("vloodx_seeded_metric_heat_add",C.c_uint32,U,U,U,U,U,C.c_int64)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            stats=bind("vloodx_seeded_combined_heat_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert add(h,7,7,4,pid,5332500000)==1
+                n=(U*1)()
+                for _ in range(10):
+                    for _ in range(12): assert step(h)==1
+                    assert thermal(h,100,n,1)==1
+                length=stats(h,None,0);buf=(C.c_uint8*length)()
+                assert stats(h,buf,length)==length and json.loads(bytes(buf))==receipt
+                length=save(h,None,0);buf=(C.c_uint8*length)();assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS native metric solid-water heat C/MCP exact gravity/contact, combined energy ledger and checkpoint")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def verify_liquid_thermal(server,sdk):
     c=Client(server)
     try:
@@ -973,6 +1025,7 @@ def main():
     verify_liquid_expansion(args.server,args.sdk)
     verify_liquid_reframe(args.server,args.sdk)
     verify_metric_solid_heat(args.server,args.sdk)
+    verify_metric_coupled_heat(args.server,args.sdk)
     verify_liquid_thermal(args.server,args.sdk)
     verify_water_phase(args.server,args.sdk)
     verify_vapor_phase(args.server,args.sdk)

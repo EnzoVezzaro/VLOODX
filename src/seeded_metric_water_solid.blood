@@ -1,0 +1,203 @@
+namespace vloodx.chunks
+
+// Cross-owner conduction between the native metric cell and actual
+// sensible-water identities. No latent phase or gas contact is implied
+// by this first bounded interface.
+priv fn metric_resident_has_heat(w:World)->bool {
+    for key in w.chunks.keys() {
+        if w.chunks.get_view(key) is .Some(c) {if c.heat_nonzero>0 {return true}}
+    }
+    false
+}
+priv fn metric_water_solid_pair(mut w:World,mut t:SeededLiquidThermalState,table:Vec<ParcelProperties>,x:u64,y:u64,z:u64,i:u64,dt_ms:u64)->bool {
+    let .Some(c)=get(w,x,y,z) else {return false}
+    if c.material==0 || c.material==3 || c.material.to_u64()>=table.len() || i>=t.energy_mj.len() {return false}
+    let e=t.energy_mj[i]
+    if e<WATER_ENERGY_MIN || e>WATER_ENERGY_MAX || (e==0 && c.heat_mj==0) {return false}
+    let p=table[c.material.to_u64()]
+    let cp=heat_capacity(p,c)
+    if cp<=0 || p.conductivity_mw_m_k<=0 {return false}
+    let delta=c.heat_mj.to_f64()/cp.to_f64()-e.to_f64()/WATER_CP_MJ_K.to_f64()
+    let k=p.conductivity_mw_m_k.to_f64()
+    let harmonic=2.0*k*600.0/(k+600.0)
+    // Same characteristic A/L=0.25 m as the native parcel thermal
+    // reference, with both conductivities. This is not resolved pore CFD.
+    let req=std.f64.abs(delta)*harmonic*0.25*dt_ms.to_f64()/1000.0
+    let stop=std.f64.abs(delta)/(1.0/cp.to_f64()+1.0/WATER_CP_MJ_K.to_f64())
+    let amount=std.num.min(req,std.num.max(0.0,stop-1.0)).floor().to_i64()
+    if amount==0 {return false}
+    let q=if delta>0.0 {amount}else{-amount}
+    let input=w.heat_input_mj-q
+    if input< -THERMAL_LEDGER_LIMIT || input>THERMAL_LEDGER_LIMIT {return false}
+    let en=e+q
+    if en<WATER_ENERGY_MIN || en>WATER_ENERGY_MAX {return false}
+    c.heat_mj-=q
+    if c.heat_mj< -20*cp || c.heat_mj>60*cp || !write_cell(mut w,x,y,z,c) {return false}
+    // The two existing owner ledgers account for the boundary transfer
+    // with strictly opposite signs; their combined external input cancels.
+    w.heat_input_mj=input
+    t.energy_mj[i]=en
+    t.external_mj+=q
+    true
+}
+priv fn metric_water_solid_contacts(mut s:SeededSession,p:SeededLiquidPatch,mut t:SeededLiquidThermalState,dt_ms:u64)->u64 {
+    if !s.world.metric_heat {return 0}
+    let hot=metric_resident_has_heat(s.world)
+    if !hot {
+        let active=false
+        for e in t.energy_mj {if e!=0 {active=true;break}}
+        if !active {return 0}
+    }
+    let table=parcel_table_mode(true)
+    if table.len()!=13 {return 0}
+    let ox=p.bounds.x0.to_f64()*8.0;let oy=p.bounds.y0.to_f64()*8.0;let oz=p.bounds.z0.to_f64()*8.0
+    let reach=0.25*0.35+0.000005
+    let count=0u64
+    for i in 0..p.active.len() {
+        let slot=p.active[i].id-SEEDED_WATER_BASE-1
+        if !hot && t.energy_mj[slot]==0 {continue}
+        let .Some(q)=vloodx.particle_fluid.position_at(p.fluid,i) else {continue}
+        let ax=q.x+ox;let ay=q.y+oy;let az=q.z+oz
+        let x0=(std.num.max(0.0,ax-reach)*2.0).floor().to_u64()
+        let y0=(std.num.max(0.0,ay-reach)*2.0).floor().to_u64()
+        let z0=(std.num.max(0.0,az-reach)*2.0).floor().to_u64()
+        let x1=std.num.min(s.world.width,(std.num.max(0.0,ax+reach)*2.0).floor().to_u64()+1)
+        let y1=std.num.min(s.world.depth,(std.num.max(0.0,ay+reach)*2.0).floor().to_u64()+1)
+        let z1=std.num.min(s.world.height,(std.num.max(0.0,az+reach)*2.0).floor().to_u64()+1)
+        // One physical cell per candidate, deterministic z/y/x ordering.
+        for z in z0..z1 {for y in y0..y1 {for x in x0..x1 {
+            let .Some(c)=get(s.world,x,y,z) else {continue}
+            if c.material==0 || c.material==3 || (c.heat_mj==0 && t.energy_mj[slot]==0) {continue}
+            let lo_x=x.to_f64()*0.5;let lo_y=y.to_f64()*0.5;let lo_z=z.to_f64()*0.5
+            let top=lo_z+0.5-if c.material==8 {seeded_session_depression(s,x,y,z)}else{0.0}
+            let dx=ax-std.num.max(lo_x,std.num.min(lo_x+0.5,ax))
+            let dy=ay-std.num.max(lo_y,std.num.min(lo_y+0.5,ay))
+            let dz=az-std.num.max(lo_z,std.num.min(top,az))
+            if dx*dx+dy*dy+dz*dz>reach*reach {continue}
+            if metric_water_solid_pair(mut s.world,mut t,table,x,y,z,slot,dt_ms) {count+=1}
+        }}}
+    }
+    // A retained native parcel and its actual host exchange heat; its
+    // mass/capacity remains in its own owner, never duplicated in soil.
+    for row in p.retained {
+        let .Some(c)=get(s.world,row.x,row.y,row.z) else {continue}
+        if c.id!=row.host || c.material!=8 {continue}
+        let slot=row.identity.id-SEEDED_WATER_BASE-1
+        if metric_water_solid_pair(mut s.world,mut t,table,row.x,row.y,row.z,slot,dt_ms) {count+=1}
+    }
+    count
+}
+@derive(std.Json)
+pub struct SeededCombinedHeatReceipt {
+    pub metric:bool
+    pub solid_mj:str
+    pub water_mj:str
+    pub total_mj:str
+    pub net_input_mj:str
+    pub solid_removed_mj:str
+    pub residual_mj:str
+}
+pub fn seeded_combined_heat(s:SeededSession)->Option<SeededCombinedHeatReceipt> {
+    if !s.world.metric_heat {return .None}
+    let a=thermal_stats(s.world)
+    let b=seeded_liquid_thermal_stats(s)
+    let water=if b is .Some(t) {t.total_energy_mj}else{0i64}
+    let input=if b is .Some(t) {t.external_heat_mj}else{0i64}
+    let total=a.total_heat_mj+water
+    let net=a.input_heat_mj+input
+    .Some(SeededCombinedHeatReceipt{metric:true,solid_mj:"${a.total_heat_mj}",water_mj:"$water",total_mj:"$total",net_input_mj:"$net",solid_removed_mj:"${a.removed_heat_mj}",residual_mj:"${total-net+a.removed_heat_mj}"})
+}
+
+test "metric native water and stone exchange exact sensible heat through actual contact" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_enable_metric_heat(mut s)
+    for y in 6..10 {for x in 6..10 {assert seeded_session_put(mut s,x,y,4,1)}}
+    assert seeded_session_put(mut s,7,7,5,3) && seeded_liquid_patch_open(mut s,b)
+    assert seeded_session_metric_heat_add(mut s,7,7,4,5332500000)
+    let .Some(start)=seeded_session_save(s) else {assert false;return}
+    assert seeded_liquid_thermal_step(mut s,100)==.Some(0) && seeded_session_save(s)==.Some(start)
+    let count=0u64
+    for _ in 0..10 {
+        for _ in 0..12 {assert seeded_liquid_patch_step(mut s)}
+        let .Some(n)=seeded_liquid_thermal_step(mut s,100) else {assert false;return}
+        count+=n
+        let .Some(q)=seeded_combined_heat(s) else {assert false;return}
+        assert q.total_mj=="5332500000" && q.residual_mj=="0" && q.net_input_mj=="5332500000"
+    }
+    let .Some(t)=seeded_liquid_thermal_stats(s) else {assert false;return}
+    assert count>0 && t.total_energy_mj>0 && t.total_energy_mj<5332500000
+    let .Some(save)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(save.clone()) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(save)
+    for _ in 0..12 {assert seeded_liquid_patch_step(mut s) && seeded_liquid_patch_step(mut copy)}
+    assert seeded_liquid_thermal_step(mut s,100)==seeded_liquid_thermal_step(mut copy,100)
+    assert seeded_session_save(s)==seeded_session_save(copy)
+}
+
+test "metric heated soil retains native water and exchanges heat with the same identity" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_enable_metric_heat(mut s)
+    for y in 6..10 {for x in 6..10 {assert seeded_session_put(mut s,x,y,4,8)}}
+    assert seeded_session_put(mut s,7,7,5,3) && seeded_liquid_patch_open(mut s,b)
+    for y in 6..10 {for x in 6..10 {
+        // Heat all actual accessible soil hosts by 20 K.
+        let .Some(cp)=seeded_session_metric_cell_capacity(s,x,y,4) else {assert false;return}
+        assert seeded_session_metric_heat_add(mut s,x,y,4,20*cp)
+    }}
+    for _ in 0..40 {assert seeded_liquid_patch_step(mut s)}
+    let found=0u64;let hx=0u64;let hy=0u64
+    for i in 0..seeded_liquid_count(s) {
+        let .Some(q)=seeded_liquid_voxel(s,i) else {continue}
+        for y in 6..10 {for x in 6..10 {
+            if found==0 && seeded_liquid_patch_absorb(mut s,q.id,x,y,4) {found=q.id;hx=x;hy=y}
+        }}
+        if found!=0 {break}
+    }
+    assert found!=0
+    let .Some(initial)=seeded_liquid_temperature(s,found) else {assert false;return}
+    assert initial.energy_mj==0
+    let .Some(before)=seeded_combined_heat(s) else {assert false;return}
+    assert seeded_liquid_thermal_step(mut s,100).is_some()
+    let .Some(after)=seeded_liquid_temperature(s,found) else {assert false;return}
+    let .Some(total)=seeded_combined_heat(s) else {assert false;return}
+    let .Some(host)=seeded_metric_soil(s,hx,hy,4) else {assert false;return}
+    assert after.energy_mj>0 && total.residual_mj=="0" && total.total_mj==before.total_mj && host.retained_parcels==1
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved.clone()) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(saved)
+    assert seeded_liquid_patch_release(mut copy,found,hx,hy,3)
+    let .Some(released)=seeded_liquid_temperature(copy,found) else {assert false;return}
+    assert released.energy_mj==after.energy_mj
+}
+
+test "metric solid water harmonic contact has exact 500 mJ receipt at a 100 ms interval" {
+    let .Some(w)=new(16,16,16,1) else {assert false;return}
+    assert put(mut w,1,1,1,1) && enable_metric_heat(mut w)
+    assert add_heat(mut w,1,1,1,5332500000)
+    let t=SeededLiquidThermalState{energy_mj:[0i64],external_mj:0,last_tick:0,contacts:0}
+    let table=parcel_table_mode(true)
+    assert metric_water_solid_pair(mut w,mut t,table,1,1,1,0,100)
+    let .Some(c)=get(w,1,1,1) else {assert false;return}
+    assert c.heat_mj==5332499500 && t.energy_mj[0]==500 && t.external_mj==500
+    assert thermal_stats(w).residual_heat_mj==0 && thermal_stats(w).input_heat_mj+t.external_mj==5332500000
+}
+
+test "metric hot water warms initially ambient stone without external energy creation" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_enable_metric_heat(mut s)
+    for y in 6..10 {for x in 6..10 {assert seeded_session_put(mut s,x,y,4,1)}}
+    assert seeded_session_put(mut s,7,7,5,3) && seeded_liquid_patch_open(mut s,b)
+    let .Some(q)=seeded_liquid_voxel(s,0) else {assert false;return}
+    assert seeded_liquid_apply_heat(mut s,q.id,2615000000)
+    for _ in 0..10 {
+        for _ in 0..12 {assert seeded_liquid_patch_step(mut s)}
+        assert seeded_liquid_thermal_step(mut s,100).is_some()
+    }
+    let .Some(total)=seeded_combined_heat(s) else {assert false;return}
+    let a=thermal_stats(s.world)
+    assert a.total_heat_mj>0 && a.total_heat_mj<2615000000
+    assert total.total_mj=="2615000000" && total.net_input_mj=="2615000000" && total.residual_mj=="0"
+}
