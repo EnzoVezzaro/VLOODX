@@ -65,7 +65,7 @@ priv struct CheckpointEnvelope {
 }
 priv fn checkpoint_digest(payload:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload)))}
 
-pub fn save_checkpoint(w:World)->Option<str> {
+priv fn checkpoint_snapshot(w:World)->Option<Checkpoint> {
     if w.chunks.len()>CHECKPOINT_CHUNKS || w.occupied>CHECKPOINT_CELLS || w.dirty_version>9223372036854775807 {return .None}
     let keys=w.chunks.keys()
     keys.sort()
@@ -89,12 +89,27 @@ pub fn save_checkpoint(w:World)->Option<str> {
         let .Some(page)=w.paged.get_view(key) else {return .None}
         pages.push(PageReservation{key,sha256:page.sha256.clone(),occupied:page.occupied,heat_mj:page.heat_mj,moisture_mg:page.moisture_mg})
     }
-    let payload=std.json.encode(Checkpoint{version:CHECKPOINT_SCHEMA,width:w.width,depth:w.depth,height:w.height,max_chunks:w.max_chunks,dirty:w.dirty_version,tick:w.tick,next_id:w.next_id,last_moves:w.last_moves,scanned:w.scanned,active_cells:move active,chunks:move records,pages:move pages,
+    .Some(Checkpoint{version:CHECKPOINT_SCHEMA,width:w.width,depth:w.depth,height:w.height,max_chunks:w.max_chunks,dirty:w.dirty_version,tick:w.tick,next_id:w.next_id,last_moves:w.last_moves,scanned:w.scanned,active_cells:move active,chunks:move records,pages:move pages,
         heat_input_mj:w.heat_input_mj,heat_removed_mj:w.heat_removed_mj,moisture_added_mg:w.moisture_added_mg,
         moisture_removed_mg:w.moisture_removed_mg,thermal_steps:w.thermal_steps,thermal_pairs:w.thermal_pairs,thermal_elapsed_ms:w.thermal_elapsed_ms,window:w.window})
+}
+priv fn checkpoint_encode(p:Checkpoint)->Option<str> {
+    let payload=std.json.encode(p)
     let encoded=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
     if std.bytes.of_str(encoded).len()>CHECKPOINT_BYTES {return .None}
     .Some(move encoded)
+}
+pub fn save_checkpoint(w:World)->Option<str> {
+    let .Some(p)=checkpoint_snapshot(w) else {return .None}
+    checkpoint_encode(p)
+}
+// Locally built typed snapshots already own their canonical sorted records.
+// Keep the same serialized size admission, then run the SAME full loader
+// validation and reconstruction, without decoding our just-encoded JSON.
+priv fn checkpoint_stage_local(w:World)->Option<World> {
+    let .Some(p)=checkpoint_snapshot(w) else {return .None}
+    if checkpoint_encode(p).is_none() {return .None}
+    checkpoint_load_data(p,.None)
 }
 
 pub fn load_checkpoint(text:str)->Option<World> {
@@ -107,6 +122,9 @@ priv fn load_checkpoint_for_seeded(text:str,recipe:Option<TerrainRecipe>)->Optio
     let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..} => return .None}
     if checkpoint_digest(env.payload)!=env.sha256 {return .None}
     let p=try {std.json.decode<Checkpoint>(env.payload)?} catch {std.json.Bad{..} => return .None}
+    checkpoint_load_data(p,recipe)
+}
+priv fn checkpoint_load_data(p:Checkpoint,recipe:Option<TerrainRecipe>)->Option<World> {
     if (p.version!=1 && p.version!=2 && p.version!=3 && p.version!=CHECKPOINT_SCHEMA) || (p.version==1 && p.pages.len()!=0) || p.pages.len()>MAX_PAGES || p.chunks.len()>CHECKPOINT_CHUNKS || p.chunks.len()>p.max_chunks || p.active_cells.len()>CHECKPOINT_CELLS || p.next_id<1 || p.dirty>9223372036854775807 || p.last_moves>p.scanned {return .None}
     if recipe is .Some(r) {
         if p.max_chunks<1 || p.max_chunks>16 || p.chunks.len()>16 ||
@@ -271,4 +289,24 @@ test "sparse checkpoint schema one migrates without page metadata" {
     let e=try {std.json.decode<CheckpointEnvelope>(new_text)?} catch {std.json.Bad{..} => {assert false;return}}
     let p=try {std.json.decode<Checkpoint>(e.payload)?} catch {std.json.Bad{..} => {assert false;return}}
     assert p.version==CHECKPOINT_SCHEMA && p.pages.len()==0
+}
+
+test "native local typed checkpoint staging keeps serialization and loader rejection semantics" {
+    let .Some(w)=new(64,16,16,4) else {assert false;return}
+    assert put(mut w,0,0,0,8) && put(mut w,17,1,0,2)
+    assert add_heat(mut w,0,0,0,8000) && add_moisture(mut w,0,0,0,100)
+    let .Some(page)=evict_chunk(mut w,ChunkCoord{x:0,y:0,z:0}) else {assert false;return}
+    let .Some(cp)=save_checkpoint(w) else {assert false;return}
+    let .Some(a)=load_checkpoint(cp) else {assert false;return}
+    let .Some(b)=checkpoint_stage_local(w) else {assert false;return}
+    assert save_checkpoint(a)==.Some(cp.clone()) && save_checkpoint(b)==.Some(cp)
+    assert restore_chunk(mut a,page) && restore_chunk(mut b,page)
+    assert step_heat(mut a,100) && step_heat(mut b,100)
+    assert save_checkpoint(a)==save_checkpoint(b)
+    // The extracted validator also refuses invalid typed records. The
+    // local staging route calls this same validator, not a second loader.
+    let invalid=Checkpoint{version:CHECKPOINT_SCHEMA,width:64,depth:16,height:16,max_chunks:4,dirty:0,tick:0,next_id:0,last_moves:0,scanned:0,active_cells:[],chunks:[]}
+    assert checkpoint_load_data(invalid,.None).is_none()
+    let .Some(bad)=checkpoint_encode(invalid) else {assert false;return}
+    assert load_checkpoint(bad).is_none()
 }

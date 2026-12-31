@@ -105,8 +105,11 @@ priv fn seeded_stage_copy(w:World)->Option<World> {
 }
 
 pub fn seeded_session_switch(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>)->Option<RegionResult> {
+    seeded_session_switch_stage_trial(mut s,b,expected_version,expected_tick,token,packets,true)
+}
+pub fn seeded_session_switch_stage_trial(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>,stage:bool)->Option<RegionResult> {
     let .Some(virgin)=seeded_session_virgin(s,b) else {return .None}
-    let .Some(candidate)=if virgin.len()==0 {seeded_stage_copy(s.world)} else {
+    let .Some(candidate)=if virgin.len()==0 {seeded_stage_copy(s.world)} else if stage && s.world.occupied>=CHUNK_CELLS {checkpoint_stage_local(s.world)} else {
         let .Some(checkpoint)=save_checkpoint(s.world) else {return .None}
         load_checkpoint(checkpoint)
     } else {return .None}
@@ -289,4 +292,41 @@ test "seeded checkpoint resident quota is admitted before dense chunk allocation
     let .Some(valid)=seeded_session_new(r,small,16) else {assert false;return}
     let .Some(saved)=seeded_session_save(valid) else {assert false;return}
     assert seeded_session_load(saved).is_some()
+}
+
+test "seeded virgin staging retains mixed page restoration, sleep, heat and atomic rejection" {
+    let r=TerrainRecipe{version:2,seed:849,width:64,depth:32,height:32}
+    let a=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:1,z1:0}
+    let b=RegionBounds{x0:1,y0:0,z0:0,x1:2,y1:1,z1:0}
+    let c=RegionBounds{x0:0,y0:0,z0:0,x1:3,y1:1,z1:0}
+    let .Some(initial)=seeded_session_new(r,a,8) else {assert false;return}
+    assert seeded_session_erase(mut initial,0,0,0) && seeded_session_put(mut initial,0,0,0,8)
+    assert add_heat(mut initial.world,0,0,0,8000) && add_moisture(mut initial.world,0,0,0,100)
+    assert seeded_session_erase(mut initial,1,1,0) && seeded_session_put(mut initial,1,1,0,2)
+    assert seeded_session_step_granular(mut initial)
+    assert sleep(mut initial.world,16,0,0)
+    assert seeded_session_stats(initial).occupied>=CHUNK_CELLS
+    let .Some(cp)=seeded_session_save(initial) else {assert false;return}
+    let .Some(x)=seeded_session_load(cp) else {assert false;return}
+    let .Some(y)=seeded_session_load(cp) else {assert false;return}
+    let .Some(p)=seeded_session_prepare(x,b) else {assert false;return}
+    assert seeded_session_switch_stage_trial(mut y,b,p.world_version,p.tick,"bad-token",[],true).is_none()
+    assert seeded_session_save(y)==.Some(cp)
+    let .Some(rx)=seeded_session_switch_stage_trial(mut x,b,p.world_version,p.tick,p.token,[],false) else {assert false;return}
+    let .Some(ry)=seeded_session_switch_stage_trial(mut y,b,p.world_version,p.tick,p.token,[],true) else {assert false;return}
+    assert std.json.encode(rx)==std.json.encode(ry) && seeded_session_save(x)==seeded_session_save(y)
+    let packets:Vec<str>=[]
+    for page in rx.outgoing {packets.push(page.packet.clone())}
+    let .Some(q)=seeded_session_prepare(x,c) else {assert false;return}
+    let .Some(virgin)=seeded_session_virgin(x,c) else {assert false;return}
+    assert virgin.len()>0 && q.incoming.len()>0 && q.incoming.len()==packets.len()
+    let .Some(before)=seeded_session_save(y) else {assert false;return}
+    assert seeded_session_switch_stage_trial(mut y,c,q.world_version,q.tick,q.token,[],true).is_none()
+    assert seeded_session_save(y)==.Some(before)
+    let .Some(mx)=seeded_session_switch_stage_trial(mut x,c,q.world_version,q.tick,q.token,packets,false) else {assert false;return}
+    let .Some(my)=seeded_session_switch_stage_trial(mut y,c,q.world_version,q.tick,q.token,packets,true) else {assert false;return}
+    assert std.json.encode(mx)==std.json.encode(my) && seeded_session_save(x)==seeded_session_save(y)
+    assert seeded_session_step_granular(mut x) && seeded_session_step_granular(mut y)
+    assert step_heat(mut x.world,100) && step_heat(mut y.world,100)
+    assert seeded_session_save(x)==seeded_session_save(y)
 }
