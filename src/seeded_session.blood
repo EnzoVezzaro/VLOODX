@@ -105,7 +105,7 @@ priv fn seeded_stage_copy(w:World)->Option<World> {
 }
 
 pub fn seeded_session_switch(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>)->Option<RegionResult> {
-    seeded_session_switch_stage_mode(mut s,b,expected_version,expected_tick,token,packets,2)
+    seeded_session_switch_stage_mode(mut s,b,expected_version,expected_tick,token,packets,3)
 }
 pub fn seeded_session_switch_stage_trial(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>,stage:bool)->Option<RegionResult> {
     seeded_session_switch_stage_mode(mut s,b,expected_version,expected_tick,token,packets,if stage {1u8}else{0u8})
@@ -117,9 +117,9 @@ pub fn seeded_checkpoint_stage_size_bound(s:SeededSession)->Option<u64> {
     checkpoint_size_bound(p)
 }
 pub fn seeded_session_switch_stage_mode(mut s:SeededSession,b:RegionBounds,expected_version:u64,expected_tick:u64,token:str,packets:Vec<str>,mode:u8)->Option<RegionResult> {
-    if mode>2 {return .None}
+    if mode>3 {return .None}
     let .Some(virgin)=seeded_session_virgin(s,b) else {return .None}
-    let .Some(candidate)=if virgin.len()==0 {seeded_stage_copy(s.world)} else if mode!=0 && s.world.occupied>=CHUNK_CELLS {checkpoint_stage_local_trial(s.world,mode==2)} else {
+    let .Some(candidate)=if virgin.len()==0 {seeded_stage_copy(s.world)} else if mode!=0 && s.world.occupied>=CHUNK_CELLS {checkpoint_stage_local_trial(s.world,mode>=2)} else {
         let .Some(checkpoint)=save_checkpoint(s.world) else {return .None}
         load_checkpoint(checkpoint)
     } else {return .None}
@@ -137,7 +137,7 @@ pub fn seeded_session_switch_stage_mode(mut s:SeededSession,b:RegionBounds,expec
     for key in s.visited.keys() {visited.insert(key,true)}
     for c in virgin {visited.insert(chunk_key(candidate,c.x*16,c.y*16,c.z*16),true)}
     let staged=SeededSession{recipe:s.recipe,world:move candidate,visited:move visited,surface_cache:Map.new(),preview_cache:.None,rgb_hint:.None,rgb_cache:.None,rock_idle:.None}
-    if seeded_session_save(staged).is_none() {return .None}
+    if !seeded_checkpoint_admit(staged,mode==3 && virgin.len()!=0 && s.world.occupied>=CHUNK_CELLS) {return .None}
     result.world_version=staged.world.dirty_version
     result.state=stream_stats(staged.world)
     s.world=move staged.world
@@ -146,6 +146,30 @@ pub fn seeded_session_switch_stage_mode(mut s:SeededSession,b:RegionBounds,expec
     .Some(move result)
 }
 
+// A seeded checkpoint embeds the ordinary checkpoint as a JSON string,
+// then embeds that whole payload in its envelope. A valid certified
+// ordinary checkpoint contains only ASCII JSON syntax, decimal integers,
+// and lowercase hex digests. Each of these two additional string escapes
+// can expand each byte by at most two. Use the widest header via the same
+// encoder plus one conservative comma per visited integer.
+priv fn seeded_checkpoint_size_bound(s:SeededSession)->Option<u64> {
+    if s.visited.len()>MAX_PAGES {return .None}
+    let .Some(p)=checkpoint_snapshot(s.world) else {return .None}
+    let .Some(world)=checkpoint_size_bound(p) else {return .None}
+    if world>CHECKPOINT_BYTES {return .None}
+    let hi=std.u64.MAX
+    let recipe=TerrainRecipe{version:hi,seed:hi,width:hi,depth:hi,height:hi}
+    let payload=std.json.encode(SeededSessionSave{version:hi,recipe,visited:[],world:""})
+    let digest="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let header=std.bytes.of_str(std.json.encode(CheckpointEnvelope{sha256:digest,payload:move payload})).len()
+    .Some(header+4*world+s.visited.len()*(escaped_record_bytes(std.json.encode(hi))+1))
+}
+priv fn seeded_checkpoint_admit(s:SeededSession,certify:bool)->bool {
+    if certify {if seeded_checkpoint_size_bound(s) is .Some(bound) {if bound<=CHECKPOINT_BYTES*3 {return true}}}
+    seeded_session_save(s).is_some()
+}
+// Read-only measurement of the proof; no change to the native authority.
+pub fn seeded_checkpoint_envelope_bound(s:SeededSession)->Option<u64> {seeded_checkpoint_size_bound(s)}
 pub fn seeded_session_save(s:SeededSession)->Option<str> {
     let .Some(world)=save_checkpoint(s.world) else {return .None}
     let keys=s.visited.keys();keys.sort()
@@ -344,4 +368,32 @@ test "seeded virgin staging retains mixed page restoration, sleep, heat and atom
     assert seeded_session_step_granular(mut x) && seeded_session_step_granular(mut y) && seeded_session_step_granular(mut z)
     assert step_heat(mut x.world,100) && step_heat(mut y.world,100) && step_heat(mut z.world,100)
     assert seeded_session_save(x)==seeded_session_save(y) && seeded_session_save(x)==seeded_session_save(z)
+}
+
+test "native seeded envelope certificate bounds actual first visit and retains exact fallback" {
+    let r=TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+    let a=RegionBounds{x0:4095,y0:4095,z0:0,x1:4096,y1:4096,z1:3}
+    let b=RegionBounds{x0:4096,y0:4095,z0:0,x1:4097,y1:4096,z1:3}
+    let .Some(s)=seeded_session_new(r,a,16) else {assert false;return}
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    let .Some(bound)=seeded_checkpoint_size_bound(s) else {assert false;return}
+    assert std.bytes.of_str(before).len()<=bound && bound<=CHECKPOINT_BYTES*3
+    let .Some(copy)=seeded_session_load(before) else {assert false;return}
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    let .Some(x)=seeded_session_switch_stage_mode(mut s,b,plan.world_version,plan.tick,plan.token,[],2) else {assert false;return}
+    let .Some(y)=seeded_session_switch_stage_mode(mut copy,b,plan.world_version,plan.tick,plan.token,[],3) else {assert false;return}
+    assert std.json.encode(x)==std.json.encode(y)
+    let .Some(cp)=seeded_session_save(copy) else {assert false;return}
+    let .Some(after_bound)=seeded_checkpoint_size_bound(copy) else {assert false;return}
+    assert std.bytes.of_str(cp).len()<=after_bound && after_bound<=CHECKPOINT_BYTES*3
+    assert seeded_session_save(s)==.Some(cp.clone()) && seeded_checkpoint_admit(copy,true)
+    assert seeded_session_step_granular(mut s) && seeded_session_step_granular(mut copy)
+    assert seeded_session_save(s)==seeded_session_save(copy)
+    // A noncanonical page hash deliberately declines the certificate; use
+    // the same exact encoding admission as before (not a loadable state).
+    let .Some(fallback)=seeded_session_load(cp) else {assert false;return}
+    let key=0u64
+    fallback.world.paged.insert(key,PageMeta{sha256:"not-hex",occupied:1,heat_mj:0,moisture_mg:0})
+    assert seeded_checkpoint_size_bound(fallback).is_none()
+    assert seeded_checkpoint_admit(fallback,true)==seeded_session_save(fallback).is_some()
 }
