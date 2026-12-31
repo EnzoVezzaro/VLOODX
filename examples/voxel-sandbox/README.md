@@ -27,25 +27,41 @@ binaries, assets or game maps.
 
 ### Expedition
 
-Click to capture the mouse. Walk with WASD, jump with Space, release the
-cursor with Tab, pause with P and exit with Esc. Aim within six metres.
-Hold left to gather. The bar tracks work on a single native ID. Switching
-owners or releasing the button cancels unfinished work. Water and the base
-layer cannot be harvested. Each material stacks to 99.
+Choose **Play expedition** with Enter, the mouse or the A button. Recover
+the three purple quartz blocks around the striped market, pier and headland.
+The compass points to the nearest specimen in your current district.
+Collecting all three unlocks the quarry tool. For instant building with
+unlimited materials including water, choose **Creative coast**.
 
-Try clearing a path to the pier. Gather two stone and one wood, press C for
-a quarry tool and cut a window through the wall. The tool halves work time
-on all gatherable blocks except leaves. Right click builds against a face
-using one item. A failed edit never spends or awards material. Use 1–6,
-the wheel or Q to switch hotbar pages. Use `--creative` for unlimited
-instant edits including water.
+| Action | Keyboard and mouse | SDL gamepad |
+|---|---|---|
+| Move / sprint | WASD / hold Shift | Left stick / hold L3 |
+| Look | Mouse or arrows | Right stick |
+| Jump | Space | A |
+| Gather or dig | Left click or E | Right trigger |
+| Build | Right click or F | Left trigger |
+| Select | 1–6, wheel, Q changes page | Bumpers |
+| Craft tool | C | X |
+| Pause and release cursor | Esc, Tab or P | Start |
+| Save | K, F5 or pause menu | Pause menu |
+| Menu selection | Up / down and Enter | D-pad and A |
 
-Run `./Tidefall.command --save coral.tide` and press K or F5 to save. Repeat the
-command with the same SDK and mode to resume. Esc does not autosave.
-Only use trusted local archives. Each save replaces the selected file after
-writing the complete archive beside it. It includes native checkpoints for
-visited districts, the camera, player, inventory and model clock phase.
-Unfinished mining and pending input are transient.
+Tap to work on one block. Holding continues to the next block. Changing
+targets cancels partial work. Stay within six metres. Water and the base
+layer cannot be harvested in Expedition. Gathered material is selected
+automatically. A failed edit never spends or awards an item. Each stack
+holds up to 99. You can craft the quarry tool early with two stone and one
+wood. It halves gathering time on standard blocks except leaves. F3 toggles
+diagnostics. The controller synthesizes short contact sounds in Blood.
+Menu and gamepad input use pygame-ce 2.5.9. No physical gamepad is required.
+
+Choose Save journey in the pause menu or press K to write a local save.
+By default, saves live under `~/.local/share/tidefall`. Use
+`./Tidefall.command --save coral.tide` to select a path. Continue journey
+resumes the selected archive. Choosing a fresh start with a save present
+uses a separate timestamped path. No autosave on quit. Load trusted local
+archives with the same SDK. Format 2 includes district checkpoints, camera,
+player, inventory, crystals and model clock phase. Partial work is transient.
 
 Follow the cross streets at local y = 13.75 m or x = 15.75 m to change
 district. The HUD shows the current district and the session tick count.
@@ -64,7 +80,7 @@ with exploration. A write needs 128 MiB of free space beyond its payload.
 Checkpoint or allocation failure raises an error. Without --save, districts last only for the session.
 
 Player contact uses an upright 0.56 × 0.56 × 1.8 m box, axis order XYZ,
-4 m/s walking, 24 m/s² acceleration, 4.8 m/s initial jump, 9.81 m/s²
+4 m/s walking, 6 m/s sprinting, 24 m/s² acceleration, 4.8 m/s initial jump, 9.81 m/s²
 gravity and 20 m/s terminal speed. Four 120 Hz substeps per 30 Hz SDK tick
 use the latest material plane. The loop keeps elapsed-time debt and limits
 catch-up to 32 substeps per display iteration. Contact is one-way. The Blood

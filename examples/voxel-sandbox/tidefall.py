@@ -107,123 +107,211 @@ def play(args):
             jump = False
             screen = pg.display.set_mode((1152,648),pg.RESIZABLE)
             pg.display.set_caption("TIDEFALL   /   Coral Reach")
-            font = pg.font.Font(None,23)
-            bold = pg.font.Font(None,31)
-            from functools import lru_cache
-            @lru_cache(maxsize=128)
-            def glyph(text,color,large):
-                return (bold if large else font).render(text,True,color)
-            def label(text,x,y,color="white",large=False):
-                screen.blit(glyph(text,color,large),(x,y))
-            def panel(box):
-                pg.draw.rect(screen,"#12262e",box,border_radius=7)
-            clock = pg.time.Clock()
-            hz = world.hz(world.handle)
+            from interface import Menu, hud
+            from controls import Controls, Feedback
+            controls=Controls()
+            clock=pg.time.Clock()
+            hz=world.hz(world.handle)
             if hz!=30:
                 raise RuntimeError("Unexpected Vloodx model rate")
-            slot = 0
-            hit = None
-            captured = False
-            paused = False
-            tick = substep = 0
-            debt = 0
-            game = Expedition(player, view, args.creative)
-            materials = [m for m in PALETTE if args.creative or m != 3]
-            if args.save and args.save.exists():
-                slot, tick, substep = restore(args.save, game)
-                if slot >= len(materials):
-                    raise ValueError("Invalid selection")
-            mining = False
-            started = last = now()
-            notice = "K   Save     ·     Click to look" if args.save else "Click to look"
+            interactive=not args.pacing and not args.snapshot
+            surface=None
+            sound=Feedback(controller) if interactive else None
+            stride=0.0
+            playing=not interactive
+            creative=args.creative
+            slot=tick=substep=debt=0
+            hit=None
+            mining=jump=debug=False
+            tap=None
+            notice=""
+            expires=0
+            game=Expedition(player,view,creative)
+            materials=[m for m in PALETTE if creative or m!=3]
+            view.yaw,view.pitch=.22,-.04
+
+            def message(value):
+                nonlocal notice,expires
+                notice=value
+                expires=now()+1800000000
+
+            def grab(active):
+                controls.reset()
+                pg.event.set_grab(active)
+                pg.mouse.set_visible(not active)
+                pg.mouse.get_rel()
+                pg.event.clear(pg.MOUSEMOTION)
+
+            def write_save():
+                nonlocal last
+                try:
+                    save(args.save,game,slot,tick,substep)
+                    message("Saved   /   "+args.save.name)
+                except OSError as error:
+                    message("Save failed")
+                    print(f"Save failed: {error}")
+                last=now()
+
+            def open_menu(initial):
+                grab(False)
+                if initial:
+                    outlook=View(world,args.width,args.height)
+                    outlook.pos=(3,2,5)
+                    outlook.yaw,outlook.pitch=.58,-.25
+                    backing=pg.image.frombuffer(controller.bgra(outlook.frame()),(args.width,args.height),"BGRA")
+                    backing.set_alpha(None)
+                    items=[("new","Play expedition"),("creative","Creative coast")]
+                    if args.creative:
+                        items.reverse()
+                    if args.save.exists():
+                        items.insert(0,("load","Continue journey"))
+                    caption="Hunt three lost crystals along the coast."
+                else:
+                    backing=surface if surface is not None else screen.copy()
+                    items=[("resume","Resume"),("save","Save journey")]
+                    caption="Paused   /   "+("Creative" if game.creative else "Expedition")
+                items.extend([("help","Controls"),("quit","Quit")])
+                return Menu(backing,items,caption)
+
+            if interactive and not args.save:
+                folder=Path.home()/".local"/"share"/"tidefall"
+                folder.mkdir(parents=True,exist_ok=True)
+                args.save=folder/("creative.tide" if creative else "island.tide")
+            menu=open_menu(True) if interactive else None
+            started=last=now()
             while True:
-                stamp = now()
-                delta = stamp-last
-                last = stamp
-                if not paused:
-                    debt += delta*120
-                for e in pg.event.get():
-                    if e.type==pg.QUIT or (e.type==pg.KEYDOWN and e.key==pg.K_ESCAPE):
-                        return
-                    if e.type==pg.WINDOWFOCUSLOST or (e.type==pg.KEYDOWN and e.key==pg.K_TAB):
-                        captured = mining = jump = False
-                        game.cancel()
-                        pg.event.set_grab(False)
-                        pg.mouse.set_visible(True)
-                    if e.type==pg.KEYDOWN:
-                        if e.key==pg.K_SPACE and captured and not paused:
-                            jump = True
-                        if e.key==pg.K_p:
-                            paused = not paused
-                            mining = jump = False
-                            game.cancel()
-                        if e.key in (pg.K_F5,pg.K_k):
-                            if args.save:
-                                try:
-                                    save(args.save, game, slot, tick, substep)
-                                    notice = "Saved"
-                                except OSError as error:
-                                    notice = "Save failed"
-                                    print(f"Save failed: {error}")
-                                last = now()
+                if menu:
+                    action=None
+                    for event in controls.events(True):
+                        result=menu.event(event,screen)
+                        if result=="quit":return
+                        if result and not action:action=result
+                    if action=="help":
+                        menu.help=True
+                    elif action=="save":
+                        write_save()
+                        menu.items[1]=("save",notice)
+                    elif action:
+                        if not playing:
+                            if action=="load":
+                                # The archive owns the game mode. Never resume a
+                                # finite inventory as an unlimited one by accident.
+                                import zipfile
+                                with zipfile.ZipFile(args.save) as archive:
+                                    if archive.getinfo("journey.json").file_size>4096:
+                                        raise ValueError("Invalid journey")
+                                    game.creative=json.loads(archive.read("journey.json"))["creative"]
+                                slot,tick,substep=restore(args.save,game)
                             else:
-                                notice = "Launch with --save NAME.tide"
-                        if e.key==pg.K_c and not paused and captured:
-                            notice = game.craft()
-                        if e.key==pg.K_q:
-                            slot = 6 if slot<6 else 0
-                        if pg.K_1<=e.key<=pg.K_6:
-                            slot = min(len(materials)-1, (slot//6)*6+e.key-pg.K_1)
-                    if e.type==pg.MOUSEWHEEL:
-                        slot = (slot-e.y)%len(materials)
-                    if e.type==pg.MOUSEBUTTONUP and e.button==1:
-                        mining = False
+                                game.creative=action=="creative"
+                                if args.save.exists():
+                                    # A fresh game never replaces the previous save.
+                                    args.save=args.save.with_name(f"{args.save.stem}-{now()}.tide")
+                            materials=[m for m in PALETTE if game.creative or m!=3]
+                            if slot>=len(materials):
+                                raise ValueError("Invalid selection")
+                            playing=True
+                        menu=None
+                        sound.play(2)
+                        grab(True)
+                        message("WASD   Move     E   Gather     F   Build     Esc   Menu")
+                        last=now()
+                        debt=0
+                        continue
+                    menu.draw(screen)
+                    pg.display.flip()
+                    clock.tick(24 if pg.key.get_focused() else 6)
+                    continue
+                stamp=now()
+                delta=stamp-last
+                last=stamp
+                debt+=delta*120
+                place=dig=False
+                for e in controls.events(False):
+                    if e.type==pg.QUIT:return
+                    if interactive and (e.type==pg.WINDOWFOCUSLOST or
+                            (e.type==pg.KEYDOWN and e.key in (pg.K_ESCAPE,pg.K_TAB,pg.K_p))):
+                        mining=jump=False
+                        tap=None
                         game.cancel()
-                    if e.type==pg.MOUSEBUTTONDOWN and e.button in (1,3) and not paused:
-                        if not captured:
-                            captured = True
-                            pg.event.set_grab(True)
-                            pg.mouse.set_visible(False)
-                            pg.mouse.get_rel()
-                            notice = "K   Save expedition" if args.save else "Exploring"
-                        elif e.button==1 and not args.creative:
-                            mining = True
-                        else:
-                            notice = game.use(hit,materials[slot] if e.button==3 else 0)
-                            hit = view.target()
-                keys = pg.key.get_pressed()
-                if captured:
-                    dx,dy = pg.mouse.get_rel()
-                    view.yaw -= dx*.003
-                    view.pitch = max(-1.5,min(1.5,view.pitch-dy*.003))
-                forward = (keys[pg.K_w]-keys[pg.K_s]) if captured else 0
-                right = (keys[pg.K_d]-keys[pg.K_a]) if captured else 0
-                norm = max(1,math.hypot(forward,right))
-                ca,sa = math.cos(view.yaw),math.sin(view.yaw)
+                        menu=open_menu(False)
+                        break
+                    if e.type==pg.KEYDOWN:
+                        if e.key==pg.K_SPACE:jump=True
+                        if e.key==pg.K_F3:debug=not debug
+                        if interactive and e.key in (pg.K_F5,pg.K_k):write_save()
+                        if e.key==pg.K_c:
+                            crafted=game.craft()
+                            if sound and crafted=="Quarry tool made":sound.play(3)
+                            message(crafted)
+                        if e.key==pg.K_q:slot=6 if slot<6 else 0
+                        if e.key==pg.K_LEFTBRACKET:slot=(slot-1)%len(materials)
+                        if e.key==pg.K_RIGHTBRACKET:slot=(slot+1)%len(materials)
+                        if pg.K_1<=e.key<=pg.K_6:
+                            slot=min(len(materials)-1,(slot//6)*6+e.key-pg.K_1)
+                        if e.key==pg.K_e:dig=True
+                        if e.key==pg.K_f:place=True
+                    if e.type==pg.MOUSEWHEEL:
+                        slot=(slot-e.y)%len(materials)
+                    if e.type==pg.MOUSEBUTTONUP and e.button==1:mining=False
+                    if e.type==pg.MOUSEBUTTONDOWN:
+                        if e.button==1:mining=dig=True
+                        if e.button==3:place=True
+                if menu:continue
+                forward,right,sprint=controls.sample(view,delta/1e9)
+                norm=max(1,math.hypot(forward,right))
                 if args.pacing:
-                    # A measured, time-based look sweep. Same live world, HUD and window.
-                    view.yaw = -.58 + (stamp-started)*.6/1e9
-                steps = 0 if paused else min(32,debt//10**9)
+                    view.yaw=-.58+(stamp-started)*.6/1e9
+                    view.pitch=-.12
+                ca,sa=math.cos(view.yaw),math.sin(view.yaw)
+                grounded=player.body[6]
+                old_pos=tuple(player.body[:2])
+                steps=min(32,debt//10**9)
                 for _ in range(steps):
                     if substep==0:
                         world.tick()
                         player.refresh()
-                        tick += 1
+                        tick+=1
                     if not player.move((forward*ca+right*sa)/norm,
-                                       (forward*sa-right*ca)/norm,jump):
-                        notice = "Blocked"
-                    jump = False
-                    substep = (substep+1)%4
-                    debt -= 10**9
-                if steps:
-                    player.prefetch()
-                view.pos = (player.body[0],player.body[1],player.body[2]+1.6)
-                hit = view.target()
-                if captured and mining and steps:
-                    notice = game.use(hit,ticks=steps)
-                    if notice=="Collected":
-                        hit = view.target()
-                start = now()
+                                       (forward*sa-right*ca)/norm,jump,sprint):
+                        message("Blocked")
+                    jump=False
+                    substep=(substep+1)%4
+                    debt-=10**9
+                if steps:player.prefetch()
+                if sound and player.body[6]:
+                    stride+=min(.5,math.dist(old_pos,player.body[:2]))
+                    if not grounded or stride>=1.55:
+                        sound.play(0)
+                        stride=0.0
+                view.pos=(player.body[0],player.body[1],player.body[2]+1.6)
+                hit=view.target()
+                owner=(player.key,hit[2]) if hit else None
+                if dig:
+                    tap=owner
+                    if not hit:message("Out of reach")
+                if tap!=owner:
+                    tap=None
+                    game.cancel()
+                if place:
+                    tap=None
+                    placed=game.use(hit,materials[slot])
+                    message(placed)
+                    if sound and placed=="Placed":sound.play(2)
+                    hit=view.target()
+                elif (dig or tap or mining or pg.K_e in controls.held) and (dig or steps):
+                    picked=world.inspect(hit[0])[0] if hit else 0
+                    result=game.use(hit,ticks=steps)
+                    if result!="Gathering":
+                        tap=None
+                        if sound and result in ("Collected","Removed"):sound.play(1)
+                        if sound and result.startswith(("Quartz","Reef")):sound.play(3)
+                        if result=="Collected" and picked in materials:
+                            slot=materials.index(picked)
+                            result="+1   "+PALETTE[picked]
+                        message(result)
+                        hit=view.target()
+                start=now()
                 words = view.frame()
                 ms = (now()-start)/1e6
                 raster_end = now()
@@ -239,51 +327,8 @@ def play(args):
                     pg.transform.scale(surface,area.size,screen.subsurface(area))
                 else:
                     screen.blit(pg.transform.scale(surface,area.size),area)
-                panel((16,16,275,62))
-                label("TIDEFALL",30,26,"#ffbf74",True)
-                label(f"CORAL REACH   /   {player.key[0]} · {player.key[1]}",30,54)
-                panel((sw-274,16,258,62))
-                label(f"{view.w}×{view.h}   ·   {ms:.1f} ms raster",sw-260,27)
-                label(f"{'PAUSED' if paused else str(hz)+' Hz'}   ·   tick {tick}   ·   lag {debt//10**9}",sw-260,52,"#78e2cd")
-                pg.draw.circle(screen,"#14232b",area.center,6,3)
-                pg.draw.circle(screen,"white",area.center,5,2)
-                if hit:
-                    panel((sw//2-80,sh//2+17,160,28))
-                    label(f"#{hit[2]}    {hit[3]:.2f} m",sw//2-66,sh//2+23)
-                if paused:
-                    panel((sw//2-103,sh//2-74,206,34))
-                    label("PAUSED    P to resume",sw//2-86,sh//2-66,"#ffbf74")
-                if game.required:
-                    panel((sw//2-53,sh//2+53,106,9))
-                    pg.draw.rect(screen,"#ffbf74",(sw//2-50,sh//2+56,
-                        100*game.elapsed//game.required,3))
-                # Original material swatches. Terrain and targeting always
-                # come from the SDK. The interface draws no world geometry.
-                colors = ("", "#89969e", "#f5ce84", "#4cadc7", "#c36b51",
-                          "#edddbe", "#b5e8ec", "#515c6a", "#92654b",
-                          "#de8651", "#c9c3b1", "#78b56a", "#ae7344")
-                page = slot//6
-                shown = materials[6*page:6*page+6]
-                start_x = sw//2-55*len(shown)
-                for i,mat in enumerate(shown):
-                    x = start_x+110*i
-                    active = mat==materials[slot]
-                    panel((x,sh-109,105,62))
-                    if active:
-                        pg.draw.rect(screen,"#ffbf74",(x,sh-109,105,62),2,border_radius=7)
-                    pg.draw.rect(screen,colors[mat],(x+10,sh-96,15,15),border_radius=3)
-                    label(str(i+1),x+33,sh-96,"#a7c1be")
-                    label("+" if args.creative else str(game.slots[mat]),x+73,sh-96,
-                          "#ffbf74" if active else "white")
-                    label(PALETTE[mat],x+10,sh-74)
-                panel((sw//2-328,sh-42,656,32))
-                label("WASD  Move    Space  Jump    L/R  Dig / Build    Q  More    P  Pause    Tab  Cursor"
-                      if captured else "Click to look    ·    Left to dig    ·    Right to build    ·    Esc exits" if args.creative
-                      else "Click to look    ·    Hold left to gather    ·    Right to build    ·    Esc exits",sw//2-314,sh-34)
-                panel((16,91,275,62))
-                label("CREATIVE" if args.creative else "QUARRY TOOL" if game.slots[0]
-                      else "C    Tool   2 stone + 1 wood",30,102,"#ffbf74")
-                label(notice,30,128,"#c4e4dc")
+                status=(f"{ms:.1f} ms    {hz} Hz    tick {tick}    {player.key}" if debug else "")
+                hud(screen,game,materials,slot,hit,notice if stamp<expires else "",status)
                 before_flip = now()
                 pg.display.flip()
                 if args.pacing:
@@ -310,6 +355,8 @@ def play(args):
                     return
                 clock.tick(120)
     finally:
+        pg.event.set_grab(False)
+        pg.mouse.set_visible(True)
         pg.quit()
 
 

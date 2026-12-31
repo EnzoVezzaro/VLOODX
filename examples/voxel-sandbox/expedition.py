@@ -10,7 +10,7 @@ import zlib
 
 from native import RELEASE
 
-Bag = c.c_uint32 * 13
+Bag = c.c_uint32 * 14
 
 
 class Expedition:
@@ -71,6 +71,8 @@ class Expedition:
         if not self.creative:
             self.slots = bag
         p.refresh()
+        if mat==25 and not material and not self.creative:
+            return "Reef complete   /   Quarry tool unlocked" if bag[13]==3 else f"Quartz found   {bag[13]} / 3"
         return "Placed" if material else "Removed" if self.creative else "Collected"
 
 
@@ -78,7 +80,7 @@ def save(path, game, slot, tick, substep):
     """Write a new archive beside the save. Keep the old file until complete."""
     p, v = game.player, game.view
     w = p.world
-    state = dict(format=1, sdk=RELEASE, key=p.key, body=list(p.body),
+    state = dict(format=2, sdk=RELEASE, key=p.key, body=list(p.body),
                  camera=[v.yaw, v.pitch], bag=list(game.slots), creative=game.creative,
                  slot=slot, tick=tick, substep=substep)
     current = w.handle
@@ -108,11 +110,11 @@ def restore(path, game):
         if info.file_size > 4096:
             raise ValueError("Invalid journey")
         s = json.loads(source.read(info))
-        if (s["format"] != 1 or s["sdk"] != RELEASE or s["creative"] != game.creative
+        if (s["format"] != 2 or s["sdk"] != RELEASE or s["creative"] != game.creative
                 or len(s["key"]) != 2 or not all(type(n) is int for n in s["key"])
                 or len(s["body"]) != 7 or len(s["camera"]) != 2
                 or not all(math.isfinite(x) for x in s["body"]+s["camera"])
-                or len(s["bag"]) != 13 or s["bag"][0] not in (0, 1) or s["bag"][3]
+                or len(s["bag"]) != 14 or s["bag"][13]>3 or s["bag"][0] not in (0, 1) or s["bag"][3]
                 or not all(type(i) is int and 0 <= i <= 99 for i in s["bag"])
                 or s["slot"] not in range(12) or s["substep"] not in range(4)
                 or type(s["tick"]) is not int or s["tick"] < 0):

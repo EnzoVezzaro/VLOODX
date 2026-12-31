@@ -9,6 +9,9 @@ PALETTE = {1:"Stone", 2:"Sand", 3:"Water", 4:"Brick", 9:"Tile", 12:"Wood",
            5:"Stucco", 6:"Glass", 7:"Road", 8:"Soil", 10:"Concrete", 11:"Leaves"}
 
 
+RELICS = {(16,15,6): "Market", (25,4,7): "Pier", (38,34,11): "Headland"}
+
+
 def blueprint(sector):
     # Terrain authoring only. Discard the blueprint once sent to Blood.
     from random import Random
@@ -55,7 +58,8 @@ def blueprint(sector):
     for x,y,h in [(5,11,7),(17,10,8),(30,12,6),(33,26,7),(44,16,8),(4,25,9)]:
         if not home:
             h = rng.randint(5,10)
-        fill(x,y,4,1,1,h,12)
+        # Root palms in the mineral layer, through any loose sand or water.
+        fill(x,y,2,1,1,h+2,12)
         for dx,dy in [(1,0),(-1,0),(0,1),(0,-1),(1,1),(-1,-1),(1,-1),(-1,1)]:
             for i in range(1,4):
                 if dx and dy:
@@ -81,6 +85,34 @@ def blueprint(sector):
                         blocks[x,y,k] = 7 if k==3 else 1
                     elif k<10 or y>=29:
                         blocks.pop((x,y,k),None)
+    if home:
+        # Open harbour market with a stepped, striped canopy.
+        for x in (13,19):
+            for y in (11,15):
+                fill(x,y,4,1,1,5,12)
+        for i in range(9):
+            for j in range(6):
+                fill(12+i,10+j,9+min(j,5-j)//2,1,1,1,9 if i%3 else 10)
+        fill(14,15,4,5,1,2,12)
+        # Wharf signal tower. Keep its west side open to the jetty.
+        for level,radius,mat in [(0,2,1),(1,2,1),(2,1,10),(3,1,10),
+                                 (4,1,9),(5,1,9),(6,1,10),(7,1,10),
+                                 (8,2,12),(9,1,6),(10,1,6),(11,2,9),
+                                 (12,1,9),(13,0,12)]:
+            fill(35-radius,3-radius,2+level,1+2*radius,1+2*radius,1,mat)
+        # A path to the headland, clear of the north/south transit lane.
+        for i in range(6):
+            for j in range(3):
+                x,y=37+j,29+i
+                for k in range(4,18):
+                    if k<=4+i:
+                        blocks[x,y,k]=1 if k<4+i else 8
+                    else:
+                        blocks.pop((x,y,k),None)
+        fill(25,4,5,1,1,2,10)
+        fill(38,34,10,1,1,1,12)
+        for point in RELICS:
+            blocks[point]=25
     if not home:
         for point,m in list(blocks.items()):
             if m==5:
