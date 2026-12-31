@@ -439,3 +439,19 @@ The actual Tidefall replay uses the same initial saved state and the native game
 ![The same native Tidefall scene under 4 m/s wind at tick 36](screenshots/tidefall/native-vapor-wind.png)
 
 All 783 native tests, the five external native SDK consumers and the full C/MCP seeded validation passed. [Core and SDK/MCP output](../benchmarks/results/cloud-tidefall-ambient-wind-core-sdk-2026-12-31.log).
+
+### Native precipitation source
+
+The rain control now supplies real water to the resident continuous patch. One source event admits eight existing-resolution water parcels (125 kg total) at eight distinct available upper-boundary columns. The transaction reserves the native root identity, rejects occupied or unavailable cells and actual material/player overlaps, and validates the staged checkpoint before publication. The external source count increases by one; each parcel then falls under the ordinary native gravity, water and contact solver. Roofs are actual colliders, not graphic masks. The initial incoming vertical velocity is −0.5 m/s. These parcels represent numerical aggregates at the current 0.25 m resolution, not individually resolved raindrops.
+
+Tidefall's continuous weather control now supplies that source at onset and after five seconds, subject to capacity and actual available cells. It also drives the native wind step. No screen-space rain animation is added to the continuous mode. The original wind-only choice remains loadable, and the rain weather state persists with the game. The C ABI `vloodx_seeded_liquid_rain` returns the root ID and first parcel ID in two words; MCP `liquid_rain` has no extra input. Short output and irrelevant arguments refuse without effect. Native and external tests verify exact source identity, mass, 120-step continuation, blocked admission and contact with an actual roof.
+
+The game replay adds 125 kg to the existing 125 kg; all eight original new identities descend, with maximum fall distance 1.4966875 m after 60 additional physical ticks. The entry frame has 1,723 pixels owned by the new water parcels, zero unresolved pixels and exact save/load. All 41 game tests pass and all 36 previous PPMs are byte-identical. [Game receipt](../benchmarks/results/cloud-tidefall-atmospheric-rain-game-2026-12-31.log), [frame parity](../benchmarks/results/cloud-tidefall-atmospheric-rain-frame-parity-2026-12-31.json).
+
+![Native numerical rain parcels at entry](screenshots/tidefall/native-rain-entry.png)
+
+![The same physical parcels falling 0.5 seconds later](screenshots/tidefall/native-rain-fall.png)
+
+Two isolated release-build runs each repeat six full source admissions and 120-step continuations into 1, 8 and 16-root pools. The final 250, 1,125 and 2,125 kg states, source IDs and checkpoint hashes match exactly. Median admission latencies are 0.4098/0.4530, 0.4124/0.5309 and 0.5162/0.4950 ms; corresponding trajectory-average tick medians are 0.0118/0.0116, 0.0959/0.1066 and 0.2032/0.2250 ms. This is new physical work, not a speedup. [Raw timing receipts](../benchmarks/results/cloud-tidefall-atmospheric-rain-bench-2026-12-31.json).
+
+All 785 native tests and full external C/MCP verification passed. [Core and SDK/MCP output](../benchmarks/results/cloud-tidefall-atmospheric-rain-core-sdk-2026-12-31.log).
