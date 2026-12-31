@@ -64,6 +64,9 @@ pub struct SeededPreviewIndex {
     priv largest_empty:Vec<u8>
 }
 pub fn seeded_preview_index(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64)->Option<SeededPreviewIndex> {
+    seeded_preview_index_batch_trial(s,cx,cy,cz,radius,true)
+}
+pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64,batch:bool)->Option<SeededPreviewIndex> {
     if radius<1 || radius>192 {return .None}
     let r=radius.to_i64()
     if cx< -r || cy< -r || cz< -r || cx>=s.recipe.width.to_i64()+r || cy>=s.recipe.depth.to_i64()+r || cz>=s.recipe.height.to_i64()+r {return .None}
@@ -74,8 +77,11 @@ pub fn seeded_preview_index(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64)->Op
     let y1=std.num.min(s.recipe.depth.to_i64()-1,cy+r).to_u64()
     let z1=std.num.min(s.recipe.height.to_i64()-1,cz+r).to_u64()
     let width=x1-x0+1;let depth=y1-y0+1;let height=z1-z0+1
-    let heights:Vec<u64>=Vec.with_capacity(width*depth)
-    for y in y0..y1+1 {for x in x0..x1+1 {heights.push(terrain_column_unchecked(s.recipe,x,y))}}
+    let heights:Vec<u64>=if batch && width*depth>=1024 {terrain_columns_rect(s.recipe,x0,y0,width,depth)}else{
+        let result:Vec<u64>=Vec.with_capacity(width*depth)
+        for y in y0..y1+1 {for x in x0..x1+1 {result.push(terrain_column_unchecked(s.recipe,x,y))}}
+        move result
+    }
     let cx0=x0/16;let cy0=y0/16;let cz0=z0/16
     let cw=x1/16-cx0+1;let cd=y1/16-cy0+1;let ch=z1/16-cz0+1
     let virgin:Vec<u8>=Vec.with_capacity(cw*cd*ch)
@@ -188,6 +194,9 @@ priv fn preview_tile_center(x:i64)->i64 {
     (x.to_f64()/16.0).floor().to_i64()*16+8
 }
 pub fn seeded_preview_index_cached(mut s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64)->Option<SeededPreviewIndex> {
+    seeded_preview_index_cached_batch_trial(mut s,cx,cy,cz,radius,true)
+}
+pub fn seeded_preview_index_cached_batch_trial(mut s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64,batch:bool)->Option<SeededPreviewIndex> {
     if radius<1 || radius>192 {return .None}
     let padded=radius<=184
     let x=if padded {preview_tile_center(cx)}else{cx}
@@ -199,7 +208,7 @@ pub fn seeded_preview_index_cached(mut s:SeededSession,cx:i64,cy:i64,cz:i64,radi
             return .Some(copy_preview(c.index))
         }
     }
-    let .Some(index)=seeded_preview_index(s,x,y,z,r) else {return .None}
+    let .Some(index)=seeded_preview_index_batch_trial(s,x,y,z,r,batch) else {return .None}
     let out=copy_preview(index)
     s.preview_cache=.Some(SeededPreviewCache{cx:x,cy:y,cz:z,radius:r,visited:s.visited.len(),index:move index})
     .Some(move out)
@@ -603,4 +612,62 @@ pub fn seeded_preview_virgin_rectangle(r:SeededPreviewSkyRange,ax:u64,ay:u64,az:
     let positive=r.nonvirgin[sky_prefix_index(b,d,f,pw,pd)]+r.nonvirgin[sky_prefix_index(a,c,f,pw,pd)]+r.nonvirgin[sky_prefix_index(a,d,e,pw,pd)]+r.nonvirgin[sky_prefix_index(b,c,e,pw,pd)]
     let negative=r.nonvirgin[sky_prefix_index(a,d,f,pw,pd)]+r.nonvirgin[sky_prefix_index(b,c,f,pw,pd)]+r.nonvirgin[sky_prefix_index(b,d,e,pw,pd)]+r.nonvirgin[sky_prefix_index(a,c,e,pw,pd)]
     positive==negative
+}
+
+@derive(std.Json)
+pub struct SeededPreviewBatchReceipt {
+    pub radius:u64
+    pub reference_ns:Vec<u64>
+    pub batch_ns:Vec<u64>
+}
+pub fn seeded_preview_batch_benchmark(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64)->Option<SeededPreviewBatchReceipt> {
+    let reference_ns:Vec<u64>=[];let batch_ns:Vec<u64>=[]
+    for i in 0..12 {
+        let a:Option<SeededPreviewIndex>=.None;let b:Option<SeededPreviewIndex>=.None
+        for j in 0..2 {
+            let batch=(i+j)%2==1
+            let t=std.perf.now_ns()
+            if batch {
+                b=seeded_preview_index_batch_trial(s,cx+i.to_i64(),cy+i.to_i64(),cz,radius,true)
+                batch_ns.push(std.perf.now_ns()-t)
+            } else {
+                a=seeded_preview_index_batch_trial(s,cx+i.to_i64(),cy+i.to_i64(),cz,radius,false)
+                reference_ns.push(std.perf.now_ns()-t)
+            }
+        }
+        let .Some(x)=a else {return .None};let .Some(y)=b else {return .None}
+        if x.x0!=y.x0 || x.y0!=y.y0 || x.z0!=y.z0 || x.width!=y.width || x.depth!=y.depth || x.height!=y.height ||
+            x.cx0!=y.cx0 || x.cy0!=y.cy0 || x.cz0!=y.cz0 || x.chunk_width!=y.chunk_width || x.chunk_depth!=y.chunk_depth || x.chunk_height!=y.chunk_height ||
+            x.brick_x0!=y.brick_x0 || x.brick_y0!=y.brick_y0 || x.brick_width!=y.brick_width || x.brick_depth!=y.brick_depth ||
+            x.heights!=y.heights || x.virgin!=y.virgin || x.brick_top!=y.brick_top || x.chunk_top!=y.chunk_top || x.largest_empty!=y.largest_empty {return .None}
+    }
+    .Some(SeededPreviewBatchReceipt{radius,reference_ns:move reference_ns,batch_ns:move batch_ns})
+}
+
+test "batched preview index preserves clipped bounds and visited provenance" {
+    for version in [1u64,2u64] {
+        let r=TerrainRecipe{version,seed:849,width:97,depth:89,height:64}
+        let a=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+        let b=RegionBounds{x0:1,y0:0,z0:0,x1:1,y1:0,z1:0}
+        let .Some(s)=seeded_session_new(r,a,2) else {assert false;return}
+        for q in [[0i64,0i64,4i64,36i64],[96i64,88i64,60i64,47i64],[40i64,40i64,32i64,62i64]] {
+            let .Some(x)=seeded_preview_index_batch_trial(s,q[0],q[1],q[2],q[3].to_u64(),false) else {assert false;return}
+            let .Some(y)=seeded_preview_index(s,q[0],q[1],q[2],q[3].to_u64()) else {assert false;return}
+            assert x.x0==y.x0 && x.y0==y.y0 && x.z0==y.z0 && x.width==y.width && x.depth==y.depth && x.height==y.height
+            assert x.heights==y.heights && x.virgin==y.virgin && x.brick_top==y.brick_top && x.chunk_top==y.chunk_top && x.largest_empty==y.largest_empty
+        }
+        let .Some(first)=seeded_preview_index_cached(mut s,24,24,16,48) else {assert false;return}
+        assert seeded_preview_cell(first,16,0,0).is_some()
+        let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+        assert seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]).is_some()
+        assert seeded_session_erase(mut s,16,0,0)
+        let .Some(cp)=seeded_session_save(s) else {assert false;return}
+        let .Some(after)=seeded_preview_index_cached(mut s,24,24,16,48) else {assert false;return}
+        assert seeded_preview_cell(after,16,0,0).is_none() && seeded_preview_cell(after,32,0,0).is_some()
+        assert seeded_session_save(s)==.Some(cp.clone())
+        let .Some(restored)=seeded_session_load(cp) else {assert false;return}
+        let .Some(cold)=seeded_preview_index_cached(mut restored,24,24,16,48) else {assert false;return}
+        assert cold.heights==after.heights && cold.virgin==after.virgin && cold.largest_empty==after.largest_empty
+        assert seeded_session_save(restored)==.Some(cp)
+    }
 }

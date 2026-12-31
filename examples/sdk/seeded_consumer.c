@@ -276,16 +276,25 @@ int main(void) {
     uint64_t *stream_full=malloc(fhd_pixels*6*sizeof *stream_full);
     uint8_t *stream_rgb=malloc(fhd_pixels*3);
     assert(stream_full && stream_rgb);
+    const uint64_t rgb_ctx=vloodx_session_create(1,262144);
+    assert(rgb_ctx);
+    const uint64_t stream_rgb_world=vloodx_session_seeded_load(rgb_ctx,(const uint8_t*)scp,scp_n);
+    assert(stream_rgb_world);
     for (int i=0;i<2;i++){
         if(i){streamcam[0]+=.18;streamcam[1]+=.08;streamcam[3]=.99;streamcam[4]=.05;streamcam[5]=-.05;streamcam[11]=30;}
         assert(vloodx_seeded_perspective_window_tiles_v1(streamed,1920,1080,streamcam,12,6,stream_full,fhd_pixels*6,stream_meta,6)==fhd_pixels*6);
-        assert(vloodx_seeded_perspective_rgb_v1(streamed,1920,1080,streamcam,12,6,stream_rgb,fhd_pixels*3,stream_ref_meta,6)==fhd_pixels*3);
+        assert(vloodx_seeded_perspective_rgb_v1(stream_rgb_world,1920,1080,streamcam,12,6,stream_rgb,fhd_pixels*3,stream_ref_meta,6)==fhd_pixels*3);
         assert(memcmp(stream_meta,stream_ref_meta,sizeof stream_meta)==0 && stream_meta[3]>0 && stream_meta[5]>0);
         for (uint64_t j=0;j<fhd_pixels;j++){
             uint64_t color=stream_full[j*6];
             assert(stream_rgb[j*3]==(uint8_t)(color>>16) && stream_rgb[j*3+1]==(uint8_t)(color>>8) && stream_rgb[j*3+2]==(uint8_t)color);
         }
     }
+    uint64_t rgb_cp_n;
+    char *rgb_cp=checkpoint(stream_rgb_world,&rgb_cp_n);
+    assert(scp_n==rgb_cp_n && memcmp(scp,rgb_cp,scp_n)==0);
+    free(rgb_cp);assert(vloodx_session_release(rgb_ctx,stream_rgb_world));
+    assert(vloodx_session_destroy(rgb_ctx));
     free(stream_full);free(stream_rgb);
     char *scp_after=checkpoint(streamed,&scp_after_n);
     assert(scp_n==scp_after_n && memcmp(scp,scp_after,scp_n)==0);
