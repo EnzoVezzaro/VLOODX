@@ -19,7 +19,7 @@ cp -R "$root/src" "$stage/engine/"
 for source in ../controller/src/*.blood; do
   sed '/^@export("tide_/d' "$source" > "$stage/controller/src/${source##*/}"
 done
-for f in frontier hud interface island light play play_tests save; do
+for f in frontier hud interface island light play play_tests save viewport; do
   cp "src/$f.blood" "$stage/desktop/src/"
 done
 if [ "${TIDEFALL_CAPTURE:-0}" = 1 ]; then
