@@ -136,3 +136,19 @@ Return the log and 15 lossless 960Ã—540 images. Review at original size and 320Ã
 The capture exercises the actual store/load helpers in a fresh directory under the temporary build workspace. It checks serialized expedition equality and zero preview ticks. Inventory uses a separate bag populated through the controller. Require zero unresolved rays in every logged view.
 
 On an Apple Silicon test account run `bash examples/voxel-sandbox/desktop/build.sh` and open the resulting app. Verify skip, replay, all six actions, pause, save, reload, missing save, Controls, Inventory and Quit. Mouse hover, left/right arrows and controller bumpers move inventory focus. Click, Return or A selects. Escape or B cancels. C, Y or the recipe crafts with sufficient stock. Check 16:10 fullscreen, windowed and fractional scaling, letterbox misses, Command capture and returning to play. Measure presentation cadence and compare simulation timing against v0.8.3. Screenshots alone cannot validate input or FPS.
+
+
+### Native menu review
+
+The title and controls are drawn by Blood, including the private spring backdrop,
+logo transition, focus states and material previews. Preview water ripples are
+visual presentation in an isolated title scene, not a claim of a simulating
+world while the game is paused. The save and expedition state are unchanged.
+
+The native capture tool exercises 15 frames and the title, controls, inventory,
+hover, pause and save/load routes. It does not qualify the physical Mac display
+frame rate or every input device.
+
+![Native Tidefall title](../../../docs/screenshots/tidefall/native-menu-084.png)
+
+![Native Tidefall inventory](../../../docs/screenshots/tidefall/native-inventory-084.png)

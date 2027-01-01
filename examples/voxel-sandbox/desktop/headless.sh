@@ -25,6 +25,7 @@ done
 if [ "${TIDEFALL_SHORE:-0}" = 1 ]; then
   test "${TIDEFALL_CAPTURE:-0}" = 0 || { echo 'Choose one capture mode' >&2; exit 1; }
   mkdir "$stage/test-save"
+  test ! -e "$stage/test-save/.tidefall-trail-v1.save"
   export TIDEFALL_CAPTURE_HOME="$(cd "$stage/test-save" && pwd)"
   cp headless/shore.blood "$stage/desktop/src/main.blood"
   sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
