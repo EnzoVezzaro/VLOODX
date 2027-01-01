@@ -41,6 +41,7 @@ are neither read nor overwritten.
 | G, H | Pour water on soil; heat exposed vegetation |
 | T, Y | Toggle local rain with wind, or pulses on the spring |
 | Escape | Pause or return |
+| Control-Command-F / green window button (F11 when not reserved by the OS) | Toggle macOS fullscreen (use Escape to pause before clicking the window button) |
 
 Extended controller input uses the sticks, triggers, shoulders, A to jump
 or swim, X to sprint, Y to craft, B to pause, D-pad down to dive and up
@@ -50,7 +51,7 @@ The seed spans 65,536 × 65,536 × 256 metres at 0.5 m per cell. A moving
 2 × 2 × 4 window of 16³ chunks holds at most 65,536 resident sites.
 Distant terrain is a read-only preview. Returning to visited areas uses
 the journal, whose cold pages consume memory as exploration proceeds.
-The native 480 × 270 visibility pass feeds a 960 × 540 display. Cached
+The native 480 × 270 visibility pass feeds a 960 × 540 logical display. The window can be resized or enter native fullscreen, with aspect-preserving letterboxing and pointer coordinates mapped back to the same game canvas. The fullscreen shortcut pauses an active expedition without changing camera or physics. Cached
 pixels require an unchanged camera and world revision. Region switches
 invalidate them. Surface colour can change without rerunning visibility.
 
