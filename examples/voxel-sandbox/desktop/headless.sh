@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Native gameplay and frame replay without AppKit/Metal presentation.
+set -euo pipefail
+cd "$(dirname "$0")"
+blood=${BLOOD:-blood}
+"$blood" --version | grep -q '^blood 0\.0\.28 ' || { echo 'Use Blood 0.0.28' >&2; exit 1; }
+root="$(cd ../../.. && pwd)"
+out="${1:-$PWD/../dist/headless}"
+mkdir -p "$out"
+out="$(cd "$out" && pwd)"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/tidefall-headless.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage/"{engine,desktop/src,controller/src}
+cp package.lock workspace.blood "$stage/"
+sed '/    ffi: Ffi/d' package.blood > "$stage/desktop/package.blood"
+sed '/toolchain:/d' "$root/package.blood" > "$stage/engine/package.blood"
+sed '/toolchain:/d' ../controller/package.blood > "$stage/controller/package.blood"
+cp -R "$root/src" "$stage/engine/"
+for source in ../controller/src/*.blood; do
+  sed '/^@export("tide_/d' "$source" > "$stage/controller/src/${source##*/}"
+done
+for f in frontier hud interface island light play play_tests save; do
+  cp "src/$f.blood" "$stage/desktop/src/"
+done
+if [ "${TIDEFALL_CAPTURE:-0}" = 1 ]; then
+  cp headless/capture.blood "$stage/desktop/src/main.blood"
+else
+  cp headless/replay.blood "$stage/desktop/src/main.blood"
+fi
+sed -n '/^priv fn shortcut(/,$p' src/main.blood >> "$stage/desktop/src/main.blood"
+cd "$stage"
+export BLOOD_JOBS=${BLOOD_JOBS:-2}
+"$blood" check isles
+"$blood" test isles tidefall --engine native --timeout 120
+"$blood" build isles.main --release --opt 3 -o "$out/tidefall-replay"
+cd "$out"
+./tidefall-replay | tee replay.log

@@ -79,16 +79,17 @@ def export(c, operation, **kwargs):
     return text
 
 
-def import_data(c, kind, text, fail=False, **extra):
+def import_data(c, kind, text, fail=False, commit_op=None, **extra):
+    commit_op = commit_op or kind + "_import_commit"
     m = c.tool(kind + "_import_begin", bytes=len(text), sha256=digest(text))
     serial = m["transfer_id"]
-    c.tool(kind + "_import_commit", transfer_id=serial, fail=True, **extra)
+    c.tool(commit_op, transfer_id=serial, fail=True, **extra)
     c.tool("import_append", transfer_id=serial, offset=1, text="x", fail=True)
     for off in range(0, len(text), m["chunk_bytes"]):
         chunk = text[off:off + m["chunk_bytes"]]
         r = c.tool("import_append", transfer_id=serial, offset=off, text=chunk)
         assert r["offset"] == off + len(chunk)
-    return c.tool(kind + "_import_commit", transfer_id=serial, fail=fail, **extra)
+    return c.tool(commit_op, transfer_id=serial, fail=fail, **extra)
 
 
 def region(c, bounds, packets, wrong_hash=False):
@@ -376,11 +377,1354 @@ def sdk_idle_rock_steps(path,packet,version,tick,receipts,max_cells,max_moves):
         assert destroy(ctx)==1
 
 
+def verify_living_matter(server, sdk):
+    c = Client(server)
+    try:
+        b = dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create", recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        assert c.tool("gravity_get")["gravity_m_s2"] == 9.81
+        c.tool("gravity_set",fail=True)
+        c.tool("gravity_set",fail=True,gravity_m_s2=-1)
+        assert c.tool("gravity_set",gravity_m_s2=0)["gravity_m_s2"] == 0
+        for i in range(8):
+            pos=dict(x=4+i%2,y=4+(i//2)%2,z=4+i//4)
+            cell=c.tool("inspect",**pos)
+            if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+            c.tool("put",**pos,material=8 if i==4 else 11 if i==7 else 1)
+        atom_xyz=dict(x=4,y=4,z=4,atom_level=1)
+        start=export(c,"checkpoint_prepare")
+        atom=c.tool("atom_region",**atom_xyz)
+        assert atom["summary"]["atom_count"]==4096 and atom["summary"]["volume_m3"]==1.0
+        assert len(atom["spans"])==8 and [a["material"] for a in atom["spans"]]==[1,1,1,1,8,1,1,11]
+        c.tool("atom_region",x=4,y=4,z=4,fail=True)
+        c.tool("atom_region",x=5,y=4,z=4,atom_level=1,fail=True)
+        c.tool("atom_region",**atom_xyz,id="1",fail=True)
+        assert export(c,"checkpoint_prepare")==start
+        xyz=dict(x=7,y=7,z=12)
+        old=c.tool("inspect",**xyz)
+        if old["material"]: c.tool("erase",**xyz,id=old["id"])
+        c.tool("put",**xyz,material=1)
+        native=c.tool("inspect",**xyz)
+        c.tool("fragment_break",fail=True,**xyz,id=native["id"],normal=[0,0,0])
+        stats=c.tool("fragment_break",**xyz,id=native["id"],normal=[1,0,0])
+        assert stats["pieces"]==8 and stats["volume_units"]==512 and stats["ticks"]=="0"
+        assert c.tool("inspect",**xyz)["material"]==0
+        assert c.tool("fragment_step")["ticks"]=="1"
+        assert c.tool("fragment_stats")["volume_units"]==512
+        water_xyz=dict(x=12,y=12,z=12)
+        old=c.tool("inspect",**water_xyz)
+        if old["material"]: c.tool("erase",**water_xyz,id=old["id"])
+        c.tool("put",**water_xyz,material=3)
+        liquid=c.tool("liquid_open",bounds=b)
+        assert liquid["roots"]==1 and liquid["parcels"]==8 and liquid["mass_kg"]==125
+        assert c.tool("inspect",**water_xyz)["material"]==0
+        c.tool("liquid_open",bounds=b,fail=True)
+        assert c.tool("liquid_step")["tick"]=="1"
+        packet=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()))
+            U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            grav=bind("vloodx_seeded_gravity_get",C.c_uint32,U,C.POINTER(C.c_double),N)
+            setgrav=bind("vloodx_seeded_gravity_set",C.c_uint32,U,C.c_double)
+            inspect=bind("vloodx_seeded_fragment_stats",U,U,C.POINTER(U),N)
+            step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            liquid_step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            liquid_stats=bind("vloodx_seeded_liquid_stats",U,U,C.POINTER(U),N)
+            atom_region=bind("vloodx_seeded_atom_region",U,U,U,U,U,U,P,N)
+            liquid_inject=bind("vloodx_seeded_liquid_inject",C.c_uint32,U,U,U,U)
+            liquid_sources=bind("vloodx_seeded_liquid_injected_roots",C.c_uint32,U,C.POINTER(U),N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144)
+            assert ctx
+            try:
+                raw=packet.encode("ascii")
+                h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw))
+                assert h
+                length=atom_region(h,4,4,4,1,None,0)
+                assert length>0
+                short=(C.c_uint8*4)(9,9,9,9)
+                assert atom_region(h,4,4,4,1,short,4)==length and bytes(short)==b"\x09"*4
+                data=(C.c_uint8*length)()
+                assert atom_region(h,4,4,4,1,data,length)==length
+                assert json.loads(bytes(data))==atom
+                assert atom_region(h,7,7,12,0,None,0)==0
+                c.tool("atom_region",x=7,y=7,z=12,atom_level=0,fail=True)
+                out=(C.c_double*1)()
+                assert grav(h,out,1)==1 and out[0]==0
+                assert setgrav(h,-1)==0
+                assert setgrav(h,1.62)==1 and grav(h,out,1)==1 and out[0]==1.62
+                assert c.tool("gravity_set",gravity_m_s2=1.62)["gravity_m_s2"]==1.62
+                receipt=(U*4)()
+                assert inspect(h,receipt,4)==4 and tuple(receipt)==(1,8,512,1)
+                assert step(h)==1 and c.tool("fragment_step")["ticks"]=="2"
+                liquid_receipt=(U*6)()
+                assert liquid_stats(h,liquid_receipt,6)==6 and tuple(liquid_receipt[:4])==(1,8,1,1)
+                assert liquid_step(h)==1 and c.tool("liquid_step")["tick"]=="2"
+                c.tool("liquid_inject",fail=True)
+                c.tool("liquid_inject",**water_xyz,fail=True)
+                assert liquid_inject(h,12,12,12)==0
+                source=(U*1)()
+                assert liquid_sources(h,source,1)==1 and source[0]==0
+                inject_xyz=dict(x=14,y=14,z=14)
+                assert c.tool("inspect",**inject_xyz)["material"]==0
+                assert liquid_inject(h,14,14,14)==1
+                added=c.tool("liquid_inject",**inject_xyz)
+                assert added["injected_roots"]==1 and added["mass_kg"]==250 and added["parcels"]==16
+                assert liquid_sources(h,source,1)==1 and source[0]==1
+                assert liquid_inject(h,14,14,14)==0
+                c.tool("liquid_inject",**inject_xyz,fail=True)
+                assert liquid_step(h)==1 and c.tool("liquid_step")["tick"]=="3"
+                n=save(h,None,0)
+                data=(C.c_uint8*n)()
+                assert save(h,data,n)==n
+                assert bytes(data).decode("ascii")==export(c,"checkpoint_prepare")
+                print("PASS native atom region C/MCP exact mixed material spans, 4096 atoms, 1 m³, atomic short output and dynamic-matter rejection; V5 source continuation exact")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+
+def verify_metric_soil(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(6,10):
+            for x in range(6,10):
+                for z in range(3,9):
+                    pos=dict(x=x,y=y,z=z)
+                    cell=c.tool("inspect",**pos)
+                    if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=8)
+        c.tool("put",x=7,y=7,z=5,material=3)
+        start=c.tool("liquid_open",bounds=b)
+        assert start["parcels"]==8 and start["retained_parcels"]==0 and start["mass_kg"]==125
+        for _ in range(40): c.tool("liquid_step")
+        target=None
+        for y in range(6,10):
+            for x in range(6,10):
+                pos=dict(x=x,y=y,z=4)
+                found=c.tool("liquid_contact",**pos)["id"]
+                if found!="0" and target is None: target=(pos,found)
+        assert target, "native contact not found"
+        host,pid=target
+        packet=export(c,"checkpoint_prepare")
+        c.tool("liquid_absorb",**host,id="0",fail=True)
+        assert export(c,"checkpoint_prepare")==packet
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()))
+            U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            contact=bind("vloodx_seeded_liquid_contact",U,U,U,U,U)
+            absorb=bind("vloodx_seeded_liquid_absorb",C.c_uint32,U,U,U,U,U)
+            release=bind("vloodx_seeded_liquid_release",C.c_uint32,U,U,U,U,U)
+            soil=bind("vloodx_seeded_metric_soil",U,U,U,U,U,P,N)
+            retained=bind("vloodx_seeded_liquid_retained",U,U,C.POINTER(U),N)
+            erase=bind("vloodx_seeded_erase",C.c_uint32,U,U,U,U,U)
+            wetting=bind("vloodx_seeded_liquid_wetting",C.c_uint32,U,U,U,C.POINTER(U),N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144)
+            assert ctx
+            try:
+                raw=packet.encode("ascii")
+                h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw))
+                assert h
+                hx,hy,hz=host["x"],host["y"],host["z"]
+                assert contact(h,hx,hy,hz)==int(pid)
+                assert absorb(h,int(pid),hx,hy,hz)==1
+                got=c.tool("liquid_absorb",**host,id=pid)
+                assert got["parcels"]==7 and got["retained_parcels"]==1 and got["retained_mass_kg"]==15.625 and got["mass_kg"]==125
+                wet=c.tool("metric_soil",**host)
+                assert wet["retained_parcels"]==1 and wet["water_mg"]==15625000
+                n=soil(h,hx,hy,hz,None,0)
+                data=(C.c_uint8*n)()
+                assert soil(h,hx,hy,hz,data,n)==n and json.loads(bytes(data))==wet
+                stats=(U*2)()
+                assert retained(h,stats,2)==2 and stats[0]==1 and struct.unpack("d",struct.pack("Q",stats[1]))[0]==15.625
+                def state():
+                    n=save(h,None,0); buf=(C.c_uint8*n)()
+                    assert save(h,buf,n)==n
+                    return bytes(buf).decode("ascii")
+                saved=state()
+                assert saved==export(c,"checkpoint_prepare")
+                n=(U*1)()
+                c.tool("liquid_wetting",dt_ms=100,fail=True)
+                assert wetting(h,100,100001,n,1)==0
+                assert wetting(h,100,10000,n,1)==1 and c.tool("liquid_wetting",dt_ms=100,conductivity_um_s=10000)["moved"]==n[0]
+                saved=state()
+                assert saved==export(c,"checkpoint_prepare")
+                assert wetting(h,100,10000,n,1)==1 and n[0]==0
+                assert c.tool("liquid_wetting",dt_ms=100,conductivity_um_s=10000)["moved"]==0
+                assert state()==saved==export(c,"checkpoint_prepare")
+                assert absorb(h,int(pid),hx,hy,hz)==0
+                c.tool("liquid_absorb",**host,id=pid,fail=True)
+                c.tool("erase",**host,id="0",fail=True)
+                assert state()==saved==export(c,"checkpoint_prepare")
+                assert release(h,int(pid),hx,hy,hz-1)==1
+                done=c.tool("liquid_release",x=hx,y=hy,z=hz-1,id=pid)
+                assert done["parcels"]==8 and done["retained_parcels"]==0 and done["mass_kg"]==125
+                assert state()==export(c,"checkpoint_prepare")
+                print("PASS native metric soil C/MCP exact retain/release of water identity, 15.625 kg pore water, V6 checkpoint and total 125 kg")
+                # Restore the original wet checkpoint in an independent context.
+                other=Client(server)
+                ctx2=create(1,262144)
+                assert ctx2
+                try:
+                    import_data(other,"checkpoint",saved)
+                    raw=saved.encode("ascii")
+                    h2=load(ctx2,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw))
+                    assert h2 and erase(h2,hx,hy,hz,int(wet["host"]))==1
+                    other.tool("erase",**host,id=wet["host"])
+                    n2=save(h2,None,0); buf2=(C.c_uint8*n2)()
+                    assert save(h2,buf2,n2)==n2 and bytes(buf2).decode("ascii")==export(other,"checkpoint_prepare")
+                    assert other.tool("inspect",**host)["material"]==0
+                    assert retained(h2,stats,2)==2 and stats[0]==0
+                    print("PASS wet-soil excavation C/MCP exact continuation, original water identity retained")
+                finally:
+                    other.close()
+                    assert destroy(ctx2)==1
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+
+
+def verify_liquid_expansion(server,sdk):
+    c=Client(server)
+    try:
+        left=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        both=dict(left,x1=1)
+        c.tool("create",recipe=dict(version=1,seed=7,width=32,depth=16,height=16),bounds=both,max_chunks=2)
+        for x,y,z in [(15,7,12),(20,9,12)]:
+            pos=dict(x=x,y=y,z=z)
+            cell=c.tool("inspect",**pos)
+            if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+            c.tool("put",**pos,material=3)
+        assert c.tool("liquid_open",bounds=left)["mass_kg"]==125
+        packet=export(c,"checkpoint_prepare")
+        c.tool("liquid_expand",fail=True)
+        c.tool("liquid_expand",bounds=left,fail=True)
+        c.tool("liquid_expand",bounds=dict(both,x1=2),fail=True)
+        assert export(c,"checkpoint_prepare")==packet
+        got=c.tool("liquid_expand",bounds=both)
+        assert got["mass_kg"]==250 and got["roots"]==2 and got["parcels"]==16 and got["injected_roots"]==0
+        assert c.tool("inspect",x=20,y=9,z=12)["material"]==0
+        assert c.tool("liquid_step")["tick"]=="1"
+        after=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            expand=bind("vloodx_seeded_liquid_expand",C.c_uint32,U,U,U,U,U,U,U)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(2,262144)
+            assert ctx
+            try:
+                raw=packet.encode("ascii")
+                h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert expand(h,0,0,0,0,0,0)==0 and expand(h,0,0,0,2,0,0)==0
+                n=save(h,None,0);b=(C.c_uint8*n)();assert save(h,b,n)==n and bytes(b).decode("ascii")==packet
+                assert expand(h,0,0,0,1,0,0)==1 and step(h)==1
+                n=save(h,None,0);b=(C.c_uint8*n)();assert save(h,b,n)==n and bytes(b).decode("ascii")==after
+                print("PASS native C/MCP bounded liquid expansion, existing plus adjacent root, 250 kg, exact checkpoint continuation")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+
+def verify_liquid_reframe(server,sdk):
+    c=Client(server); direct=Client(server)
+    try:
+        both=dict(x0=0,y0=0,z0=0,x1=1,y1=0,z1=0)
+        right=dict(both,x0=1); left=dict(both,x1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=32,depth=16,height=16),bounds=both,max_chunks=2)
+        pos=dict(x=20,y=9,z=12);cell=c.tool("inspect",**pos)
+        if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+        c.tool("put",**pos,material=3)
+        assert c.tool("liquid_open",bounds=both)["mass_kg"]==125
+        original=export(c,"checkpoint_prepare")
+        import_data(direct,"checkpoint",original)
+        direct.tool("liquid_reframe",bounds=left,fail=True)
+        assert export(direct,"checkpoint_prepare")==original
+        assert direct.tool("liquid_reframe",bounds=right)["mass_kg"]==125
+        direct_after=export(direct,"checkpoint_prepare")
+        assert json.loads(json.loads(direct_after)["payload"])["version"]==7
+        plan_text=export(c,"region_prepare",bounds=right);plan=json.loads(plan_text)
+        request=json.dumps(dict(schema_version=1,bounds=right,world_version=plan["world_version"],tick=plan["tick"],token=plan["token"],packets=[]),separators=(",",":"))
+        import_data(c,"region",request,commit_op="region_import_commit_live",plan_sha256=digest(plan_text))
+        assert c.tool("liquid_stats")["resident"] and c.tool("liquid_step")["tick"]=="1"
+        live_after=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(live_after)["payload"])["version"]==7
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            reframe=bind("vloodx_seeded_liquid_reframe",C.c_uint32,U,U,U,U,U,U,U)
+            switch=bind("vloodx_seeded_region_switch_live",U,U,P,N,P,N)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(2,524288);assert ctx
+            try:
+                raw=original.encode("ascii");buf=(C.c_uint8*len(raw)).from_buffer_copy(raw)
+                h=load(ctx,buf,len(raw));other=load(ctx,buf,len(raw));assert h and other
+                def state(handle):
+                    n=save(handle,None,0);data=(C.c_uint8*n)();assert save(handle,data,n)==n
+                    return bytes(data).decode("ascii")
+                assert reframe(h,0,0,0,0,0,0)==0 and state(h)==original
+                assert reframe(h,1,0,0,1,0,0)==1 and state(h)==direct_after
+                data=request.encode("ascii");inp=(C.c_uint8*len(data)).from_buffer_copy(data)
+                n=switch(other,inp,len(data),None,0);assert n>0 and state(other)==original
+                short=(C.c_uint8*4)(9,9,9,9)
+                assert switch(other,inp,len(data),short,4)==n and bytes(short)==b"\x09"*4 and state(other)==original
+                out=(C.c_uint8*n)();assert switch(other,inp,len(data),out,n)>0
+                assert step(other)==1 and state(other)==live_after
+                print("PASS resident water V7 reframe and atomic live stream C/MCP exact checkpoint, short-buffer refusal, 125 kg active after paging")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        direct.close();c.close()
+
+
+def verify_metric_solid_heat(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for x in range(5,9):
+            for y in range(5,8):
+                for z in range(9,12):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+        a=dict(x=6,y=6,z=10);b=dict(x=7,y=6,z=10)
+        c.tool("put",**a,material=1);c.tool("put",**b,material=1)
+        initial=export(c,"checkpoint_prepare")
+        assert c.tool("metric_heat_enable")["enabled"]
+        t=c.tool("metric_heat_cell",**a);pid=int(t["id"])
+        assert t["capacity_mj_k"]==266625000 and t["temperature_mc"]==20000
+        before=export(c,"checkpoint_prepare")
+        c.tool("metric_heat_add",**a,id=str(pid+1),delta_mj=5332500000,fail=True)
+        c.tool("metric_heat_add",**a,id=str(pid),fail=True)
+        assert export(c,"checkpoint_prepare")==before
+        assert c.tool("metric_heat_add",**a,id=str(pid),delta_mj=5332500000)["temperature_mc"]==40000
+        r=c.tool("metric_heat_step",dt_ms=1000)
+        cold=c.tool("metric_heat_cell",**b)
+        assert cold["heat_mj"]==30000 and r["total_mj"]=="5332500000" and r["residual_mj"]=="0"
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            enable=bind("vloodx_seeded_metric_heat_enable",C.c_uint32,U)
+            add=bind("vloodx_seeded_metric_heat_add",C.c_uint32,U,U,U,U,U,C.c_int64)
+            step=bind("vloodx_seeded_metric_heat_step",C.c_uint32,U,U)
+            cell=bind("vloodx_seeded_metric_heat_cell",U,U,U,U,U,P,N)
+            stats=bind("vloodx_seeded_metric_heat_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert enable(h)==1
+                assert add(h,6,6,10,pid+1,5332500000)==0
+                assert add(h,6,6,10,pid,5332500000)==1 and step(h,1000)==1
+                def receipt(fn,*args):
+                    length=fn(h,*args,None,0);buf=(C.c_uint8*length)()
+                    assert fn(h,*args,buf,length)==length
+                    return json.loads(bytes(buf))
+                assert receipt(cell,7,6,10)==cold and receipt(stats)==r
+                length=save(h,None,0);buf=(C.c_uint8*length)();assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS native metric solid heat C/MCP exact 0.5m capacity, 30J transfer, stale refusal and checkpoint")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_metric_coupled_heat(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(6,10):
+            for x in range(6,10):
+                for z in range(4,9):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=1)
+        c.tool("put",x=7,y=7,z=5,material=3)
+        assert c.tool("liquid_open",bounds=b)["mass_kg"]==125
+        assert c.tool("metric_heat_enable")["enabled"]
+        pos=dict(x=7,y=7,z=4);pid=int(c.tool("metric_heat_cell",**pos)["id"])
+        initial=export(c,"checkpoint_prepare")
+        assert c.tool("metric_heat_add",**pos,id=str(pid),delta_mj=5332500000)["temperature_mc"]==40000
+        for _ in range(10):
+            for _ in range(12): c.tool("liquid_step")
+            c.tool("liquid_thermal_step",dt_ms=100)
+        receipt=c.tool("combined_heat_stats")
+        assert int(receipt["water_mj"])>0 and receipt["total_mj"]=="5332500000" and receipt["residual_mj"]=="0"
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            add=bind("vloodx_seeded_metric_heat_add",C.c_uint32,U,U,U,U,U,C.c_int64)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            stats=bind("vloodx_seeded_combined_heat_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert add(h,7,7,4,pid,5332500000)==1
+                n=(U*1)()
+                for _ in range(10):
+                    for _ in range(12): assert step(h)==1
+                    assert thermal(h,100,n,1)==1
+                length=stats(h,None,0);buf=(C.c_uint8*length)()
+                assert stats(h,buf,length)==length and json.loads(bytes(buf))==receipt
+                length=save(h,None,0);buf=(C.c_uint8*length)();assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS native metric solid-water heat C/MCP exact gravity/contact, combined energy ledger and checkpoint")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_metric_phase_solid_heat(server,sdk):
+    for kind in (13,14):
+        c=Client(server)
+        try:
+            b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+            c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+            for y in range(5,11):
+                for x in range(5,11):
+                    for z in range(4,10):
+                        pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                        if cell["material"]:c.tool("erase",**pos,id=cell["id"])
+                    c.tool("put",x=x,y=y,z=4,material=1)
+            if kind==14:
+                c.tool("put",x=6,y=7,z=6,material=1)
+                c.tool("gravity_set",gravity_m_s2=0)
+            c.tool("put",x=7,y=7,z=7 if kind==13 else 6,material=3)
+            c.tool("liquid_open",bounds=b);c.tool("metric_heat_enable")
+            pid=13835058055282163713;delta=-6526250000 if kind==13 else 40495625000
+            c.tool("liquid_heat",id=str(pid),delta_mj=delta)
+            initial=export(c,"checkpoint_prepare")
+            ticks=240 if kind==13 else 12
+            for _ in range(ticks):c.tool("liquid_step")
+            c.tool("liquid_thermal_step",dt_ms=100)
+            receipt=c.tool("combined_heat_stats")
+            assert receipt["residual_mj"]=="0" and (int(receipt["solid_mj"])<0 if kind==13 else int(receipt["solid_mj"])>0)
+            final=export(c,"checkpoint_prepare")
+            if sdk:
+                lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+                def bind(name,restype,*args):
+                    f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+                create=bind("vloodx_session_create",U,C.c_uint32,U)
+                load=bind("vloodx_session_seeded_load",U,U,P,N)
+                save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+                step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+                thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+                stats=bind("vloodx_seeded_combined_heat_stats",U,U,P,N)
+                destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+                ctx=create(1,262144);assert ctx
+                try:
+                    raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                    n=(U*1)()
+                    for _ in range(ticks):assert step(h)==1
+                    assert thermal(h,100,n,1)==1
+                    length=stats(h,None,0);buf=(C.c_uint8*length)()
+                    assert stats(h,buf,length)==length and json.loads(bytes(buf))==receipt
+                    length=save(h,None,0);buf=(C.c_uint8*length)();assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                    print(f"PASS native metric phase {kind} solid C/MCP exact thermal contact and checkpoint")
+                finally:
+                    assert destroy(ctx)==1
+        finally:
+            c.close()
+
+def verify_metric_fragment_heat(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for x in range(5,9):
+            for y in range(5,8):
+                for z in range(9,12):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]:c.tool("erase",**pos,id=cell["id"])
+        pos=dict(x=6,y=6,z=10);c.tool("put",**pos,material=1)
+        c.tool("metric_heat_enable")
+        sid=int(c.tool("metric_heat_cell",**pos)["id"])
+        c.tool("metric_heat_add",**pos,id=str(sid),delta_mj=5332500003)
+        initial=export(c,"checkpoint_prepare")
+        fid=9223372036854775809
+        c.tool("fragment_break",**pos,id=str(sid),normal=[1,0,0])
+        assert c.tool("fragment_temperature",id=str(fid))["temperature_mc"]==40000
+        c.tool("fragment_heat",id=str(fid),delta_mj=33328125)
+        c.tool("fragment_break",x=0,y=0,z=0,id=str(fid),normal=[1,0,0])
+        stale=export(c,"checkpoint_prepare")
+        c.tool("fragment_heat",id=str(fid),delta_mj=1,fail=True)
+        assert export(c,"checkpoint_prepare")==stale
+        for _ in range(12):c.tool("fragment_step")
+        thermal=c.tool("fragment_heat_stats")
+        receipt=c.tool("combined_heat_stats")
+        final=export(c,"checkpoint_prepare")
+        assert thermal["live_entries"]==15 and thermal["residual_mj"]=="0"
+        assert receipt["total_mj"]=="5365828128" and receipt["solid_removed_mj"]=="0" and receipt["residual_mj"]=="0"
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P,D=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8),C.c_double
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            cut=bind("vloodx_seeded_fragment_break",C.c_uint32,U,U,U,U,U,D,D,D)
+            add=bind("vloodx_seeded_fragment_heat",C.c_uint32,U,U,C.c_int64)
+            step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            stats=bind("vloodx_seeded_fragment_heat_stats",U,U,P,N)
+            total=bind("vloodx_seeded_combined_heat_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert cut(h,6,6,10,sid,1,0,0)==1
+                assert add(h,fid,33328125)==1 and cut(h,0,0,0,fid,1,0,0)==1
+                assert add(h,fid,1)==0
+                for _ in range(12):assert step(h)==1
+                def read(fn):
+                    length=fn(h,None,0);buf=(C.c_uint8*length)();assert fn(h,buf,length)==length
+                    return json.loads(bytes(buf))
+                assert read(stats)==thermal and read(total)==receipt
+                length=save(h,None,0);buf=(C.c_uint8*length)();assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS native metric warm fragment C/MCP exact signed enthalpy, subdivision, gravity, stale identity and V11 checkpoint")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_metric_fragment_contact_heat(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(5,11):
+            for x in range(5,11):
+                for z in range(4,10):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]:c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=1)
+        pos=dict(x=7,y=7,z=7);c.tool("put",**pos,material=1);c.tool("metric_heat_enable")
+        sid=int(c.tool("metric_heat_cell",**pos)["id"])
+        c.tool("metric_heat_add",**pos,id=str(sid),delta_mj=5332500000)
+        c.tool("fragment_break",**pos,id=str(sid),normal=[1,0,0])
+        initial=export(c,"checkpoint_prepare")
+        c.tool("fragment_thermal_step",dt_ms=100)
+        for _ in range(20):
+            for _ in range(12):c.tool("fragment_step")
+            c.tool("fragment_thermal_step",dt_ms=100)
+        contact=c.tool("fragment_contact_heat_stats");receipt=c.tool("combined_heat_stats")
+        final=export(c,"checkpoint_prepare")
+        assert int(contact["terrain_net_mj"])<0 and int(contact["contacts"])>0
+        assert receipt["total_mj"]=="5332500000" and receipt["net_input_mj"]=="5332500000" and receipt["residual_mj"]=="0"
+        assert c.tool("fragment_thermal_step",dt_ms=100)==contact and export(c,"checkpoint_prepare")==final
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_fragment_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            stats=bind("vloodx_seeded_fragment_contact_heat_stats",U,U,P,N)
+            total=bind("vloodx_seeded_combined_heat_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                n=(U*1)();assert thermal(h,100,n,1)==1 and n[0]==0
+                for _ in range(20):
+                    for _ in range(12):assert step(h)==1
+                    assert thermal(h,100,n,1)==1
+                def read(fn):
+                    length=fn(h,None,0);buf=(C.c_uint8*length)();assert fn(h,buf,length)==length
+                    return json.loads(bytes(buf))
+                assert read(stats)==contact and read(total)==receipt
+                assert thermal(h,100,n,1)==1 and n[0]==0
+                length=save(h,None,0);buf=(C.c_uint8*length)();assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS native metric fragment terrain contact C/MCP exact timed transfer, combined ledger and V12 checkpoint")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_metric_fragment_water_heat(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(5,11):
+            for x in range(5,11):
+                for z in range(4,10):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]:c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=1)
+        pos=dict(x=7,y=7,z=5);c.tool("put",**pos,material=1)
+        c.tool("put",x=7,y=7,z=6,material=3);c.tool("liquid_open",bounds=b);c.tool("metric_heat_enable")
+        sid=int(c.tool("metric_heat_cell",**pos)["id"])
+        c.tool("metric_heat_add",**pos,id=str(sid),delta_mj=5332500000)
+        c.tool("fragment_break",**pos,id=str(sid),normal=[1,0,0])
+        initial=export(c,"checkpoint_prepare")
+        for _ in range(10):
+            for _ in range(12):
+                c.tool("fragment_step");c.tool("liquid_step")
+            c.tool("liquid_thermal_step",dt_ms=100)
+        contact=c.tool("fragment_contact_heat_stats");receipt=c.tool("combined_heat_stats")
+        final=export(c,"checkpoint_prepare")
+        assert int(contact["water_net_mj"])<0 and int(contact["contacts"])>0
+        assert receipt["total_mj"]=="5332500000" and receipt["net_input_mj"]=="5332500000" and receipt["residual_mj"]=="0"
+        assert export(c,"checkpoint_prepare")==final
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            fstep=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            lstep=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            stats=bind("vloodx_seeded_fragment_contact_heat_stats",U,U,P,N)
+            total=bind("vloodx_seeded_combined_heat_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                n=(U*1)()
+                for _ in range(10):
+                    for _ in range(12):assert fstep(h)==1 and lstep(h)==1
+                    assert thermal(h,100,n,1)==1
+                def read(fn):
+                    length=fn(h,None,0);buf=(C.c_uint8*length)();assert fn(h,buf,length)==length
+                    return json.loads(bytes(buf))
+                assert read(stats)==contact and read(total)==receipt
+                assert thermal(h,100,n,1)==1 and n[0]==0
+                length=save(h,None,0);buf=(C.c_uint8*length)();assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS native metric fragment-water C/MCP exact actual mixed contact, combined energy and V12 continuation")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_liquid_thermal(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(6,10):
+            for x in range(6,10):
+                for z in range(4,9):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=1)
+        c.tool("put",x=7,y=7,z=5,material=3)
+        assert c.tool("liquid_open",bounds=b)["mass_kg"]==125
+        pid=13835058055282163713;heat=2615000000
+        original=export(c,"checkpoint_prepare")
+        c.tool("liquid_heat",id=str(pid),fail=True)
+        c.tool("liquid_heat",id=str(pid),delta_mj=43614375001,fail=True)
+        c.tool("liquid_heat",id="0",delta_mj=1,fail=True)
+        assert export(c,"checkpoint_prepare")==original
+        hot=c.tool("liquid_heat",id=str(pid),delta_mj=heat)
+        assert hot["temperature_mc"]==60000 and hot["energy_mj"]==heat
+        t=c.tool("liquid_thermal_step",dt_ms=100)
+        assert t["contacts"]=="0" and t["total_energy_mj"]==heat
+        for _ in range(12): c.tool("liquid_step")
+        t=c.tool("liquid_thermal_step",dt_ms=100)
+        assert int(t["contacts"])>0 and t["residual_mj"]==0 and t["total_energy_mj"]==heat
+        cold=c.tool("liquid_temperature",id=str(pid));assert cold["energy_mj"]<heat
+        final=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(final)["payload"])["version"]==8
+        assert c.tool("liquid_thermal_step",dt_ms=100)==t and export(c,"checkpoint_prepare")==final
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            add=bind("vloodx_seeded_liquid_heat",C.c_uint32,U,U,C.c_int64)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            temp=bind("vloodx_seeded_liquid_temperature",U,U,U,P,N)
+            stats=bind("vloodx_seeded_liquid_thermal_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=original.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert add(h,pid,43614375001)==0 and add(h,pid,heat)==1
+                n=(U*1)();assert thermal(h,100,n,1)==1 and n[0]==0
+                for _ in range(12): assert step(h)==1
+                assert thermal(h,100,n,1)==1 and n[0]>0
+                def receipt(fn,*args):
+                    length=fn(h,*args,None,0);buf=(C.c_uint8*length)()
+                    assert fn(h,*args,buf,length)==length
+                    return json.loads(bytes(buf))
+                assert receipt(temp,pid)==cold and receipt(stats)==t
+                length=save(h,None,0);buf=(C.c_uint8*length)();assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS native liquid V8 metric heat diffusion C/MCP exact conserved input and checkpoint bytes")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_water_phase(server,sdk):
+    c=Client(server); replay=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(5,11):
+            for x in range(5,11):
+                for z in range(4,10):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]: c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=1)
+        c.tool("put",x=7,y=7,z=7,material=3)
+        assert c.tool("liquid_open",bounds=b)["mass_kg"]==125
+        pid=13835058055282163713;freeze=-6526250000;latent=5218750000
+        original=export(c,"checkpoint_prepare")
+        c.tool("liquid_heat",id=str(pid),delta_mj=-2000000000)
+        partial=c.tool("liquid_phase",id=str(pid))
+        assert partial["phase"]==3 and partial["temperature_mc"]==0 and 0<partial["latent_solid_permille"]<1000
+        partial_cp=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(partial_cp)["payload"])["version"]==9
+        c.tool("liquid_heat",id=str(pid),delta_mj=freeze+2000000000)
+        frozen=c.tool("liquid_phase",id=str(pid))
+        assert frozen["phase"]==13 and frozen["mass_kg"]==15.625 and frozen["temperature_mc"]==0
+        assert abs(frozen["volume_m3"]*917-15.625)<1e-9
+        frozen_cp=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(frozen_cp)["payload"])["version"]==9
+        import_data(replay,"checkpoint",frozen_cp)
+        assert replay.tool("liquid_phase",id=str(pid))==frozen and export(replay,"checkpoint_prepare")==frozen_cp
+        c.tool("liquid_heat",id=str(pid),delta_mj=latent-1)
+        nsteps=0
+        for _ in range(240):
+            c.tool("liquid_step");nsteps+=1
+            if nsteps%12==0:
+                c.tool("liquid_thermal_step",dt_ms=100)
+                if c.tool("liquid_phase",id=str(pid))["phase"]==3: break
+        thawed=c.tool("liquid_phase",id=str(pid))
+        stats=c.tool("liquid_thermal_stats")
+        assert thawed["phase"]==3 and thawed["mass_kg"]==15.625
+        assert stats["total_energy_mj"]==-1307500001 and stats["residual_mj"]==0
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            heat=bind("vloodx_seeded_liquid_heat",C.c_uint32,U,U,C.c_int64)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            phase=bind("vloodx_seeded_liquid_phase",U,U,U,P,N)
+            receipt=bind("vloodx_seeded_liquid_thermal_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=original.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                def read(fn,*a):
+                    length=fn(h,*a,None,0);buf=(C.c_uint8*length)()
+                    assert length and fn(h,*a,buf,length)==length
+                    return bytes(buf).decode("ascii")
+                assert heat(h,pid,-2000000000)==1 and read(save)==partial_cp
+                assert json.loads(read(phase,pid))==partial
+                assert heat(h,pid,freeze+2000000000)==1 and read(save)==frozen_cp
+                assert json.loads(read(phase,pid))==frozen and heat(h,pid,latent-1)==1
+                n=(U*1)()
+                for k in range(1,nsteps+1):
+                    assert step(h)==1
+                    if k%12==0: assert thermal(h,100,n,1)==1
+                assert json.loads(read(phase,pid))==thawed and json.loads(read(receipt))==stats and read(save)==final
+                print(f"PASS native V9 phase C/MCP exact freeze, {nsteps} actual ticks, thermal contact thaw, checkpoint and conserved latent energy")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close();replay.close()
+
+
+def verify_vapor_phase(server,sdk):
+    c=Client(server);replay=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for y in range(6,10):
+            for x in range(6,10):
+                for z in range(4,9):
+                    pos=dict(x=x,y=y,z=z);cell=c.tool("inspect",**pos)
+                    if cell["material"]:c.tool("erase",**pos,id=cell["id"])
+                c.tool("put",x=x,y=y,z=4,material=1)
+        c.tool("put",x=7,y=7,z=6,material=3)
+        assert c.tool("liquid_open",bounds=b)["mass_kg"]==125
+        pid=13835058055282163713;boil=40495625000;latent=35265625000
+        original=export(c,"checkpoint_prepare")
+        partial_heat=5230000000+latent//2
+        c.tool("liquid_heat",id=str(pid),delta_mj=partial_heat)
+        partial=c.tool("liquid_phase",id=str(pid));assert partial["phase"]==3 and partial["latent_vapor_permille"]==500
+        partial_cp=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(partial_cp)["payload"])["version"]==10
+        c.tool("liquid_heat",id=str(pid),delta_mj=latent//2)
+        vapor=c.tool("liquid_phase",id=str(pid));assert vapor["phase"]==14 and vapor["mass_kg"]==15.625 and 26<vapor["volume_m3"]<27
+        gas_cp=export(c,"checkpoint_prepare")
+        import_data(replay,"checkpoint",gas_cp)
+        assert export(replay,"checkpoint_prepare")==gas_cp
+        for _ in range(24):c.tool("liquid_step");replay.tool("liquid_step")
+        moved=export(c,"checkpoint_prepare");assert moved==export(replay,"checkpoint_prepare")
+        c.tool("liquid_heat",id=str(pid),delta_mj=-latent+1)
+        for _ in range(12):c.tool("liquid_step")
+        c.tool("liquid_thermal_step",dt_ms=100)
+        condensed=c.tool("liquid_phase",id=str(pid));ledger=c.tool("liquid_thermal_stats")
+        assert condensed["phase"]==3 and condensed["mass_kg"]==15.625 and ledger["residual_mj"]==0
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N);save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            heat=bind("vloodx_seeded_liquid_heat",C.c_uint32,U,U,C.c_int64)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            phase=bind("vloodx_seeded_liquid_phase",U,U,U,P,N)
+            stats=bind("vloodx_seeded_liquid_thermal_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=original.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                def read(fn,*a):
+                    n=fn(h,*a,None,0);buf=(C.c_uint8*n)();assert n and fn(h,*a,buf,n)==n
+                    return bytes(buf).decode("ascii")
+                assert heat(h,pid,partial_heat)==1 and read(save)==partial_cp and json.loads(read(phase,pid))==partial
+                assert heat(h,pid,latent//2)==1 and read(save)==gas_cp and json.loads(read(phase,pid))==vapor
+                for _ in range(24):assert step(h)==1
+                assert read(save)==moved and heat(h,pid,-latent+1)==1
+                for _ in range(12):assert step(h)==1
+                n=(U*1)();assert thermal(h,100,n,1)==1
+                assert read(save)==final and json.loads(read(phase,pid))==condensed and json.loads(read(stats))==ledger
+                print("PASS native V10 vapor C/MCP exact partial boiling, gas transport, ambient condensation, ledger and checkpoint")
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close();replay.close()
+
+
+def verify_material_fracture(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=32,depth=16,height=16),bounds=b,max_chunks=2)
+        cells=native_resident_cells(export(c,"checkpoint_prepare"))
+        for (x,y,z),cell in sorted(cells.items(),key=lambda row:(row[0][2],row[0][1],row[0][0])):
+            if z: c.tool("erase",x=x,y=y,z=z,id=str(cell["id"]))
+        c.tool("metric_heat_enable")
+        for y in range(6,10):
+            for x in range(6,10):c.tool("put",x=x,y=y,z=4,material=8)
+        c.tool("put",x=7,y=7,z=5,material=3);c.tool("liquid_open",bounds=b)
+        for _ in range(40):c.tool("liquid_step")
+        host=dict(x=7,y=7,z=4);pid=c.tool("liquid_contact",**host)["id"]
+        assert pid!="0"
+        c.tool("liquid_absorb",**host,id=pid)
+        sid=c.tool("inspect",**host)["id"]
+        c.tool("metric_heat_add",**host,id=sid,delta_mj=130000000)
+        c.tool("liquid_heat",id=pid,delta_mj=65375000)
+        initial=export(c,"checkpoint_prepare")
+        c.tool("fragment_break",**host,id=sid,normal=[0,0,1])
+        for _ in range(10):
+            for _ in range(12):
+                c.tool("fragment_step");c.tool("liquid_step")
+            c.tool("liquid_thermal_step",dt_ms=100)
+        final=export(c,"checkpoint_prepare")
+        total=c.tool("combined_heat_stats");r=c.tool("fragment_stats");w=c.tool("liquid_stats")
+        assert total["total_mj"]=="195375000" and total["residual_mj"]=="0"
+        assert r["volume_units"]==512 and r["mass_kg"]==162.5 and w["mass_kg"]==125
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P,D=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8),C.c_double
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            cut=bind("vloodx_seeded_fragment_break",C.c_uint32,U,U,U,U,U,D,D,D)
+            fstep=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            lstep=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            thermal=bind("vloodx_seeded_liquid_thermal_step",C.c_uint32,U,U,C.POINTER(U),N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert cut(h,7,7,4,int(sid),0,0,1)==1
+                n=(U*1)()
+                for _ in range(10):
+                    for _ in range(12):assert fstep(h)==1 and lstep(h)==1
+                    assert thermal(h,100,n,1)==1
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS wet-soil fracture and 120 mixed ticks C/MCP exact checkpoint",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_dry_material_fracture(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        c.tool("metric_heat_enable")
+        roots=[]
+        for x,m in zip((3,6,9,12),(2,7,8,11)):
+            pos=dict(x=x,y=7,z=12)
+            old=c.tool("inspect",**pos)
+            if old["material"]:c.tool("erase",**pos,id=old["id"])
+            c.tool("put",**pos,material=m)
+            sid=c.tool("inspect",**pos)["id"]
+            c.tool("metric_heat_add",**pos,id=sid,delta_mj=8000000)
+            roots.append((pos,sid))
+        initial=export(c,"checkpoint_prepare")
+        for pos,sid in roots:c.tool("fragment_break",**pos,id=sid,normal=[1,0,0])
+        for _ in range(120):c.tool("fragment_step")
+        stats=c.tool("fragment_stats");heat=c.tool("combined_heat_stats")
+        final=export(c,"checkpoint_prepare")
+        assert stats["pieces"]==32 and stats["volume_units"]==2048 and stats["mass_kg"]==818.75
+        assert heat["total_mj"]=="32000000" and heat["residual_mj"]=="0"
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P,D=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8),C.c_double
+            def bind(name,restype,*args):
+                f=getattr(lib,name);f.restype=restype;f.argtypes=args;return f
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            cut=bind("vloodx_seeded_fragment_break",C.c_uint32,U,U,U,U,U,D,D,D)
+            step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                for pos,sid in roots:assert cut(h,pos["x"],pos["y"],pos["z"],int(sid),1,0,0)==1
+                for _ in range(120):assert step(h)==1
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS sand asphalt soil leaves C/MCP exact material fragments",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_atom_region_cut(server,sdk):
+    c=Client(server)
+    try:
+        bounds=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=bounds,max_chunks=1)
+        c.tool("metric_heat_enable")
+        ids=[]
+        for i,m in enumerate((1,2,6,7,8,9,11,8)):
+            pos=dict(x=4+(i&1),y=4+((i//2)&1),z=12+((i//4)&1))
+            prev=c.tool("inspect",**pos)
+            if prev["material"]:c.tool("erase",**pos,id=prev["id"])
+            c.tool("put",**pos,material=m)
+            sid=c.tool("inspect",**pos)["id"]
+            c.tool("metric_heat_add",**pos,id=sid,delta_mj=8000000)
+            ids.append(sid)
+        pos=dict(x=4,y=4,z=12,atom_level=1)
+        atom=c.tool("atom_region",**pos)
+        stats=c.tool("status")["stats"]
+        initial=export(c,"checkpoint_prepare")
+        args={**pos,"ids":ids,"normal":[1,0,0],"world_version":stats["dirty_version"],"tick":stats["tick"]}
+        c.tool("status",ids=ids,fail=True)
+        c.tool("fragment_cut_region",**{**args,"ids":ids[:-1]+[ids[0]]},fail=True)
+        c.tool("fragment_cut_region",**{**args,"world_version":str(int(stats["dirty_version"])-1)},fail=True)
+        c.tool("fragment_cut_region",**{k:v for k,v in args.items() if k!="atom_level"},fail=True)
+        assert export(c,"checkpoint_prepare")==initial
+        cut=c.tool("fragment_cut_region",**args)
+        assert cut["pieces_added"]==64 and cut["root_ids"]==ids and cut["summary"]==atom["summary"]
+        for _ in range(120):c.tool("fragment_step")
+        assert c.tool("fragment_stats")["pieces"]==64
+        heat=c.tool("combined_heat_stats")
+        assert heat["total_mj"]=="64000000" and heat["residual_mj"]=="0"
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P,D=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8),C.c_double
+            def bind(name,result,*args):
+                fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            fracture=bind("vloodx_seeded_fragment_cut_region_v1",C.c_uint32,U,U,U,U,U,U,U,C.POINTER(U),N,D,D,D)
+            step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                arr=(U*8)(*map(int,ids))
+                wrong=(U*8)(*map(int,ids[:-1]+[ids[0]]))
+                version=int(stats["dirty_version"]);tick=int(stats["tick"])
+                assert fracture(h,4,4,12,1,version,tick,wrong,8,1,0,0)==0
+                assert fracture(h,4,4,12,1,version,tick,arr,7,1,0,0)==0
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==initial
+                assert fracture(h,4,4,12,1,version,tick,arr,8,1,0,0)==1
+                for _ in range(120):assert step(h)==1
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS heterogeneous atom region C/MCP atomic physical refinement 4096 atoms 64 fragments",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_depressed_soil_contact(server,sdk):
+    c=Client(server)
+    try:
+        bounds=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=32,depth=16,height=16),bounds=bounds,max_chunks=2)
+        cells=native_resident_cells(export(c,"checkpoint_prepare"))
+        for (x,y,z),cell in sorted(cells.items(),key=lambda row:(row[0][2],row[0][1],row[0][0])):
+            if z:c.tool("erase",x=x,y=y,z=z,id=str(cell["id"]))
+        for y in range(6,10):
+            for x in range(6,10):c.tool("put",x=x,y=y,z=4,material=8)
+        c.tool("put",x=7,y=7,z=5,material=3)
+        initial=export(c,"checkpoint_prepare")
+        for _ in range(14):c.tool("footfall",x=7,y=7,z=4)
+        c.tool("liquid_open",bounds=bounds)
+        for _ in range(120):c.tool("liquid_step")
+        contact=c.tool("liquid_contact",x=7,y=7,z=4)["id"];assert contact!="0"
+        c.tool("liquid_absorb",x=7,y=7,z=4,id=contact)
+        for _ in range(24):c.tool("liquid_step")
+        final=export(c,"checkpoint_prepare")
+        wet=c.tool("metric_soil",x=7,y=7,z=4)
+        assert wet["retained_parcels"]==1 and wet["water_mg"]==15625000
+        assert c.tool("liquid_stats")["mass_kg"]==125
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,result,*args):
+                fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            footfall=bind("vloodx_seeded_footfall",C.c_uint32,U,U,U,U)
+            liquid_open=bind("vloodx_seeded_liquid_open",C.c_uint32,*([U]*7))
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            liquid_contact=bind("vloodx_seeded_liquid_contact",U,U,U,U,U)
+            absorb=bind("vloodx_seeded_liquid_absorb",C.c_uint32,U,U,U,U,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                for _ in range(14):assert footfall(h,7,7,4)==1
+                assert liquid_open(h,0,0,0,0,0,0)==1
+                for _ in range(120):assert step(h)==1
+                assert liquid_contact(h,7,7,4)==int(contact)
+                assert absorb(h,int(contact),7,7,4)==1
+                for _ in range(24):assert step(h)==1
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS actual depressed soil contact, retained water and continuation C/MCP exact checkpoint",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_native_ambient_wind(server,sdk):
+    import struct
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for (x,y,z),cell in native_resident_cells(export(c,"checkpoint_prepare")).items():
+            if z:c.tool("erase",x=x,y=y,z=z,id=str(cell["id"]))
+        c.tool("gravity_set",gravity_m_s2=0)
+        c.tool("put",x=7,y=7,z=6,material=3);c.tool("liquid_open",bounds=b)
+        c.tool("liquid_heat",id="13835058055282163713",delta_mj=40495625000)
+        initial=export(c,"checkpoint_prepare")
+        for fields in ({"dx":4},{"dx":7,"dy":0},{"dx":4,"dy":0,"z":1}):
+            c.tool("liquid_wind_step",**fields,fail=True)
+        assert export(c,"checkpoint_prepare")==initial
+        receipts=[c.tool("liquid_wind_step",dx=4,dy=0) for _ in range(120)]
+        assert sum(r["water_parcels"] for r in receipts)>0
+        assert sum(r["vapor_parcels"] for r in receipts)==120
+        assert sum(r["impulse_x_kg_m_s"] for r in receipts)>0
+        assert c.tool("liquid_stats")["mass_kg"]==125
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,result,*args):
+                fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            step=bind("vloodx_seeded_liquid_wind_step",C.c_uint32,U,C.c_double,C.c_double,C.POINTER(U),N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                out=(U*5)(9,9,9,9,9)
+                assert step(h,4,0,out,4)==0 and tuple(out)==(9,9,9,9,9)
+                assert step(h,7,0,out,5)==0 and tuple(out)==(9,9,9,9,9)
+                for r in receipts:
+                    assert step(h,4,0,out,5)==1
+                    assert tuple(out[:2])==(r["water_parcels"],r["vapor_parcels"])
+                    for j,key in enumerate(("impulse_x_kg_m_s","impulse_y_kg_m_s","work_j")):
+                        assert out[j+2]==struct.unpack("Q",struct.pack("d",r[key]))[0]
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS prescribed ambient wind C/MCP exact impulses, work, water/vapor checkpoint",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_native_atmospheric_rain(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for (x,y,z),cell in native_resident_cells(export(c,"checkpoint_prepare")).items():
+            if z:c.tool("erase",x=x,y=y,z=z,id=str(cell["id"]))
+        c.tool("put",x=7,y=7,z=1,material=3);c.tool("liquid_open",bounds=b)
+        initial=export(c,"checkpoint_prepare")
+        c.tool("liquid_rain",x=1,fail=True)
+        assert export(c,"checkpoint_prepare")==initial
+        r=c.tool("liquid_rain");assert r["parcels"]==8 and r["mass_kg"]==125
+        assert c.tool("liquid_stats")["mass_kg"]==250
+        for _ in range(120):c.tool("liquid_step")
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,result,*args):
+                fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            rain=bind("vloodx_seeded_liquid_rain",C.c_uint32,U,C.POINTER(U),N)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                out=(U*2)(9,9)
+                assert rain(h,out,1)==0 and tuple(out)==(9,9)
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==initial
+                assert rain(h,out,2)==1 and tuple(out)==(int(r["root_id"]),int(r["first_parcel_id"]))
+                for _ in range(120):assert step(h)==1
+                length=save(h,None,0);buf=(C.c_uint8*length)()
+                assert save(h,buf,length)==length and bytes(buf).decode("ascii")==final
+                print("PASS distributed native rain C/MCP exact source and 120 actual steps",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_live_liquid_expand_stream(server,sdk):
+    c=Client(server)
+    try:
+        allb=dict(x0=0,y0=0,z0=0,x1=2,y1=0,z1=0)
+        left=dict(allb,x1=1);right=dict(allb,x0=1)
+        c.tool("create",recipe=dict(version=1,seed=7,width=48,depth=16,height=16),bounds=allb,max_chunks=3)
+        for (x,y,z),cell in native_resident_cells(export(c,"checkpoint_prepare")).items():
+            if z:c.tool("erase",x=x,y=y,z=z,id=str(cell["id"]))
+        c.tool("put",x=31,y=7,z=5,material=3);c.tool("put",x=33,y=9,z=5,material=3)
+        out,_=region(c,left,[])
+        c.tool("liquid_open",bounds=left)
+        initial=export(c,"checkpoint_prepare")
+        plan_text=export(c,"region_prepare",bounds=right);plan=json.loads(plan_text)
+        request=json.dumps(dict(schema_version=1,bounds=right,world_version=plan["world_version"],tick=plan["tick"],token=plan["token"],packets=[out["outgoing"][0]["packet"]]),separators=(",",":"))
+        import_data(c,"region",request,commit_op="region_import_commit_live_expand",plan_sha256=digest(plan_text))
+        w=c.tool("liquid_stats");assert w["resident"] and w["mass_kg"]==250 and w["roots"]==2
+        for _ in range(120):c.tool("liquid_step")
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,result,*args):
+                fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            switch=bind("vloodx_seeded_region_switch_live_expand",U,U,P,N,P,N)
+            step=bind("vloodx_seeded_liquid_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(3,524288);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                data=request.encode("ascii");inp=(C.c_uint8*len(data)).from_buffer_copy(data)
+                length=switch(h,inp,len(data),None,0);assert length>0
+                short=(C.c_uint8*4)(9,9,9,9);assert switch(h,inp,len(data),short,4)==length and bytes(short)==b"\x09"*4
+                n=save(h,None,0);buf=(C.c_uint8*n)();assert save(h,buf,n)==n and bytes(buf).decode("ascii")==initial
+                result=(C.c_uint8*length)();assert switch(h,inp,len(data),result,length)>0
+                for _ in range(120):assert step(h)==1
+                n=save(h,None,0);buf=(C.c_uint8*n)();assert save(h,buf,n)==n and bytes(buf).decode("ascii")==final
+                print("PASS native live expansion C/MCP exact adjacent water admission and 120-step continuation",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_native_compacted_clods(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for (x,y,z),cell in native_resident_cells(export(c,"checkpoint_prepare")).items():
+            if z:c.tool("erase",x=x,y=y,z=z,id=str(cell["id"]))
+        xyz=dict(x=7,y=7,z=4);c.tool("put",**xyz,material=8);root=c.tool("inspect",**xyz)["id"]
+        initial=export(c,"checkpoint_prepare")
+        for _ in range(14):c.tool("footfall",**xyz)
+        r=c.tool("fragment_break",**xyz,id=root,normal=[1,0,0])
+        assert r["mass_kg"]==162.5 and abs(r["volume_m3"]-.12)<1e-12
+        ids=[str(9223372036854775808+i) for i in range(5,9)]
+        c.tool("clod_surface",id=str(9223372036854775809),fail=True)
+        surfaces=[c.tool("clod_surface",id=k) for k in ids]
+        assert sum(x["fuel_mg"] for x in surfaces)==100 and sum(x["surface_units"] for x in surfaces)==64
+        r=c.tool("fragment_break",x=0,y=0,z=0,id=ids[-1],normal=[0,0,1])
+        assert r["pieces"]==15 and r["mass_kg"]==162.5
+        for _ in range(120):c.tool("fragment_step")
+        final=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(final)["payload"])["version"]==13
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,result,*args):
+                fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            footfall=bind("vloodx_seeded_footfall",C.c_uint32,U,U,U,U)
+            split=bind("vloodx_seeded_fragment_break",C.c_uint32,U,U,U,U,U,C.c_double,C.c_double,C.c_double)
+            surface=bind("vloodx_seeded_clod_surface",U,U,U,P,N)
+            step=bind("vloodx_seeded_fragment_step",C.c_uint32,U)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                for _ in range(14):assert footfall(h,7,7,4)==1
+                assert split(h,7,7,4,int(root),1,0,0)==1
+                for k,expected in zip(ids,surfaces):
+                    n=surface(h,int(k),None,0);assert n>0
+                    out=(C.c_uint8*n)();assert surface(h,int(k),out,n)==n and json.loads(bytes(out))==expected
+                assert split(h,0,0,0,int(ids[-1]),0,0,1)==1
+                for _ in range(120):assert step(h)==1
+                n=save(h,None,0);out=(C.c_uint8*n)()
+                assert save(h,out,n)==n and bytes(out).decode("ascii")==final
+                print("PASS native compacted clods C/MCP exact surface ownership and V13 checkpoint",digest(final))
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
+def verify_native_seeded_angular(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for (x,y,z),cell in native_resident_cells(export(c,"checkpoint_prepare")).items():
+            if z:c.tool("erase",x=x,y=y,z=z,id=str(cell["id"]))
+        for x,y,z,m in [(7,7,1,12),(7,7,2,12),(7,7,3,12),(8,7,3,11)]:
+            c.tool("put",x=x,y=y,z=z,material=m)
+        root=c.tool("inspect",x=7,y=7,z=1)["id"]
+        initial=export(c,"checkpoint_prepare")
+        c.tool("angular_release",x=7,y=7,z=1,id=root,normal=[0,0,0],fail=True)
+        assert export(c,"checkpoint_prepare")==initial
+        r=c.tool("angular_release",x=7,y=7,z=1,id=root,normal=[-1,0,0])
+        assert r["owners"]==4 and r["mass_kg"]==262.5 and r["tick"]==0
+        released=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(released)["payload"])["version"]==14
+        c.tool("angular_impact",id=root,point=[3.75,3.75,.75],normal=[0,0,0],fail=True)
+        assert export(c,"checkpoint_prepare")==released
+        c.tool("angular_impact",id=root,point=[3.75,3.75,.75],normal=[-1,0,0],fail=True)
+        assert export(c,"checkpoint_prepare")==released
+        c.tool("angular_impact",id=root,point=[3.5,3.75,.65],normal=[-1,0,0])
+        bend=0;rotation=0;contacts=0;energy=0
+        for _ in range(120):
+            r=c.tool("angular_step")
+            bend=max(bend,r["maximum_bend_rad"]);rotation=max(rotation,r["rotation_rad"]);contacts+=r["contacts"];energy=max(energy,r["bending_energy_j"])
+        assert r["tick"]==120 and r["failures"]>0 and r["mass_kg"]==262.5 and bend>1e-4 and rotation>.05 and contacts>0 and energy>0
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,result,*args):
+                fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            release=bind("vloodx_seeded_angular_release",C.c_uint32,U,U,U,U,U,C.c_double,C.c_double,C.c_double)
+            impact=bind("vloodx_seeded_angular_impact",C.c_uint32,U,U,*([C.c_double]*6))
+            step=bind("vloodx_seeded_angular_step",C.c_uint32,U)
+            stats=bind("vloodx_seeded_angular_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert release(h,7,7,1,int(root),-1,0,0)==1
+                assert impact(h,int(root),3.75,3.75,.75,-1,0,0)==0
+                assert impact(h,int(root),3.5,3.75,.65,-1,0,0)==1
+                for _ in range(120):assert step(h)==1
+                n=stats(h,None,0);out=(C.c_uint8*n)();assert stats(h,out,n)==n and json.loads(bytes(out))==r
+                n=save(h,None,0);out=(C.c_uint8*n)();assert save(h,out,n)==n and bytes(out).decode("ascii")==final
+                print("PASS native seeded angular release C/MCP exact bonded failure and 120-step V14",digest(final), "bend_rad",bend,"rotation_rad",rotation,"contacts",contacts,"elastic_j",energy)
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
     p.add_argument("--sdk", type=pathlib.Path)
     args = p.parse_args()
+    verify_living_matter(args.server,args.sdk)
+    verify_metric_soil(args.server,args.sdk)
+    verify_liquid_expansion(args.server,args.sdk)
+    verify_liquid_reframe(args.server,args.sdk)
+    verify_live_liquid_expand_stream(args.server,args.sdk)
+    verify_metric_solid_heat(args.server,args.sdk)
+    verify_metric_coupled_heat(args.server,args.sdk)
+    verify_metric_phase_solid_heat(args.server,args.sdk)
+    verify_metric_fragment_heat(args.server,args.sdk)
+    verify_metric_fragment_contact_heat(args.server,args.sdk)
+    verify_metric_fragment_water_heat(args.server,args.sdk)
+    verify_material_fracture(args.server,args.sdk)
+    verify_dry_material_fracture(args.server,args.sdk)
+    verify_atom_region_cut(args.server,args.sdk)
+    verify_depressed_soil_contact(args.server,args.sdk)
+    verify_native_ambient_wind(args.server,args.sdk)
+    verify_native_atmospheric_rain(args.server,args.sdk)
+    verify_native_compacted_clods(args.server,args.sdk)
+    verify_native_seeded_angular(args.server,args.sdk)
+    verify_liquid_thermal(args.server,args.sdk)
+    verify_water_phase(args.server,args.sdk)
+    verify_vapor_phase(args.server,args.sdk)
     first = Client(args.server)
     second = None
     try:

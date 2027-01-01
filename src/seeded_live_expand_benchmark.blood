@@ -1,0 +1,70 @@
+namespace vloodx.seeded_live_expand_benchmark
+priv struct Fixture {state:str,packet:str,lo:vloodx.chunks.RegionBounds,hi:vloodx.chunks.RegionBounds}
+@derive(std.Json)
+priv struct Receipt {rows:u64,variant:str,roots:u64,mass_kg:f64,physical_sha:str,admission_ns:Vec<u64>}
+priv fn fixture(n:u64)->Option<Fixture> {
+    let r=vloodx.chunks.TerrainRecipe{version:1,seed:7,width:48,depth:n*16,height:16}
+    let all=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:2,y1:n-1,z1:0}
+    let lo=vloodx.chunks.RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:n-1,z1:0}
+    let hi=vloodx.chunks.RegionBounds{x0:1,y0:0,z0:0,x1:2,y1:n-1,z1:0}
+    let .Some(s)=vloodx.chunks.seeded_session_new(r,all,n*3) else {return .None}
+    for z in 1..16 {for y in 0..n*16 {for x in 0..48 {
+        let .Some(c)=vloodx.chunks.seeded_session_get(s,x,y,z) else {return .None}
+        if c.material!=0 && !vloodx.chunks.seeded_session_erase(mut s,x,y,z) {return .None}
+    }}}
+    for i in 0..n {
+        if !vloodx.chunks.seeded_session_put(mut s,31,i*16+7,5,3) || !vloodx.chunks.seeded_session_put(mut s,33,i*16+9,5,3) {return .None}
+    }
+    // Store the complete packet array encoded in canonical JSON.
+    let .Some(plan)=vloodx.chunks.seeded_session_prepare(s,lo) else {return .None}
+    let .Some(out)=vloodx.chunks.seeded_session_switch(mut s,lo,plan.world_version,plan.tick,plan.token,[]) else {return .None}
+    let packets:Vec<str>=[]
+    for page in out.outgoing {packets.push(page.packet.clone())}
+    if !vloodx.chunks.seeded_liquid_patch_open(mut s,lo) {return .None}
+    let .Some(state)=vloodx.chunks.seeded_session_save(s) else {return .None}
+    .Some(Fixture{state,packet:std.json.encode(packets),lo,hi})
+}
+priv fn physical_digest(s:vloodx.chunks.SeededSession,b:vloodx.chunks.RegionBounds)->Option<str> {
+    let .Some(cp)=vloodx.chunks.seeded_liquid_patch_snapshot(s) else {return .None}
+    let .Some(w)=vloodx.chunks.seeded_liquid_patch_stats(s) else {return .None}
+    let ids:Vec<u64>=[]
+    for i in 0..vloodx.chunks.seeded_liquid_count(s) {
+        let .Some(q)=vloodx.chunks.seeded_liquid_voxel(s,i) else {return .None}
+        ids.push(q.id);ids.push(q.root)
+    }
+    let cells:Vec<u64>=[]
+    for z in b.z0*16..(b.z1+1)*16 {for y in b.y0*16..(b.y1+1)*16 {for x in b.x0*16..(b.x1+1)*16 {
+        let .Some(c)=vloodx.chunks.seeded_session_get(s,x,y,z) else {return .None}
+        if c.heat_mj!=0 || c.moisture_mg!=0 {return .None};cells.push(c.id);cells.push(c.material.to_u64());cells.push(c.moved_tick)
+    }}}
+    let state="${std.json.encode(cp)}${std.json.encode(w)}${std.json.encode(ids)}${std.json.encode(cells)}"
+    .Some(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(state))))
+}
+pub fn main()->u8 needs {std.sys.Stdio} {
+    for rows in [1u64,2u64,4u64] {
+        let .Some(f)=fixture(rows) else {return 1}
+        let a=Receipt{rows,variant:"separate",roots:rows*2,mass_kg:rows.to_f64()*250.0,physical_sha:"",admission_ns:[]}
+        let b=Receipt{rows,variant:"atomic",roots:rows*2,mass_kg:rows.to_f64()*250.0,physical_sha:"",admission_ns:[]}
+        for direct in [false,true,true,false,false,true,true,false] {
+            let .Some(s)=vloodx.chunks.seeded_session_load(f.state) else {return 2}
+            let .Ok(packets)=try std.json.decode<Vec<str>>(f.packet) else {return 3}
+            let .Some(plan)=vloodx.chunks.seeded_session_prepare(s,f.hi) else {return 4}
+            let t=std.perf.now_ns()
+            if direct {
+                if vloodx.chunks.seeded_session_switch_live_expand(mut s,f.hi,plan.world_version,plan.tick,plan.token,packets).is_none() {return 5}
+            }else{
+                if vloodx.chunks.seeded_session_switch_live(mut s,f.hi,plan.world_version,plan.tick,plan.token,packets).is_none() || !vloodx.chunks.seeded_liquid_patch_expand(mut s,f.hi) {return 6}
+            }
+            let elapsed=std.perf.now_ns()-t
+            let .Some(w)=vloodx.chunks.seeded_liquid_patch_stats(s) else {return 7}
+            if !w.resident || w.mass_kg!=a.mass_kg || w.roots!=a.roots {return 8}
+            for _ in 0..120 {if !vloodx.chunks.seeded_liquid_patch_step(mut s) {return 9}}
+            let .Some(sha)=physical_digest(s,f.hi) else {return 10}
+            if a.physical_sha!="" && a.physical_sha!=sha {return 11}
+            if b.physical_sha!="" && b.physical_sha!=sha {return 12}
+            if direct {b.admission_ns.push(elapsed);b.physical_sha=sha}else{a.admission_ns.push(elapsed);a.physical_sha=sha}
+        }
+        std.sys.Stdio.write_out("${std.json.encode(a)}\n${std.json.encode(b)}\n") ?? ()
+    }
+    0
+}

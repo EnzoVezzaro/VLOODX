@@ -1,0 +1,84 @@
+namespace vloodx.seeded_live_optical_benchmark
+@derive(std.Json)
+priv struct Receipt {
+    prepare_ns:Vec<u64>
+    switch_ns:Vec<u64>
+    first_ns:Vec<u64>
+    warm_ns:Vec<u64>
+    total_ns:Vec<u64>
+    pages:u64
+    frame_trace:str
+    checkpoint_sha256:str
+    first_visible:u64
+    first_unresolved:u64
+    first_preview:u64
+}
+priv fn empty_receipt()->Receipt {Receipt{prepare_ns:[],switch_ns:[],first_ns:[],warm_ns:[],total_ns:[],pages:0,frame_trace:"",checkpoint_sha256:"",first_visible:0,first_unresolved:0,first_preview:0}}
+priv fn transfer(mut s:vloodx.chunks.SeededSession,b:vloodx.chunks.RegionBounds,preseed:bool,packets:Vec<str>,mut receipt:Receipt)->Option<vloodx.chunks.RegionResult> {
+    let start=std.perf.now_ns()
+    let .Some(plan)=vloodx.chunks.seeded_session_prepare(s,b) else {return .None}
+    receipt.prepare_ns.push(std.perf.now_ns()-start)
+    let start=std.perf.now_ns()
+    let .Some(out)=vloodx.chunks.seeded_session_switch_live_optical_trial(mut s,b,plan.world_version,plan.tick,plan.token,packets,preseed) else {return .None}
+    receipt.switch_ns.push(std.perf.now_ns()-start)
+    .Some(move out)
+}
+@overflow(wrap)
+priv fn frame_hash(words:Vec<u64>)->u64 {
+    let h=14695981039346656037u64
+    for w in words {h=(h^w)*1099511628211}
+    h
+}
+priv fn run(cp:str,a:vloodx.chunks.RegionBounds,b:vloodx.chunks.RegionBounds,view:vloodx.voxel.PerspectiveView,preseed:bool,mut words:Vec<u64>,mut receipt:Receipt)->bool needs {std.tasks.Tasks} {
+    let .Some(s)=vloodx.chunks.seeded_session_load(cp) else {return false}
+    let begin=std.perf.now_ns()
+    let .Some(out)=transfer(mut s,b,preseed,[],mut receipt) else {return false}
+    let packets:Vec<str>=[]
+    for p in out.outgoing {packets.push(p.packet.clone())}
+    let .Some(back)=transfer(mut s,a,preseed,packets,mut receipt) else {return false}
+    receipt.pages=back.outgoing.len()
+    if receipt.pages==0 {return false}
+    let first=std.perf.now_ns()
+    let .Some(o)=vloodx.voxel.seeded_perspective_preview_words_journal(mut s,view,back.outgoing,mut words) else {return false}
+    receipt.first_ns.push(std.perf.now_ns()-first)
+    receipt.total_ns.push(std.perf.now_ns()-begin)
+    receipt.first_visible=o.visible;receipt.first_unresolved=o.unresolved;receipt.first_preview=o.preview
+    let proof="${frame_hash(words)}"
+    let warm=std.perf.now_ns()
+    if vloodx.voxel.seeded_perspective_preview_words_journal(mut s,view,back.outgoing,mut words).is_none() {return false}
+    receipt.warm_ns.push(std.perf.now_ns()-warm)
+    if proof!="${frame_hash(words)}" {return false}
+    let .Some(after)=vloodx.chunks.seeded_session_save(s) else {return false}
+    let sha=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(after)))
+    if receipt.checkpoint_sha256!="" && receipt.checkpoint_sha256!=sha {return false}
+    if receipt.frame_trace!="" && receipt.frame_trace!=proof {return false}
+    receipt.frame_trace=proof;receipt.checkpoint_sha256=sha
+    true
+}
+pub fn main()->u8 needs {std.sys.Stdio} {
+    provide {std.tasks.PoolTasks} {
+        let r=vloodx.chunks.TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+        let .Some(top)=vloodx.chunks.terrain_height(r,65536,65536) else {return 1}
+        let z0=std.num.max(2,(top+6)/16)-2
+        let a=vloodx.chunks.RegionBounds{x0:4095,y0:4095,z0,x1:4096,y1:4096,z1:z0+3}
+        let b=vloodx.chunks.RegionBounds{x0:4097,y0:4095,z0,x1:4098,y1:4096,z1:z0+3}
+        let .Some(s)=vloodx.chunks.seeded_session_new(r,a,16) else {return 2}
+        let .Some(cp)=vloodx.chunks.seeded_session_save(s) else {return 3}
+        let v=vloodx.voxel.PerspectiveView{width:480,height:270,origin_m:vloodx.contact3d.v(32769.0,32768.0,top.to_f64()*0.5+3.0),forward:vloodx.contact3d.v(0.987,-0.07,-0.14),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:65.0,near_m:0.05,far_m:45.0,surface_materials:true,shadows:false}
+        let before=empty_receipt();let next=empty_receipt()
+        let old=Vec.filled(v.width*v.height*6,0u64);let new=Vec.filled(v.width*v.height*6,0u64)
+        for i in 0..6 {
+            for pass in 0..2 {
+                let fast=(i%2==0 && pass==1)||(i%2==1 && pass==0)
+                if fast {
+                    if !run(cp,a,b,v,true,mut new,mut next) {return 4}
+                }else{
+                    if !run(cp,a,b,v,false,mut old,mut before) {return 5}
+                }
+            }
+            if old!=new || before.checkpoint_sha256!=next.checkpoint_sha256 || before.pages!=next.pages || before.first_visible!=next.first_visible || before.first_unresolved!=next.first_unresolved || before.first_preview!=next.first_preview {return 6}
+        }
+        std.sys.Stdio.write_out("${std.json.encode(before)}\n${std.json.encode(next)}\n") ?? ()
+        0
+    }
+}

@@ -1,0 +1,455 @@
+namespace vloodx.chunks
+
+// Bounded dry bonded assembly owned by the seeded world. Individual
+// organic cells become oriented rigid bodies with their original IDs.
+// Static cuboids represent only verified contiguous real terrain cells;
+// no synthetic domain planes or invisible collision walls are installed.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AngularCell {id:u64,material:u8,x:u64,y:u64,z:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AngularRun {id:u64,x:u64,y:u64,z:u64,material:u8,ids:Vec<u64>}
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AngularBounds {x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64}
+priv struct SeededAngularState {
+    world:vloodx.cuboid.OrientedWorld
+    owners:Vec<AngularCell>
+    proxies:Vec<AngularRun>
+    bounds:AngularBounds
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AngularSave {
+    world:str
+    owners:Vec<AngularCell>
+    proxies:Vec<AngularRun>
+    bounds:AngularBounds
+}
+@derive(Copy)
+pub struct SeededAngularView {
+    pub id:u64
+    pub material:u8
+    pub center:vloodx.contact3d.Vec3
+    pub half:vloodx.contact3d.Vec3
+    pub orientation:vloodx.cuboid.Rotation
+    pub resident:bool
+}
+@derive(std.Json)
+pub struct SeededAngularReceipt {
+    pub owners:u64
+    pub proxies:u64
+    pub mass_kg:f64
+    pub tick:u64
+    pub contacts:u64
+    pub failures:u64
+    pub maximum_penetration_m:f64
+    pub rotation_rad:f64
+    pub maximum_bend_rad:f64
+    pub bending_energy_j:f64
+}
+priv fn angular_copy(a:Option<SeededAngularState>)->Option<SeededAngularState> {
+    let .Some(q)=a else {return .None}
+    .Some(SeededAngularState{world:vloodx.cuboid.oriented_copy(q.world),owners:q.owners.clone(),proxies:q.proxies.clone(),bounds:q.bounds})
+}
+priv fn angular_save(a:SeededAngularState)->Option<AngularSave> {
+    let .Some(world)=vloodx.cuboid.oriented_save_checkpoint(a.world) else {return .None}
+    .Some(AngularSave{world,owners:a.owners.clone(),proxies:a.proxies.clone(),bounds:a.bounds})
+}
+priv fn angular_restore(move a:AngularSave)->Option<SeededAngularState> {
+    let .Some(world)=vloodx.cuboid.oriented_load_checkpoint(a.world) else {return .None}
+    .Some(SeededAngularState{world,owners:move a.owners,proxies:move a.proxies,bounds:a.bounds})
+}
+priv fn angular_v(x:f64,y:f64,z:f64)->vloodx.contact3d.Vec3 {vloodx.contact3d.v(x,y,z)}
+priv fn angular_in(b:AngularBounds,x:u64,y:u64,z:u64)->bool {x>=b.x0 && x<=b.x1 && y>=b.y0 && y<=b.y1 && z>=b.z0 && z<=b.z1}
+pub fn seeded_angular_guard(s:SeededSession,x:u64,y:u64,z:u64)->bool {
+    if s.angular is .Some(a) {return angular_in(a.bounds,x,y,z)}
+    false
+}
+pub fn seeded_angular_count(s:SeededSession)->u64 {
+    if s.angular is .Some(a) {return a.owners.len()}
+    0
+}
+pub fn seeded_angular_owns(s:SeededSession,id:u64)->bool {
+    if s.angular is .Some(a) {for c in a.owners {if c.id==id {return true}}}
+    false
+}
+priv fn angular_resident(s:SeededSession,a:SeededAngularState)->bool {
+    let b=a.bounds
+    // Every cell must be known resident, including actual air.
+    for z in b.z0/16..b.z1/16+1 {for y in b.y0/16..b.y1/16+1 {for x in b.x0/16..b.x1/16+1 {
+        if get(s.world,x*16,y*16,z*16).is_none() {return false}
+    }}}
+    true
+}
+priv fn angular_box_fit(body:vloodx.cuboid.RigidCuboid,b:AngularBounds)->bool {
+    // This is a fail-closed admission boundary, not a contact surface.
+    for i in 0..8 {
+        let q=vloodx.contact3d.add(body.position,vloodx.cuboid.corner_offset(body,i))
+        if q.x<b.x0.to_f64()*0.5 || q.x>(b.x1+1).to_f64()*0.5 || q.y<b.y0.to_f64()*0.5 || q.y>(b.y1+1).to_f64()*0.5 || q.z<b.z0.to_f64()*0.5 || q.z>(b.z1+1).to_f64()*0.5 {return false}
+    }
+    true
+}
+priv fn angular_box_overlap(body:vloodx.cuboid.RigidCuboid,x:f64,y:f64,z:f64,w:f64,d:f64,h:f64)->bool {
+    let .Some(q)=vloodx.cuboid.create(angular_v(x+w*0.5,y+d*0.5,z+h*0.5),angular_v(0.0,0.0,0.0),angular_v(w*0.5,d*0.5,h*0.5),1000.0,vloodx.cuboid.identity(),angular_v(0.0,0.0,0.0)) else {return true}
+    if vloodx.cuboid.overlap(body,q) is .Some(hit) {return hit.penetration_m>0.0000001}
+    false
+}
+pub fn seeded_angular_overlap(s:SeededSession,x:f64,y:f64,z:f64,w:f64,d:f64,h:f64)->bool {
+    let .Some(a)=s.angular else {return false}
+    for c in a.owners {
+        let .Some(p)=vloodx.cuboid.oriented_body(a.world,c.id) else {return true}
+        if angular_box_overlap(p.body,x,y,z,w,d,h) {return true}
+    }
+    false
+}
+pub fn seeded_angular_view(s:SeededSession,i:u64)->Option<SeededAngularView> {
+    let .Some(a)=s.angular else {return .None}
+    if i>=a.owners.len() {return .None}
+    let c=a.owners[i]
+    let .Some(p)=vloodx.cuboid.oriented_body(a.world,c.id) else {return .None}
+    .Some(SeededAngularView{id:c.id,material:c.material,center:p.body.position,half:p.body.half,orientation:p.body.orientation,resident:angular_resident(s,a)})
+}
+pub fn seeded_angular_stats(s:SeededSession)->Option<SeededAngularReceipt> {
+    let .Some(a)=s.angular else {return .None}
+    let mass=0.0;let angle=0.0
+    for c in a.owners {
+        let .Some(p)=vloodx.cuboid.oriented_body(a.world,c.id) else {return .None}
+        mass+=p.body.mass
+        let w=std.num.min(1.0,std.f64.abs(p.body.orientation.w))
+        angle=std.num.max(angle,2.0*std.f64.atan2(std.num.max(0.0,1.0-w*w).sqrt(),w))
+    }
+    let r=vloodx.cuboid.oriented_report(a.world)
+    let f=vloodx.cuboid.oriented_failure_report(a.world)
+    let bends=vloodx.cuboid.oriented_angular_report(a.world)
+    let max_bend=0.0
+    for row in bends.limits {max_bend=std.num.max(max_bend,row.angle_rad)}
+    .Some(SeededAngularReceipt{owners:a.owners.len(),proxies:a.proxies.len(),mass_kg:mass,tick:r.tick,contacts:r.contacts,failures:f.failures.len(),maximum_penetration_m:r.maximum_penetration_m,rotation_rad:angle,maximum_bend_rad:max_bend,bending_energy_j:bends.elastic_energy_j})
+}
+priv fn angular_region_intersects(a:AngularBounds,b:RegionBounds)->bool {
+    a.x0/16<=b.x1 && a.x1/16>=b.x0 && a.y0/16<=b.y1 && a.y1/16>=b.y0 && a.z0/16<=b.z1 && a.z1/16>=b.z0
+}
+pub fn seeded_angular_liquid_region_blocked(s:SeededSession,b:RegionBounds)->bool {
+    if s.angular is .Some(a) {return angular_region_intersects(a.bounds,b)}
+    false
+}
+priv fn angular_liquid_intersects(s:SeededSession,b:AngularBounds)->bool {
+    if s.liquid is .Some(p) {return angular_region_intersects(b,p.bounds)}
+    false
+}
+priv fn angular_identity_valid(s:SeededSession,a:SeededAngularState)->bool {
+    let ids:Map<u64,bool>=Map.new()
+    for c in a.owners {ids.insert(c.id,true)}
+    for key in s.world.chunks.keys() {
+        let .Some(c)=s.world.chunks.get_view(key) else {return false}
+        for i in 0..CHUNK_CELLS {if c.cells[i].id!=0 && ids.contains(c.cells[i].id) {return false}}
+    }
+    true
+}
+priv fn angular_validate(s:SeededSession,a:SeededAngularState)->bool {
+    if a.owners.len()==0 || a.owners.len()>12 || a.owners.len()+a.proxies.len()>32 {return false}
+    let b=a.bounds
+    let gravity=vloodx.cuboid.oriented_gravity(a.world)
+    if gravity.x!=0.0 || gravity.y!=0.0 || gravity.z!= -s.gravity_m_s2 || angular_liquid_intersects(s,b) {return false}
+    if b.x0>b.x1 || b.y0>b.y1 || b.z0>b.z1 || !in_bounds(s.world,b.x1,b.y1,b.z1) || b.x1-b.x0>10 || b.y1-b.y0>10 || b.z1-b.z0>12 {return false}
+    let catalog=vloodx.materials.defaults()
+    let seen:Map<u64,bool>=Map.new();let cells:Map<u64,u64>=Map.new()
+    for c in a.owners {
+        if c.id==0 || c.id>=s.world.next_id || !organic_material(c.material) || seen.contains(c.id) || !angular_in(b,c.x,c.y,c.z) {return false}
+        if get(s.world,c.x,c.y,c.z) is .Some(q) {if q.id==c.id {return false}}
+        let .Some(p)=vloodx.cuboid.oriented_body(a.world,c.id) else {return false}
+        let .Some(m)=catalog.get(c.material.to_u16()) else {return false}
+        if p.fixed || p.body.half.x!=0.25 || p.body.half.y!=0.25 || p.body.half.z!=0.25 || p.body.mass!=m.density_g_m3.to_f64()/8000.0 || !angular_box_fit(p.body,b) {return false}
+        seen.insert(c.id,true)
+    }
+    for r in a.proxies {
+        if r.id<s.world.next_id || seen.contains(r.id) || r.ids.len()==0 || r.ids.len()>8 || !angular_in(b,r.x,r.y,r.z) || !angular_in(b,r.x+r.ids.len()-1,r.y,r.z) {return false}
+        let .Some(p)=vloodx.cuboid.oriented_body(a.world,r.id) else {return false}
+        let .Some(m)=catalog.get(r.material.to_u16()) else {return false}
+        if !p.fixed || p.body.half.x!=r.ids.len().to_f64()*0.25 || p.body.half.y!=0.25 || p.body.half.z!=0.25 ||
+           p.body.position.x!=r.x.to_f64()*0.5+p.body.half.x || p.body.position.y!=r.y.to_f64()*0.5+0.25 || p.body.position.z!=r.z.to_f64()*0.5+0.25 ||
+           p.body.orientation.w!=1.0 || p.body.orientation.x!=0.0 || p.body.orientation.y!=0.0 || p.body.orientation.z!=0.0 ||
+           p.body.mass!=r.ids.len().to_f64()*m.density_g_m3.to_f64()/8000.0 {return false}
+        for j in 0..r.ids.len() {
+            let key=linear_key(s.world,r.x+j,r.y,r.z)
+            if cells.contains(key) || r.ids[j]==0 {return false}
+            cells.insert(key,r.ids[j])
+            if get(s.world,r.x+j,r.y,r.z) is .Some(q) {if q.id!=r.ids[j] || q.material!=r.material {return false}}
+        }
+        seen.insert(r.id,true)
+    }
+    if vloodx.cuboid.oriented_report(a.world).bodies!=a.owners.len()+a.proxies.len() {return false}
+    if angular_resident(s,a) {
+        for z in b.z0..b.z1+1 {for y in b.y0..b.y1+1 {for x in b.x0..b.x1+1 {
+            let .Some(c)=get(s.world,x,y,z) else {return false}
+            if c.material!=0 && (cells.get(linear_key(s.world,x,y,z)) ?? 0)!=c.id {return false}
+        }}}
+    }
+    true
+}
+priv fn angular_source_group(s:SeededSession,x:u64,y:u64,z:u64,id:u64)->Option<Vec<AngularCell>> {
+    let .Some(c)=get(s.world,x,y,z) else {return .None}
+    if c.id!=id || c.material!=12 || c.heat_mj!=0 || c.moisture_mg!=0 {return .None}
+    let queue:Vec<AngularCell>=[AngularCell{id,material:c.material,x,y,z}]
+    let seen:Map<u64,bool>=Map.new();seen.insert(id,true)
+    let cursor=0u64
+    while cursor<queue.len() {
+        let p=queue[cursor];cursor+=1
+        for face in 0..6 {
+            if (face==0 && p.x==0)||(face==1 && p.x+1==s.world.width)||(face==2 && p.y==0)||(face==3 && p.y+1==s.world.depth)||(face==4 && p.z==0)||(face==5 && p.z+1==s.world.height) {return .None}
+            let nx=if face==0 {p.x-1}else if face==1 {p.x+1}else{p.x}
+            let ny=if face==2 {p.y-1}else if face==3 {p.y+1}else{p.y}
+            let nz=if face==4 {p.z-1}else if face==5 {p.z+1}else{p.z}
+            let .Some(q)=get(s.world,nx,ny,nz) else {return .None}
+            if organic_material(q.material) {
+                if q.heat_mj!=0 || q.moisture_mg!=0 {return .None}
+                if !seen.contains(q.id) {
+                    if queue.len()>=12 {return .None}
+                    seen.insert(q.id,true);queue.push(AngularCell{id:q.id,material:q.material,x:nx,y:ny,z:nz})
+                }
+            }else if face==4 && p.id!=id && q.material!=0 {return .None}
+        }
+    }
+    if queue.len()<3 {return .None}
+    .Some(move queue)
+}
+pub fn seeded_angular_release(mut s:SeededSession,x:u64,y:u64,z:u64,id:u64,nx:f64,ny:f64,nz:f64)->bool {
+    if s.angular.is_some() || s.gravity_m_s2>25.0 || std.f64.abs(nx)+std.f64.abs(ny)+std.f64.abs(nz)!=1.0 || nx*nx+ny*ny+nz*nz!=1.0 ||
+        s.world.dirty_version>=9223372036854775800 {return false}
+    let .Some(owners)=angular_source_group(s,x,y,z,id) else {return false}
+    let xmin=x;let ymin=y;let zmin=z;let xmax=x;let ymax=y;let zmax=z
+    for c in owners {
+        xmin=std.num.min(xmin,c.x);ymin=std.num.min(ymin,c.y);zmin=std.num.min(zmin,c.z)
+        xmax=std.num.max(xmax,c.x);ymax=std.num.max(ymax,c.y);zmax=std.num.max(zmax,c.z)
+    }
+    if xmin<2 || ymin<2 || zmin<1 || xmax+2>=s.world.width || ymax+2>=s.world.depth || zmax+2>=s.world.height {return false}
+    let b=AngularBounds{x0:xmin-2,y0:ymin-2,z0:zmin-1,x1:xmax+2,y1:ymax+2,z1:zmax+2}
+    if b.x1-b.x0>10 || b.y1-b.y0>10 || b.z1-b.z0>12 || angular_liquid_intersects(s,b) {return false}
+    if seeded_fragments_overlap(s,b.x0.to_f64()*0.5,b.y0.to_f64()*0.5,b.z0.to_f64()*0.5,(b.x1-b.x0+1).to_f64()*0.5,(b.y1-b.y0+1).to_f64()*0.5,(b.z1-b.z0+1).to_f64()*0.5) {return false}
+    let .Some(w)=vloodx.cuboid.oriented_new(angular_v(0.0,0.0,-s.gravity_m_s2),false) else {return false}
+    let catalog=vloodx.materials.defaults()
+    let seen:Map<u64,bool>=Map.new()
+    for c in owners {
+        let .Some(m)=catalog.get(c.material.to_u16()) else {return false}
+        let .Some(body)=vloodx.cuboid.create(angular_v(c.x.to_f64()*0.5+0.25,c.y.to_f64()*0.5+0.25,c.z.to_f64()*0.5+0.25),angular_v(0.0,0.0,0.0),angular_v(0.25,0.25,0.25),m.density_g_m3.to_f64()/1000.0,vloodx.cuboid.identity(),angular_v(0.0,0.0,0.0)) else {return false}
+        if !vloodx.cuboid.oriented_add(mut w,c.id,body,false,m.dynamic_friction_permille.to_f64()/1000.0,m.restitution_permille.to_f64()/1000.0) {return false}
+        seen.insert(c.id,true)
+    }
+    let proxies:Vec<AngularRun>=[]
+    // Merge only exact contiguous X-runs of identical, undeformed
+    // static material. The proxy is representation of those same cells.
+    for pz in b.z0..b.z1+1 {for py in b.y0..b.y1+1 {
+        let px=b.x0
+        while px<=b.x1 {
+            let .Some(c)=get(s.world,px,py,pz) else {return false}
+            if c.material==0 || seen.contains(c.id) {px+=1;continue}
+            if c.material==3 || c.material==2 || organic_material(c.material) || c.heat_mj!=0 || c.moisture_mg!=0 || (c.material==8 && seeded_session_depression(s,px,py,pz)>0.0) {return false}
+            let ids:Vec<u64>=[c.id];let start=px;px+=1
+            while px<=b.x1 && ids.len()<8 {
+                let .Some(q)=get(s.world,px,py,pz) else {return false}
+                if q.material!=c.material || seen.contains(q.id) || q.heat_mj!=0 || q.moisture_mg!=0 || (q.material==8 && seeded_session_depression(s,px,py,pz)>0.0) {break}
+                ids.push(q.id);px+=1
+            }
+            let .Some(m)=catalog.get(c.material.to_u16()) else {return false}
+            let proxy_id=std.u64.MAX-proxies.len();let half=ids.len().to_f64()*0.25
+            let .Some(body)=vloodx.cuboid.create(angular_v(start.to_f64()*0.5+half,py.to_f64()*0.5+0.25,pz.to_f64()*0.5+0.25),angular_v(0.0,0.0,0.0),angular_v(half,0.25,0.25),m.density_g_m3.to_f64()/1000.0,vloodx.cuboid.identity(),angular_v(0.0,0.0,0.0)) else {return false}
+            if !vloodx.cuboid.oriented_add(mut w,proxy_id,body,true,m.dynamic_friction_permille.to_f64()/1000.0,m.restitution_permille.to_f64()/1000.0) {return false}
+            proxies.push(AngularRun{id:proxy_id,x:start,y:py,z:pz,material:c.material,ids:move ids})
+        }
+    }}
+    let links=0u64
+    for i in 0..owners.len() {for j in i+1..owners.len() {
+        let a=owners[i];let q=owners[j]
+        // The actual cut source is no longer bonded to the remainder.
+        if a.id==id || q.id==id {continue}
+        let delta=angular_v(q.x.to_i64().to_f64()-a.x.to_i64().to_f64(),q.y.to_i64().to_f64()-a.y.to_i64().to_f64(),q.z.to_i64().to_f64()-a.z.to_i64().to_f64())
+        if std.f64.abs(delta.x)+std.f64.abs(delta.y)+std.f64.abs(delta.z)!=1.0 {continue}
+        let material=if a.material==12 && q.material==12 {12u8}else{11u8}
+        let .Some(m)=catalog.get(material.to_u16()) else {return false}
+        // A representative attachment cross section, not full trunk
+        // constitutive calibration. Wood and foliage use distinct E/strength.
+        let area=0.0001f64
+        let young=if material==12 {10000000000.0}else{10000000.0}
+        let strength=m.tensile_strength_pa.to_f64()
+        let compliance=0.5/(young*area)
+        links+=1
+        if !vloodx.cuboid.oriented_distance_add(mut w,links,a.id,q.id,0.5,compliance) ||
+           !vloodx.cuboid.oriented_link_limit_set(mut w,links,strength/young,strength*area) ||
+           !vloodx.cuboid.oriented_angular_limit_add(mut w,links,a.id,q.id,delta,delta,if material==12 {0.0001}else{0.001},if material==12 {0.001}else{0.04}) {return false}
+    }}
+    if links==0 {return false}
+    // The tool impulse acts at an off-centre real point on the severed
+    // lower cube. The supported remainder is free to fall and contact it.
+    let .Some(struck)=vloodx.cuboid.oriented_body(w,id) else {return false}
+    let impulse=vloodx.contact3d.mul(angular_v(-nx,-ny,-nz),struck.body.mass*0.8)
+    let point=vloodx.contact3d.add(vloodx.contact3d.add(struck.body.position,angular_v(nx*0.25,ny*0.25,nz*0.25)),if nz==0.0 {angular_v(0.0,0.0,0.15)}else{angular_v(0.15,0.0,0.0)})
+    if !vloodx.cuboid.oriented_apply_impulse(mut w,id,point,impulse) {return false}
+    let .Some(staged)=seeded_stage_copy(s.world) else {return false}
+    for c in owners {if !erase(mut staged,c.x,c.y,c.z) {return false}}
+    let a=SeededAngularState{world:move w,owners:move owners,proxies:move proxies,bounds:b}
+    let old=move s.world;s.world=move staged;s.angular=.Some(move a)
+    if seeded_session_save(s).is_none() {s.world=move old;s.angular=.None;return false}
+    s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
+    true
+}
+pub fn seeded_angular_step(mut s:SeededSession,player:Option<SeededPlayerState>)->bool {
+    let .Some(a)=s.angular else {return true}
+    if !angular_resident(s,a) {return true}
+    if s.world.dirty_version>=9223372036854775807 || angular_liquid_intersects(s,a.bounds) {return false}
+    let .Some(next)=angular_copy(s.angular) else {return false}
+    if !vloodx.cuboid.oriented_set_gravity(mut next.world,angular_v(0.0,0.0,-s.gravity_m_s2)) || !vloodx.cuboid.oriented_step(mut next.world) {return false}
+    if !vloodx.cuboid.oriented_seeded_contact_finish(mut next.world) {return false}
+    if !angular_validate(s,next) {return false}
+    let report=vloodx.cuboid.oriented_report(next.world)
+    if report.maximum_penetration_m>0.00001 {return false}
+    for c in next.owners {
+        let .Some(q)=vloodx.cuboid.oriented_body(next.world,c.id) else {return false}
+        if player is .Some(p) {if angular_box_overlap(q.body,p.x-0.28,p.y-0.28,p.z,0.56,0.56,1.8) {return false}}
+        for f in s.fragments.pieces {
+            let e=seeded_fragment_edge(f)
+            if angular_box_overlap(q.body,f.x,f.y,f.z,e,e,e) {return false}
+        }
+    }
+    s.angular=.Some(move next)
+    s.world.dirty_version+=1;s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
+    true
+}
+
+
+pub fn seeded_angular_impact(mut s:SeededSession,id:u64,point:vloodx.contact3d.Vec3,normal:vloodx.contact3d.Vec3)->bool {
+    if s.world.dirty_version>=9223372036854775807 || !seeded_angular_owns(s,id) {return false}
+    let .Some(a)=angular_copy(s.angular) else {return false}
+    if !angular_resident(s,a) {return false}
+    let .Some(p)=vloodx.cuboid.oriented_body(a.world,id) else {return false}
+    let speed=vloodx.contact3d.norm(normal)
+    if !(speed>0.999999 && speed<1.000001) {return false}
+    let q=p.body.orientation
+    let inverse=vloodx.cuboid.Rotation{w:q.w,x:-q.x,y:-q.y,z:-q.z}
+    let local=vloodx.cuboid.rotate(inverse,vloodx.contact3d.sub(point,p.body.position))
+    let n=vloodx.cuboid.rotate(inverse,normal)
+    let eps=0.000001
+    if !(std.f64.abs(local.x)<=p.body.half.x+eps && std.f64.abs(local.y)<=p.body.half.y+eps && std.f64.abs(local.z)<=p.body.half.z+eps) {return false}
+    let valid=false
+    for axis in 0..3 {
+        let t=if axis==0 {local.x}else if axis==1 {local.y}else{local.z}
+        let h=if axis==0 {p.body.half.x}else if axis==1 {p.body.half.y}else{p.body.half.z}
+        let d=if axis==0 {n.x}else if axis==1 {n.y}else{n.z}
+        if std.f64.abs(d)>1.0-eps && std.f64.abs(t-d*h)<=eps {valid=true}
+    }
+    if !valid {return false}
+    let j=vloodx.contact3d.mul(normal,-p.body.mass*0.5)
+    if !vloodx.cuboid.oriented_apply_impulse(mut a.world,id,point,j) {return false}
+    s.angular=.Some(move a);s.world.dirty_version+=1;s.rgb_hint=.None;s.rgb_cache=.None
+    true
+}
+
+test "seeded native wood release retires actual source cells and rotates bonded canopy under real contacts" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    assert seeded_session_put(mut s,7,7,1,12)
+    assert seeded_session_put(mut s,7,7,2,12)
+    assert seeded_session_put(mut s,7,7,3,12)
+    assert seeded_session_put(mut s,8,7,3,11)
+    let .Some(root)=get(s.world,7,7,1) else {assert false;return}
+    let .Some(pre_release)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_angular_release(mut s,7,7,1,root.id,-0.5,0.5,0.0)
+    assert seeded_session_save(s)==.Some(pre_release)
+    assert seeded_angular_release(mut s,7,7,1,root.id,-1.0,0.0,0.0)
+    let .Some(a)=seeded_angular_stats(s) else {assert false;return}
+    assert a.owners==4 && a.mass_kg==262.5 && a.tick==0
+    assert seeded_angular_owns(s,root.id)
+    let .Some(before_impact)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_angular_impact(mut s,root.id,angular_v(3.75,3.75,0.75),angular_v(-1.0,0.0,0.0))
+    assert seeded_session_save(s)==.Some(before_impact)
+    assert seeded_angular_impact(mut s,root.id,angular_v(3.5,3.75,0.65),angular_v(-1.0,0.0,0.0))
+    let .Some(air)=get(s.world,7,7,1) else {assert false;return}
+    assert air.material==0
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(cp) else {assert false;return}
+    let rotated=false;let contact=false;let broke=false;let bend=0.0;let energy=0.0
+    for _ in 0..120 {
+        assert seeded_angular_step(mut s,.None) && seeded_angular_step(mut copy,.None)
+        let .Some(r)=seeded_angular_stats(s) else {assert false;return}
+        if r.rotation_rad>0.05 {rotated=true}
+        if r.contacts>0 {contact=true}
+        if r.failures>0 {broke=true}
+        bend=std.num.max(bend,r.maximum_bend_rad);energy=std.num.max(energy,r.bending_energy_j)
+    }
+    let .Some(r)=seeded_angular_stats(s) else {assert false;return}
+    assert rotated && contact && broke && bend>0.0001 && energy>0.0 && r.mass_kg==262.5 && r.tick==120
+    assert seeded_session_save(s)==seeded_session_save(copy) && seeded_session_save(s).is_some()
+}
+
+test "seeded off-centre ordinary wood tool contact breaks overloaded native bonds" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    assert seeded_session_put(mut s,7,7,1,12)
+    assert seeded_session_put(mut s,7,7,2,12)
+    assert seeded_session_put(mut s,7,7,3,12)
+    assert seeded_session_put(mut s,8,7,3,11)
+    let .Some(root)=get(s.world,7,7,1) else {assert false;return}
+    let .Some(upper)=get(s.world,7,7,3) else {assert false;return}
+    assert seeded_angular_release(mut s,7,7,1,root.id,-1.0,0.0,0.0)
+    assert seeded_angular_impact(mut s,upper.id,angular_v(3.5,3.75,1.95),angular_v(-1.0,0.0,0.0))
+    let energy=0.0
+    for _ in 0..20 {
+        assert seeded_angular_step(mut s,.None)
+        let .Some(r)=seeded_angular_stats(s) else {assert false;return}
+        energy=std.num.max(energy,r.bending_energy_j)
+    }
+    let .Some(final)=seeded_angular_stats(s) else {assert false;return}
+    assert final.failures>0 && final.mass_kg==262.5
+}
+
+
+test "unsupported dry assembly and incoming coarse grain reject before changing the checkpoint" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    assert seeded_session_put(mut s,7,7,1,12)
+    assert seeded_session_put(mut s,7,7,2,12)
+    assert seeded_session_put(mut s,7,7,3,12)
+    assert seeded_session_put(mut s,8,7,3,11)
+    let .Some(root)=get(s.world,7,7,1) else {assert false;return}
+    assert seeded_angular_release(mut s,7,7,1,root.id,-1.0,0.0,0.0)
+    // The upper bound of this dry rectangular patch is z=5.
+    assert seeded_session_put(mut s,7,7,6,2)
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_session_step_granular(mut s)
+    assert seeded_session_save(s)==.Some(before.clone())
+    assert seeded_session_step_granular(mut s)==false
+    assert seeded_session_save(s)==.Some(before)
+}
+
+
+test "native dry free-floating assembly uses selected gravity without a synthetic floor" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    assert seeded_session_set_gravity(mut s,0.0)
+    assert seeded_session_put(mut s,7,7,4,12)
+    assert seeded_session_put(mut s,7,7,5,12)
+    assert seeded_session_put(mut s,7,7,6,12)
+    assert seeded_session_put(mut s,8,7,6,11)
+    let .Some(root)=get(s.world,7,7,4) else {assert false;return}
+    assert seeded_angular_release(mut s,7,7,4,root.id,-1.0,0.0,0.0)
+    let .Some(a)=s.angular else {assert false;return}
+    let start=0.0
+    for c in a.owners {
+        let .Some(p)=vloodx.cuboid.oriented_body(a.world,c.id) else {assert false;return}
+        start+=p.body.position.z*p.body.mass
+    }
+    for _ in 0..12 {assert seeded_angular_step(mut s,.None)}
+    let .Some(after)=s.angular else {assert false;return}
+    let end=0.0
+    for c in after.owners {
+        let .Some(p)=vloodx.cuboid.oriented_body(after.world,c.id) else {assert false;return}
+        end+=p.body.position.z*p.body.mass
+    }
+    assert std.f64.abs(end-start)<0.000001
+    assert seeded_session_set_gravity(mut s,9.81)
+    for _ in 0..12 {assert seeded_angular_step(mut s,.None)}
+    let .Some(fall)=s.angular else {assert false;return}
+    let lowered=0.0
+    for c in fall.owners {
+        let .Some(p)=vloodx.cuboid.oriented_body(fall.world,c.id) else {assert false;return}
+        lowered+=p.body.position.z*p.body.mass
+    }
+    assert lowered<end
+    assert seeded_session_save(s).is_some()
+}

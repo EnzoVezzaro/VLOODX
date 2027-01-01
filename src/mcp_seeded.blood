@@ -14,7 +14,9 @@ priv struct SeededArgs {
     y:u64=0
     z:u64=0
     material:u8=0
+    atom_level:u64=0
     id:str=""
+    ids:Vec<str>=[]
     max_cells:u64=4096
     max_moves:u64=0
     max_boxes:u64=0
@@ -26,6 +28,12 @@ priv struct SeededArgs {
     player:Option<vloodx.chunks.SeededPlayerState>=.None
     dx:f64=0.0
     dy:f64=0.0
+    gravity_m_s2:Option<f64>=.None
+    normal:Vec<f64>=[]
+    point:Vec<f64>=[]
+    dt_ms:u64=0
+    delta_mj:i64=0
+    conductivity_um_s:u64=0
     jump:bool=false
     sprint:bool=false
     transfer_id:u64=0
@@ -60,6 +68,26 @@ priv struct SeededMcpStatus {
     bounds:Option<vloodx.chunks.SeededResidentBounds>
     pitch_m:f64
     transfer_mode:u8
+}
+@derive(std.Json)
+priv struct SeededMcpGravity {gravity_m_s2:f64}
+@derive(std.Json)
+priv struct SeededMcpWater {absorbed_mg:u64}
+@derive(std.Json)
+priv struct SeededMcpFragmentStats {roots:u64,pieces:u64,volume_units:u64,volume_m3:f64,mass_kg:f64,ticks:str}
+priv fn seeded_mcp_fragment_stats(w:vloodx.chunks.SeededSession)->mcp.Tool.Result {
+    let p=vloodx.chunks.seeded_fragment_stats(w)
+    mcp.Tool.Result.structured(SeededMcpFragmentStats{roots:p.roots,pieces:p.pieces,volume_units:p.volume_units,volume_m3:p.volume_m3,mass_kg:p.mass_kg,ticks:"${p.ticks}"}) ?? mcp.Tool.Result.error("fragment stats encoding failed")
+}
+@derive(std.Json)
+priv struct SeededMcpWetting {moved:u64}
+@derive(std.Json)
+priv struct SeededMcpContactIdentity {id:str}
+@derive(std.Json)
+priv struct SeededMcpLiquid {roots:u64,injected_roots:u64,parcels:u64,retained_parcels:u64,retained_mass_kg:f64,volume_m3:f64,mass_kg:f64,tick:str,resident:bool}
+priv fn seeded_mcp_liquid(w:vloodx.chunks.SeededSession)->mcp.Tool.Result {
+    let .Some(p)=vloodx.chunks.seeded_liquid_patch_stats(w) else {return mcp.Tool.Result.error("no continuous water patch")}
+    mcp.Tool.Result.structured(SeededMcpLiquid{roots:p.roots,injected_roots:p.injected_roots,parcels:p.parcels,retained_parcels:p.retained_parcels,retained_mass_kg:p.retained_mass_kg,volume_m3:p.volume_m3,mass_kg:p.mass_kg,tick:"${p.tick}",resident:p.resident}) ?? mcp.Tool.Result.error("liquid stats encoding failed")
 }
 @derive(std.Json)
 priv struct SeededMcpCell {
@@ -215,7 +243,7 @@ priv fn seeded_transfer_op(mut state:AgentWorld,a:SeededArgs)->mcp.Tool.Result {
         return transfer_manifest(state.seeded_transfer)
     }
     let kind=state.seeded_import_kind
-    if (a.op!="checkpoint_import_commit" || kind!=1) && (a.op!="region_import_commit" || kind!=2) {return mcp.Tool.Result.error("seeded import kind mismatch")}
+    if (a.op!="checkpoint_import_commit" || kind!=1) && ((a.op!="region_import_commit" && a.op!="region_import_commit_live" && a.op!="region_import_commit_live_expand") || kind!=2) {return mcp.Tool.Result.error("seeded import kind mismatch")}
     if state.seeded_transfer.offset!=state.seeded_transfer.size {return mcp.Tool.Result.error("incomplete seeded import")}
     let packet=std.bytes.Bytes.into_str(move state.seeded_transfer.buffer) ?? ""
     state.seeded_transfer.buffer=std.bytes.Bytes.with_capacity(0)
@@ -233,17 +261,17 @@ priv fn seeded_transfer_op(mut state:AgentWorld,a:SeededArgs)->mcp.Tool.Result {
     let .Ok(request)=try std.json.decode<vloodx.chunks.RegionRequest>(packet) else {return mcp.Tool.Result.error("invalid seeded region request")}
     let .Some(w)=move state.seeded else {state.seeded=.None;return mcp.Tool.Result.error("seeded world not active")}
     state.seeded=.None
-    let result=seeded_region_commit(mut w,request,a.plan_sha256)
+    let result=seeded_region_commit(mut w,request,a.plan_sha256,if a.op=="region_import_commit_live_expand" {2u8}else if a.op=="region_import_commit_live" {1u8}else{0u8})
     state.seeded=.Some(move w)
     result
 }
-priv fn seeded_region_commit(mut w:vloodx.chunks.SeededSession,request:vloodx.chunks.RegionRequest,plan_sha256:str)->mcp.Tool.Result {
+priv fn seeded_region_commit(mut w:vloodx.chunks.SeededSession,request:vloodx.chunks.RegionRequest,plan_sha256:str,live:u8)->mcp.Tool.Result {
     let .Some(p)=vloodx.chunks.seeded_session_prepare_transport(w,request.bounds) else {return mcp.Tool.Result.error("native seeded region plan rejected")}
     // Caller acknowledges the exact exported plan (including outgoing
     // packet bytes) before committing. Native token and incoming packet
     // validation still guard the authoritative transaction.
     if transfer_digest(std.json.encode(p))!=plan_sha256 {return mcp.Tool.Result.error("stale or missing region plan readback; world unchanged")}
-    let .Some(r)=vloodx.chunks.seeded_session_switch_transport(mut w,request) else {return mcp.Tool.Result.error("native region switch rejected; world unchanged")}
+    let .Some(r)=if live==2 {vloodx.chunks.seeded_session_switch_live_expand_transport(mut w,request)}else if live==1 {vloodx.chunks.seeded_session_switch_live_transport(mut w,request)}else{vloodx.chunks.seeded_session_switch_transport(mut w,request)} else {return mcp.Tool.Result.error("native region switch rejected; world unchanged")}
     mcp.Tool.Result.structured(SeededMcpRegionCommit{bounds:r.bounds,tick:"${r.tick}",world_version:"${r.world_version}",outgoing_pages:r.outgoing.len(),state:r.state}) ?? mcp.Tool.Result.error("seeded region receipt encoding failed")
 }
 priv fn seeded_active_op(mut w:vloodx.chunks.SeededSession,a:SeededArgs)->mcp.Tool.Result needs {std.tasks.Tasks} {
@@ -263,6 +291,165 @@ priv fn seeded_active_op(mut w:vloodx.chunks.SeededSession,a:SeededArgs)->mcp.To
             if id==0 || c.id!=id || a.id!="${id}" || !vloodx.chunks.seeded_session_erase(mut w,a.x,a.y,a.z) {return mcp.Tool.Result.error("stale or invalid cell identity")}
         },
         "step"=>{if !vloodx.chunks.seeded_session_step_granular(mut w) {return mcp.Tool.Result.error("native granular step rejected")}},
+        "gravity_get"|"gravity_set"=>{
+            if a.op=="gravity_set" {
+                let .Some(g)=a.gravity_m_s2 else {return mcp.Tool.Result.error("explicit gravity required")}
+                if !vloodx.chunks.seeded_session_set_gravity(mut w,g) {return mcp.Tool.Result.error("native gravity rejected")}
+            }
+            return mcp.Tool.Result.structured(SeededMcpGravity{gravity_m_s2:vloodx.chunks.seeded_session_gravity(w)}) ?? mcp.Tool.Result.error("gravity encoding failed")
+        },
+        "atom_region"=>{let .Some(a)=vloodx.chunks.seeded_atom_region(w,a.x,a.y,a.z,a.atom_level) else {return mcp.Tool.Result.error("native atom region unavailable or contains unresolved dynamic matter")}
+            return mcp.Tool.Result.structured(a) ?? mcp.Tool.Result.error("native atom region encoding failed")},
+        "liquid_stats"=>{return seeded_mcp_liquid(w)},
+        "liquid_open"=>{
+            let .Some(b)=a.bounds else {return mcp.Tool.Result.error("explicit liquid patch bounds required")}
+            if !vloodx.chunks.seeded_liquid_patch_open(mut w,b) {return mcp.Tool.Result.error("native water ownership transfer rejected")}
+            return seeded_mcp_liquid(w)
+        },
+        "liquid_expand"=>{
+            let .Some(b)=a.bounds else {return mcp.Tool.Result.error("explicit liquid expansion bounds required")}
+            if !vloodx.chunks.seeded_liquid_patch_expand(mut w,b) {return mcp.Tool.Result.error("native resident water expansion rejected")}
+            return seeded_mcp_liquid(w)
+        },
+        "liquid_reframe"=>{
+            let .Some(b)=a.bounds else {return mcp.Tool.Result.error("explicit liquid reframe bounds required")}
+            if !vloodx.chunks.seeded_liquid_patch_reframe(mut w,b) {return mcp.Tool.Result.error("native resident water reframe rejected")}
+            return seeded_mcp_liquid(w)
+        },
+        "liquid_inject"=>{
+            if !vloodx.chunks.seeded_liquid_patch_inject(mut w,a.x,a.y,a.z) {return mcp.Tool.Result.error("native water source rejected") }
+            return seeded_mcp_liquid(w)
+        },
+        "liquid_absorb"|"liquid_release"=>{
+            let id=std.num.parse_u64(a.id) ?? 0
+            if id==0 || a.id!="$id" {return mcp.Tool.Result.error("explicit native water identity required")}
+            let ok=if a.op=="liquid_absorb" {vloodx.chunks.seeded_liquid_patch_absorb(mut w,id,a.x,a.y,a.z)}else{vloodx.chunks.seeded_liquid_patch_release(mut w,id,a.x,a.y,a.z)}
+            if !ok {return mcp.Tool.Result.error("native metric water transfer rejected")}
+            return seeded_mcp_liquid(w)
+        },
+        "liquid_contact"=>{
+            let id=vloodx.chunks.seeded_metric_contact(w,a.x,a.y,a.z) ?? 0
+            return mcp.Tool.Result.structured(SeededMcpContactIdentity{id:"$id"}) ?? mcp.Tool.Result.error("contact encoding failed")
+        },
+        "metric_soil"=>{
+            let .Some(soil)=vloodx.chunks.seeded_metric_soil(w,a.x,a.y,a.z) else {return mcp.Tool.Result.error("soil unavailable")}
+            return mcp.Tool.Result.structured(soil) ?? mcp.Tool.Result.error("soil encoding failed")
+        },
+        "liquid_wetting"=>{
+            let .Some(moved)=vloodx.chunks.seeded_liquid_patch_wetting_step(mut w,a.dt_ms,a.conductivity_um_s) else {return mcp.Tool.Result.error("native wetting interval rejected")}
+            return mcp.Tool.Result.structured(SeededMcpWetting{moved}) ?? mcp.Tool.Result.error("wetting receipt encoding failed")
+        },
+        "liquid_phase"=>{
+            let id=std.num.parse_u64(a.id) ?? 0
+            if id==0 || a.id!="$id" {return mcp.Tool.Result.error("explicit native water identity required")}
+            let .Some(p)=vloodx.chunks.seeded_water_phase(w,id) else {return mcp.Tool.Result.error("native phase unavailable")}
+            return mcp.Tool.Result.structured(p) ?? mcp.Tool.Result.error("phase encoding failed")
+        },
+        "liquid_temperature"|"liquid_heat"=>{
+            let id=std.num.parse_u64(a.id) ?? 0
+            if id==0 || a.id!="$id" {return mcp.Tool.Result.error("explicit native water identity required")}
+            if a.op=="liquid_heat" && !vloodx.chunks.seeded_liquid_apply_heat(mut w,id,a.delta_mj) {return mcp.Tool.Result.error("native liquid heat input rejected")}
+            let .Some(a)=vloodx.chunks.seeded_liquid_temperature(w,id) else {return mcp.Tool.Result.error("native water identity unavailable")}
+            return mcp.Tool.Result.structured(a) ?? mcp.Tool.Result.error("temperature encoding failed")
+        },
+        "combined_heat_stats"=>{
+            let .Some(r)=vloodx.chunks.seeded_combined_heat(w) else {return mcp.Tool.Result.error("metric heat model required")}
+            return mcp.Tool.Result.structured(r) ?? mcp.Tool.Result.error("combined heat receipt encoding failed")
+        },
+        "metric_heat_enable"|"metric_heat_step"|"metric_heat_stats"=>{
+            if a.op=="metric_heat_enable" && !vloodx.chunks.seeded_session_enable_metric_heat(mut w) {return mcp.Tool.Result.error("legacy or paged thermal state cannot be reinterpreted")}
+            if a.op=="metric_heat_step" && !vloodx.chunks.seeded_session_metric_heat_step(mut w,a.dt_ms) {return mcp.Tool.Result.error("native metric solid heat interval rejected")}
+            return mcp.Tool.Result.structured(vloodx.chunks.seeded_session_metric_heat_receipt(w)) ?? mcp.Tool.Result.error("metric heat receipt encoding failed")
+        },
+        "metric_heat_cell"|"metric_heat_add"=>{
+            if a.op=="metric_heat_add" {
+                let id=std.num.parse_u64(a.id) ?? 0
+                if id==0 || a.id!="$id" || !vloodx.chunks.seeded_session_metric_heat_edit(mut w,a.x,a.y,a.z,id,a.delta_mj) {return mcp.Tool.Result.error("metric heat edit refused")}
+            }
+            let .Some(t)=vloodx.chunks.seeded_session_metric_cell_heat(w,a.x,a.y,a.z) else {return mcp.Tool.Result.error("metric heat cell unavailable")}
+            return mcp.Tool.Result.structured(t) ?? mcp.Tool.Result.error("metric cell receipt encoding failed")
+        },
+        "liquid_thermal_stats"|"liquid_thermal_step"=>{
+            if a.op=="liquid_thermal_step" && vloodx.chunks.seeded_liquid_thermal_step(mut w,a.dt_ms).is_none() {return mcp.Tool.Result.error("native liquid thermal interval rejected")}
+            let .Some(a)=vloodx.chunks.seeded_liquid_thermal_stats(w) else {return mcp.Tool.Result.error("native water thermal state unavailable")}
+            return mcp.Tool.Result.structured(a) ?? mcp.Tool.Result.error("thermal stats encoding failed")
+        },
+        "liquid_rain"=>{
+            let .Some(r)=vloodx.chunks.seeded_liquid_patch_rain(mut w) else {return mcp.Tool.Result.error("native precipitation source rejected")}
+            return mcp.Tool.Result.structured(r) ?? mcp.Tool.Result.error("native precipitation receipt encoding failed")
+        },
+        "liquid_wind_step"=>{
+            let .Some(r)=vloodx.chunks.seeded_liquid_patch_wind_step(mut w,a.dx,a.dy) else {return mcp.Tool.Result.error("native wind step rejected")}
+            return mcp.Tool.Result.structured(r) ?? mcp.Tool.Result.error("native wind receipt encoding failed")
+        },
+        "liquid_step"=>{
+            if vloodx.chunks.seeded_liquid_patch_stats(w).is_none() || !vloodx.chunks.seeded_liquid_patch_step(mut w) {return mcp.Tool.Result.error("native liquid step rejected")}
+            return seeded_mcp_liquid(w)
+        },
+        "fragment_contact_heat_stats"|"fragment_thermal_step"=>{
+            if a.op=="fragment_thermal_step" && vloodx.chunks.seeded_fragment_thermal_step(mut w,a.dt_ms).is_none() {return mcp.Tool.Result.error("native fragment thermal interval rejected")}
+            let .Some(r)=vloodx.chunks.seeded_fragment_contact_heat_stats(w) else {return mcp.Tool.Result.error("metric fragment contact heat required")}
+            return mcp.Tool.Result.structured(r) ?? mcp.Tool.Result.error("fragment contact heat receipt encoding failed")
+        },
+        "fragment_heat_stats"=>{
+            let .Some(r)=vloodx.chunks.seeded_fragment_heat_stats(w) else {return mcp.Tool.Result.error("metric fragment heat required")}
+            return mcp.Tool.Result.structured(r) ?? mcp.Tool.Result.error("fragment thermal stats encoding failed")
+        },
+        "angular_release"|"angular_step"|"angular_impact"|"angular_stats"=>{
+            if a.op=="angular_release" {
+                let id=std.num.parse_u64(a.id) ?? 0
+                if id==0 || a.id!="$id" || a.normal.len()!=3 || !vloodx.chunks.seeded_angular_release(mut w,a.x,a.y,a.z,id,a.normal[0],a.normal[1],a.normal[2]) {return mcp.Tool.Result.error("native dry structure release rejected")}
+            }
+            if a.op=="angular_step" && (vloodx.chunks.seeded_angular_count(w)==0 || !vloodx.chunks.seeded_angular_step(mut w,.None)) {return mcp.Tool.Result.error("native angular step rejected")}
+            if a.op=="angular_impact" {
+                let id=std.num.parse_u64(a.id) ?? 0
+                if id==0 || a.id!="$id" || a.normal.len()!=3 || a.point.len()!=3 ||
+                   !vloodx.chunks.seeded_angular_impact(mut w,id,vloodx.contact3d.v(a.point[0],a.point[1],a.point[2]),vloodx.contact3d.v(a.normal[0],a.normal[1],a.normal[2])) {return mcp.Tool.Result.error("native structure impact rejected")}
+            }
+            let .Some(r)=vloodx.chunks.seeded_angular_stats(w) else {return mcp.Tool.Result.error("native angular assembly unavailable")}
+            return mcp.Tool.Result.structured(r) ?? mcp.Tool.Result.error("native angular receipt encoding failed")
+        },
+        "clod_surface"=>{
+            let id=std.num.parse_u64(a.id) ?? 0
+            if id==0 || a.id!="$id" {return mcp.Tool.Result.error("explicit clod identity required")}
+            let .Some(r)=vloodx.chunks.seeded_clod_surface(w,id) else {return mcp.Tool.Result.error("native clod surface unavailable")}
+            return mcp.Tool.Result.structured(r) ?? mcp.Tool.Result.error("clod surface encoding failed")
+        },
+        "fragment_temperature"|"fragment_heat"=>{
+            let id=std.num.parse_u64(a.id) ?? 0
+            if id==0 || a.id!="$id" {return mcp.Tool.Result.error("explicit fragment identity required")}
+            if a.op=="fragment_heat" && !vloodx.chunks.seeded_fragment_apply_heat(mut w,id,a.delta_mj) {return mcp.Tool.Result.error("native fragment heat rejected")}
+            let .Some(r)=vloodx.chunks.seeded_fragment_heat(w,id) else {return mcp.Tool.Result.error("metric fragment unavailable")}
+            return mcp.Tool.Result.structured(r) ?? mcp.Tool.Result.error("fragment temperature encoding failed")
+        },
+        "fragment_stats"=>{return seeded_mcp_fragment_stats(w)},
+        "fragment_break"=>{
+            let id=std.num.parse_u64(a.id) ?? 0
+            if id==0 || a.id!="$id" || a.normal.len()!=3 || !vloodx.chunks.seeded_fragment_break(mut w,a.x,a.y,a.z,id,a.normal[0],a.normal[1],a.normal[2]) {return mcp.Tool.Result.error("native fragment split rejected")}
+            return seeded_mcp_fragment_stats(w)
+        },
+        "fragment_cut_region"=>{
+            let version=std.num.parse_u64(a.world_version) ?? 0;let tick=std.num.parse_u64(a.tick) ?? 0
+            if a.world_version!="$version" || a.tick!="$tick" || a.normal.len()!=3 ||
+               a.atom_level>1 || a.ids.len()!=(1u64<<(3*a.atom_level)) {return mcp.Tool.Result.error("explicit atom level, IDs, normal, version and tick required")}
+            let ids:Vec<u64>=[]
+            for raw in a.ids {
+                let id=std.num.parse_u64(raw) ?? 0
+                if id==0 || raw!="$id" {return mcp.Tool.Result.error("exact native cell ID required")}
+                ids.push(id)
+            }
+            let .Some(cut)=vloodx.chunks.seeded_fragment_cut_region(mut w,a.x,a.y,a.z,a.atom_level,version,tick,ids,a.normal[0],a.normal[1],a.normal[2]) else {return mcp.Tool.Result.error("native region fracture rejected")}
+            return mcp.Tool.Result.structured(cut) ?? mcp.Tool.Result.error("region fracture receipt encoding failed")
+        },
+        "fragment_step"=>{
+            if !vloodx.chunks.seeded_fragment_step(mut w,.None) {return mcp.Tool.Result.error("native fragment step rejected")}
+            return seeded_mcp_fragment_stats(w)
+        },
+        "footfall"=>{if !vloodx.chunks.seeded_session_footfall(mut w,a.x,a.y,a.z) {return mcp.Tool.Result.error("native soil footfall rejected")}},
+        "vegetation_heat"=>{if !vloodx.chunks.seeded_session_ignite(mut w,a.x,a.y,a.z) {return mcp.Tool.Result.error("native vegetation heat rejected")}},
+        "water_infiltrate"=>{return mcp.Tool.Result.structured(SeededMcpWater{absorbed_mg:vloodx.chunks.seeded_session_infiltrate(mut w,a.x,a.y,a.z)}) ?? mcp.Tool.Result.error("infiltration encoding failed")},
+        "ecology_step"=>{if a.dt_ms<1 || a.dt_ms>1000 || !vloodx.chunks.seeded_session_ecology_step(mut w,a.dt_ms) {return mcp.Tool.Result.error("native ecology step rejected")}},
+
         "rock_probe"=>{
             let id=std.num.parse_u64(a.id) ?? 0
             if id==0 || a.id!="${id}" {return mcp.Tool.Result.error("exact native stone ID required")}
@@ -342,7 +529,23 @@ pub fn execute_seeded(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result 
     // Reject irrelevant known fields as well as unknown properties/null
     // before dispatch. Each operation documents exactly what it consumes.
     let allowed:Vec<str>=match a.op {
-        "status"|"step"=>[],
+        "status"|"step"|"gravity_get"|"fragment_stats"|"fragment_heat_stats"|"fragment_contact_heat_stats"|"fragment_step"|"angular_step"|"angular_stats"|"liquid_stats"|"liquid_step"|"liquid_rain"|"liquid_thermal_stats"|"metric_heat_enable"|"metric_heat_stats"|"combined_heat_stats"=>[],
+        "liquid_open"|"liquid_expand"|"liquid_reframe"=>["bounds"],
+        "liquid_wind_step"=>["dx","dy"],
+        "atom_region"=>["x","y","z","atom_level"],
+        "gravity_set"=>["gravity_m_s2"],
+        "fragment_break"|"angular_release"=>["x","y","z","id","normal"],
+        "angular_impact"=>["id","normal","point"],
+        "fragment_cut_region"=>["x","y","z","atom_level","ids","normal","world_version","tick"],
+        "liquid_absorb"|"liquid_release"=>["x","y","z","id"],
+        "footfall"|"vegetation_heat"|"water_infiltrate"|"liquid_inject"|"liquid_contact"|"metric_soil"=>["x","y","z"],
+        "ecology_step"=>["dt_ms"],
+        "liquid_wetting"=>["dt_ms","conductivity_um_s"],
+        "liquid_heat"|"fragment_heat"=>["id","delta_mj"],
+        "liquid_temperature"|"liquid_phase"|"fragment_temperature"|"clod_surface"=>["id"],
+        "liquid_thermal_step"|"metric_heat_step"|"fragment_thermal_step"=>["dt_ms"],
+        "metric_heat_cell"=>["x","y","z"],
+        "metric_heat_add"=>["x","y","z","id","delta_mj"],
         "create"=>["recipe","bounds","max_chunks"],
         "close"=>["sha256"],
         "availability"|"inspect"=>["x","y","z"],
@@ -364,23 +567,28 @@ pub fn execute_seeded(mut state:AgentWorld,call:mcp.Tool.Call)->mcp.Tool.Result 
         "export_chunk"=>["transfer_id","offset"],
         "import_append"=>["transfer_id","offset","text"],
         "checkpoint_import_commit"|"transfer_abort"=>["transfer_id"],
-        "region_import_commit"=>["transfer_id","plan_sha256"],
+        "region_import_commit"|"region_import_commit_live"|"region_import_commit_live_expand"=>["transfer_id","plan_sha256"],
         _=>return mcp.Tool.Result.error("unknown seeded operation"),
     }
-    for key in ["recipe","bounds","max_chunks","x","y","z","material","id","max_cells","max_moves","max_boxes","queries","world_version","tick","perspective","pixel","player","dx","dy","jump","sprint","transfer_id","offset","bytes","sha256","plan_sha256","text"] {
+    for key in ["recipe","bounds","max_chunks","x","y","z","material","atom_level","id","ids","max_cells","max_moves","max_boxes","queries","world_version","tick","perspective","pixel","player","dx","dy","jump","sprint","gravity_m_s2","normal","point","dt_ms","delta_mj","conductivity_um_s","transfer_id","offset","bytes","sha256","plan_sha256","text"] {
         if raw.get(key).is_some() {
             let accept=false
             for name in allowed {if name==key {accept=true}}
             if !accept {return mcp.Tool.Result.error("irrelevant seeded argument")}
         }
     }
-    if a.op=="availability" || a.op=="inspect" || a.op=="put" || a.op=="erase" || a.op=="player_put" || a.op=="rock_probe" || a.op=="rock_relax" || a.op=="rock_shape" || a.op=="rock_overlap" {
+    if a.op=="metric_heat_cell" || a.op=="metric_heat_add" || a.op=="metric_soil" || a.op=="liquid_contact" || a.op=="liquid_absorb" || a.op=="liquid_release" || a.op=="atom_region" || a.op=="liquid_inject" || a.op=="footfall" || a.op=="vegetation_heat" || a.op=="water_infiltrate" || a.op=="fragment_break" || a.op=="angular_release" || a.op=="fragment_cut_region" || a.op=="availability" || a.op=="inspect" || a.op=="put" || a.op=="erase" || a.op=="player_put" || a.op=="rock_probe" || a.op=="rock_relax" || a.op=="rock_shape" || a.op=="rock_overlap" {
         if raw.get("x").is_none() || raw.get("y").is_none() || raw.get("z").is_none() {return mcp.Tool.Result.error("explicit world cell coordinates required")}
     }
+    if (a.op=="liquid_heat" || a.op=="metric_heat_add" || a.op=="fragment_heat") && raw.get("delta_mj").is_none() {return mcp.Tool.Result.error("explicit metric heat input required")}
+    if (a.op=="liquid_thermal_step" || a.op=="metric_heat_step" || a.op=="fragment_thermal_step") && raw.get("dt_ms").is_none() {return mcp.Tool.Result.error("explicit thermal interval required")}
+    if a.op=="liquid_wind_step" && (raw.get("dx").is_none() || raw.get("dy").is_none()) {return mcp.Tool.Result.error("explicit horizontal wind velocity required")}
+    if a.op=="liquid_wetting" && (raw.get("dt_ms").is_none() || raw.get("conductivity_um_s").is_none()) {return mcp.Tool.Result.error("explicit wetting interval and conductivity required")}
+    if (a.op=="atom_region" || a.op=="fragment_cut_region") && raw.get("atom_level").is_none() {return mcp.Tool.Result.error("explicit atom region level required")}
     if (a.op=="rock_shape" || a.op=="rock_overlap") && (raw.get("max_cells").is_none() || raw.get("max_boxes").is_none() || (a.op=="rock_overlap" && raw.get("queries").is_none())) {return mcp.Tool.Result.error("explicit cell, box and query bounds required")}
     if a.op=="rock_batch_step" && (raw.get("max_cells").is_none() || raw.get("max_moves").is_none() || raw.get("world_version").is_none() || raw.get("tick").is_none()) {return mcp.Tool.Result.error("explicit component/move bounds and observed version/tick required")}
     if a.op=="status" {return seeded_mcp_status(state)}
-    if a.op=="checkpoint_prepare"||a.op=="region_prepare"||a.op=="checkpoint_import_begin"||a.op=="region_import_begin"||a.op=="export_chunk"||a.op=="import_append"||a.op=="checkpoint_import_commit"||a.op=="region_import_commit"||a.op=="transfer_abort" {return seeded_transfer_op(mut state,a)}
+    if a.op=="checkpoint_prepare"||a.op=="region_prepare"||a.op=="checkpoint_import_begin"||a.op=="region_import_begin"||a.op=="export_chunk"||a.op=="import_append"||a.op=="checkpoint_import_commit"||a.op=="region_import_commit"||a.op=="region_import_commit_live"||a.op=="region_import_commit_live_expand"||a.op=="transfer_abort" {return seeded_transfer_op(mut state,a)}
     if state.seeded_transfer.mode!=0 {return mcp.Tool.Result.error("seeded transfer active; finish or abort before another operation")}
     if a.op=="create" {
         if state.seeded.is_some() || a.max_chunks<1 || a.max_chunks>16 {return mcp.Tool.Result.error("one seeded world with 1..16 resident chunks allowed")}

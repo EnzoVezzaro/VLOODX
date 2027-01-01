@@ -1,0 +1,257 @@
+namespace isles
+
+// One resident authority. Only evicted packets live in the expedition journal.
+priv struct Frontier {
+    session:vloodx.chunks.SeededSession
+    bounds:vloodx.chunks.RegionBounds
+    pages:Vec<vloodx.chunks.RegionPage>
+    body:vloodx.chunks.SeededPlayerState
+    // Fixed 480 x 270, fixed lens, world-local cache. Never serialized.
+    stamp:[u64;8]
+    pixels:Vec<u64>
+}
+priv fn window_axis(lo:u64,count:u64,n:u64,metres:f64)->u64 {
+    let local=metres-lo.to_f64()*8.0
+    if local<3.0 && lo>0 {return lo-1}
+    if local>n.to_f64()*8.0-3.0 && lo+n<count {return lo+1}
+    lo
+}
+priv fn window(x:u64,y:u64,z:u64)->vloodx.chunks.RegionBounds {
+    vloodx.chunks.RegionBounds{x0:x,y0:y,z0:z,x1:x+1,y1:y+1,z1:z+3}
+}
+priv fn same_page(a:vloodx.chunks.ChunkCoord,b:vloodx.chunks.ChunkCoord)->bool {
+    a.x==b.x && a.y==b.y && a.z==b.z
+}
+priv fn stream(mut f:Frontier,b:vloodx.chunks.RegionBounds)->bool {
+    let .Some(plan)=vloodx.chunks.seeded_session_prepare(f.session,b) else {return false}
+    let packets:Vec<str>=[]
+    for c in plan.incoming {
+        for page in f.pages {if same_page(c,page.coord) {packets.push(page.packet.clone());break}}
+    }
+    if packets.len()!=plan.incoming.len() {return false}
+    let .Some(result)=vloodx.chunks.seeded_session_switch_live_expand(mut f.session,b,plan.world_version,plan.tick,plan.token,packets) else {return false}
+    for c in plan.incoming {
+        for i in 0..f.pages.len() {if same_page(c,f.pages[i].coord) {let _=f.pages.swap_remove(i) ?? {return false};break}}
+    }
+    for page in result.outgoing {f.pages.push(vloodx.chunks.RegionPage{coord:page.coord,packet:page.packet.clone()})}
+    f.stamp=[0;8]
+    f.bounds=b
+    true
+}
+priv fn walk(mut f:Frontier,dx:f64,dy:f64,jump:bool,sprint:bool,dive:bool)->bool {
+    let a=f.bounds
+    let x=window_axis(a.x0,8192,2,f.body.x)
+    let y=window_axis(a.y0,8192,2,f.body.y)
+    let z=window_axis(a.z0,32,4,f.body.z)
+    if (x!=a.x0 || y!=a.y0 || z!=a.z0) && !stream(mut f,window(x,y,z)) {return false}
+    let .Some(next)=vloodx.chunks.seeded_swim_step(f.session,f.body,dx,dy,jump,sprint,dive) else {return false}
+    let before=f.body
+    f.body=next
+    if next.grounded && (dx!=0.0 || dy!=0.0) && next.z>0.03 {
+        let x=(next.x*2.0).floor().to_u64();let y=(next.y*2.0).floor().to_u64()
+        let z=((next.z-0.025)*2.0).floor().to_u64()
+        if x!=(before.x*2.0).floor().to_u64() || y!=(before.y*2.0).floor().to_u64() || !before.grounded {
+            let _=vloodx.chunks.seeded_session_footfall(mut f.session,x,y,z)
+        }
+    }
+    true
+}
+priv fn begin()->Option<Game> {
+    let r=vloodx.chunks.TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+    let .Some(top)=vloodx.chunks.terrain_height(r,65536,65536) else {return .None}
+    let b=window(4095,4095,std.num.min(28u64,std.num.max(2u64,(top+6)/16)-2))
+    let .Some(s)=vloodx.chunks.seeded_session_new(r,b,16) else {return .None}
+    let x=32768.0
+    let y=32768.0
+    for k in 0..62 {
+        let z=((b.z1+1)*16-k).to_f64()*0.5
+        if vloodx.chunks.seeded_player_overlap(s,x,y,z)!=0 || vloodx.chunks.seeded_player_overlap(s,x,y,z-0.01)!=1 {continue}
+        let body=vloodx.chunks.SeededPlayerState{x,y,z,vx:0.0,vy:0.0,vz:0.0,grounded:true,unavailable:false}
+        let g=new_game(Frontier{stamp:[0;8],session:move s,bounds:b,pages:[],body,pixels:Vec.filled(777600,0u64)})
+        if !spring(mut g,top) {return .None}
+        return .Some(move g)
+    }
+    .None
+}
+// Production-game code path for the continuous native-water trial.
+// Keep legacy saved worlds intact until the remaining material interactions
+// and measured performance meet the release gates.
+priv fn begin_continuous()->Option<Game> {
+    let .Some(g)=begin() else {return .None}
+    let b=g.wild.bounds
+    if !vloodx.chunks.seeded_liquid_patch_open(mut g.wild.session,b) || !vloodx.chunks.seeded_session_enable_metric_heat(mut g.wild.session) {return .None}
+    g.wild.stamp=[0;8]
+    .Some(move g)
+}
+priv fn edit(mut g:Game,build:bool)->bool {
+    if build {g.progress=0;notify(mut g,"AIM AT A NEARBY FACE")}
+    let v=camera(g)
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,v,240,135) else {g.progress=0;return false}
+    if h.kind!=1 || h.distance_m>6.0 || h.id==0 {g.progress=0;return false}
+    if !build && h.material==13 {g.progress=0;notify(mut g,"MELT ICE WITH X");return false}
+    if !build && h.material==3 {
+        g.progress=0
+        if h.id>=vloodx.chunks.SEEDED_WATER_BASE {return false}
+        if h.x>=65536 && h.x<65552 && h.y>=65528 && h.y<65544 && g.tick%16==0 {
+            g.life.tap=(h.y-65528)*16+h.x-65536
+            notify(mut g,"RIPPLE")
+        }
+        return false
+    }
+    let next=g.stock
+    let id=if build {material(g.slot)} else {h.material.to_u64()}
+    if build {
+        if tidefall.bag(mut next,2,id.to_u32())==0 {notify(mut g,"MINE THIS MATERIAL FIRST");return false}
+        let p=g.wild.body
+        let x=h.x.to_i64()+h.nx.to_i64()
+        let y=h.y.to_i64()+h.ny.to_i64()
+        let z=h.z.to_i64()+h.nz.to_i64()
+        if x<0 || y<0 || z<0 || !vloodx.chunks.seeded_swimmer_put(mut g.wild.session,p.x,p.y,p.z,x.to_u64(),y.to_u64(),z.to_u64(),id.to_u8()) {notify(mut g,"NO SPACE HERE");return false}
+    } else {
+        if h.id!=g.target {g.target=h.id;g.progress=0}
+        g.cost=tidefall.work(id.to_u32(),g.stock[0])
+        if (h.z==0 && h.id<vloodx.chunks.FRAGMENT_BASE) || g.cost==0 {g.progress=0;return false}
+        g.progress+=1
+        if g.progress<g.cost {return false}
+        g.progress=0
+        if vloodx.chunks.seeded_angular_owns(g.wild.session,h.id) {
+            let ray=vloodx.contact3d.v(h.nx,h.ny,h.nz)
+            let .Some(point)=vloodx.voxel.seeded_perspective_hit_point(v,240,135,h.depth_m) else {return false}
+            if !vloodx.chunks.seeded_angular_impact(mut g.wild.session,h.id,point,ray) {return false}
+            g.harvested=true;notify(mut g,"STRUCTURE IMPACT");return true
+        }
+        if h.material==12 && h.id<vloodx.chunks.FRAGMENT_BASE &&
+           vloodx.chunks.seeded_angular_release(mut g.wild.session,h.x,h.y,h.z,h.id,h.nx,h.ny,h.nz) {
+            g.harvested=true;notify(mut g,"BONDED WOOD RELEASED");return true
+        }
+        if vloodx.chunks.fragment_material(h.material) {
+            if h.material==8 && h.id<vloodx.chunks.FRAGMENT_BASE &&
+                vloodx.chunks.seeded_session_depression(g.wild.session,h.x,h.y,h.z)>0.0 && touches(g.wild.body,h.x,h.y,h.z) {
+                notify(mut g,"STEP OFF COMPACTED SOIL");return false
+            }
+            if !vloodx.chunks.seeded_fragment_break(mut g.wild.session,h.x,h.y,h.z,h.id,h.nx,h.ny,h.nz) {
+                notify(mut g,if h.material==8 && h.id<vloodx.chunks.FRAGMENT_BASE {"SOIL FRACTURE BLOCKED"}else{"CANNOT SPLIT FURTHER"});return false
+            }
+            g.harvested=true
+            notify(mut g,"FRACTURED")
+            return true
+        }
+        if tidefall.bag(mut next,1,id.to_u32())==0 {notify(mut g,"STACK FULL");return false}
+        if !vloodx.chunks.seeded_session_erase(mut g.wild.session,h.x,h.y,h.z) {return false}
+        g.harvested=true
+        for i in 0..11 {if material(i)==id {g.slot=i}}
+    }
+    g.stock=next
+    let name=block_name(id)
+    notify(mut g,if build {"PLACED  $name"} else {"COLLECTED  $name"})
+    true
+}
+priv fn landscape(mut f:Frontier,v:vloodx.voxel.PerspectiveView,l:Lens,mut words:[u64])->bool needs {std.tasks.Tasks} {
+    let key=[1u64,vloodx.chunks.seeded_session_stats(f.session).dirty_version,
+        std.f64.to_bits(l.x),std.f64.to_bits(l.y),std.f64.to_bits(l.z),
+        std.f64.to_bits(v.forward.x),std.f64.to_bits(v.forward.y),std.f64.to_bits(v.forward.z)]
+    let fresh=false
+    for k in 0..8 {if key[k]!=f.stamp[k] {fresh=true}}
+    if fresh {
+        f.stamp=[0;8]
+        if vloodx.voxel.seeded_perspective_preview_words_journal(mut f.session,v,f.pages,mut f.pixels) is .None {return false}
+    }
+    for i in 0..129600 {
+        let j=i*6
+        words[5*i]=f.pixels[j]
+        words[5*i+1]=if f.pixels[j+1]==1 {f.pixels[j+2]} else {0u64}
+        words[5*i+2]=f.pixels[j+3]
+        words[5*i+3]=f.pixels[j+4]
+        words[5*i+4]=f.pixels[j+5]
+    }
+    if fresh {
+        for i in 0..129600 {
+            let packed=develop(words,i*5,i%480,i/480,l).to_u64()
+            words[i*5]=packed
+            f.pixels[i*6]=packed
+        }
+        f.stamp=key
+    }
+    true
+}
+
+priv fn ecology_action(mut g:Game,water:bool)->bool {
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
+    if h.kind!=1 || h.distance_m>6.0 {return false}
+    if !water && h.material==3 && h.id>=vloodx.chunks.SEEDED_WATER_BASE {
+        let ok=vloodx.chunks.seeded_liquid_apply_heat(mut g.wild.session,h.id,65375000)
+        notify(mut g,if ok {"WATER HEATED 1 K"}else{"WATER HEAT LIMIT"})
+        return ok
+    }
+    if !water && h.id>=vloodx.chunks.FRAGMENT_BASE && h.id<vloodx.chunks.SEEDED_WATER_BASE {
+        let .Some(t)=vloodx.chunks.seeded_fragment_heat(g.wild.session,h.id) else {return false}
+        let ok=vloodx.chunks.seeded_fragment_apply_heat(mut g.wild.session,h.id,t.capacity_mj_k)
+        if ok {
+            let .Some(r)=vloodx.chunks.seeded_fragment_heat(g.wild.session,h.id) else {return false}
+            notify(mut g,"FRAGMENT ${r.temperature_mc.to_f64()/1000.0} C")
+        }else{notify(mut g,"FRAGMENT HEAT LIMIT")}
+        return ok
+    }
+    if h.material!=8 {
+        if water || h.material==3 || h.material==13 || h.id>=vloodx.chunks.FRAGMENT_BASE {return false}
+        if !vloodx.chunks.seeded_session_metric_heat(g.wild.session) {return false}
+        let .Some(cp)=vloodx.chunks.seeded_session_metric_cell_capacity(g.wild.session,h.x,h.y,h.z) else {return false}
+        let ok=vloodx.chunks.seeded_session_metric_heat_add(mut g.wild.session,h.x,h.y,h.z,cp)
+        if ok {
+            let mc=vloodx.chunks.seeded_session_metric_temperature(g.wild.session,h.x,h.y,h.z) ?? 20000
+            notify(mut g,"SOLID ${mc.to_f64()/1000.0} C")
+        }else{notify(mut g,"SOLID HEAT LIMIT")}
+        return ok
+    }
+    if !water {
+        let ok=vloodx.chunks.seeded_session_ignite(mut g.wild.session,h.x,h.y,h.z)
+        notify(mut g,if ok {"GRASS BURNING"}else{"GRASS WON'T IGNITE"})
+        return ok
+    }
+    if !vloodx.chunks.seeded_swimmer_put(mut g.wild.session,g.wild.body.x,g.wild.body.y,g.wild.body.z,h.x,h.y,h.z+1,3) {return false}
+    if vloodx.chunks.seeded_liquid_patch_contains(g.wild.session,h.x,h.y,h.z+1) {notify(mut g,"WATER POURED");return true}
+    let absorbed=vloodx.chunks.seeded_session_infiltrate(mut g.wild.session,h.x,h.y,h.z+1)
+    notify(mut g,if absorbed>0 {"SOIL ABSORBED WATER"}else{"WATER POURED"})
+    true
+}
+
+priv fn collect_fragments(mut g:Game)->bool {
+    let v=camera(g)
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,v,240,135) else {return false}
+    if h.kind!=1 || h.id<vloodx.chunks.FRAGMENT_BASE || h.id>=vloodx.chunks.SEEDED_WATER_BASE || h.distance_m>6.0 {return false}
+    let stock=g.stock
+    if tidefall.bag(mut stock,1,h.material.to_u32())==0 {notify(mut g,"STACK FULL");return false}
+    let .Some(m)=vloodx.chunks.seeded_fragment_collect_root(mut g.wild.session,h.id,v.origin_m.x,v.origin_m.y,v.origin_m.z,6.0) else {notify(mut g,"FRAGMENTS OUT OF REACH");return false}
+    assert m==h.material
+    g.stock=stock
+    for i in 0..11 {if material(i)==m.to_u64() {g.slot=i}}
+    notify(mut g,"COLLECTED FRAGMENTS")
+    true
+}
+
+// X supplies or removes exactly the sensible + latent heat of the
+// selected water parcel. The native engine decides geometry admission.
+priv fn phase_action(mut g:Game)->bool {
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
+    if h.kind!=1 || h.distance_m>6.0 || h.id<vloodx.chunks.SEEDED_WATER_BASE || (h.material!=3 && h.material!=13) {return false}
+    let freeze=h.material==3
+    let ok=vloodx.chunks.seeded_water_phase_target(mut g.wild.session,h.id,freeze)
+    notify(mut g,if !ok {"PHASE CONTACT BLOCKED"}else if freeze {"WATER FROZEN"}else{"ICE MELTED"})
+    ok
+}
+
+// B adds or removes the exact sensible/latent boundary energy. Gas
+// selection uses the native concentration diagnostic, not solid picking.
+priv fn vapor_action(mut g:Game)->bool {
+    let v=camera(g);v.far_m=std.num.min(v.far_m,6.0)
+    if vloodx.voxel.seeded_vapor_pick(g.wild.session,v,240,135) is .Some(id) {
+        let ok=vloodx.chunks.seeded_vapor_phase_target(mut g.wild.session,id,false)
+        notify(mut g,if ok {"VAPOR CONDENSED"}else{"CONDENSATION BLOCKED"})
+        return ok
+    }
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,v,240,135) else {return false}
+    if h.kind!=1 || h.distance_m>6.0 || h.material!=3 || h.id<vloodx.chunks.SEEDED_WATER_BASE {return false}
+    let ok=vloodx.chunks.seeded_vapor_phase_target(mut g.wild.session,h.id,true)
+    notify(mut g,if ok {"WATER VAPORIZED"}else{"VAPORIZATION BLOCKED"})
+    ok
+}

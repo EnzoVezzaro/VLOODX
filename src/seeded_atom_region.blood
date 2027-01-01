@@ -1,0 +1,78 @@
+namespace vloodx.chunks
+
+// A read-only native Morton view of actual resident coarse material, not
+// a second physical world. Numerical atom pitch is the existing smallest
+// solid fragment (1/16 m). A coarse 0.5 m voxel owns 512 such slots.
+// Regions intersecting dynamic matter are refused until arbitrary metric
+// intersections have a conservative atom-volume representation.
+@derive(std.Json)
+pub struct SeededAtomRegion {
+    pub x:u64,pub y:u64,pub z:u64,pub coarse_edge:u64,pub atom_pitch_um:u64,
+    pub atom_level:u64,pub summary:vloodx.matter.AtomSummary,pub spans:Vec<vloodx.matter.AtomSpan>
+}
+priv fn atom_native_node(s:SeededSession,x:u64,y:u64,z:u64,level:u64,first:u64,mut out:Vec<vloodx.matter.AtomSpan>)->bool {
+    if level==0 {
+        let .Some(c)=get(s.world,x,y,z) else {return false}
+        out.push(vloodx.matter.AtomSpan{first,level:3,material:c.material.to_u16(),water_mg:c.moisture_mg.to_u64()+seeded_metric_water_mg(s,c.id),heat_mj:c.heat_mj})
+        return true
+    }
+    let base=out.len();let edge=1u64<<(level-1);let span=vloodx.matter.atom_count(level+2)
+    for i in 0..8 {
+        if !atom_native_node(s,x+(i&1)*edge,y+(i/2&1)*edge,z+(i/4&1)*edge,level-1,first+i*span,mut out) {return false}
+    }
+    if out.len()!=base+8 {return true}
+    let a=out[base]
+    if a.level!=level+2 {return true}
+    // Equal extensive state per equal-volume child is necessary for
+    // lossless homogeneous coalescing. Do not average material or heat.
+    for i in 1..8 {
+        let b=out[base+i]
+        if b.level!=a.level || b.material!=a.material || b.water_mg!=a.water_mg || b.heat_mj!=a.heat_mj {return true}
+    }
+    if a.water_mg>9223372036854775807u64/8 || a.heat_mj>std.i64.MAX/8 || a.heat_mj<std.i64.MIN/8 {return true}
+    for _ in 0..8 {let _=out.pop() ?? a}
+    out.push(vloodx.matter.AtomSpan{first,level:level+3,material:a.material,water_mg:a.water_mg*8,heat_mj:a.heat_mj*8})
+    true
+}
+pub fn seeded_atom_region(s:SeededSession,x:u64,y:u64,z:u64,level:u64)->Option<SeededAtomRegion> {
+    if level>4 {return .None}
+    let edge=1u64<<level
+    if !in_bounds(s.world,x,y,z) || x%edge!=0 || y%edge!=0 || z%edge!=0 ||
+       edge>s.world.width-x || edge>s.world.depth-y || edge>s.world.height-z {return .None}
+    let metres=edge.to_f64()*0.5
+    if seeded_fragments_overlap(s,x.to_f64()*0.5,y.to_f64()*0.5,z.to_f64()*0.5,metres,metres,metres) {return .None}
+    for i in 0..seeded_liquid_count(s) {
+        let .Some(q)=seeded_liquid_voxel(s,i) else {return .None}
+        let a=x.to_f64()*0.5;let b=y.to_f64()*0.5;let c=z.to_f64()*0.5
+        if q.lo.x<a+metres && q.hi.x>a && q.lo.y<b+metres && q.hi.y>b && q.lo.z<c+metres && q.hi.z>c {return .None}
+    }
+    let spans:Vec<vloodx.matter.AtomSpan>=[]
+    if !atom_native_node(s,x,y,z,level,0,mut spans) {return .None}
+    let catalog=vloodx.materials.defaults()
+    let .Some(summary)=vloodx.matter.atom_summary(level+3,62500,spans,catalog) else {return .None}
+    .Some(SeededAtomRegion{x,y,z,coarse_edge:edge,atom_pitch_um:62500,atom_level:level+3,summary,spans:move spans})
+}
+
+test "native atom region compresses homogeneous cells and retains mixed real materials" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    for z in 4..6 {for y in 4..6 {for x in 4..6 {assert seeded_session_put(mut s,x,y,z,1)}}}
+    let .Some(old)=seeded_session_save(s) else {assert false;return}
+    let .Some(a)=seeded_atom_region(s,4,4,4,1) else {assert false;return}
+    assert a.summary.atom_count==4096 && a.summary.matter_atoms==4096 && a.summary.volume_m3==1.0 && a.spans.len()==1 && a.spans[0].level==4
+    assert seeded_session_save(s)==.Some(old)
+    assert seeded_session_erase(mut s,4,4,5) && seeded_session_put(mut s,4,4,5,8)
+    assert seeded_session_erase(mut s,5,5,5) && seeded_session_put(mut s,5,5,5,11)
+    let .Some(b)=seeded_atom_region(s,4,4,4,1) else {assert false;return}
+    assert b.spans.len()==8 && b.summary.volume_m3==1.0 && b.summary.matter_atoms==4096
+    let catalog=vloodx.materials.defaults()
+    let .Some(stone)=catalog.get(1) else {assert false;return}
+    let .Some(soil)=catalog.get(8) else {assert false;return}
+    let .Some(leaf)=catalog.get(11) else {assert false;return}
+    let expected=(6.0*stone.density_g_m3.to_f64()+soil.density_g_m3.to_f64()+leaf.density_g_m3.to_f64())/8000.0
+    assert std.f64.abs(b.summary.dry_mass_kg-expected)<0.00000001
+    assert b.spans[4].material==8 && b.spans[7].material==11
+    assert seeded_atom_region(s,5,4,4,1).is_none() && seeded_atom_region(s,16,4,4,0).is_none()
+    let .Some(root)=seeded_session_get(s,4,4,4) else {assert false;return}
+    assert seeded_fragment_break(mut s,4,4,4,root.id,0.0,0.0,1.0)
+    assert seeded_atom_region(s,4,4,4,1).is_none()
+}

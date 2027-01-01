@@ -1,0 +1,227 @@
+namespace vloodx.chunks
+
+// Sparse metric enthalpy owner keyed by actual live fragment identities.
+// Ambient pieces need no entry; stable-ID order is canonical.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FragmentHeatEntry {id:u64,energy_mj:i64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FragmentHeatState {
+    entries:Vec<FragmentHeatEntry>
+    from_cells_mj:i64
+    external_mj:i64
+    removed_mj:i64
+    events:u64
+}
+priv fn fragment_heat_empty()->FragmentHeatState {FragmentHeatState{entries:[],from_cells_mj:0,external_mj:0,removed_mj:0,events:0}}
+priv fn fragment_heat_copy(a:FragmentHeatState)->FragmentHeatState {FragmentHeatState{entries:a.entries.clone(),from_cells_mj:a.from_cells_mj,external_mj:a.external_mj,removed_mj:a.removed_mj,events:a.events}}
+priv fn fragment_heat_extended(a:FragmentHeatState)->bool {a.events>0 || a.entries.len()>0 || a.from_cells_mj!=0 || a.external_mj!=0 || a.removed_mj!=0}
+priv fn fragment_heat_at(a:FragmentHeatState,id:u64)->i64 {
+    for r in a.entries {if r.id==id {return r.energy_mj};if r.id>id {break}}
+    0
+}
+priv fn fragment_heat_total(a:FragmentHeatState)->i64 {let sum=0i64;for r in a.entries {sum+=r.energy_mj};sum}
+// Exact capacity numerator: density g/m³ * cp J/(kg K) * cubic
+// 1/16 m units; denominator 4096 converts to mJ/K.
+priv fn fragment_heat_capacity_num(f:SeededFragment,catalog:vloodx.materials.Catalog)->i64 {
+    let .Some(m)=catalog.get(f.material.to_u16()) else {return 0}
+    m.density_g_m3.to_i64()*m.specific_heat_j_kg_k.to_i64()*fragment_root_volume(f).to_i64()
+}
+priv fn fragment_heat_admitted(f:SeededFragment,e:i64,catalog:vloodx.materials.Catalog)->bool {
+    let cp=fragment_heat_capacity_num(f,catalog)
+    // Each child receives an integer mJ. The one-mJ inward/outward
+    // quantization margin preserves signed splits at fractional capacity.
+    cp>0 && e>=-(20*cp/4096)-1 && e<=60*cp/4096+1
+}
+priv fn fragment_heat_valid(s:SeededSession)->bool {
+    let a=s.fragment_heat
+    if !fragment_heat_extended(a) {return true}
+    if !s.world.metric_heat || a.events==0 || a.events>THERMAL_LEDGER_LIMIT.to_u64() || a.entries.len()>FRAGMENT_LIMIT ||
+       a.from_cells_mj< -THERMAL_LEDGER_LIMIT || a.from_cells_mj>THERMAL_LEDGER_LIMIT ||
+       a.external_mj< -THERMAL_LEDGER_LIMIT || a.external_mj>THERMAL_LEDGER_LIMIT ||
+       a.removed_mj< -THERMAL_LEDGER_LIMIT || a.removed_mj>THERMAL_LEDGER_LIMIT {return false}
+    let catalog=vloodx.materials.defaults()
+    let previous=0u64
+    for row in a.entries {
+        if row.id<=previous || row.energy_mj==0 {return false}
+        previous=row.id
+        let found=false
+        for f in s.fragments.pieces {
+            if f.id==row.id {if !fragment_heat_admitted(f,row.energy_mj,catalog) {return false};found=true;break}
+        }
+        if !found {return false}
+    }
+    fragment_heat_total(a)==a.from_cells_mj+a.external_mj-a.removed_mj
+}
+priv fn fragment_heat_set(mut a:FragmentHeatState,id:u64,e:i64) {
+    let rows:Vec<FragmentHeatEntry>=[]
+    let inserted=false
+    for r in a.entries {
+        if !inserted && r.id>=id {if e!=0 {rows.push(FragmentHeatEntry{id,energy_mj:e})};inserted=true}
+        if r.id!=id {rows.push(r)}
+    }
+    if !inserted && e!=0 {rows.push(FragmentHeatEntry{id,energy_mj:e})}
+    a.entries=move rows
+}
+priv fn fragment_heat_split_amount(e:i64,i:u64)->i64 {
+    let q=e/8;let r=e-q*8
+    q+(if i.to_i64()<std.num.max(r,-r) {if r>0 {1i64}else{-1i64}}else{0i64})
+}
+priv fn fragment_heat_split_valid(pieces:Vec<SeededFragment>,e:i64)->bool {
+    if e==0 {return true}
+    let catalog=vloodx.materials.defaults()
+    for i in 0..pieces.len() {if !fragment_heat_admitted(pieces[i],fragment_heat_split_amount(e,i),catalog) {return false}}
+    true
+}
+priv fn fragment_heat_split(mut a:FragmentHeatState,parent:u64,pieces:Vec<SeededFragment>,e:i64) {
+    if e==0 {return}
+    fragment_heat_set(mut a,parent,0)
+    for i in 0..pieces.len() {fragment_heat_set(mut a,pieces[i].id,fragment_heat_split_amount(e,i))}
+    a.events+=1
+}
+priv fn fragment_heat_collect(mut a:FragmentHeatState,pieces:Vec<SeededFragment>,root:u64)->bool {
+    if a.entries.len()==0 {return true}
+    let removed=0i64;let changed=false
+    let keep:Vec<FragmentHeatEntry>=[]
+    for r in a.entries {
+        let found=false
+        for f in pieces {if f.id==r.id && f.root==root {found=true;break}}
+        if found {removed+=r.energy_mj;changed=true}else{keep.push(r)}
+    }
+    if !changed {return true}
+    let next=a.removed_mj+removed
+    if a.events>=THERMAL_LEDGER_LIMIT.to_u64() || next< -THERMAL_LEDGER_LIMIT || next>THERMAL_LEDGER_LIMIT {return false}
+    a.entries=move keep;a.removed_mj=next;a.events+=1
+    true
+}
+@derive(std.Json)
+pub struct SeededFragmentHeatReceipt {
+    pub id:str
+    pub temperature_mc:i64
+    pub energy_mj:i64
+    pub capacity_mj_k:i64
+}
+pub fn seeded_fragment_heat(s:SeededSession,id:u64)->Option<SeededFragmentHeatReceipt> {
+    if !s.world.metric_heat {return .None}
+    for f in s.fragments.pieces {
+        if f.id!=id {continue}
+        let cp=fragment_heat_capacity_num(f,vloodx.materials.defaults())
+        if cp<=0 {return .None}
+        let e=fragment_heat_at(s.fragment_heat,id)
+        return .Some(SeededFragmentHeatReceipt{id:"$id",temperature_mc:20000+e*4096*1000/cp,energy_mj:e,capacity_mj_k:cp/4096})
+    }
+    .None
+}
+pub fn seeded_fragment_apply_heat(mut s:SeededSession,id:u64,delta_mj:i64)->bool {
+    if !s.world.metric_heat || s.world.dirty_version>=9223372036854775807 || delta_mj< -METRIC_HEAT_CELL_BOUND || delta_mj>METRIC_HEAT_CELL_BOUND {return false}
+    for f in s.fragments.pieces {
+        if f.id!=id {continue}
+        if !fragment_resident(s.world,f) {return false}
+        if delta_mj==0 {return true}
+        let next=fragment_heat_at(s.fragment_heat,id)+delta_mj
+        let input=s.fragment_heat.external_mj+delta_mj
+        if input< -THERMAL_LEDGER_LIMIT || input>THERMAL_LEDGER_LIMIT || s.fragment_heat.events>=THERMAL_LEDGER_LIMIT.to_u64() || !fragment_heat_admitted(f,next,vloodx.materials.defaults()) {return false}
+        fragment_heat_set(mut s.fragment_heat,id,next)
+        s.fragment_heat.external_mj=input;s.fragment_heat.events+=1
+        if s.liquid.is_some() {
+            let .Some(p)=move s.liquid else {s.liquid=.None;return false}
+            s.liquid=.None
+            if p.thermal.is_none() && liquid_resident(s,p.bounds) && liquid_fragment_in_patch(p.bounds,f) {
+                p.thermal=.Some(SeededLiquidThermalState{energy_mj:Vec.filled(p.roots.len()*8,0i64),external_mj:0,last_tick:vloodx.particle_fluid.physical_tick(p.fluid),contacts:0})
+            }
+            s.liquid=.Some(move p)
+        }
+        s.world.dirty_version+=1;s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
+        return true
+    }
+    false
+}
+@derive(std.Json)
+pub struct SeededFragmentHeatStats {
+    pub live_entries:u64
+    pub total_mj:str
+    pub from_cells_mj:str
+    pub external_mj:str
+    pub removed_mj:str
+    pub residual_mj:str
+}
+pub fn seeded_fragment_heat_stats(s:SeededSession)->Option<SeededFragmentHeatStats> {
+    if !s.world.metric_heat {return .None}
+    let a=s.fragment_heat;let total=fragment_heat_total(a)
+    .Some(SeededFragmentHeatStats{live_entries:a.entries.len(),total_mj:"$total",from_cells_mj:"${a.from_cells_mj}",external_mj:"${a.external_mj}",removed_mj:"${a.removed_mj}",residual_mj:"${total-a.from_cells_mj-a.external_mj+a.removed_mj}"})
+}
+
+test "metric hot dry fragments preserve signed enthalpy through subdivision gravity and region travel" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    assert seeded_session_enable_metric_heat(mut s)
+    assert seeded_session_put(mut s,7,7,10,1) && seeded_session_put(mut s,9,7,10,1)
+    let .Some(a)=get(s.world,7,7,10) else {assert false;return}
+    let .Some(b)=get(s.world,9,7,10) else {assert false;return}
+    assert seeded_session_metric_heat_add(mut s,7,7,10,5332500003)
+    assert seeded_session_metric_heat_add(mut s,9,7,10,-2666250003)
+    assert seeded_fragment_break(mut s,7,7,10,a.id,1.0,0.0,0.0)
+    assert seeded_fragment_break(mut s,9,7,10,b.id,-1.0,0.0,0.0)
+    let .Some(heat)=seeded_fragment_heat_stats(s) else {assert false;return}
+    assert heat.live_entries==16 && heat.total_mj=="2666250000" && heat.residual_mj=="0"
+    let .Some(first)=seeded_fragment(s,0) else {assert false;return}
+    let .Some(cold)=seeded_fragment(s,8) else {assert false;return}
+    assert seeded_fragment_break(mut s,0,0,0,first.id,1.0,0.0,0.0)
+    assert seeded_fragment_break(mut s,0,0,0,cold.id,-1.0,0.0,0.0)
+    let .Some(after)=seeded_fragment_heat_stats(s) else {assert false;return}
+    assert after.total_mj==heat.total_mj && after.live_entries==30 && fragment_heat_valid(s)
+    let .Some(total)=seeded_combined_heat(s) else {assert false;return}
+    assert total.solid_mj=="2666250000" && total.total_mj=="2666250000" && total.solid_removed_mj=="0" && total.residual_mj=="0"
+    for _ in 0..12 {assert seeded_fragment_step(mut s,.None)}
+    let .Some(checkpoint)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(checkpoint.clone()) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(checkpoint)
+    let .Some(plan)=seeded_session_prepare(copy,RegionBounds{x0:1,y0:0,z0:0,x1:1,y1:0,z1:0}) else {assert false;return}
+    let .Some(evicted)=seeded_session_switch(mut copy,RegionBounds{x0:1,y0:0,z0:0,x1:1,y1:0,z1:0},plan.world_version,plan.tick,plan.token,[]) else {assert false;return}
+    let .Some(back)=seeded_session_prepare(copy,RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}) else {assert false;return}
+    assert evicted.outgoing.len()==1
+    assert seeded_session_switch(mut copy,RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0},back.world_version,back.tick,back.token,[evicted.outgoing[0].packet.clone()]).is_some()
+    let .Some(r)=seeded_combined_heat(copy) else {assert false;return}
+    assert r.total_mj==total.total_mj && r.residual_mj=="0" && fragment_heat_valid(copy)
+}
+
+test "metric collected fragments record exact enthalpy leaving the physical world" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    assert seeded_session_enable_metric_heat(mut s) && seeded_session_put(mut s,3,3,10,1)
+    let .Some(c)=get(s.world,3,3,10) else {assert false;return}
+    assert seeded_session_metric_heat_add(mut s,3,3,10,266625000)
+    assert seeded_fragment_break(mut s,3,3,10,c.id,1.0,0.0,0.0)
+    let .Some(f)=seeded_fragment(s,0) else {assert false;return}
+    let .Some(h)=seeded_fragment_heat(s,f.id) else {assert false;return}
+    assert h.temperature_mc==21000 && h.energy_mj==33328125
+    assert seeded_fragment_apply_heat(mut s,f.id,33328125)
+    assert seeded_fragment_collect_root(mut s,f.id,1.75,1.75,5.25,6.0)==.Some(1)
+    let .Some(total)=seeded_combined_heat(s) else {assert false;return}
+    assert total.total_mj=="0" && total.net_input_mj=="299953125" && total.solid_removed_mj=="299953125" && total.residual_mj=="0"
+    let .Some(checkpoint)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(checkpoint.clone()) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(checkpoint)
+}
+
+test "metric fragment checkpoint rejects orphaned thermal identity and legacy hot break" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    assert seeded_session_put(mut s,3,3,10,1)
+    let .Some(c)=get(s.world,3,3,10) else {assert false;return}
+    assert add_heat(mut s.world,3,3,10,790)
+    let .Some(old)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_fragment_break(mut s,3,3,10,c.id,1.0,0.0,0.0) && seeded_session_save(s)==.Some(old)
+    let .Some(m)=player_fixture() else {assert false;return}
+    assert seeded_session_enable_metric_heat(mut m) && seeded_session_put(mut m,3,3,10,1)
+    let .Some(c)=get(m.world,3,3,10) else {assert false;return}
+    assert seeded_session_metric_heat_add(mut m,3,3,10,266625000)
+    assert seeded_fragment_break(mut m,3,3,10,c.id,1.0,0.0,0.0)
+    let .Some(saved)=seeded_session_save(m) else {assert false;return}
+    let env=try {std.json.decode<CheckpointEnvelope>(saved)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let v=try {std.json.decode<SeededSessionSaveV11>(env.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let row=v.fragment_heat.entries[v.fragment_heat.entries.len()-1]
+    row.id=SEEDED_WATER_BASE-1
+    v.fragment_heat.entries[v.fragment_heat.entries.len()-1]=row
+    let payload=std.json.encode(v)
+    let forged=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
+    assert seeded_session_load(forged).is_none()
+}

@@ -1,0 +1,106 @@
+namespace vloodx.matter
+
+// Native compact octree of matter. An atom block is a numerical material
+// element, not a literal chemical atom. Morton-aligned uniform spans
+// represent 8^level identical material slots without allocating each atom.
+// Moisture and sensible energy are extensive totals, not averaged states.
+pub const ATOM_BLOCK_MAX_LEVEL:u64=10
+pub const ATOM_BLOCK_MAX_SPANS:u64=65536
+@derive(Copy,std.Json)
+pub struct AtomSpan {
+    pub first:u64
+    pub level:u64
+    pub material:u16
+    pub water_mg:u64
+    pub heat_mj:i64
+}
+@derive(Copy,std.Json)
+pub struct AtomSummary {
+    pub atom_count:u64
+    pub span_count:u64
+    pub matter_atoms:u64
+    pub water_mg:u64
+    pub heat_mj:i64
+    pub dry_mass_kg:f64
+    pub wet_mass_kg:f64
+    pub volume_m3:f64
+}
+pub fn atom_count(level:u64)->u64 {
+    if level>ATOM_BLOCK_MAX_LEVEL {return 0}
+    1u64<<(3*level)
+}
+// An explicit air gas may have its own catalogue material in a compound;
+// material zero is empty space, never mass or retained thermal energy.
+priv fn span_valid(a:AtomSpan,c:vloodx.materials.Catalog)->bool {
+    let n=atom_count(a.level)
+    if n==0 || a.first%n!=0 || a.first>atom_count(ATOM_BLOCK_MAX_LEVEL)-n {return false}
+    if a.material==0 {return a.water_mg==0 && a.heat_mj==0}
+    c.get(a.material).is_some()
+}
+pub fn atom_subdivide(a:AtomSpan,c:vloodx.materials.Catalog)->Option<Vec<AtomSpan>> {
+    if !span_valid(a,c) || a.level==0 {return .None}
+    let children:Vec<AtomSpan>=[]
+    let n=atom_count(a.level-1)
+    // A homogeneous parent's totals are distributed by a deterministic
+    // quotient and remainder. A heterogeneous parent uses its existing
+    // distinct spans, never this homogeneity shortcut.
+    let heat_share=a.heat_mj/8
+    let heat_rest=a.heat_mj%8
+    for i in 0..8 {
+        let extra=if heat_rest>0 && i.to_i64()<heat_rest {1}else if heat_rest<0 && i.to_i64()< -heat_rest {-1}else{0}
+        children.push(AtomSpan{first:a.first+i*n,level:a.level-1,material:a.material,
+            water_mg:a.water_mg/8+if i<a.water_mg%8 {1}else{0},heat_mj:heat_share+extra})
+    }
+    .Some(move children)
+}
+// Exact coverage and material quantities; there is no hidden replacement
+// of mixed components with their mean material. Mass uses SI volume and
+// catalogue density. Limit extensive totals before adding them.
+pub fn atom_summary(level:u64,pitch_um:u64,spans:[AtomSpan],catalog:vloodx.materials.Catalog)->Option<AtomSummary> {
+    let count=atom_count(level)
+    if count==0 || pitch_um==0 || pitch_um>1000000 || spans.len()==0 || spans.len()>ATOM_BLOCK_MAX_SPANS {return .None}
+    let pitch=pitch_um.to_f64()/1000000.0
+    let atom_volume=pitch*pitch*pitch
+    let next=0u64;let matter=0u64;let water=0u64;let heat=0i64;let mass=0.0
+    for a in spans {
+        if !span_valid(a,catalog) || a.first!=next || a.level>level {return .None}
+        let n=atom_count(a.level)
+        if n>count-next || a.water_mg>9223372036854775807-water {return .None}
+        if (a.heat_mj>0 && heat>std.i64.MAX-a.heat_mj) || (a.heat_mj<0 && heat<std.i64.MIN-a.heat_mj) {return .None}
+        next+=n;water+=a.water_mg;heat+=a.heat_mj
+        if a.material!=0 {
+            let .Some(m)=catalog.get(a.material) else {return .None}
+            matter+=n
+            mass+=n.to_f64()*atom_volume*m.density_g_m3.to_f64()/1000.0
+        }
+    }
+    if next!=count {return .None}
+    .Some(AtomSummary{atom_count:count,span_count:spans.len(),matter_atoms:matter,water_mg:water,heat_mj:heat,dry_mass_kg:mass,wet_mass_kg:mass+water.to_f64()/1000000.0,volume_m3:count.to_f64()*atom_volume})
+}
+
+test "atom blocks homogeneous billion-element span and exact subdivision ledger" {
+    let catalog=vloodx.materials.defaults()
+    let larger=AtomSpan{first:0,level:10,material:6,water_mg:17,heat_mj:-19}
+    let .Some(parent)=atom_summary(10,1000,[larger],catalog) else {assert false;return}
+    assert parent.atom_count==1073741824 && parent.span_count==1
+    let .Some(parts)=atom_subdivide(larger,catalog) else {assert false;return}
+    let .Some(after)=atom_summary(10,1000,parts,catalog) else {assert false;return}
+    assert after.atom_count==parent.atom_count && after.water_mg==parent.water_mg && after.heat_mj==parent.heat_mj
+    assert std.f64.abs(after.dry_mass_kg-parent.dry_mass_kg)<0.000001
+}
+test "atom blocks layered ground retains separate material counts and accounting" {
+    let catalog=vloodx.materials.defaults()
+    let a:Vec<AtomSpan>=[]
+    for i in 0..8 {
+        a.push(AtomSpan{first:i*8,level:1,material:if i<2 {1u16}else if i<6 {8u16}else{11u16},water_mg:i,heat_mj:i.to_i64()-3})
+    }
+    let .Some(total)=atom_summary(2,10000,a,catalog) else {assert false;return}
+    let .Some(rock)=catalog.get(1) else {assert false;return}
+    let .Some(soil)=catalog.get(8) else {assert false;return}
+    let .Some(leaf)=catalog.get(11) else {assert false;return}
+    let expected=(16.0*rock.density_g_m3.to_f64()+32.0*soil.density_g_m3.to_f64()+16.0*leaf.density_g_m3.to_f64())*0.000000001
+    assert total.atom_count==64 && total.matter_atoms==64 && total.water_mg==28 && total.heat_mj==4
+    assert std.f64.abs(total.dry_mass_kg-expected)<0.000000001
+    a[3].first=16
+    assert atom_summary(2,10000,a,catalog).is_none()
+}

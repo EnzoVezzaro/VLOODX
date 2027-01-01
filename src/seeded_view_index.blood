@@ -12,11 +12,44 @@ pub struct SeededViewIndex {
     priv height:u64
     priv material:Vec<u8>
     priv ids:Vec<u64>
+    priv moisture:Vec<u32>
+    priv ecology:Vec<u32>
     priv brick_width:u64
     priv brick_depth:u64
     priv empty_bricks:Vec<u8>
     priv empty_chunks:Vec<u8>
+    priv fragments:Vec<SeededViewFragment>
+    priv fragment_bounds:Option<SeededViewFragmentBounds>
+    priv fragment_surfaces:Map<u64,u8>
+    priv angular:Vec<SeededAngularView>
+    priv liquids:Option<SeededWaterOptics>
+    priv vapors:Vec<SeededVaporView>
 }
+@derive(Copy)
+pub struct SeededViewFragment {
+    pub piece:SeededFragment
+    pub resident:bool
+    pub lo:vloodx.contact3d.Vec3
+    pub hi:vloodx.contact3d.Vec3
+}
+@derive(Copy)
+pub struct SeededViewFragmentBounds {
+    pub lo:vloodx.contact3d.Vec3
+    pub hi:vloodx.contact3d.Vec3
+}
+pub fn seeded_view_fragment(s:SeededSession,i:u64)->Option<SeededViewFragment> {
+    let .Some(f)=seeded_fragment(s,i) else {return .None}
+    let edge=seeded_fragment_edge(f)
+    .Some(SeededViewFragment{piece:f,resident:seeded_fragment_visible(s,i).is_some(),
+        lo:vloodx.contact3d.v(f.x,f.y,f.z),hi:vloodx.contact3d.v(f.x+edge,f.y+edge,f.z+edge)})
+}
+pub fn seeded_view_fragment_at(index:SeededViewIndex,i:u64)->Option<SeededViewFragment> {
+    if i>=index.fragments.len() {return .None}
+    .Some(index.fragments[i])
+}
+pub fn seeded_view_fragment_bounds(index:SeededViewIndex)->Option<SeededViewFragmentBounds> {index.fragment_bounds}
+pub fn seeded_view_clod_surface(index:SeededViewIndex,id:u64)->u8 {index.fragment_surfaces.get(id) ?? 0}
+
 @derive(Copy)
 pub struct SeededViewCell {pub material:u8,pub id:u64}
 pub fn seeded_view_index(s:SeededSession)->Option<SeededViewIndex> {seeded_view_index_with_bricks(s,false)}
@@ -31,6 +64,8 @@ pub fn seeded_view_index_with_hierarchy(s:SeededSession,certify:bool,coarse:bool
     if count==0 || count>CHECKPOINT_CELLS {return .None}
     let material:Vec<u8>=Vec.filled(count,255u8)
     let ids:Vec<u64>=Vec.filled(count,0u64)
+    let moisture:Vec<u32>=Vec.filled(count,0u32)
+    let ecology:Vec<u32>=Vec.filled(count,0u32)
     for cz in b.z0..b.z1+1 {for cy in b.y0..b.y1+1 {for cx in b.x0..b.x1+1 {
         let key=(cz*s.world.chunks_y+cy)*s.world.chunks_x+cx
         if s.world.paged.contains(key) {continue}
@@ -45,6 +80,7 @@ pub fn seeded_view_index_with_hierarchy(s:SeededSession,certify:bool,coarse:bool
                 for lx in 0..nx {
                     material[start+lx]=c.cells[source+lx].material
                     ids[start+lx]=c.cells[source+lx].id
+                    moisture[start+lx]=c.cells[source+lx].moisture_mg
                 }
             }}
         } else {
@@ -75,7 +111,57 @@ pub fn seeded_view_index_with_hierarchy(s:SeededSession,certify:bool,coarse:bool
             empty_chunks.push(if clear {1u8}else{0u8})
         }}}
     }
-    .Some(SeededViewIndex{x0,y0,z0,width,depth,height,material:move material,ids:move ids,brick_width:bw,brick_depth:bd,empty_bricks:move empty_bricks,empty_chunks:move empty_chunks})
+    if s.liquid is .Some(p) {
+        let cap=seeded_soil_capacity()
+        let held:Map<u64,u64>=Map.new()
+        for row in p.retained {held.insert(row.host,(held.get(row.host) ?? 0)+1)}
+        for row in p.retained {
+            if row.x<x0 || row.y<y0 || row.z<z0 || row.x>=x0+width || row.y>=y0+depth || row.z>=z0+height {continue}
+            let i=((row.z-z0)*depth+row.y-y0)*width+row.x-x0
+            if material[i]==8 && ids[i]==row.host {moisture[i]=std.num.max(moisture[i],(((held.get(row.host) ?? 0)*1000)/std.num.max(1u64,cap)).to_u32())}
+        }
+    }
+    for e in s.ecology.records {
+        if e.detached || e.x<x0 || e.y<y0 || e.z<z0 || e.x>=x0+width || e.y>=y0+depth || e.z>=z0+height {continue}
+        let i=((e.z-z0)*depth+e.y-y0)*width+e.x-x0
+        if material[i]!=8 || ids[i]!=e.id {continue}
+        ecology[i]=e.depression_um.to_u32()|(if e.burning {65536u32}else{0u32})|(if e.char_mg>0 {131072u32}else{0u32})
+    }
+    let fragments:Vec<SeededViewFragment>=[]
+    let fragment_surfaces:Map<u64,u8>=Map.new()
+    let fragment_bounds:Option<SeededViewFragmentBounds>=.None
+    for i in 0..seeded_fragment_count(s) {
+        let .Some(f)=seeded_view_fragment(s,i) else {return .None}
+        if fragment_bounds is .Some(b) {
+            fragment_bounds=.Some(SeededViewFragmentBounds{
+                lo:vloodx.contact3d.v(std.num.min(b.lo.x,f.lo.x),std.num.min(b.lo.y,f.lo.y),std.num.min(b.lo.z,f.lo.z)),
+                hi:vloodx.contact3d.v(std.num.max(b.hi.x,f.hi.x),std.num.max(b.hi.y,f.hi.y),std.num.max(b.hi.z,f.hi.z))})
+        }else{fragment_bounds=.Some(SeededViewFragmentBounds{lo:f.lo,hi:f.hi})}
+        if f.piece.surface_units.is_some() {fragment_surfaces.insert(f.piece.id,seeded_clod_surface_visual(s,f.piece.id))}
+        fragments.push(f)
+    }
+    let liquids=seeded_water_optics(s)
+    if seeded_liquid_count(s)>0 && liquids.is_none() {return .None}
+    if liquids is .Some(a) {
+        for z in a.z0..a.z0+a.height {for y in a.y0..a.y0+a.depth {for x in a.x0..a.x0+a.width {
+            let i=((z-a.z0)*a.depth+y-a.y0)*a.width+x-a.x0
+            if a.offsets[i]==a.offsets[i+1] {continue}
+            // No air certificate may skip a real small water voxel.
+            if x>=x0 && y>=y0 && z>=z0 && x<x0+width && y<y0+depth && z<z0+height {
+                if certify && (x-x0)/4<bw && (y-y0)/4<bd && (z-z0)/4<bh {
+                    empty_bricks[(((z-z0)/4)*bd+(y-y0)/4)*bw+(x-x0)/4]=0
+                }
+                if coarse && (x-x0)/16<bw/4 && (y-y0)/16<bd/4 && (z-z0)/16<bh/4 {
+                    empty_chunks[(((z-z0)/16)*(bd/4)+(y-y0)/16)*(bw/4)+(x-x0)/16]=0
+                }
+            }
+        }}}
+    }
+    let angular:Vec<SeededAngularView>=[]
+    for i in 0..seeded_angular_count(s) {if seeded_angular_view(s,i) is .Some(q) {angular.push(q)}}
+    let vapors:Vec<SeededVaporView>=[]
+    for i in 0..seeded_vapor_count(s) {if seeded_vapor_view(s,i) is .Some(q) {vapors.push(q)}}
+    .Some(SeededViewIndex{x0,y0,z0,width,depth,height,material:move material,ids:move ids,moisture:move moisture,ecology:move ecology,brick_width:bw,brick_depth:bd,empty_bricks:move empty_bricks,empty_chunks:move empty_chunks,fragments:move fragments,fragment_bounds,fragment_surfaces:move fragment_surfaces,angular:move angular,liquids:move liquids,vapors:move vapors})
 }
 pub fn seeded_view_cell(index:SeededViewIndex,x:u64,y:u64,z:u64)->Option<SeededViewCell> {
     if x<index.x0 || y<index.y0 || z<index.z0 || x>=index.x0+index.width || y>=index.y0+index.depth || z>=index.z0+index.height {return .None}
@@ -178,4 +264,120 @@ test "native seeded optical shell includes every diagonal entry without modifyin
         assert ids.contains(c.id)==exposed
     }}}
     assert seeded_session_save(s)==.Some(before)
+}
+
+@derive(Copy)
+pub struct SeededViewSurface {pub moisture_mg:u32,pub depression_m:f64,pub burning:bool,pub charred:bool}
+pub fn seeded_view_surface(index:SeededViewIndex,x:u64,y:u64,z:u64,id:u64)->Option<SeededViewSurface> {
+    if x<index.x0 || y<index.y0 || z<index.z0 || x>=index.x0+index.width || y>=index.y0+index.depth || z>=index.z0+index.height {return .None}
+    let i=((z-index.z0)*index.depth+y-index.y0)*index.width+x-index.x0
+    if index.material[i]!=8 || index.ids[i]!=id {return .None}
+    let e=index.ecology[i]
+    .Some(SeededViewSurface{moisture_mg:index.moisture[i],depression_m:(e&65535).to_f64()/1000000.0,burning:e&65536!=0,charred:e&131072!=0})
+}
+
+// Compact frame-local CSR rather than a hash/heap allocation per
+// intersected cell. Original parcel order and every metric box are retained.
+priv struct SeededWaterOptics {
+    x0:u64
+    y0:u64
+    z0:u64
+    width:u64
+    depth:u64
+    height:u64
+    offsets:Vec<u64>
+    refs:Vec<u64>
+    parcels:Vec<SeededLiquidVoxel>
+    tops:Vec<f64>
+}
+priv fn liquid_box_cells(s:SeededSession,q:SeededLiquidVoxel)->[u64;6] {
+    [std.num.max(0.0,q.lo.x*2.0).floor().to_u64(),std.num.max(0.0,q.lo.y*2.0).floor().to_u64(),std.num.max(0.0,q.lo.z*2.0).floor().to_u64(),
+    std.num.min(s.world.width.to_f64(),(q.hi.x*2.0).ceil()).to_u64(),std.num.min(s.world.depth.to_f64(),(q.hi.y*2.0).ceil()).to_u64(),std.num.min(s.world.height.to_f64(),(q.hi.z*2.0).ceil()).to_u64()]
+}
+priv fn seeded_water_optics(s:SeededSession)->Option<SeededWaterOptics> {
+    let n=seeded_water_view_count(s)
+    if n==0 {return .None}
+    let parcels:Vec<SeededLiquidVoxel>=Vec.with_capacity(n)
+    let boxes:Vec<[u64;6]>=Vec.with_capacity(n)
+    let x0=s.world.width;let y0=s.world.depth;let z0=s.world.height
+    let x1=0u64;let y1=0u64;let z1=0u64
+    for i in 0..n {
+        let .Some(q)=seeded_water_view_voxel(s,i) else {return .None}
+        let b=liquid_box_cells(s,q)
+        x0=std.num.min(x0,b[0]);y0=std.num.min(y0,b[1]);z0=std.num.min(z0,b[2])
+        x1=std.num.max(x1,b[3]);y1=std.num.max(y1,b[4]);z1=std.num.max(z1,b[5])
+        parcels.push(q);boxes.push(b)
+    }
+    let w=x1-x0;let d=y1-y0;let h=z1-z0
+    if w==0 || d==0 || h==0 || w*d*h>CHECKPOINT_CELLS {return .None}
+    let offsets:Vec<u64>=Vec.filled(w*d*h+1,0u64)
+    for b in boxes {
+        for z in b[2]..b[5] {for y in b[1]..b[4] {for x in b[0]..b[3] {
+            offsets[((z-z0)*d+y-y0)*w+x-x0+1]+=1
+        }}}
+    }
+    for i in 1..offsets.len() {offsets[i]+=offsets[i-1]}
+    let refs:Vec<u64>=Vec.filled(offsets[offsets.len()-1],0u64)
+    let cursor=offsets.clone()
+    let tops:Vec<f64>=Vec.filled(w*d*4,-1.0)
+    for i in 0..n {
+        let b=boxes[i];let parcel=parcels[i]
+        for z in b[2]..b[5] {for y in b[1]..b[4] {for x in b[0]..b[3] {
+            let at=((z-z0)*d+y-y0)*w+x-x0
+            refs[cursor[at]]=i;cursor[at]+=1
+        }}}
+        if parcel.material!=3 {continue}
+        let ax=std.num.max(x0*2,std.num.max(0.0,(parcel.lo.x*4.0).floor()).to_u64())
+        let ay=std.num.max(y0*2,std.num.max(0.0,(parcel.lo.y*4.0).floor()).to_u64())
+        let bx=std.num.min(x1*2,(parcel.hi.x*4.0).ceil().to_u64())
+        let by=std.num.min(y1*2,(parcel.hi.y*4.0).ceil().to_u64())
+        for y in ay..by {for x in ax..bx {
+            let j=(y-y0*2)*w*2+x-x0*2
+            tops[j]=std.num.max(tops[j],parcel.hi.z)
+        }}
+    }
+    .Some(SeededWaterOptics{x0,y0,z0,width:w,depth:d,height:h,offsets:move offsets,refs:move refs,parcels:move parcels,tops:move tops})
+}
+priv fn liquid_optics_index(a:SeededWaterOptics,x:u64,y:u64,z:u64)->Option<u64> {
+    if x<a.x0 || y<a.y0 || z<a.z0 || x>=a.x0+a.width || y>=a.y0+a.depth || z>=a.z0+a.height {return .None}
+    .Some(((z-a.z0)*a.depth+y-a.y0)*a.width+x-a.x0)
+}
+pub fn seeded_view_liquid_count(index:SeededViewIndex,x:u64,y:u64,z:u64)->u64 {
+    let .Some(a)=index.liquids else {return 0}
+    let .Some(i)=liquid_optics_index(a,x,y,z) else {return 0}
+    a.offsets[i+1]-a.offsets[i]
+}
+pub fn seeded_view_liquid_at(index:SeededViewIndex,x:u64,y:u64,z:u64,i:u64)->Option<SeededLiquidVoxel> {
+    let .Some(a)=index.liquids else {return .None}
+    let .Some(j)=liquid_optics_index(a,x,y,z) else {return .None}
+    if i>=a.offsets[j+1]-a.offsets[j] {return .None}
+    .Some(a.parcels[a.refs[a.offsets[j]+i]])
+}
+pub fn seeded_view_liquid_eye(index:SeededViewIndex,x:f64,y:f64,z:f64)->bool {
+    if x<0.0 || y<0.0 || z<0.0 {return false}
+    let .Some(a)=index.liquids else {return false}
+    let .Some(j)=liquid_optics_index(a,(2.0*x).floor().to_u64(),(2.0*y).floor().to_u64(),(2.0*z).floor().to_u64()) else {return false}
+    for i in a.offsets[j]..a.offsets[j+1] {
+        let b=a.parcels[a.refs[i]]
+        if b.material==3 && b.resident && x>=b.lo.x && x<b.hi.x && y>=b.lo.y && y<b.hi.y && z>=b.lo.z && z<b.hi.z {return true}
+    }
+    false
+}
+pub fn seeded_view_water_top(index:SeededViewIndex,x:i64,y:i64)->f64 {
+    let .Some(a)=index.liquids else {return -1.0}
+    let ax=(a.x0*2).to_i64();let ay=(a.y0*2).to_i64()
+    if x<ax || y<ay || x>=ax+(a.width*2).to_i64() || y>=ay+(a.depth*2).to_i64() {return -1.0}
+    a.tops[(y-ay).to_u64()*a.width*2+(x-ax).to_u64()]
+}
+
+
+pub fn seeded_view_vapor_count(index:SeededViewIndex)->u64 {index.vapors.len()}
+pub fn seeded_view_vapor_at(index:SeededViewIndex,i:u64)->Option<SeededVaporView> {
+    if i>=index.vapors.len() {return .None}
+    .Some(index.vapors[i])
+}
+
+pub fn seeded_view_angular_at(index:SeededViewIndex,i:u64)->Option<SeededAngularView> {
+    if i>=index.angular.len() {return .None}
+    .Some(index.angular[i])
 }

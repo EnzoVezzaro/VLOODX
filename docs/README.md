@@ -1,6 +1,6 @@
 # Vloodx guide
 
-Start at [installation and SDK integration](INTEGRATE.md) or the [published pre-alpha releases](https://github.com/EnzoVezzaro/vloodx/releases). Use the v0.8.1 release assets when available; discover installed capabilities instead of assuming older versions match development source. Matter Lab is optional developer testing, not the engine itself. Discover native SDK/MCP capabilities on your installed binary instead of assuming every development-source feature is present.
+Start at [installation and SDK integration](INTEGRATE.md) or the [published pre-alpha releases](https://github.com/EnzoVezzaro/vloodx/releases). Use the v0.8.2 release assets when available; discover installed capabilities instead of assuming older versions match development source. Matter Lab is optional developer testing, not the engine itself. Discover native SDK/MCP capabilities on your installed binary instead of assuming every development-source feature is present.
 
 | Topic | Guide |
 |---|---|
@@ -16,3 +16,5 @@ Start at [installation and SDK integration](INTEGRATE.md) or the [published pre-
 | Branding and release | [Identity](brand/README.md), [Release gates](release/RELEASE-CHECKLIST.md) |
 
 The renderer is an observer of the native simulation. Keep the simulation, renderer and transport contracts explicit; distinguish what has executable evidence from what is planned.
+
+For the game preview, see [Tidefall living matter](TIDEFALL-LIVING-MATTER.md) and the [seeded open-world contract](TIDEFALL-OPEN-WORLD.md). These pages include native receipts and screenshots, plus known limits.

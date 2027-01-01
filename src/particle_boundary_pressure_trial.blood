@@ -1,0 +1,141 @@
+namespace vloodx.particle_fluid
+
+// Bounded research lane. Boundary samples are quadrature points in the
+// displaced solid volume, not additional fluid particles or mass.
+// Inspired by Akinci et al., Versatile Rigid-Fluid Coupling (2012),
+// and Macklin/Müller PBF (2013). Original mass-weighted translation-only
+// density constraints below; no rotation/irregular terrain qualification.
+@derive(Copy)
+priv struct BoundaryTerms {rho:f64,grad:Vec3}
+priv fn boundary_sample(mut t:BoundaryTerms,p:Vec3,q:Vec3,h2:f64,coeff:f64) {
+    let r=minus(p,q);let w=1.0-length2(r)/h2
+    if w<=0.0 {return}
+    t.rho+=coeff*w*w*w
+    t.grad=plus(t.grad,scaled(r,-6.0*coeff*w*w/h2))
+}
+priv fn boundary_box_terms(f:Fluid,p:Vec3,h2:f64,coeff:f64)->BoundaryTerms {
+    let out=BoundaryTerms{rho:0.0,grad:vec(0.0,0.0,0.0)}
+    if p.x>=f.h && p.x<=f.bounds.x-f.h && p.y>=f.h && p.y<=f.bounds.y-f.h && p.z>=f.h && p.z<=f.bounds.z-f.h {return out}
+    let s=f.spacing
+    let nx=(f.bounds.x/s).round().to_i64();let ny=(f.bounds.y/s).round().to_i64();let nz=(f.bounds.z/s).round().to_i64()
+    let a=[((p.x-f.h)/s).floor().to_i64(),((p.y-f.h)/s).floor().to_i64(),((p.z-f.h)/s).floor().to_i64()]
+    let b=[((p.x+f.h)/s).floor().to_i64(),((p.y+f.h)/s).floor().to_i64(),((p.z+f.h)/s).floor().to_i64()]
+    for z in a[2]..b[2]+1 {for y in a[1]..b[1]+1 {for x in a[0]..b[0]+1 {
+        if x>=0 && y>=0 && z>=0 && x<nx && y<ny && z<nz {continue}
+        boundary_sample(mut out,p,vec((x.to_f64()+0.5)*s,(y.to_f64()+0.5)*s,(z.to_f64()+0.5)*s),h2,coeff)
+    }}}
+    out
+}
+priv fn boundary_cube_terms(f:Fluid,p:Vec3,c:vloodx.contact3d.CubeBody,h2:f64,coeff:f64)->BoundaryTerms {
+    let out=BoundaryTerms{rho:0.0,grad:vec(0.0,0.0,0.0)}
+    let r=c.body.radius;let b=c.body.position
+    if std.f64.abs(p.x-b.x)>r+f.h || std.f64.abs(p.y-b.y)>r+f.h || std.f64.abs(p.z-b.z)>r+f.h {return out}
+    let s=f.spacing
+    let n=(2.0*r/s).round().to_u64()
+    let lo=vec(b.x-r,b.y-r,b.z-r)
+    for z in 0..n {for y in 0..n {for x in 0..n {
+        boundary_sample(mut out,p,vec(lo.x+(x.to_f64()+0.5)*s,lo.y+(y.to_f64()+0.5)*s,lo.z+(z.to_f64()+0.5)*s),h2,coeff)
+    }}}
+    out
+}
+// All constraints read one geometry. The cube translation Jacobian is
+// minus the sum of gradients from its volume samples. Normalizing inverse
+// weights by a fluid parcel mass gives the body/parcel mass ratio.
+priv fn project_boundary_trial(mut f:Fluid,mut cube:vloodx.contact3d.CubeBody,near:NeighborGraph)->f64 {
+    let n=f.positions.len()
+    let h2=f.h*f.h
+    let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
+    let regular=0.01/h2
+    let self_weight=kernel(f,0.0)
+    let ratio=f.volume*1000.0*cube.body.inv_mass
+    let wall:Vec<Vec3>=Vec.with_capacity(n);let body:Vec<Vec3>=Vec.with_capacity(n)
+    f.jacobi_lambda.clear();f.jacobi_lambda.reserve(n)
+    let comp=0.0
+    for i in 0..n {
+        let p=f.positions[i]
+        let w=boundary_box_terms(f,p,h2,coeff);let c=boundary_cube_terms(f,p,cube,h2,coeff)
+        let rho=self_weight+w.rho+c.rho
+        let grad=plus(w.grad,c.grad);let sum_grad=0.0
+        for k in near.offsets[i]..near.offsets[i+1] {
+            let j=near.indices[k].to_u64()
+            let r=minus(p,f.positions[j]);let q=1.0-length2(r)/h2
+            if q<=0.0 {continue}
+            rho+=coeff*q*q*q
+            let g=scaled(r,-6.0*coeff*q*q/h2)
+            grad=plus(grad,g);sum_grad+=length2(g)
+        }
+        let excess=std.num.max(0.0,rho-1.0);comp+=excess
+        let denom=sum_grad+length2(grad)+ratio*length2(c.grad)+regular
+        f.jacobi_lambda.push(-excess/denom)
+        wall.push(w.grad);body.push(c.grad)
+    }
+    let delta_cube=vec(0.0,0.0,0.0)
+    let greatest=0.0
+    f.jacobi_delta.clear();f.jacobi_delta.reserve(n)
+    for i in 0..n {
+        let lam=f.jacobi_lambda[i]
+        let d=scaled(plus(wall[i],body[i]),lam)
+        delta_cube=plus(delta_cube,scaled(body[i],-lam*ratio))
+        for k in near.offsets[i]..near.offsets[i+1] {
+            let j=near.indices[k].to_u64()
+            let r=minus(f.positions[i],f.positions[j]);let q=1.0-length2(r)/h2
+            if q<=0.0 {continue}
+            let g=scaled(r,-6.0*coeff*q*q/h2)
+            d=plus(d,scaled(g,lam+f.jacobi_lambda[j]))
+        }
+        greatest=std.num.max(greatest,magnitude(d))
+        f.jacobi_delta.push(d)
+    }
+    greatest=std.num.max(greatest,magnitude(delta_cube))
+    // Same limiter for all DOFs preserves reciprocal translation before
+    // the fixed-domain reactions. No independently prescribed buoyancy.
+    let scale=if greatest>0.2*f.spacing {0.2*f.spacing/greatest}else{1.0}
+    for i in 0..n {f.positions[i]=bounded(mut f,plus(f.positions[i],scaled(f.jacobi_delta[i],scale)))}
+    let b=cube.body.position;let r=cube.body.radius
+    cube.body.position=vloodx.contact3d.v(clamp(b.x+delta_cube.x*scale,r,f.bounds.x-r),
+        clamp(b.y+delta_cube.y*scale,r,f.bounds.y-r),clamp(b.z+delta_cube.z*scale,r,f.bounds.z-r))
+    if n==0 {0.0}else{comp/n.to_f64()}
+}
+pub fn step_boundary_pressure_trial(mut f:Fluid,mut cubes:Vec<vloodx.contact3d.CubeBody>,iterations:u64)->bool {
+    if cubes.len()!=1 || f.tick==std.u64.MAX || iterations<1 || iterations>16 || f.positions.len()==0 {return false}
+    let size=2.0*cubes[0].body.radius/f.spacing
+    if std.f64.abs(size-size.round())>0.00000001 || size<1.0 || size>16.0 {return false}
+    for x in [f.bounds.x,f.bounds.y,f.bounds.z] {let q=x/f.spacing;if std.f64.abs(q-q.round())>0.00000001 {return false}}
+    if cubes[0].body.radius*2.0>f.bounds.x || cubes[0].body.radius*2.0>f.bounds.y || cubes[0].body.radius*2.0>f.bounds.z {return false}
+    invalidate_seed_index(mut f);f.region_capture=false
+    let dt=1.0/120.0;let speed_cap=f.spacing*48.0
+    let previous=f.positions.clone();let body_start=cubes[0].body.position
+    for i in 0..f.positions.len() {
+        let v=plus(f.velocities[i],vec(0.0,0.0,-9.81*dt))
+        if length2(v)>speed_cap*speed_cap {f.velocity_clamps+=1}
+        f.positions[i]=bounded(mut f,plus(f.positions[i],scaled(limit(v,speed_cap),dt)))
+    }
+    let near=empty_graph(0)
+    for i in 0..iterations {
+        rebuild_neighbors(f,mut near)
+        let err=project_boundary_trial(mut f,mut cubes[0],near)
+        if i==0 {f.pressure_before=err}
+    }
+    rebuild_neighbors(f,mut near)
+    for i in 0..f.positions.len() {
+        f.velocities[i]=damp_walls(f,f.positions[i],scaled(minus(f.positions[i],previous[i]),1.0/dt))
+    }
+    let bv=cubes[0].body.velocity;let b=cubes[0].body.position
+    cubes[0].body.velocity=vloodx.contact3d.v(bv.x+(b.x-body_start.x)/dt,bv.y+(b.y-body_start.y)/dt,bv.z+(b.z-body_start.z)/dt)
+    f.pressure_after=finish_velocity_rows(mut f,near,false)
+    let old=move f.velocities;f.velocities=move f.velocity_scratch;f.velocity_scratch=move old
+    if couple_cubes(mut f,mut cubes).is_none() {return false}
+    f.tick+=1
+    true
+}
+
+test "boundary volume quadrature fills missing support without adding liquid mass" {
+    let .Some(f)=new(vec(1.2,1.2,1.6),0.1) else {assert false;return}
+    let h2=f.h*f.h;let coeff=315.0*f.volume/(64.0*3.141592653589793*f.h*f.h*f.h)
+    let mid=boundary_box_terms(f,vec(0.55,0.55,0.55),h2,coeff)
+    let wall=boundary_box_terms(f,vec(0.55,0.55,0.05),h2,coeff)
+    let corner=boundary_box_terms(f,vec(0.05,0.05,0.05),h2,coeff)
+    assert mid.rho==0.0 && wall.rho>0.0 && corner.rho>wall.rho
+    assert wall.grad.z<0.0 && corner.grad.x<0.0 && corner.grad.y<0.0 && corner.grad.z<0.0
+    assert count(f)==0 && stats(f).mass_kg==0.0
+}

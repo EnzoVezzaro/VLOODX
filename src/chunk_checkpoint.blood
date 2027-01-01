@@ -4,6 +4,7 @@ namespace vloodx.chunks
 // Coordinates and cells are canonical; active indexes are rebuilt, not saved
 // as implementation-specific slots. Host applications store the returned JSON.
 pub const CHECKPOINT_SCHEMA:u64=4
+pub const METRIC_CHECKPOINT_SCHEMA:u64=5
 pub const CHECKPOINT_CHUNKS:u64=256
 pub const CHECKPOINT_CELLS:u64=65536
 pub const CHECKPOINT_BYTES:u64=16777216
@@ -89,7 +90,7 @@ priv fn checkpoint_snapshot(w:World)->Option<Checkpoint> {
         let .Some(page)=w.paged.get_view(key) else {return .None}
         pages.push(PageReservation{key,sha256:page.sha256.clone(),occupied:page.occupied,heat_mj:page.heat_mj,moisture_mg:page.moisture_mg})
     }
-    .Some(Checkpoint{version:CHECKPOINT_SCHEMA,width:w.width,depth:w.depth,height:w.height,max_chunks:w.max_chunks,dirty:w.dirty_version,tick:w.tick,next_id:w.next_id,last_moves:w.last_moves,scanned:w.scanned,active_cells:move active,chunks:move records,pages:move pages,
+    .Some(Checkpoint{version:if w.metric_heat {METRIC_CHECKPOINT_SCHEMA}else{CHECKPOINT_SCHEMA},width:w.width,depth:w.depth,height:w.height,max_chunks:w.max_chunks,dirty:w.dirty_version,tick:w.tick,next_id:w.next_id,last_moves:w.last_moves,scanned:w.scanned,active_cells:move active,chunks:move records,pages:move pages,
         heat_input_mj:w.heat_input_mj,heat_removed_mj:w.heat_removed_mj,moisture_added_mg:w.moisture_added_mg,
         moisture_removed_mg:w.moisture_removed_mg,thermal_steps:w.thermal_steps,thermal_pairs:w.thermal_pairs,thermal_elapsed_ms:w.thermal_elapsed_ms,window:w.window})
 }
@@ -153,7 +154,7 @@ priv fn load_checkpoint_for_seeded(text:str,recipe:Option<TerrainRecipe>)->Optio
     checkpoint_load_data(p,recipe)
 }
 priv fn checkpoint_load_data(p:Checkpoint,recipe:Option<TerrainRecipe>)->Option<World> {
-    if (p.version!=1 && p.version!=2 && p.version!=3 && p.version!=CHECKPOINT_SCHEMA) || (p.version==1 && p.pages.len()!=0) || p.pages.len()>MAX_PAGES || p.chunks.len()>CHECKPOINT_CHUNKS || p.chunks.len()>p.max_chunks || p.active_cells.len()>CHECKPOINT_CELLS || p.next_id<1 || p.dirty>9223372036854775807 || p.last_moves>p.scanned {return .None}
+    if (p.version!=1 && p.version!=2 && p.version!=3 && p.version!=CHECKPOINT_SCHEMA && p.version!=METRIC_CHECKPOINT_SCHEMA) || (p.version==1 && p.pages.len()!=0) || p.pages.len()>MAX_PAGES || p.chunks.len()>CHECKPOINT_CHUNKS || p.chunks.len()>p.max_chunks || p.active_cells.len()>CHECKPOINT_CELLS || p.next_id<1 || p.dirty>9223372036854775807 || p.last_moves>p.scanned {return .None}
     if recipe is .Some(r) {
         if p.max_chunks<1 || p.max_chunks>16 || p.chunks.len()>16 ||
             p.width!=r.width || p.depth!=r.depth || p.height!=r.height || p.window.is_none() {return .None}
@@ -165,7 +166,8 @@ priv fn checkpoint_load_data(p:Checkpoint,recipe:Option<TerrainRecipe>)->Option<
     if p.version<4 && p.window.is_some() {return .None}
     if p.window is .Some(b) {if !valid_region(w,b) {return .None}}
     w.window=p.window
-    let table=parcel_table()
+    w.metric_heat=p.version==METRIC_CHECKPOINT_SCHEMA
+    let table=parcel_table_mode(w.metric_heat)
     let resident_heat:i64=0
     let resident_moisture:u64=0
     let ids:Map<u64,bool>=Map.new()
@@ -194,6 +196,7 @@ priv fn checkpoint_load_data(p:Checkpoint,recipe:Option<TerrainRecipe>)->Option<
             if !in_bounds(w,x,y,z) {return .None}
             ids.insert(c.id,true)
             chunk.cells[r.index]=c
+            if w.metric_heat && c.heat_mj!=0 {chunk.heat_nonzero+=1}
             chunk.occupied+=1
             total+=1
             resident_heat+=c.heat_mj
@@ -235,9 +238,11 @@ priv fn checkpoint_load_data(p:Checkpoint,recipe:Option<TerrainRecipe>)->Option<
             std.bytes.of_str(page.sha256).len()!=64 || !std.enc.is_lower_hex(page.sha256) || hashes.contains(page.sha256) {return .None}
         let (x,y,z)=local_coordinates(w,page.key,0)
         let capacity=std.num.min(16,w.width-x)*std.num.min(16,w.depth-y)*std.num.min(16,w.height-z)
-        if page.occupied>capacity || page.heat_mj< -1000000*page.occupied.to_i64() || page.heat_mj>1000000*page.occupied.to_i64() || page.moisture_mg>1000*page.occupied || (p.version<3 && (page.heat_mj!=0 || page.moisture_mg!=0)) {return .None}
+        let bound=if w.metric_heat {METRIC_HEAT_CELL_BOUND}else{1000000}
+        if page.occupied>capacity || page.heat_mj< -bound*page.occupied.to_i64() || page.heat_mj>bound*page.occupied.to_i64() || page.moisture_mg>1000*page.occupied || (p.version<3 && (page.heat_mj!=0 || page.moisture_mg!=0)) {return .None}
         first_page=false;last_page=page.key
         paged_total+=page.occupied
+        if w.metric_heat && (page.heat_mj>0 && paged_heat>THERMAL_LEDGER_LIMIT-page.heat_mj || page.heat_mj<0 && paged_heat< -THERMAL_LEDGER_LIMIT-page.heat_mj) {return .None}
         paged_heat+=page.heat_mj
         paged_moisture+=page.moisture_mg
         hashes.insert(page.sha256.clone(),true)

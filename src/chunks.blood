@@ -18,6 +18,7 @@ priv fn empty_cell()->Cell { Cell { id:0,material:0,moved_tick:0 } }
 
 priv struct Chunk {
     priv cells:Vec<Cell>
+    priv heat_nonzero:u64=0
     priv occupied:u64
     priv dirty_version:u64
     priv state:u8
@@ -52,6 +53,7 @@ pub struct World {
     priv paged:Map<u64,PageMeta>
     priv paged_occupied:u64
     priv window:Option<RegionBounds>
+    priv metric_heat:bool
     priv heat_resident_mj:i64
     priv heat_paged_mj:i64
     priv heat_input_mj:i64
@@ -87,7 +89,7 @@ pub fn new(width:u64,depth:u64,height:u64,max_chunks:u64)->Option<World> {
     let cz=(height+15)/16
     if cx*cy*cz>281474976710656 { return .None }
     .Some(World { width,depth,height,chunks_x:cx,chunks_y:cy,chunks_z:cz,chunks:Map.new(),paged:Map.new(),paged_occupied:0,window:.None,
-        heat_resident_mj:0,heat_paged_mj:0,heat_input_mj:0,heat_removed_mj:0,
+        metric_heat:false,heat_resident_mj:0,heat_paged_mj:0,heat_input_mj:0,heat_removed_mj:0,
         moisture_resident_mg:0,moisture_paged_mg:0,moisture_added_mg:0,moisture_removed_mg:0,
         thermal_steps:0,thermal_pairs:0,thermal_elapsed_ms:0,
         active_keys:[],active_slots:Map.new(),active_cells:[],active_cell_slots:Map.new(),max_chunks,occupied:0,active_chunks:0,dirty_version:0,tick:0,next_id:1,last_moves:0,scanned:0 })
@@ -164,6 +166,10 @@ priv fn write_cell(mut w:World,x:u64,y:u64,z:u64,cell:Cell)->bool {
     if old.material!=0 && cell.material==0 {
         chunk.occupied-=1
         w.occupied-=1
+    }
+    if w.metric_heat {
+        if old.heat_mj==0 && cell.heat_mj!=0 {chunk.heat_nonzero+=1}
+        if old.heat_mj!=0 && cell.heat_mj==0 {chunk.heat_nonzero-=1}
     }
     w.heat_resident_mj+=cell.heat_mj-old.heat_mj
     w.moisture_resident_mg=w.moisture_resident_mg-old.moisture_mg.to_u64()+cell.moisture_mg.to_u64()
@@ -306,7 +312,11 @@ pub fn sleep(mut w:World,x:u64,y:u64,z:u64)->bool {
 // One deterministic cellular-granular step. Sand cells try downward first,
 // then four diagonals in a tick-alternating order. Settled cells leave the
 // active set and are reactivated by nearby edits or movement.
-pub fn step_granular(mut w:World)->bool {
+pub fn step_granular(mut w:World)->bool {step_granular_blocked(mut w,[])}
+
+// Fragment-covered coarse destinations are not available sand cells.
+// Keep these grains awake so motion resumes when the piece moves away.
+priv fn step_granular_blocked(mut w:World,blocked:Vec<u64>)->bool {
     if w.tick==std.u64.MAX { return false }
     w.tick+=1
     w.last_moves=0
@@ -332,6 +342,7 @@ pub fn step_granular(mut w:World)->bool {
             [x.to_i64(),y.to_i64()+sign,z.to_i64()-1],
             [x.to_i64(),y.to_i64()-sign,z.to_i64()-1]
         ]
+        let fragment_blocked=false
         let moved=for candidate in candidates {
             if candidate[0]<0 || candidate[1]<0 || candidate[2]<0 { continue }
             let dx=candidate[0].to_u64()
@@ -339,10 +350,17 @@ pub fn step_granular(mut w:World)->bool {
             let dz=candidate[2].to_u64()
             let .Some(target)=get(w,dx,dy,dz) else { continue }
             if target.material==0 {
+                let key=linear_key(w,dx,dy,dz)
+                let lo=0u64;let hi=blocked.len()
+                while lo<hi {
+                    let mid=lo+(hi-lo)/2
+                    if blocked[mid]<key {lo=mid+1}else{hi=mid}
+                }
+                if lo<blocked.len() && blocked[lo]==key {fragment_blocked=true;continue}
                 if move_cell(mut w,x,y,z,dx,dy,dz) { w.last_moves+=1; break true }
             }
         } else { false }
-        if !moved { deactivate_cell(mut w,key) }
+        if !moved && !fragment_blocked { deactivate_cell(mut w,key) }
     }
     true
 }

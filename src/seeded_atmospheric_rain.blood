@@ -1,0 +1,133 @@
+namespace vloodx.chunks
+
+// Open-boundary precipitation in the same native water authority.
+// One event is a coarse numerical aggregate of 125 kg distributed over
+// eight distinct top-boundary columns, not a literal 15.625 kg raindrop.
+// The source ledger records it as one external injected root.
+@derive(std.Json)
+pub struct SeededRainReceipt {
+    pub root_id:str
+    pub first_parcel_id:str
+    pub parcels:u64
+    pub mass_kg:f64
+}
+priv fn rain_cell_free(s:SeededSession,x:u64,y:u64,z:u64,player:Option<SeededPlayerState>)->bool {
+    let .Some(c)=get(s.world,x,y,z) else {return false}
+    if c.material!=0 || fragment_cell_overlap(s,x,y,z) || seeded_liquid_overlap_cell(s,x,y,z) {return false}
+    if player is .Some(q) {
+        let lo=x.to_f64()*0.5;let ly=y.to_f64()*0.5;let lz=z.to_f64()*0.5
+        if lo<q.x+0.28 && lo+0.5>q.x-0.28 && ly<q.y+0.28 && ly+0.5>q.y-0.28 && lz<q.z+1.8 && lz+0.5>q.z {return false}
+    }
+    true
+}
+pub fn seeded_liquid_patch_rain(mut s:SeededSession)->Option<SeededRainReceipt> {
+    seeded_liquid_patch_rain_player(mut s,.None)
+}
+pub fn seeded_liquid_patch_rain_player(mut s:SeededSession,player:Option<SeededPlayerState>)->Option<SeededRainReceipt> {
+    let .Some(p)=s.liquid else {return .None}
+    let b=p.bounds
+    if !liquid_resident(s,b) || p.roots.len()>=512 || s.world.next_id>=FRAGMENT_BASE || s.world.dirty_version>9223372036854775805u64 {return .None}
+    let x0=b.x0*16;let y0=b.y0*16
+    let x1=std.num.min((b.x1+1)*16,s.world.width);let y1=std.num.min((b.y1+1)*16,s.world.depth)
+    let z=std.num.min((b.z1+1)*16,s.world.height)-1
+    let width=x1-x0;let depth=y1-y0
+    let area=width*depth
+    if area<8 {return .None}
+    let seed=vloodx.particle_fluid.physical_tick(p.fluid)%65521+p.roots.len()*37
+    let columns:Vec<u64>=Vec.with_capacity(8)
+    // One column per disjoint portion of the patch. Stable selection,
+    // no per-frame randomness or collision-volume bypass.
+    for i in 0..8 {
+        let lo=i*area/8;let hi=(i+1)*area/8
+        let span=hi-lo
+        let selected=false
+        for j in 0..span {
+            let k=lo+(seed+j+i*17)%span
+            if rain_cell_free(s,x0+k%width,y0+k/width,z,player) {columns.push(k);selected=true;break}
+        }
+        if !selected {return .None}
+    }
+    let ax=x0+columns[0]%width;let ay=y0+columns[0]/width
+    let .Some(staged)=seeded_stage_copy(s.world) else {return .None}
+    if !put(mut staged,ax,ay,z,3) {return .None}
+    let .Some(root)=get(staged,ax,ay,z) else {return .None}
+    if !erase(mut staged,ax,ay,z) || staged.occupied!=s.world.occupied {return .None}
+    let .Some(f)=vloodx.particle_fluid.restore_checkpoint(vloodx.particle_fluid.checkpoint(p.fluid)) else {return .None}
+    for k in columns {
+        let px=(x0+k%width-b.x0*16).to_f64()*0.5+0.25
+        let py=(y0+k/width-b.y0*16).to_f64()*0.5+0.25
+        let pz=(z-b.z0*16).to_f64()*0.5+0.25
+        if !vloodx.particle_fluid.add(mut f,liquid_vec(px,py,pz),liquid_vec(0.0,0.0,-0.5)) {return .None}
+    }
+    if !liquid_static_clear(s,b,f) {return .None}
+    let roots=p.roots.clone();roots.push(SeededLiquidRoot{id:root.id,x:ax,y:ay,z})
+    let injected=p.injected_roots+1;let reframes=p.reframes
+    let thermal=liquid_thermal_copy(p,roots.len()*8);let ice=p.ice.clone();let vapor=p.vapor.clone()
+    let active=p.active.clone();let retained=p.retained.clone();let credits=p.credits.clone();let wet_tick=p.wet_tick
+    let first=SEEDED_WATER_BASE+p.roots.len()*8+1
+    for i in 0..8 {active.push(SeededWaterIdentity{id:first+i,root:root.id})}
+    // The same admission as explicit liquid injection, with all eight
+    // distributed positions already validated against actual resident matter.
+    let patch=SeededLiquidPatch{bounds:b,roots:move roots,injected_roots:injected,reframes,active:move active,retained:move retained,credits:move credits,wet_tick,thermal:move thermal,ice:move ice,vapor:move vapor,fluid:move f,solid_mask:[],solid_stamp:[],last_failure:0}
+    let visited:Map<u64,bool>=Map.new()
+    for key in s.visited.keys() {visited.insert(key,true)}
+    let candidate=SeededSession{recipe:s.recipe,gravity_m_s2:s.gravity_m_s2,world:move staged,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_copy(s.fragments),fragment_heat:fragment_heat_copy(s.fragment_heat),fragment_contact_heat:fragment_contact_heat_copy(s.fragment_contact_heat),liquid:.Some(move patch),ecology:ecology_copy(s.ecology),angular:angular_copy(s.angular)}
+    if !liquid_patch_valid(candidate) || seeded_session_save(candidate).is_none() {return .None}
+    s.world=move candidate.world;s.liquid=move candidate.liquid
+    s.rgb_hint=.None;s.rgb_cache=.None;s.rock_idle=.None
+    .Some(SeededRainReceipt{root_id:"${root.id}",first_parcel_id:"$first",parcels:8,mass_kg:125.0})
+}
+
+test "native distributed atmospheric water source falls through actual world and conserves identity" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,1,3) && seeded_liquid_patch_open(mut s,b)
+    let .Some(old)=seeded_session_save(s) else {assert false;return}
+    let .Some(r)=seeded_liquid_patch_rain(mut s) else {assert false;return}
+    assert r.parcels==8 && r.mass_kg==125.0
+    let .Some(w)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert w.mass_kg==250.0 && w.injected_roots==1 && w.parcels==16
+    let bounds:Map<u64,bool>=Map.new()
+    for i in 8..16 {
+        let .Some(q)=seeded_liquid_voxel(s,i) else {assert false;return}
+        let x=((q.lo.x+q.hi.x)).floor().to_u64()
+        let y=((q.lo.y+q.hi.y)).floor().to_u64()
+        bounds.insert(x+y*16,true)
+        assert q.root==(std.num.parse_u64(r.root_id) ?? 0) && (q.lo.z+q.hi.z)*0.5==7.75
+    }
+    assert bounds.len()==8
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(cp) else {assert false;return}
+    for _ in 0..120 {assert seeded_liquid_patch_step(mut s) && seeded_liquid_patch_step(mut copy)}
+    for i in 8..16 {
+        let .Some(q)=seeded_liquid_voxel(s,i) else {assert false;return}
+        assert (q.lo.z+q.hi.z)*0.5<4.0 && q.root==(std.num.parse_u64(r.root_id) ?? 0)
+    }
+    assert seeded_session_save(s)==seeded_session_save(copy)
+    let .Some(w)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert w.mass_kg==250.0
+    let .Some(blocked)=seeded_session_load(old) else {assert false;return}
+    for y in 0..2 {for x in 0..16 {assert seeded_session_put(mut blocked,x,y,15,1)}}
+    let .Some(before)=seeded_session_save(blocked) else {assert false;return}
+    assert seeded_liquid_patch_rain(mut blocked).is_none() && seeded_session_save(blocked)==.Some(before)
+}
+
+test "native rainfall lands on a real roof instead of passing through it" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,7,7,1,3) && seeded_liquid_patch_open(mut s,b)
+    let .Some(r)=seeded_liquid_patch_rain(mut s) else {assert false;return}
+    let .Some(q)=seeded_liquid_voxel(s,8) else {assert false;return}
+    let x=(q.lo.x+q.hi.x).floor().to_u64();let y=(q.lo.y+q.hi.y).floor().to_u64()
+    assert q.id==(std.num.parse_u64(r.first_parcel_id) ?? 0)
+    assert seeded_session_put(mut s,x,y,4,1)
+    for _ in 0..180 {assert seeded_liquid_patch_step(mut s)}
+    let .Some(after)=seeded_liquid_voxel(s,8) else {assert false;return}
+    let center=(after.lo.z+after.hi.z)*0.5
+    assert after.id==q.id && center>=2.5875-0.000001 && center<2.588
+    let .Some(w)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert w.mass_kg==250.0
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(cp) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(cp)
+}

@@ -1,4 +1,8 @@
-# Tidefall · Coral Reach
+# Tidefall · The Living Isles
+
+**[Native open world and presentation audit](desktop/README.md)** — run `./desktop/build.sh` with Blood 0.0.28, then `./Tidefall.command`. The native build uses this checkout directly. The Python instructions below apply only to the reference host.
+
+## Legacy benchmark client
 
 An original first-person benchmark game for Vloodx ABI 1.
 Linux x64 uses v0.8.1. Apple Silicon uses v0.8.0 while Mac packages are
@@ -8,7 +12,7 @@ water. The native SDK owns the blocks, gravity, IDs, projection, picking,
 lighting and raster. A small Blood client controls the player. Python authors
 districts and dispatches input. pygame-ce presents the native pixels and HUD.
 
-## Play
+## Reference host
 
 Use Apple Silicon macOS or x86-64 Linux, Blood 0.0.26 on PATH, Python 3.11+,
 pip, authenticated GitHub CLI, tar and shasum. From this directory run
@@ -16,7 +20,7 @@ pip, authenticated GitHub CLI, tar and shasum. From this directory run
 ```sh
 ./build-controller.sh
 ./sdk.sh python3 -m unittest -v
-./Tidefall.command
+./Tidefall-reference.command
 ```
 
 The launcher builds the local Blood controller if missing, checks the SDK
@@ -57,7 +61,7 @@ Menu and gamepad input use pygame-ce 2.5.9. No physical gamepad is required.
 
 Choose Save journey in the pause menu or press K to write a local save.
 By default, saves live under `~/.local/share/tidefall`. Use
-`./Tidefall.command --save coral.tide` to select a path. Continue journey
+`./Tidefall-reference.command --save coral.tide` to select a path. Continue journey
 resumes the selected archive. Choosing a fresh start with a save present
 uses a separate timestamped path. No autosave on quit. Load trusted local
 archives with the same SDK. Format 2 includes district checkpoints, camera,
@@ -94,9 +98,9 @@ inventory rule and does not represent an engine material conversion.
 ## Benchmark
 
 ```sh
-./Tidefall.command --trace edits.json --frames 60
+./Tidefall-reference.command --trace edits.json --frames 60
 ./sdk.sh python3 traverse.py travel.json
-./Tidefall.command --pacing window.json --frames 240
+./Tidefall-reference.command --pacing window.json --frames 240
 ```
 
 Use a fresh output path. Default 480 × 270 native pixels scale to a
