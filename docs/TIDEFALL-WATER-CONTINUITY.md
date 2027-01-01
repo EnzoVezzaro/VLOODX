@@ -26,3 +26,19 @@ blood test --release -k 'coarse water over an open parcel seam' \
 All six passed on the candidate: retained source IDs, exact 125 kg multiples at admission, actual parcels crossing an open boundary and falling below the original seam, raw shift rejected with byte-identical checkpoint, no overlap against the bank or high wall. Existing water tests cover native thermal, phase, buoyancy, streaming, edits, and save/load. The full Tidefall headless replay runs the actual Blood controller and renderer; the water-fix replay records before/after PPM frames and a mass/tick receipt. The intent is to validate both new and existing behavior before merge; a fixture is not proof of every real-world water scenario.
 
 Reference issue: [#109](https://github.com/EnzoVezzaro/vloodx/issues/109).
+
+## Final local receipt
+
+803/803 native engine tests in release mode; 61/61 Tidefall/controller tests; complete headless replay exited 0. These counts include the six focused native cases and the gameplay tests; do not add them again. The final replay used the native renderer at 960×540 and captured actual world state. Wall timings are a Cloud-host observation, not a performance gain or an M2 FPS measurement.
+
+| Scenario | Result | Timing (whole tick loop, Cloud) |
+|---|---|---|
+| Discovered resident seam | 3,000 kg initial + one 125 kg coarse source = 3,125 kg; 66 original parcels cross; zero unresolved pixels | 174.059 ms / 120 ticks |
+| Shore exit, normal forward + ascent | Player x 32765.71 → 32766.77 m; feet z 140.663 m above 140.0 m bank; zero unresolved pixels; save restores | 82.890 ms / 79 ticks |
+
+[Raw native replay](evidence/water-109/replay.log) also records heat/phase, infiltration, rain, wind, and streamed-seam receipts. The screenshots are game-engine captures, unmodified except lossless conversion from PPM to PNG; the shore camera faces the bank, so the numeric body-position and no-overlap assertions establish the climb.
+
+| Before | After |
+|---|---|
+| ![Water at the initial seam](evidence/water-109/water-fix-seam-before.png) | ![Water flows through admitted seam](evidence/water-109/water-fix-seam-after.png) |
+| ![Swimmer faces the bank](evidence/water-109/water-fix-shore-before.png) | ![Swimmer has cleared the bank](evidence/water-109/water-fix-shore-after.png) |
