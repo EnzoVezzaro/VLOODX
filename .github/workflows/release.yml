@@ -6,6 +6,9 @@ name: Vloodx release
 on:
   push:
     tags: ["v*.*.*"]
+    # One release on the validated main merge, without a manual tag push.
+    branches: [main]
+    paths: ["package.blood"]
   pull_request:
     paths:
       - ".github/workflows/release.yml"
@@ -51,7 +54,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     needs: package
     runs-on: ubuntu-24.04
     permissions:
@@ -66,8 +69,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          if [[ "$TAG" == main ]]; then
+            # This merge-triggered path is deliberately scoped to v0.8.2.
+            ver=$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' package.blood | head -1)
+            if [[ "$ver" != 0.8.2 ]]; then exit 0; fi
+            TAG=v0.8.2
+            test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+            test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$RELEASE_SHA"
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>&1; then
+              echo "$TAG already exists; refusing to replace it."
+              exit 1
+            fi
+            create_tag=1
+          else
+            create_tag=0
+          fi
           notes="docs/release/notes/$TAG.md"
           test -f "$notes"
           cd dist
@@ -78,6 +97,15 @@ jobs:
           cp ../scripts/install.sh install.sh
           title=$(head -1 "../$notes" | sed 's/^# //')
           tail -n +3 "../$notes" > notes.md
+          if [[ "$create_tag" == 1 ]]; then
+            # Atomic ref creation. A retry can resume only the same commit.
+            if existing=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null); then
+              test "$existing" = "$RELEASE_SHA"
+            else
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$RELEASE_SHA" >/dev/null
+            fi
+            test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$RELEASE_SHA"
+          fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
             --title "$title" --notes-file notes.md \
             install.sh "vloodx-$TAG-linux-x64.tar.gz" "vloodx-$TAG-SHA256SUMS.txt"

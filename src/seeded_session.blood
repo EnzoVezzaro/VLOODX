@@ -22,6 +22,7 @@ pub struct SeededSession {
     priv fragment_contact_heat:FragmentContactHeatState
     priv liquid:Option<SeededLiquidPatch>
     priv ecology:EcologyState
+    priv angular:Option<SeededAngularState>=.None
 }
 
 @derive(std.Json)
@@ -195,13 +196,21 @@ priv struct SeededSessionSaveV13 {
     version:u64
     payload_b64:str
 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SeededSessionSaveV14 {version:u64,payload_b64:str,angular:AngularSave}
 pub fn seeded_session_gravity(s:SeededSession)->f64 {s.gravity_m_s2}
 priv fn seeded_gravity_valid(g:f64)->bool {std.f64.is_finite(g) && g>=0.0 && g<=100.0}
 pub fn seeded_session_set_gravity(mut s:SeededSession,g:f64)->bool {
-    if !seeded_gravity_valid(g) {return false}
+    if !seeded_gravity_valid(g) || (s.angular.is_some() && g>25.0) {return false}
     let value=if g==0.0 {0.0}else{g}
     if value==s.gravity_m_s2 {return true}
     if s.world.dirty_version>=9223372036854775807 {return false}
+    if angular_copy(s.angular) is .Some(q) {
+        let a=q
+        if !vloodx.cuboid.oriented_set_gravity(mut a.world,angular_v(0.0,0.0,-value)) {return false}
+        s.angular=.Some(move a)
+    }
     s.gravity_m_s2=value;s.world.dirty_version+=1;s.rock_idle=.None
     true
 }
@@ -209,7 +218,7 @@ priv fn ecology_copy(e:EcologyState)->EcologyState {
     EcologyState{revision:e.revision,records:e.records.clone(),infiltrated_water_mg:e.infiltrated_water_mg,
         water_parcels:e.water_parcels,soil_heat_mj:e.soil_heat_mj,environment_heat_mj:e.environment_heat_mj}
 }
-priv fn seeded_extended(s:SeededSession)->bool {s.fragments.next>1 || s.ecology.revision>0 || s.gravity_m_s2!=9.81 || s.liquid.is_some()}
+priv fn seeded_extended(s:SeededSession)->bool {s.fragments.next>1 || s.ecology.revision>0 || s.gravity_m_s2!=9.81 || s.liquid.is_some() || s.angular.is_some()}
 
 pub fn seeded_session_new(r:TerrainRecipe,b:RegionBounds,max_chunks:u64)->Option<SeededSession> {
     if max_chunks<1 || max_chunks>16 {return .None}
@@ -223,11 +232,13 @@ pub fn seeded_session_new(r:TerrainRecipe,b:RegionBounds,max_chunks:u64)->Option
 
 pub fn seeded_session_get(s:SeededSession,x:u64,y:u64,z:u64)->Option<Cell> {get(s.world,x,y,z)}
 pub fn seeded_session_put(mut s:SeededSession,x:u64,y:u64,z:u64,material:u8)->bool {
+    if seeded_angular_guard(s,x,y,z) {return false}
     if (s.fragments.next>1 || s.liquid.is_some()) && s.world.next_id>=FRAGMENT_BASE {return false}
     if (material==3 && seeded_liquid_patch_contains(s,x,y,z)) || (material!=3 && (fragment_cell_overlap(s,x,y,z) || seeded_liquid_overlap_cell(s,x,y,z) || vapor_marker_in_cell(s,x,y,z))) {return false}
     put(mut s.world,x,y,z,material)
 }
 pub fn seeded_session_erase(mut s:SeededSession,x:u64,y:u64,z:u64)->bool {
+    if seeded_angular_guard(s,x,y,z) {return false}
     let .Some(c)=get(s.world,x,y,z) else {return false}
     if seeded_metric_water_count(s,c.id)>0 {return seeded_metric_excavate(mut s,x,y,z)}
     if !erase(mut s.world,x,y,z) {return false}
@@ -238,6 +249,35 @@ pub fn seeded_session_stats(s:SeededSession)->Stats {stats(s.world)}
 pub fn seeded_session_recipe(s:SeededSession)->TerrainRecipe {s.recipe}
 // Only the existing sparse granular solver is admitted, not general fluid physics.
 pub fn seeded_session_step_granular(mut s:SeededSession)->bool {
+    // No general granular/OBB coupling yet. Do not silently alter the
+    // exact static terrain proxy or create unrepresented matter in its
+    // owning patch. A refused step is transactional, not a collider.
+    if seeded_angular_grains_near(s) {
+        let .Some(staged)=seeded_stage_copy(s.world) else {return false}
+        let old=move s.world;let liquid=liquid_copy(s.liquid);s.world=move staged
+        let ok=seeded_session_step_granular_impl(mut s)
+        if !ok || seeded_angular_receipt_invalid(s) {
+            s.world=move old;s.liquid=move liquid
+            return false
+        }
+        return true
+    }
+    seeded_session_step_granular_impl(mut s)
+}
+priv fn seeded_angular_grains_near(s:SeededSession)->bool {
+    let .Some(a)=s.angular else {return false}
+    let b=a.bounds
+    for key in s.world.active_cells {
+        let c=rock_xyz(s.world,key)
+        if c[0]+1>=b.x0 && c[0]<=b.x1+1 && c[1]+1>=b.y0 && c[1]<=b.y1+1 && c[2]>b.z0 && c[2]<=b.z1+1 {return true}
+    }
+    false
+}
+priv fn seeded_angular_receipt_invalid(s:SeededSession)->bool {
+    if s.angular is .Some(a) {return !angular_validate(s,a)}
+    false
+}
+priv fn seeded_session_step_granular_impl(mut s:SeededSession)->bool {
     if s.gravity_m_s2==0.0 {
         if !advance_tick(mut s.world) {return false}
         s.world.last_moves=0;s.world.scanned=0
@@ -426,7 +466,7 @@ priv fn seeded_session_switch_impl(mut s:SeededSession,b:RegionBounds,expected_v
     let visited:Map<u64,bool>=Map.new()
     for key in s.visited.keys() {visited.insert(key,true)}
     for c in virgin {visited.insert(chunk_key(candidate,c.x*16,c.y*16,c.z*16),true)}
-    let staged=SeededSession{recipe:s.recipe,gravity_m_s2:s.gravity_m_s2,world:move candidate,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_copy(s.fragments),fragment_heat:fragment_heat_copy(s.fragment_heat),fragment_contact_heat:fragment_contact_heat_copy(s.fragment_contact_heat),liquid:liquid_copy(s.liquid),ecology:ecology_copy(s.ecology)}
+    let staged=SeededSession{recipe:s.recipe,gravity_m_s2:s.gravity_m_s2,world:move candidate,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_copy(s.fragments),fragment_heat:fragment_heat_copy(s.fragment_heat),fragment_contact_heat:fragment_contact_heat_copy(s.fragment_contact_heat),liquid:liquid_copy(s.liquid),ecology:ecology_copy(s.ecology),angular:angular_copy(s.angular)}
     let reframed=false
     if live_mode!=0 {
         if staged.liquid is .Some(p) {
@@ -446,6 +486,7 @@ priv fn seeded_session_switch_impl(mut s:SeededSession,b:RegionBounds,expected_v
         }
     }
     if ((staged.fragments.next>1 || staged.liquid.is_some()) && staged.world.next_id>FRAGMENT_BASE) || (s.liquid.is_some() && staged.liquid.is_none()) || !liquid_patch_valid(staged) || !fragment_state_valid(staged) || !ecology_validate(staged,staged.ecology) || ((!reframed || live_mode==2) && !seeded_checkpoint_admit(staged,mode>=3 && virgin.len()!=0 && s.world.occupied>=CHUNK_CELLS)) {return .None}
+    if staged.angular is .Some(a) {if !angular_validate(staged,a) || !angular_identity_valid(staged,a) {return .None}}
     result.world_version=staged.world.dirty_version
     result.state=stream_stats(staged.world)
     s.world=move staged.world
@@ -528,6 +569,12 @@ pub fn seeded_session_save(s:SeededSession)->Option<str> {
         let b64=std.enc.base64_str(std.bytes.of_str(payload),std.enc.Base64.Standard)
         payload=std.json.encode(SeededSessionSaveV13{version:13,payload_b64:move b64})
     }
+    if s.angular is .Some(a) {
+        if !angular_validate(s,a) || !angular_identity_valid(s,a) {return .None}
+        let .Some(saved)=angular_save(a) else {return .None}
+        let b64=std.enc.base64_str(std.bytes.of_str(payload),std.enc.Base64.Standard)
+        payload=std.json.encode(SeededSessionSaveV14{version:14,payload_b64:move b64,angular:move saved})
+    }
     let result=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
     if std.bytes.of_str(result).len()>CHECKPOINT_BYTES*3 {return .None}
     .Some(move result)
@@ -537,8 +584,20 @@ pub fn seeded_session_load(text:str)->Option<SeededSession> {
     if std.bytes.of_str(text).len()>CHECKPOINT_BYTES*3 {return .None}
     let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
     if env.sha256!=checkpoint_digest(env.payload) {return .None}
-    let v13=try {std.json.decode<SeededSessionSaveV13>(env.payload)?} catch {std.json.Bad{..}=>{
-        let .Some(s)=seeded_session_load_payload(env.payload) else {return .None}
+    let v14=try {std.json.decode<SeededSessionSaveV14>(env.payload)?} catch {std.json.Bad{..}=>return seeded_session_load_v13_or_before(env.payload)}
+    if v14.version!=14 {return .None}
+    let bytes=try {std.enc.base64_decode_vec(std.bytes.of_str(v14.payload_b64),std.enc.Base64.Standard)?} catch {std.Malformed{..}=>return .None}
+    if std.enc.base64_str(bytes,std.enc.Base64.Standard)!=v14.payload_b64 {return .None}
+    let payload=try {std.bytes.to_str_ascii(bytes)?} catch {std.Malformed{..}=>return .None}
+    let .Some(s)=seeded_session_load_v13_or_before(payload) else {return .None}
+    let .Some(a)=angular_restore(move v14.angular) else {return .None}
+    if !angular_validate(s,a) || !angular_identity_valid(s,a) {return .None}
+    s.angular=.Some(move a)
+    .Some(move s)
+}
+priv fn seeded_session_load_v13_or_before(payload:str)->Option<SeededSession> {
+    let v13=try {std.json.decode<SeededSessionSaveV13>(payload)?} catch {std.json.Bad{..}=>{
+        let .Some(s)=seeded_session_load_payload(payload) else {return .None}
         if fragment_extended(s.fragments) {return .None}
         return .Some(move s)
     }}

@@ -19,7 +19,7 @@ After building, launch the native binary directly on Apple Silicon to try the bo
 TIDEFALL_CONTINUOUS_WATER=1 ./dist/Tidefall.app/Contents/MacOS/Tidefall
 ```
 
-This starts a new world with the native particle basin and physical contact-limited soil wetting. G adds a coarse 125 kg source; the model tracks retained mass separately and shows wet soil. The ordinary game remains the default while arbitrary cross-region fluid flow, calibrated buoyancy, metric soil heat and production frame-rate targets remain open. Existing saves restore their saved authority; they are not silently converted. The portable headless replay tests this path on Linux; macOS display performance has not been verified for this revision.
+This starts a new world with the native particle basin and physical contact-limited soil wetting. G adds a coarse 125 kg source; the model tracks retained mass separately and shows wet soil. T enables the actual bounded rain source and prescribed wind. The continuous trial supports metric heat transfer, phase changes, and a live water admission across eligible adjacent resident regions. The ordinary game remains the default; arbitrary cross-region pressure, general two-way rigid/fluid coupling, and the production frame-rate target remain open. Existing saves restore their saved authority; they are not silently converted. The portable headless replay tests this path on Linux; macOS display performance has not been verified for this revision.
 
 ## The Living Isles
 
@@ -79,6 +79,18 @@ the player, inventory, journal, weather timer, wave state and tracked IDs.
   space and a clear short sun ray. Biomass is external and moisture is a
   gate. Wind shifts a few supported tips. These local rules do not model
   global ecology or atmospheric transport.
+
+## Physical material preview
+
+Mining an ordinary supported material releases physical fragments instead of placing an instant copy in inventory; F is a separate collection action. Soil compaction, retained water, native thermal phases and attached vegetation have bounded material ledgers. Cutting an eligible small dry tree releases oriented wood and leaves, with actual contacts, elastic angular constraints and tensile bond failure. Unsupported combinations are refused rather than passed off as physical interactions. Read the [tested behavior and remaining limitations](../../../docs/TIDEFALL-LIVING-MATTER.md) before interpreting these as a general physics solver.
+
+The headless runner uses the actual game, controller and native renderer, without AppKit/Metal or a Python substitute:
+
+```sh
+./desktop/headless.sh /tmp/tidefall-native-proof
+```
+
+The replay emits the real PPM frames, physical receipts and timing logs. The desktop presentation and Apple Silicon frame-rate target still need an actual Mac validation.
 
 ## Presentation audit
 

@@ -1643,6 +1643,61 @@ def verify_native_compacted_clods(server,sdk):
     finally:
         c.close()
 
+def verify_native_seeded_angular(server,sdk):
+    c=Client(server)
+    try:
+        b=dict(x0=0,y0=0,z0=0,x1=0,y1=0,z1=0)
+        c.tool("create",recipe=dict(version=1,seed=7,width=16,depth=16,height=16),bounds=b,max_chunks=1)
+        for (x,y,z),cell in native_resident_cells(export(c,"checkpoint_prepare")).items():
+            if z:c.tool("erase",x=x,y=y,z=z,id=str(cell["id"]))
+        for x,y,z,m in [(7,7,1,12),(7,7,2,12),(7,7,3,12),(8,7,3,11)]:
+            c.tool("put",x=x,y=y,z=z,material=m)
+        root=c.tool("inspect",x=7,y=7,z=1)["id"]
+        initial=export(c,"checkpoint_prepare")
+        c.tool("angular_release",x=7,y=7,z=1,id=root,normal=[0,0,0],fail=True)
+        assert export(c,"checkpoint_prepare")==initial
+        r=c.tool("angular_release",x=7,y=7,z=1,id=root,normal=[-1,0,0])
+        assert r["owners"]==4 and r["mass_kg"]==262.5 and r["tick"]==0
+        released=export(c,"checkpoint_prepare")
+        assert json.loads(json.loads(released)["payload"])["version"]==14
+        c.tool("angular_impact",id=root,point=[3.75,3.75,.75],normal=[0,0,0],fail=True)
+        assert export(c,"checkpoint_prepare")==released
+        c.tool("angular_impact",id=root,point=[3.75,3.75,.75],normal=[-1,0,0],fail=True)
+        assert export(c,"checkpoint_prepare")==released
+        c.tool("angular_impact",id=root,point=[3.5,3.75,.65],normal=[-1,0,0])
+        bend=0;rotation=0;contacts=0;energy=0
+        for _ in range(120):
+            r=c.tool("angular_step")
+            bend=max(bend,r["maximum_bend_rad"]);rotation=max(rotation,r["rotation_rad"]);contacts+=r["contacts"];energy=max(energy,r["bending_energy_j"])
+        assert r["tick"]==120 and r["failures"]>0 and r["mass_kg"]==262.5 and bend>1e-4 and rotation>.05 and contacts>0 and energy>0
+        final=export(c,"checkpoint_prepare")
+        if sdk:
+            lib=C.CDLL(str(sdk.resolve()));U,N,P=C.c_uint64,C.c_size_t,C.POINTER(C.c_uint8)
+            def bind(name,result,*args):
+                fn=getattr(lib,name);fn.restype=result;fn.argtypes=args;return fn
+            create=bind("vloodx_session_create",U,C.c_uint32,U)
+            load=bind("vloodx_session_seeded_load",U,U,P,N)
+            save=bind("vloodx_seeded_checkpoint",U,U,P,N)
+            release=bind("vloodx_seeded_angular_release",C.c_uint32,U,U,U,U,U,C.c_double,C.c_double,C.c_double)
+            impact=bind("vloodx_seeded_angular_impact",C.c_uint32,U,U,*([C.c_double]*6))
+            step=bind("vloodx_seeded_angular_step",C.c_uint32,U)
+            stats=bind("vloodx_seeded_angular_stats",U,U,P,N)
+            destroy=bind("vloodx_session_destroy",C.c_uint32,U)
+            ctx=create(1,262144);assert ctx
+            try:
+                raw=initial.encode("ascii");h=load(ctx,(C.c_uint8*len(raw)).from_buffer_copy(raw),len(raw));assert h
+                assert release(h,7,7,1,int(root),-1,0,0)==1
+                assert impact(h,int(root),3.75,3.75,.75,-1,0,0)==0
+                assert impact(h,int(root),3.5,3.75,.65,-1,0,0)==1
+                for _ in range(120):assert step(h)==1
+                n=stats(h,None,0);out=(C.c_uint8*n)();assert stats(h,out,n)==n and json.loads(bytes(out))==r
+                n=save(h,None,0);out=(C.c_uint8*n)();assert save(h,out,n)==n and bytes(out).decode("ascii")==final
+                print("PASS native seeded angular release C/MCP exact bonded failure and 120-step V14",digest(final), "bend_rad",bend,"rotation_rad",rotation,"contacts",contacts,"elastic_j",energy)
+            finally:
+                assert destroy(ctx)==1
+    finally:
+        c.close()
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", type=pathlib.Path, default=ROOT / "build/vloodx-mcp")
@@ -1666,6 +1721,7 @@ def main():
     verify_native_ambient_wind(args.server,args.sdk)
     verify_native_atmospheric_rain(args.server,args.sdk)
     verify_native_compacted_clods(args.server,args.sdk)
+    verify_native_seeded_angular(args.server,args.sdk)
     verify_liquid_thermal(args.server,args.sdk)
     verify_water_phase(args.server,args.sdk)
     verify_vapor_phase(args.server,args.sdk)
