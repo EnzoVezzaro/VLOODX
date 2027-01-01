@@ -1,0 +1,157 @@
+namespace tidefall_p2p_signed
+
+// Test-only deterministic identities. Production keys must use secure randomness,
+// protected storage, explicit trust/pinning and challenge freshness.
+priv fn seed(peer:u64)->[u8;32] {let s=[0u8;32];s[0]=(peer+41).to_u8();s}
+priv fn key(peer:u64)->[u8;32] {std.crypto.ed25519_public(seed(peer))}
+priv fn event(peer:u64,seq:u64)->u64 {
+    let cell=if peer==0 {seq*2} else {if seq%4==0 {seq*2} else {seq*2+1}}
+    (512*4096+cell)*2+peer
+}
+priv fn words(data:[u64])->Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(data.len()*8)
+    for e in data {b.push_u64_le(e)}
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn scalar(data:[u8],offset:u64)->u64 {
+    let v=0u64
+    for j in 0..8 {v+=data[offset+j].to_u64()<<(j*8)}
+    v
+}
+// 56-byte little-endian header: domain, actor, recipient, region, encounter,
+// first sequence cursor and count; payload is a contiguous append suffix.
+// Signature covers all header and payload fields, not just a digest.
+priv fn envelope(tag:u64,actor:u64,recipient:u64,encounter:u64,cursor:u64,events:[u64])->Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(120+events.len()*8)
+    for x in [tag,actor,recipient,512u64,encounter,cursor,events.len()] {b.push_u64_le(x)}
+    for e in events {b.push_u64_le(e)}
+    let msg=std.bytes.Bytes.into_vec(move b)
+    let sig=std.crypto.ed25519_sign_bytes(seed(actor),msg.view_of())
+    let out=std.bytes.Bytes.with_capacity(msg.len()+64)
+    out.push_bytes(msg.view_of());for x in sig {out.push_byte(x)}
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn validate(frame:[u8],tag:u64,actor:u64,recipient:u64,encounter:u64)->bool {
+    if frame.len()<120 || frame.len()>120+8192*8 || (frame.len()-120)%8!=0 {return false}
+    if scalar(frame,0)!=tag || scalar(frame,8)!=actor || scalar(frame,16)!=recipient || scalar(frame,24)!=512 || scalar(frame,32)!=encounter {return false}
+    let cursor=scalar(frame,40);let count=scalar(frame,48)
+    if cursor>1040 || count>1040-cursor || frame.len()!=120+count*8 {return false}
+    if tag==1 && count!=0 {return false}
+    let msg=std.bytes.Bytes.with_capacity(frame.len()-64);let sig=std.bytes.Bytes.with_capacity(64)
+    for i in 0..frame.len()-64 {msg.push_byte(frame[i])}
+    for i in frame.len()-64..frame.len() {sig.push_byte(frame[i])}
+    let m=std.bytes.Bytes.into_vec(move msg);let s=std.bytes.Bytes.into_vec(move sig)
+    if std.crypto.ed25519_verify_bytes(key(actor),m.view_of(),s.view_of())!=.Valid {return false}
+    if tag==2 {
+        for i in 0..count {
+            let v=scalar(frame,56+i*8)
+            // Region and source actor are encoded in each claim. This fixture
+            // also requires increasing keys (one source claim per cell).
+            if v%2!=actor || v/8192!=512 {return false}
+            if i>0 && scalar(frame,56+(i-1)*8)/2>=v/2 {return false}
+        }
+    }
+    true
+}
+priv fn recv_exact(fd:std.os.Fd,n:u64)->Vec<u8> needs {std.sys.Net} fails {std.sys.IoError} {
+    let b=std.bytes.Bytes.with_capacity(n)
+    while b.len()<n {let got=std.sys.Net.recv_upto(fd,mut b,n-b.len())?;assert got>0}
+    assert b.len()==n
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn send(fd:std.os.Fd,packet:[u8]) needs {std.sys.Net} fails {std.sys.IoError} {
+    let h=std.bytes.Bytes.with_capacity(8);h.push_u64_le(packet.len());let hdr=std.bytes.Bytes.into_vec(move h)
+    std.sys.Net.send(fd,hdr.view_of())?;std.sys.Net.send(fd,packet)?
+}
+priv fn recv(fd:std.os.Fd)->Vec<u8> needs {std.sys.Net} fails {std.sys.IoError} {
+    let head=recv_exact(fd,8)?;let n=scalar(head.view_of(),0);assert n>=120 && n<=120+8192*8
+    recv_exact(fd,n)?
+}
+priv fn disk_load(file:str,peer:u64)->Vec<u64> needs {std.sys.Fs} fails {std.sys.IoError} {
+    if !std.sys.Fs.exists(file)? {return []}
+    let bytes=std.sys.Fs.read(file)?;let b=bytes.view_of();assert b.len()>=32 && (b.len()-32)%8==0
+    let body=std.bytes.Bytes.with_capacity(b.len()-32)
+    for i in 0..b.len()-32 {body.push_byte(b[i])}
+    let payload=std.bytes.Bytes.into_vec(move body);let digest=std.crypto.sha256(payload.view_of())
+    for i in 0..32 {assert b[b.len()-32+i]==digest[i]}
+    let out:Vec<u64>=[]
+    for i in 0..payload.len()/8 {let v=scalar(payload.view_of(),i*8);assert v%2==peer && v/8192==512; if i>0 {assert out[i-1]/2<v/2};out.push(v)}
+    out
+}
+priv fn persist(file:str,events:[u64]) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let data=words(events);let digest=std.crypto.sha256(data.view_of())
+    let b=std.bytes.Bytes.with_capacity(data.len()+32);b.push_bytes(data.view_of());for x in digest {b.push_byte(x)}
+    let buf=std.bytes.Bytes.into_vec(move b);let temp="$file.tmp"
+    std.sys.Fs.write(temp,buf)?;std.sys.Fs.rename(temp,file)?
+}
+priv fn receive_delta(fd:std.os.Fd,peer:u64,encounter:u64,file:str)->u64 needs {std.sys.Net,std.sys.Fs} fails {std.sys.IoError} {
+    let prior=disk_load(file,1-peer)?;let request=envelope(1,peer,1-peer,encounter,prior.len(),[])
+    send(fd,request.view_of())?;let reply=recv(fd)?;let view=reply.view_of()
+    assert validate(view,2,1-peer,peer,encounter) && scalar(view,40)==prior.len()
+    let count=scalar(view,48);let next:Vec<u64>=[]
+    for v in prior {next.push(v)}
+    for i in 0..count {let v=scalar(view,56+i*8);if next.len()>0 {assert next[next.len()-1]/2<v/2};next.push(v)}
+    if count>0 {persist(file,next.view_of())?}
+    let reloaded=disk_load(file,1-peer)?;assert reloaded.len()==next.len()
+    for i in 0..next.len(){assert reloaded[i]==next[i]}
+    reply.len()+8
+}
+priv fn respond(fd:std.os.Fd,peer:u64,encounter:u64,n:u64)->u64 needs {std.sys.Net} fails {std.sys.IoError} {
+    let frame=recv(fd)?;let v=frame.view_of();assert validate(v,1,1-peer,peer,encounter)
+    let cursor=scalar(v,40);assert cursor<=n
+    let delta:Vec<u64>=[];for i in cursor..n {delta.push(event(peer,i))}
+    let reply=envelope(2,peer,1-peer,encounter,cursor,delta.view_of());send(fd,reply.view_of())?
+    reply.len()+8
+}
+priv fn merged(peer:u64,local:u64,remote:[u64])->Vec<u64> {
+    let a=0u64;let b=0u64;let out:Vec<u64>=[]
+    while a<local || b<remote.len() {
+        let v=0u64
+        if b==remote.len() || (a<local && event(peer,a)<=remote[b]) {v=event(peer,a);a+=1} else {v=remote[b];b+=1}
+        if out.len()==0 || out[out.len()-1]/2!=v/2 {out.push(v)}
+    }
+    out
+}
+@derive(std.Json)
+priv struct Receipt {peer:u64,encounter:u64,claims:u64,sent_bytes:u64,received_bytes:u64,round_ns:u64,digest:str}
+priv fn rounds(fd:std.os.Fd,peer:u64,file:str,phase:u64) needs {std.sys.Net,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    for round in phase..phase+1 {
+        let n=if round==2 {1040u64} else {1024u64};let start=std.perf.now_ns()
+        let incoming=0u64;let outgoing=0u64
+        if peer==1 {incoming=receive_delta(fd,peer,round+1,file)?;outgoing=respond(fd,peer,round+1,n)?}
+        else {outgoing=respond(fd,peer,round+1,n)?;incoming=receive_delta(fd,peer,round+1,file)?}
+        let ns=std.perf.now_ns()-start
+        let remote=disk_load(file,1-peer)?;assert remote.len()==n
+        let state=merged(peer,n,remote.view_of());assert state.len()==n*2-n/4
+        let data=words(state.view_of());let hash=std.enc.hex_32(std.crypto.sha256(data.view_of()))
+        let r=Receipt{peer:peer,encounter:round+1,claims:state.len(),sent_bytes:outgoing+128,received_bytes:incoming+128,round_ns:ns,digest:move hash}
+        std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
+    }
+}
+priv fn negative() {
+    let a=envelope(2,0,1,1,0,[event(0,0),event(0,1)])
+    assert validate(a.view_of(),2,0,1,1)
+    assert !validate(a.view_of(),2,1,0,1) && !validate(a.view_of(),2,0,1,2)
+    let b=a.clone();b[57]=b[57]^1
+    assert !validate(b.view_of(),2,0,1,1)
+    let c=a.clone();c[c.len()-1]=c[c.len()-1]^1
+    assert !validate(c.view_of(),2,0,1,1)
+}
+pub fn main()->u8 needs {std.sys.Stdio,std.sys.Net,std.sys.Fs,std.sys.Env} {
+    negative()
+    let args=std.os.args();assert args.len()==3
+    let peer=if args[0]=="server" {0u64} else {1u64};let file=args[1];let phase=if args[2]=="0" {0u64} else {if args[2]=="1" {1u64} else {assert args[2]=="2";2u64}}
+    try {
+        if peer==0 {
+            let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(43188),std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.write_out("ready\n")?
+            let fd=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move fd)
+            rounds(fd,peer,file,phase)?
+        } else {
+            let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(43188),.None)?;defer std.sys.Net.close_quiet(move fd)
+            rounds(fd,peer,file,phase)?
+        }
+        0
+    } catch {std.sys.IoError{..}=>1}
+}
