@@ -41,6 +41,7 @@ are neither read nor overwritten.
 | G, H | Pour water on soil; heat exposed vegetation |
 | T, Y | Toggle local rain with wind, or pulses on the spring |
 | Escape | Pause or return |
+| Shift-Command-3 / Shift-Command-4 | macOS screenshot (releases captured pointer without changing the view; click the game once to resume) |
 | Control-Command-F / green window button (F11 when not reserved by the OS) | Toggle macOS fullscreen (use Escape to pause before clicking the window button) |
 
 Extended controller input uses the sticks, triggers, shoulders, A to jump
@@ -66,11 +67,12 @@ the player, inventory, journal, weather timer, wave state and tracked IDs.
   uses submerged box volume with one-way buoyancy, drag and swimming input.
   The player does not displace parcels. Water is transparent to underwater
   material picks. Placement still requires empty space outside the player.
-* The spring updates locally at 30 Hz within a bounded 16 × 16 footprint
-  and seven layers. Gravity and lateral transfers move whole water IDs.
-  The engine wave solver transports zero-sum offsets on the nominal wet
-  surface. Reflections approximate the sky from slopes. This is not a
-  continuous 3D pressure solver. Water outside the patch is not scheduled.
+* The ordinary game updates all resident coarse water at 30 Hz through the
+  native engine. Gravity and lateral transfers conserve whole water IDs
+  and can follow excavated downhill channels beyond the authored pond.
+  Missing regions and physical fragments are not empty destinations.
+  The local wave solver still transports zero-sum offsets on the pond surface.
+  This is a coarse approximation, not continuous 3D pressure or off-page flow.
 * Loose non-grain blocks take one vertical grid step at 10 Hz. Stone and
   other heavy blocks exchange with liquid below. Wood and leaves can rise
   through liquid. This discrete rule does not resolve partial draft or
