@@ -1,0 +1,206 @@
+namespace tidefall_p2p_bench
+
+// One exclusive source-cell claim per peer. Low bit is peer ID; the key
+// encodes absolute region and cell. No timestamps, randomness or floats.
+// This is a claims-only experiment, not a production world transaction.
+priv fn fixture(regions:u64, cells:u64, peer:u64)->Vec<u64> {
+    let out:Vec<u64>=[]
+    for r in 0..regions {
+        for c in 0..cells {
+            let cell=if peer==0 {c*2} else {if c%4==0 {c*2} else {c*2+1}}
+            out.push((r*4096+cell)*2+peer)
+        }
+    }
+    out
+}
+priv fn lower(log:[u64],target:u64)->u64 {
+    let lo=0u64;let hi=log.len()
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        if log[mid]<target {lo=mid+1} else {hi=mid}
+    }
+    lo
+}
+priv fn window(log:[u64],first_region:u64,span:u64, indexed:bool)->Vec<u64> {
+    let start=first_region*8192;let end=(first_region+span)*8192
+    let out:Vec<u64>=[]
+    if indexed {
+        let lo=lower(log,start);let hi=lower(log,end)
+        for i in lo..hi {out.push(log[i])}
+    } else {
+        for e in log {if e>=start && e<end {out.push(e)}}
+    }
+    out
+}
+priv fn encode(log:[u64])->Vec<u8> {
+    let out=std.bytes.Bytes.with_capacity(log.len()*8)
+    for e in log {out.push_u64_le(e)}
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn decode(frame:[u8])->Vec<u64> {
+    assert frame.len()%8==0
+    let log:Vec<u64>=[]
+    for i in 0..frame.len()/8 {
+        let v=0u64
+        for j in 0..8 {v+=frame[i*8+j].to_u64()<<(j*8)}
+        log.push(v)
+    }
+    log
+}
+// Resolve claims by stable event rank. Both peers see the same winner.
+// Repeated exact events and conflicting claims retain exactly one source cell.
+priv fn reconcile(a:[u64],b:[u64])->Vec<u64> {
+    let out:Vec<u64>=[]
+    let i=0u64;let j=0u64
+    while i<a.len() || j<b.len() {
+        let v=0u64
+        if j==b.len() || (i<a.len() && a[i]<=b[j]) {v=a[i];i+=1} else {v=b[j];j+=1}
+        if out.len()==0 || out[out.len()-1]/2!=v/2 {out.push(v)}
+    }
+    out
+}
+priv fn same(a:[u64],b:[u64])->bool {
+    if a.len()!=b.len(){return false}
+    for i in 0..a.len(){if a[i]!=b[i]{return false}}
+    true
+}
+@derive(std.Json)
+priv struct Sample {
+    regions:u64
+    cells_per_region:u64
+    contact_regions:u64
+    local_events:u64
+    incoming_events:u64
+    unique_claims:u64
+    conflicts:u64
+    full_wire_bytes_per_peer:u64
+    window_wire_bytes_per_peer:u64
+    full_scan_ns:Vec<u64>
+    indexed_window_ns:Vec<u64>
+    serialize_decode_merge_ns:Vec<u64>
+    digest:str
+}
+priv fn run(regions:u64,cells:u64,span:u64)->Sample {
+    let a=fixture(regions,cells,0);let b=fixture(regions,cells,1)
+    let av=a.view_of();let bv=b.view_of()
+    let begin=regions/2
+    let aw=window(av,begin,span,true);let bw=window(bv,begin,span,true)
+    let merged=reconcile(aw.view_of(),bw.view_of())
+    let reverse=reconcile(bw.view_of(),aw.view_of())
+    assert same(merged.view_of(),reverse.view_of())
+    let replay=reconcile(merged.view_of(),bw.view_of())
+    assert same(merged.view_of(),replay.view_of())
+    assert merged.len()==(cells*2-cells/4)*span
+    let checksum=encode(merged.view_of())
+    let digest=std.enc.hex_32(std.crypto.sha256(checksum.view_of()))
+    let full:Vec<u64>=[];let indexed:Vec<u64>=[];let sync:Vec<u64>=[]
+    for k in 0..24 {
+        let mode=k%4
+        let use_index=mode==1 || mode==2
+        let start=std.perf.now_ns()
+        let wa=window(av,begin,span,use_index);let wb=window(bv,begin,span,use_index)
+        let elapsed=std.perf.now_ns()-start
+        if use_index {indexed.push(elapsed)} else {full.push(elapsed)}
+        assert same(wa.view_of(),aw.view_of()) && same(wb.view_of(),bw.view_of())
+        let st=std.perf.now_ns()
+        let packet=encode(wb.view_of())
+        let remote=decode(packet.view_of())
+        let result=reconcile(wa.view_of(),remote.view_of())
+        let ns=std.perf.now_ns()-st
+        sync.push(ns)
+        assert same(result.view_of(),merged.view_of())
+    }
+    Sample{regions:regions,cells_per_region:cells,contact_regions:span,local_events:a.len(),incoming_events:bw.len(),unique_claims:merged.len(),conflicts:aw.len()+bw.len()-merged.len(),full_wire_bytes_per_peer:a.len()*8,window_wire_bytes_per_peer:bw.len()*8,full_scan_ns:move full,indexed_window_ns:move indexed,serialize_decode_merge_ns:move sync,digest:move digest}
+}
+priv fn bench_main()->u8 needs {std.sys.Stdio} {
+    for regions in [16u64,256u64,1024u64] {
+        for span in [1u64,4u64,16u64] {
+            if span<=regions/2 {
+                let s=run(regions,1024,span)
+                std.sys.Stdio.write_out("${std.json.encode(s)}\n") ?? ()
+            }
+        }
+    }
+    0
+}
+
+// Direct native TCP in two independent processes. Fixed bounded frame sizes
+// are agreed out of band in this fixture. No TCP connection leaves localhost.
+priv fn receive(fd:std.os.Fd,n:u64)->Vec<u8> needs {std.sys.Net} fails {std.sys.IoError} {
+    let buf=std.bytes.Bytes.with_capacity(n)
+    while buf.len()<n {
+        let got=std.sys.Net.recv_upto(fd,mut buf,n-buf.len())?
+        assert got>0
+    }
+    assert buf.len()==n
+    std.bytes.Bytes.into_vec(move buf)
+}
+priv fn validated(bytes:[u8],first_region:u64,span:u64,peer:u64)->Vec<u64> {
+    assert bytes.len()==span*1024*8
+    let events=decode(bytes)
+    for i in 0..events.len() {
+        let e=events[i]
+        assert e%2==peer && e>=first_region*8192 && e<(first_region+span)*8192
+        if i>0 {assert events[i-1]/2<e/2}
+    }
+    events
+}
+@derive(std.Json)
+priv struct NetworkSample {
+    peer:u64
+    span:u64
+    events:u64
+    payload_bytes_each_way:u64
+    conflicts:u64
+    resolved_claims:u64
+    round_ns:Vec<u64>
+    digest:str
+}
+priv fn network_rounds(fd:std.os.Fd,peer:u64,world:[u64]) needs {std.sys.Net,std.sys.Stdio} fails {std.sys.IoError} {
+    for span in [1u64,4u64,16u64] {
+        let local=window(world,512,span,true)
+        let payload=encode(local.view_of())
+        let samples:Vec<u64>=[]
+        let digest="";let count=0u64
+        for round in 0..31 {
+            let start=std.perf.now_ns()
+            if peer==1 {std.sys.Net.send(fd,payload.view_of())?}
+            let frame=receive(fd,payload.len())?
+            let incoming=validated(frame.view_of(),512,span,1-peer)
+            let state=reconcile(local.view_of(),incoming.view_of())
+            if peer==0 {std.sys.Net.send(fd,payload.view_of())?}
+            let elapsed=std.perf.now_ns()-start
+            count=state.len();assert count==1792*span
+            let packed=encode(state.view_of())
+            let hash=std.enc.hex_32(std.crypto.sha256(packed.view_of()))
+            if round==0 {digest=move hash} else {assert digest==hash;samples.push(elapsed)}
+        }
+        let r=NetworkSample{peer:peer,span:span,events:world.len(),payload_bytes_each_way:payload.len(),conflicts:local.len()*2-count,resolved_claims:count,round_ns:move samples,digest:move digest}
+        std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
+    }
+}
+priv fn net_main(server:bool)->u8 needs {std.sys.Net,std.sys.Stdio} {
+    let peer=if server {0u64} else {1u64}
+    let world=fixture(1024,1024,peer)
+    try {
+        if server {
+            let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(43187),std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.write_out("ready\n")?
+            let fd=std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            network_rounds(fd,peer,world.view_of())?
+        } else {
+            let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(43187),.None)?
+            defer std.sys.Net.close_quiet(move fd)
+            network_rounds(fd,peer,world.view_of())?
+        }
+        0
+    } catch {std.sys.IoError{..}=>1}
+}
+pub fn main()->u8 needs {std.sys.Stdio,std.sys.Net,std.sys.Env} {
+    let args=std.os.args()
+    if args.len()>0 && args[0]=="server" {return net_main(true)}
+    if args.len()>0 && args[0]=="client" {return net_main(false)}
+    bench_main()
+}

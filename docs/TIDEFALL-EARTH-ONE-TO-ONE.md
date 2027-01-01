@@ -104,4 +104,9 @@ Benchmark native generation, source tile bytes/cache hit, compressed mutable sta
 
 Decisions to discuss: whether the base planet is contemporary geography with synthetic natural restoration or a dated counterfactual; day/night and long-distance travel speeds; exact near-player activation radius and minimum physical material unit; privacy-safe regional spawn; conflict priority and offline resource finality; whether public worlds require a trusted witness service while private worlds remain peer-only. Initial Earth seed/data version must remain stable; changes to the sources cannot overwrite a player's home or excavation.
 
-The initial review is a **design PR only**. It does not import data, implement multiplayer or change main's runtime. Build one measurable phase in each follow-up PR; preserve the current Tidefall experience and ongoing releases.
+The PR remains a draft design plus a standalone native P2P experiment. It does not import Earth data, enable multiplayer in the game, or change main's runtime. See [the native TCP benchmark](../benchmarks/tidefall-p2p/README.md). Build one measurable phase in each follow-up PR; preserve the current Tidefall experience and ongoing releases.
+
+
+## An agent inside Tidefall
+
+Add a **Connect agent** action to the game, building on Vloodx's existing MCP rather than maintaining a second physics API. Each player can choose Codex, Claude Code, OpenCode or another MCP client; a scoped local session should expose inspection and bounded construction or editing actions. The player sees the selected region, requested operation and preview before committing changes, and can revoke the session. Agents obey the same material, inventory, ownership, collision and replication rules as human players. No raw file/database access, remote shell, secret sharing or blanket permission. Agent-created changes become ordinary validated events in the local history. Test a small structure built from existing inventory, a rejected out-of-scope edit, a disconnect and recovery, and synchronization of that structure with another peer. This is a proposed interaction, not an implemented menu.
