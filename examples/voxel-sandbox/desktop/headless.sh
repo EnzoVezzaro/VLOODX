@@ -19,10 +19,16 @@ cp -R "$root/src" "$stage/engine/"
 for source in ../controller/src/*.blood; do
   sed '/^@export("tide_/d' "$source" > "$stage/controller/src/${source##*/}"
 done
-for f in frontier hud interface island light play play_tests save viewport; do
+for f in brand frontier hud interface island items light navigation play play_tests save spring_title viewport wordmark; do
   cp "src/$f.blood" "$stage/desktop/src/"
 done
-if [ "${TIDEFALL_CAPTURE:-0}" = 1 ]; then
+if [ "${TIDEFALL_SHORE:-0}" = 1 ]; then
+  test "${TIDEFALL_CAPTURE:-0}" = 0 || { echo 'Choose one capture mode' >&2; exit 1; }
+  mkdir "$stage/test-save"
+  export TIDEFALL_CAPTURE_HOME="$(cd "$stage/test-save" && pwd)"
+  cp headless/shore.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_CAPTURE:-0}" = 1 ]; then
   cp headless/capture.blood "$stage/desktop/src/main.blood"
 else
   cp headless/replay.blood "$stage/desktop/src/main.blood"

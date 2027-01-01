@@ -107,3 +107,32 @@ The audit records 180 stationary frames with separate simulation, render,
 transfer and presentation timing. Cached stationary frames cannot establish
 moving-camera performance. The historical m2-180.csv covers an earlier scene
 and is inapplicable to the streamed game. A fixed simulation rate is not FPS.
+
+## Native spring title and review
+
+The title uses a private seed 849 session. Its 67° camera descends toward the pier for the opening. The presentation clock targets 60 Hz. After frame 224 the view is held and only the reflected colour on identified spring water changes over a 24-second loop. There is no simulation step in the title. Open World and Load discard the preview. Pause uses the current expedition’s last visibility buffer. Bench mode skips title allocation.
+
+The 5 s opening uses a lossless packed raster of [the approved SVG](../../../docs/brand/vloodx.svg) in `src/brand.blood`. The original Tidefall letter masks and crest path come from the Living Isles lettering study at `a1c6b8c4`. All drawing is native Blood. No film, Bloodshot executable or external asset cache is required.
+
+Run the shared screen capture on Cloud from the repository root with Blood 0.0.30 on PATH.
+
+```bash
+out="$(mktemp -d)"
+TIDEFALL_SHORE=1 BLOOD_JOBS=1 bash examples/voxel-sandbox/desktop/headless.sh "$out"
+cat "$out/replay.log"
+ls -lh "$out"/*.ppm
+```
+
+Return the log and 15 lossless 960×540 images. Review at original size and 320×180.
+
+| Capture | Review |
+| --- | --- |
+| spawn, title-24, title-72 | Compare actual gameplay to the signature and the moving camera. |
+| title-158, title-198, title-250 | Check the curl, letter counters and staggered entrance. |
+| title-300, title-390, hover, focus | Check the resting view, water motion, midpoint and settled Controls focus. |
+| pause, controls-0, controls-1 | Check the frozen world, confirmed save, gameplay and building bindings. |
+| items-ready, items-equipped | Check 36 px icons, 84 px inspection view, glass hover, selected wood and consumed ingredients. |
+
+The capture exercises the actual store/load helpers in a fresh directory under the temporary build workspace. It checks serialized expedition equality and zero preview ticks. Inventory uses a separate bag populated through the controller. Require zero unresolved rays in every logged view.
+
+On an Apple Silicon test account run `bash examples/voxel-sandbox/desktop/build.sh` and open the resulting app. Verify skip, replay, all six actions, pause, save, reload, missing save, Controls, Inventory and Quit. Mouse hover, left/right arrows and controller bumpers move inventory focus. Click, Return or A selects. Escape or B cancels. C, Y or the recipe crafts with sufficient stock. Check 16:10 fullscreen, windowed and fractional scaling, letterbox misses, Command capture and returning to play. Measure presentation cadence and compare simulation timing against v0.8.3. Screenshots alone cannot validate input or FPS.
