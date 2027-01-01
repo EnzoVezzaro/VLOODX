@@ -16,7 +16,7 @@ fi
 prefix="${VLOODX_PREFIX:-$HOME/.local}"
 command -v python3 >/dev/null || { echo "Python 3 is required for verified archive extraction." >&2; exit 2; }
 case "$(uname -s)-$(uname -m)" in Darwin-arm64) target=macos-arm64;; Linux-x86_64) target=linux-x64;; *) echo "No verified binary for this platform; build from source." >&2; exit 2;; esac
-if [[ ( "$version" == v0.8.1 || "$version" == v0.8.2 || "$version" == v0.8.3 ) && "$target" == macos-arm64 ]]; then
+if [[ ( "$version" == v0.8.1 || "$version" == v0.8.2 ) && "$target" == macos-arm64 ]]; then
  echo "No $version macOS binary. Pin VLOODX_VERSION=v0.8.0 or build from source." >&2
  exit 2
 fi

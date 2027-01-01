@@ -27,20 +27,13 @@ Vloodx is a reusable physical-pixel engine written in [Blood](https://github.com
 
 Vloodx is an **agent-first engine SDK**, with native CLI, MCP and verified skills included in the distribution. Matter Lab is an optional developer testing interface, not part of the product runtime.
 
-Download the versioned [v0.8.3 pre-alpha distribution](https://github.com/EnzoVezzaro/vloodx/releases/tag/v0.8.3) for Linux x64 or [v0.8.0 for macOS ARM64](https://github.com/EnzoVezzaro/vloodx/releases/tag/v0.8.0), or see [all releases](https://github.com/EnzoVezzaro/vloodx/releases). Packages contain the native SDK, CLI and MCP; query capabilities rather than assuming an older binary has current source features.
+Download the versioned [v0.8.3 pre-alpha distribution](https://github.com/EnzoVezzaro/vloodx/releases/tag/v0.8.3) for Linux x64 and Apple Silicon macOS, or see [all releases](https://github.com/EnzoVezzaro/vloodx/releases). Packages contain the native SDK, CLI and MCP; query capabilities rather than assuming an older binary has current source features.
 
-**Linux x64 (v0.8.3):**
+**Linux x64 or Apple Silicon macOS (v0.8.3):**
 
 ```sh
 curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.3/install.sh
 VLOODX_VERSION=v0.8.3 bash install.sh
-```
-
-**Apple Silicon macOS (v0.8.0):**
-
-```sh
-curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.0/install.sh
-VLOODX_VERSION=v0.8.0 bash install.sh
 ```
 
 Then, on either platform:
