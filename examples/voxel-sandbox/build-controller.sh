@@ -6,5 +6,5 @@ case "$(uname -s)" in
  Linux) suffix=so ;;
  *) exit 2 ;;
 esac
-blood --version | grep -F 'blood 0.0.26 '
+blood --version | grep -F 'blood 0.0.30 '
 BLOOD_JOBS=1 blood build tidefall.main --emit cdylib --release --emit-header ../controller.h -o "../libtide.$suffix"

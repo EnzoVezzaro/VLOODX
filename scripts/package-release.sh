@@ -5,7 +5,7 @@ BLOOD=${BLOOD:-blood}
 ver=$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' package.blood | head -1)
 [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 case "$(uname -s)-$(uname -m)" in Darwin-arm64) target=macos-arm64; ext=dylib;; Linux-x86_64) target=linux-x64; ext=so;; *) echo "Release target not validated: $(uname -sm)" >&2; exit 2;; esac
-"$BLOOD" --version | grep '0.0.26'
+"$BLOOD" --version | grep '0.0.30'
 mkdir -p build dist
 "$BLOOD" build vloodx.main --release -o build/vloodx
 "$BLOOD" build vloodx.mcp_server.main --release -o build/vloodx-mcp

@@ -973,7 +973,7 @@ if(hosted){
   try{
    await call({op:"snapshot"});
    hostedConnected=true;controls.forEach(el=>el.disabled=false);
-   $("engineState").textContent="Blood 0.0.26 / WebAssembly";
+   $("engineState").textContent="Blood 0.0.30 / WebAssembly";
    status("Blood engine running in this page");load(scene);
   }catch(error){
    document.body.classList.add("offline-lab");$("offlinePreview").hidden=false;previewScene(scene);

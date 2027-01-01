@@ -1,7 +1,7 @@
 # Blood GPU • experimental macOS output packing
 
 The native Blood renderer produces five u64 words per pixel. This standalone
-Blood 0.0.26 adapter calls Apple Metal Performance Shaders through Objective-C
+Blood adapter (source compiler pinned to 0.0.30; original M2 benchmark below used 0.0.26) calls Apple Metal Performance Shaders through Objective-C
 FFI to copy the first little-endian u32 of each 40-byte record into a contiguous
 BGRX surface. The display must ignore X. The adapter cannot advance or edit a
 world. It does not accelerate geometry, rasterization or the physics solver.

@@ -6,7 +6,7 @@ This document defines the initial architecture direction, not a description of a
 
 ## Current implementation boundary (PR21 source `693ce28`)
 
-All core implementation source under `src/` and the root physics kernel is Blood, pinned to 0.0.26. `package.blood` declares Blood-standard dependencies only. The C ABI is compiled from Blood exports; local stdio MCP is Blood. Python serves the native test interface and JavaScript presents native frame packets without owning simulation or scene rasterization. An external hardware encoder is a consumer of native RGB, not part of physics. `scripts/verify-native-core.py` guards this source/dependency boundary.
+All core implementation source under `src/` and the root physics kernel is Blood, pinned to 0.0.30. `package.blood` declares Blood-standard dependencies only. The C ABI is compiled from Blood exports; local stdio MCP is Blood. Python serves the native test interface and JavaScript presents native frame packets without owning simulation or scene rasterization. An external hardware encoder is a consumer of native RGB, not part of physics. `scripts/verify-native-core.py` guards this source/dependency boundary.
 
 Implemented contracts and incomplete scope are tracked in [engine acceptance](docs/ENGINE-ACCEPTANCE.md), [direct checkpoints](docs/DIRECT-WORLD-CHECKPOINT.md), [mixed solids and water](docs/NATIVE-MIXED-WORLD.md), [independent cube sizing](docs/INDEPENDENT-CUBE-SIZE.md), [scientific contact acceptance](docs/SCIENTIFIC-ADAPTIVE-CONTACT.md), and [performance measurements](docs/NATIVE-RENDER-PERFORMANCE.md). Do not mistake a bounded verified module for a large integrated world. The initial architectural descriptions below document earlier direction and must not override a newer executable contract.
 

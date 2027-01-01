@@ -2,7 +2,7 @@
 
 Vloodx is an **agent-first native physical-pixel and voxel engine**. Embed the SDK in a game, editor or simulator, or let a coding agent operate the bounded native world using the MCP server. The CLI is the headless scripting and verification surface. Use [`vloodx world`](HEADLESS-WORLD-CLI.md) for an ordinary native 3D batch with explicit ticks, material observations and portable checkpoints. Matter Lab is optional QA tooling; it is neither the product runtime nor a dependency of your application.
 
-> Experimental pre-alpha, native Blood 0.0.26. The exported C ABI is version 1 and experimental. It is not a stable SDK guarantee or a complete Teardown-like engine.
+> Experimental pre-alpha, native Blood 0.0.30. The exported C ABI is version 1 and experimental. It is not a stable SDK guarantee or a complete Teardown-like engine.
 
 ## 1. Install the distribution
 
@@ -15,11 +15,11 @@ Download the matching **versioned** archive and SHA-256 checksums from [Releases
 - `agent/skills/`: agent workflows and executable example; `examples/sdk/native_consumer.c`.
 - Optional test tools: `build/vloodx-lab`, `studio/`. No need to run these to consume the SDK.
 
-v0.8.2 ships Linux x64 binaries only. For Apple Silicon use v0.8.0 (without perspective audit) or build from source. For a user-local install, inspect the versioned v0.8.2 installer first, then run it when released. The installer selects the newest published release by default; set `VLOODX_VERSION=vX.Y.Z` to pin one. Discover the actual installed binary:
+v0.8.3 ships Linux x64 binaries only. For Apple Silicon use v0.8.0 (without perspective audit) or build from source. For a user-local install, inspect the versioned v0.8.3 installer first, then run it when released. The installer selects the newest published release by default; set `VLOODX_VERSION=vX.Y.Z` to pin one. Discover the actual installed binary:
 
 ```sh
-curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.2/install.sh
-VLOODX_VERSION=v0.8.2 bash install.sh
+curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.3/install.sh
+VLOODX_VERSION=v0.8.3 bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 vloodx doctor
 ```
@@ -134,7 +134,7 @@ World storage is owned by Vloodx; handles are same-thread and cannot be reused a
 
 ## 4. Build from source if you need the compiler
 
-Install the pinned [Blood 0.0.26 toolchain](https://github.com/anomalyco/blood/releases/tag/v0.0.26). The source build does not require downloading or running Matter Lab:
+Install the pinned [Blood 0.0.30 toolchain](https://github.com/anomalyco/blood/releases/tag/v0.0.30). The source build does not require downloading or running Matter Lab:
 
 ```sh
 git clone https://github.com/EnzoVezzaro/vloodx.git
@@ -454,7 +454,7 @@ The experimental `vloodx_seeded_perspective_tiles_v1` C entry writes the same si
 
 ### Native seeded-world tool
 
-Development source exposes `vloodx_seeded` for one independent native 0.5 m seeded sparse authority (16 resident chunks), actual edits, ordinary granular stepping, player probe/step/placement, bounded diagnostic frames and exact real picks. Region and checkpoint bytes are transferred by the same native local MCP; the caller owns the page/checkpoint files and their durability. See the [seeded MCP contract](../agent/mcp/README.md#seeded-open-world-mcp-development-source) and [open-world qualification](TIDEFALL-OPEN-WORLD.md). The Linux v0.8.2 package includes the seeded session; older packages do not. Seeded loads reject resident quota/record counts above 16 before dense chunk allocation. MCP seed inputs and checkpoint import use JSON-safe integers; the status clock, version and movement counters use exact decimal strings. Native checkpoint and region packet text preserve full integer tokens.
+Development source exposes `vloodx_seeded` for one independent native 0.5 m seeded sparse authority (16 resident chunks), actual edits, ordinary granular stepping, player probe/step/placement, bounded diagnostic frames and exact real picks. Region and checkpoint bytes are transferred by the same native local MCP; the caller owns the page/checkpoint files and their durability. See the [seeded MCP contract](../agent/mcp/README.md#seeded-open-world-mcp-development-source) and [open-world qualification](TIDEFALL-OPEN-WORLD.md). The Linux v0.8.3 package includes the seeded session; older packages do not. Seeded loads reject resident quota/record counts above 16 before dense chunk allocation. MCP seed inputs and checkpoint import use JSON-safe integers; the status clock, version and movement counters use exact decimal strings. Native checkpoint and region packet text preserve full integer tokens.
 
 The seeded tool additionally exposes explicit bounded stone connectivity and whole-component 0.5 m lattice relaxation with the ordinary granular tick. The two additive C SDK functions are `vloodx_seeded_rock_probe_v1` and `vloodx_seeded_rock_relax_v1`; see the [seeded stone contract](../agent/mcp/README.md#bounded-native-stone-connectivity-and-lattice-relaxation). These are coarse terrain operations, not continuous rigid fracture or subvoxel disaggregation.
 

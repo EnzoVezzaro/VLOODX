@@ -2,7 +2,7 @@
 
 The game is written in Blood. It compiles the Vloodx source from the same checkout, the Tidefall controller and the desktop client into one local executable. Blood calls AppKit, Metal, QuartzCore and GameController directly. No Python, pygame, browser, external shader or downloaded art runs in this app. The launcher and build helper are shell scripts.
 
-From examples/voxel-sandbox with Xcode command line tools and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) on PATH, run
+From examples/voxel-sandbox with Xcode command line tools and [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) on PATH, run
 
 ```sh
 ./desktop/build.sh
