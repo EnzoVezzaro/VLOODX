@@ -53,6 +53,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
     let next_place=0u64
     let active=bench
     let captured=false
+    let system_pointer=false
     defer {if captured {uncapture()}}
     let started=bench
     let home=std.sys.Env.var("HOME") ?? ""
@@ -89,10 +90,45 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
             Mac.size(layer,Pt{x:960.0,y:540.0})
             dirty=true
         }
+        // System shortcuts may be intercepted above AppKit. Poll the
+        // combined session modifier state as well as flagsChanged below.
+        if !bench && active && command_held(Mac.global_modifiers(0)) && !system_pointer {
+            system_pointer=true
+            if captured {uncapture();captured=false}
+            keys=[false;128];mine=false;placing=false;jump_buffer=0;g.progress=0
+        }
         while Mac.event(app,std.u64.MAX,Mac.past(Mac.dates()),mode,1) is .Some(e) {
             let k=Mac.kind(e)
             let enter=false
             if bench && k!=10 && k!=11 {Mac.send(app,e);continue}
+            if !bench && active && (k==10 || k==11 || k==12) && command_held(Mac.mods(e)) && !system_pointer {
+                system_pointer=true
+                if captured {uncapture();captured=false}
+                keys=[false;128];mine=false;placing=false;jump_buffer=0;g.progress=0
+            }
+            // Preserve fullscreen and quit shortcuts even with capture released.
+            if !bench && active && system_pointer && k==10 && Mac.repeated(e)==0 {
+                let key=Mac.key(e).to_u64()
+                if command_held(Mac.mods(e)) && key==12 {return 0}
+                if key==103 || (key==3 && (Mac.mods(e)&1310720)==1310720) {
+                    system_pointer=false;active=false;dirty=true;selected=0
+                    Mac.fullscreen(w,.None);continue
+                }
+                if key==53 && !command_held(Mac.mods(e)) {
+                    system_pointer=false;active=false;dirty=true;selected=0;continue
+                }
+            }
+            if !bench && active && system_pointer {
+                let inside=false
+                if k==1 {inside=logical_pointer(viewport,Mac.point(e)).is_some()}
+                if resume_pointer(k,Mac.global_modifiers(0),Mac.active(w)!=0,inside) {
+                    system_pointer=false
+                    // Consume both the click and pending motion; no game edit.
+                    keys=[false;128];mine=false;placing=false;jump_buffer=0
+                    break
+                }
+                Mac.send(app,e);continue
+            }
             if k==10 || k==11 {
                 let key=Mac.key(e).to_u64()
                 if key<128 {keys[key]=k==10}
@@ -107,6 +143,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                     Mac.fullscreen(w,.None)
                     continue
                 }
+                if command_held(Mac.mods(e)) {if key<128 {keys[key]=false};Mac.send(app,e);continue}
                 if phase<120 && !active {phase=120;dirty=true;continue}
                 if key==53 {
                     if controls {controls=false;active=from_play;from_play=false}
@@ -194,7 +231,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
         let building=placing
         let look_x=0.0
         let look_y=0.0
-        if !bench && Mac.active(w)!=0 && input_pad() is .Some(pad) {
+        if !bench && !system_pointer && Mac.active(w)!=0 && input_pad() is .Some(pad) {
             let a=Mac.pressed(Mac.a(pad))!=0
             let b=Mac.pressed(Mac.b(pad))!=0
             let lt=Mac.pressed(Mac.lt(pad))!=0
@@ -255,9 +292,9 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                 else {return 0}
             dirty=true
         }
-        if !bench && active && Mac.active(w)==0 {active=false;dirty=true;selected=0}
-        if captured!=(active && !bench) {
-            captured=active
+        if !bench && active && !system_pointer && Mac.active(w)==0 {active=false;dirty=true;selected=0}
+        if captured!=(active && !bench && !system_pointer) {
+            captured=active && !system_pointer
             keys=[false;128]
             held=[false;128]
             digging=false
@@ -271,6 +308,14 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                 Mac.hide(Mac.cursor())
             } else {uncapture()}
             last=std.perf.now_ns()
+        }
+        if system_pointer && active {
+            // Keep the existing gameplay drawable on screen during capture.
+            // Don't accumulate simulation debt or act on screenshot drags.
+            last=std.perf.now_ns()
+            Mac.update(app)
+            let _=Mac.sleep(6000)
+            continue
         }
         if active {
             let now=std.perf.now_ns()
