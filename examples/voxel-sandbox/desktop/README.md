@@ -56,6 +56,43 @@ The native 480 × 270 visibility pass feeds a 960 × 540 logical display. The wi
 pixels require an unchanged camera and world revision. Region switches
 invalidate them. Surface colour can change without rerunning visibility.
 
+## Agents (experimental)
+
+Open Controls → Agents, pick a client, and press Enter to verify the connection. A successful check is a real receipt from the private Tidefall MCP tool, not just an executable found on disk. Use the arrow keys or the page controls to browse the provider catalog. In the world, press `/`, enter a request, and press Enter. Escape cancels a request or dismisses the prompt.
+
+The local client is offline. Try `INSPECT` (or `INVENTARIO`) to read the selected material, stock and aimed surface. To let a client propose a placement, enable **Allow one block plans** in Agents, collect a block in the normal game, select it, aim at a reachable face, then type `BUILD HERE` (or `CONSTRUIR`). The review displays the actual material and target; press Y to confirm or Escape to reject. The game pauses while a request is open and rechecks the exact aim, revision, stock and collision before placing. A rejected, stale or replayed proposal cannot spend inventory. Placement uses the normal Vloodx transaction and survives a manual Save Game / Load Game.
+
+No client receives a world pointer, save file, coordinates to mutate, arbitrary shell command or write capability. The MCP peer exposes one snapshot and two operations: `inspect` and `place` (proposal only). Each turn has fresh receipts, at most four tool calls, a 64 KiB output ceiling and a deadline; cancellation closes the private process and pipe. Disconnect or switch clients to discard all permissions. Loading another save also disconnects. This is a one-block construction prototype, not an unrestricted building agent or multiplayer permission system.
+
+### Client catalog and verification
+
+The names are mapped from the [Orca TUI registry](https://github.com/stablyai/orca/blob/b48d9ab7cd8319614534ae01d141f29cac8b32dd/src/shared/agent-launch/catalog/tui-agent.ts). Every external ID is discoverable, including the DeepSeek Harness, Grok Build and OpenCode 2. The full live registry is not copied into the game: only the fixed, audited adapter table may launch executables, and unsupported entries are marked **No safe MCP adapter**. Catalog presence is not connection success.
+
+| Client | Tidefall adapter | Verified in this revision |
+| --- | --- | --- |
+| Local MCP | Native, offline stdio | Actual built executable handshake, permission denial and read/proposal receipts; native placement/persistence test |
+| Claude Code | Existing CLI in restricted print mode, strict per-turn MCP, no built-in tools or saved session | CLI flags and native protocol; live model request blocked by account allowance |
+| Codex | Ephemeral isolated CLI configuration, shell/plugins disabled, read-only sandbox | Launcher arguments and native protocol; no model call while account has no credits |
+| OpenCode Free | Private XDG dirs, only Tidefall MCP, explicitly free MiMo model | Real `mcp list` connected; free model attempt timed out |
+| DeepSeek Free | Same OpenCode adapter, explicit `opencode/deepseek-v4.1-flash-free` model | Model ID listed by installed OpenCode; no live generation claim |
+| Grok Build | Private Grok home and config, existing CLI-owned `GROK_AUTH_PATH`, limited tools | Actual isolated config reports zero hooks/plugins and one MCP server; `grok mcp list-tools tidefall` succeeds; no model call |
+| Gemini | Private Gemini CLI home, empty built-in allowlist, only Tidefall MCP | Config recognized; scoped connection probe timed out, so authentication/generation not verified |
+| Other Orca catalog entries | No launch; requires a scoped adapter and provider-specific validation | Not connected or authenticated |
+
+A remote verify/turn sends the typed request and the small selection/inventory snapshot to the selected CLI and may consume that account's allowance. Tidefall does not purchase credits, scrape tokens, install CLI programs or change global config. Only the explicitly named free OpenCode models are selected automatically; if a free model disappears or a CLI fails, the turn fails rather than falling back to another provider or silently spending money. The native game never uses Claude/Codex/Gemini/Grok to calculate physics.
+
+Verify the compiled native server without a model, network call or real save:
+
+```sh
+python3 desktop/verify-agents.py dist/Tidefall.app/Contents/MacOS/Tidefall
+```
+
+Capture the real native renderer's Settings and prompt overlays on a controlled fixture (no live provider or save):
+
+```sh
+TIDEFALL_AGENTS_CAPTURE=1 ./desktop/headless.sh /tmp/tidefall-agents-proof
+```
+
 ## Starting valley
 
 Head toward the water. Try diving under the pier, dropping wood and stone
