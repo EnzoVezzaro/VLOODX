@@ -62,7 +62,7 @@ Open Controls → Agents, pick a client, and press Enter to verify the connectio
 
 The local client is offline. Try `INSPECT` (or `INVENTARIO`) to read the selected material, stock and aimed surface. To let a client propose a placement, enable **Allow one block plans** in Agents, collect a block in the normal game, select it, aim at a reachable face, then type `BUILD HERE` (or `CONSTRUIR`). The review displays the actual material and target; press Y to confirm or Escape to reject. The game pauses while a request is open and rechecks the exact aim, revision, stock and collision before placing. A rejected, stale or replayed proposal cannot spend inventory. Placement uses the normal Vloodx transaction and survives a manual Save Game / Load Game.
 
-No client receives a world pointer, save file, coordinates to mutate, arbitrary shell command or write capability. The MCP peer exposes one snapshot and two operations: `inspect` and `place` (proposal only). Each turn has fresh receipts, at most four tool calls, a 64 KiB output ceiling and a deadline; cancellation closes the private process and pipe. Disconnect or switch clients to discard all permissions. Loading another save also disconnects. This is a one-block construction prototype, not an unrestricted building agent or multiplayer permission system.
+No client receives a world pointer, save file, coordinates to mutate, arbitrary shell command or write capability. The MCP peer exposes one snapshot and two operations: `inspect` and `place` (proposal only). Each turn has fresh receipts, at most four tool calls, a 64 KiB output ceiling and a deadline; cancellation closes the private process and pipe. Disconnect or switch clients to discard all permissions. Loading another save also disconnects. Repeat the same approval process to construct larger shapes, one block at a time. A native regression mines and collects three cells, then rebuilds the column from three distinct approved proposals. It checks that the occupied-cell count and inventory return exactly to their initial values and that all three cells survive reload. This is a bounded sequential construction prototype, not an unrestricted building agent or multiplayer permission system.
 
 ### Client catalog and verification
 
@@ -92,6 +92,8 @@ Capture the real native renderer's Settings and prompt overlays on a controlled 
 ```sh
 TIDEFALL_AGENTS_CAPTURE=1 ./desktop/headless.sh /tmp/tidefall-agents-proof
 ```
+
+[Native captures and evidence](../../../docs/evidence/tidefall-agents/README.md).
 
 ## Starting valley
 
