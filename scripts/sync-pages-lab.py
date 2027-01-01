@@ -14,7 +14,7 @@ for folder in ("thumbnails","previews"):
 for src,target in (("vloodx.svg","brand.svg"),("favicon.svg","icon.svg"),("crimson-native.mp4","brand-motion.mp4")):
     shutil.copyfile(root/"docs"/"brand"/src,dest/target)
 html=(studio/"index.html").read_text().replace("__SESSION_TOKEN__","__PAGES_PAIRING__").replace('href="/','href="').replace('src="/','src="')
-html=html.replace('<span></span> Blood 0.0.26 / Native CPU','<span></span><b id="engineState">Starting engine</b>')
+html=html.replace('<span></span> Blood 0.0.30 / Native CPU','<span></span><b id="engineState">Starting engine</b>')
 html=html.replace('<div class="viewport">','<div class="viewport"><div id="offlinePreview" hidden><img id="offlineSceneImage" alt=""><div id="offlineSceneNote"></div></div>')
 (dest/"index.html").write_text(html)
 print("Synchronized hosted lab",dest)

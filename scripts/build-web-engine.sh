@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BLOOD=${BLOOD:-blood}
-"$BLOOD" --version | grep '0.0.26'
+"$BLOOD" --version | grep '0.0.30'
 mkdir -p build docs/lab
 "$BLOOD" build vloodx.lab.wasm_main --release --target wasm32-unknown-unknown --emit cdylib -o build/vloodx-lab.wasm
 cp build/vloodx-lab.wasm docs/lab/vloodx-lab.wasm

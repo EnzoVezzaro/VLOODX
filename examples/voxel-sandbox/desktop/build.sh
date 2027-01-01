@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 [[ $(uname -sm) == 'Darwin arm64' ]] || { echo 'Requires Apple Silicon macOS' >&2; exit 1; }
 blood=${BLOOD:-blood}
-"$blood" --version | grep -q '^blood 0\.0\.28 ' || { echo 'Use BLOOD=/path/to/blood 0.0.28' >&2; exit 1; }
+"$blood" --version | grep -q '^blood 0\.0\.30 ' || { echo 'Use BLOOD=/path/to/blood 0.0.30' >&2; exit 1; }
 game="$(cd .. && pwd)"
 root="$(cd ../../.. && pwd)"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/tidefall.XXXXXXXX")

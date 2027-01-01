@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ -x .vloodx/toolchain/blood-0.0.26/blood ]]; then
-  export PATH="$PWD/.vloodx/toolchain/blood-0.0.26:$PATH"
+if [[ -x .vloodx/toolchain/blood-0.0.30/blood ]]; then
+  export PATH="$PWD/.vloodx/toolchain/blood-0.0.30:$PATH"
 fi
 python3 scripts/verify-native-core.py
 blood --version

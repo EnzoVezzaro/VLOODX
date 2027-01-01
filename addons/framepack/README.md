@@ -8,7 +8,7 @@ each 40-byte record is loaded. The other binding holds exactly one RGBA8
 word per pixel. Bind disjoint buffers, at most 1920 × 1080 samples, and
 dispatch ceil(N / 64) workgroups on X. Invalid lengths leave output unchanged.
 
-From this package, using Blood 0.0.26
+From this package, using Blood 0.0.30
 
 ```sh
 blood check
@@ -33,8 +33,8 @@ conversion only. It measures neither GPU raster nor GPU physics.
 
 ## Upstream
 
-Blood [gpu](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/gpu/README.md)
-provides contracts, while [shader](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/shader/README.md)
+Blood [gpu](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/gpu/README.md)
+provides contracts, while [shader](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/shader/README.md)
 handles fragment shaders. Neither is a general Blood-to-WGSL compiler.
 Track the proposed [contracts](https://github.com/anomalyco/blood/pull/11929),
 [reflection](https://github.com/anomalyco/blood/pull/11930) and

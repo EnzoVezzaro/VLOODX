@@ -290,7 +290,7 @@ The local `vloodx_seeded` tool operates one separate native seeded sparse world.
 - For travel, save every outgoing page from the exported region plan before acknowledging it. Build a native region request (schema version 1, plan bounds, world version, tick, token, incoming packet strings in plan order). The exported plan/checkpoint is native JSON text; preserve its exact integer tokens and original packet bytes (use a lossless integer parser if needed). Send the request with `region_import_begin` (byte length and SHA-256), then sequential `import_append` at each exact offset. Commit with `region_import_commit`, transfer ID and `plan_sha256` from the original exported plan. This checks current plan readback and native token/packet admission before changing authority. The caller maintains storage and durability; the MCP does not claim disk-atomic publication.
 - To restart: export/verify/save the checkpoint; `close` requires SHA-256 of the exact current checkpoint and refuses a mismatch. A fresh process admits `checkpoint_import_begin`, aligned `import_append`, then `checkpoint_import_commit`. It refuses overwriting a live world, invalid checksums, malformed native packets, unsafe MCP seeds and resident quotas above 16 (before allocation of dense chunk arrays). Abort an incomplete transfer with its ID.
 
-The release roster may be older; discover `vloodx_seeded` via `tools/list` and `vloodx_capabilities`. The tool is present in the Linux v0.8.2 package; older binaries do not include it.
+The release roster may be older; discover `vloodx_seeded` via `tools/list` and `vloodx_capabilities`. The tool is present in Linux v0.8.2 and later; older binaries may not include it.
 
 ### Bounded native stone connectivity and lattice relaxation
 

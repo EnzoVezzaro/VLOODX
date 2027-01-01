@@ -1,6 +1,6 @@
 # Tidefall · The Living Isles
 
-**[Native open world and presentation audit](desktop/README.md)** — run `./desktop/build.sh` with Blood 0.0.28, then `./Tidefall.command`. The native build uses this checkout directly. The Python instructions below apply only to the reference host.
+**[Native open world and presentation audit](desktop/README.md)** — run `./desktop/build.sh` with Blood 0.0.30, then `./Tidefall.command`. The native build uses this checkout directly. The Python instructions below apply only to the reference host.
 
 ## Legacy benchmark client
 
@@ -14,7 +14,7 @@ districts and dispatches input. pygame-ce presents the native pixels and HUD.
 
 ## Reference host
 
-Use Apple Silicon macOS or x86-64 Linux, Blood 0.0.26 on PATH, Python 3.11+,
+Use Apple Silicon macOS or x86-64 Linux, Blood 0.0.30 on PATH, Python 3.11+,
 pip, authenticated GitHub CLI, tar and shasum. From this directory run
 
 ```sh

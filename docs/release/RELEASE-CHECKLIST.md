@@ -11,4 +11,4 @@ Release target: experimental v0.7.0 pre-alpha; not a complete physics engine or 
 - [ ] Final exact-commit GitHub checks and tag/release receipt.
 - [ ] Separate Bloodshot introduction film.
 
-Warnings: Blood is pinned to pre-alpha 0.0.26; numerical approximations and incomplete coupling/platform coverage are explicit. Do not use for safety-critical predictions. The project has no stable public ABI, general persistence, production GPU or full physics-system fidelity yet.
+Warnings: Blood is pinned to pre-alpha 0.0.30; numerical approximations and incomplete coupling/platform coverage are explicit. Do not use for safety-critical predictions. The project has no stable public ABI, general persistence, production GPU or full physics-system fidelity yet.

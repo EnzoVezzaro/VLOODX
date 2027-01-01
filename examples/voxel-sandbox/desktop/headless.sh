@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 blood=${BLOOD:-blood}
-"$blood" --version | grep -q '^blood 0\.0\.28 ' || { echo 'Use Blood 0.0.28' >&2; exit 1; }
+"$blood" --version | grep -q '^blood 0\.0\.30 ' || { echo 'Use Blood 0.0.30' >&2; exit 1; }
 root="$(cd ../../.. && pwd)"
 out="${1:-$PWD/../dist/headless}"
 mkdir -p "$out"
