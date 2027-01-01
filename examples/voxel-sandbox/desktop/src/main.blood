@@ -59,18 +59,26 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
     let home=std.sys.Env.var("HOME") ?? ""
     let status=""
     let page=0u64
+    let focus=focus_slot(g.slot,false,0)
+    let last_amount=256u64
     let controls=false
     let from_play=false
     let selected=0u64
-    let phase=0u32
+    let phase=0u64
+    let skipped=false
     let dirty=true
-    let back=Vec.filled(if bench {0} else {518400},0u32)
-    let title=Vec.filled(if bench {0} else {518400},0u32)
+    // A private title session exists only before the first open/load.
+    let title:Vec<SpringTitle> = []
     if !bench {
-        if !tidefall.title_backdrop(mut back) || !tidefall.compose_title(back,mut title,120) {return 2}
-        title_label(mut title)
+        let .Some(scene)=new_title() else {return 2}
+        title.push(move scene)
     }
     let start=std.perf.now_ns()
+    let old_row=0u64
+    let row_seen=0u64
+    let pointer=false
+    let row_start=0u64
+    let previous_weight=256u64
     let last=start
     let debt=0u64
     let frames=0u64
@@ -144,7 +152,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                     continue
                 }
                 if command_held(Mac.mods(e)) {if key<128 {keys[key]=false};Mac.send(app,e);continue}
-                if phase<120 && !active {phase=120;dirty=true;continue}
+                if phase<300 && !active {phase=300;skipped=true;start=std.perf.now_ns();dirty=true;continue}
                 if key==53 {
                     if controls {controls=false;active=from_play;from_play=false}
                     else if active {active=false;selected=0}
@@ -154,11 +162,24 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                 } else if !active {
                     if controls && page==2 {
                         if key==14 {controls=false;active=from_play;from_play=false;dirty=true;continue}
-                        if key==8 && started {if craft(mut g) {play(place)};dirty=true;continue}
-                        if shortcut(key) is .Some(i) {g.slot=i;dirty=true;continue}
+                        if key==8 && started {
+                            if craft_ready(g.stock) && craft(mut g) {play(place)}
+                            dirty=true;continue
+                        }
+                        if key==123 || key==124 {
+                            focus=cycle_slot(focus,key==124,std.perf.now_ns())
+                            dirty=true;continue
+                        }
+                        if shortcut(key) is .Some(i) {g.slot=i;focus=focus_slot(i,false,std.perf.now_ns());dirty=true;continue}
                     }
-                    if key==126 || key==13 {if controls {page=(page+2)%3} else {selected=(selected+5)%6}}
-                    if key==125 || key==1 {if controls {page=(page+1)%3} else {selected=(selected+1)%6}}
+                    if key==126 || key==13 || key==125 || key==1 {
+                        pointer=false
+                        let down=key==125 || key==1
+                        if controls {
+                            page=(page+if down {1} else {2})%3
+                            focus=focus_slot(g.slot,false,std.perf.now_ns())
+                        } else {selected=(selected+if down {1} else {5})%6}
+                    }
                     enter=key==36 || key==49
                     dirty=true
                 } else {
@@ -174,7 +195,10 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                         else if g.life.weather==mode {g.life.remaining=0;g.life.weather=0;notify(mut g,"CLEAR")}
                         else {g.life.weather=mode;g.life.remaining=300;notify(mut g,if key==17 {"RAIN AND WIND"}else{"SPRING SURGE"})}
                     }
-                    if key==14 {active=false;controls=true;from_play=true;page=2;dirty=true}
+                    if key==14 {
+                        active=false;controls=true;from_play=true;page=2;dirty=true
+                        focus=focus_slot(g.slot,false,std.perf.now_ns())
+                    }
                     if key==8 && craft(mut g) {play(place)}
                     if shortcut(key) is .Some(i) {g.slot=i}
                 }
@@ -203,25 +227,43 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                         g.yaw-=Mac.dx(e)*0.003
                         g.pitch=std.num.max(-1.52,std.num.min(1.52,g.pitch-Mac.dy(e)*0.003))
                     }
-                } else if phase<120 {
-                    if k==1 {phase=120;dirty=true}
+                } else if phase<300 {
+                    if k==1 {phase=300;skipped=true;start=std.perf.now_ns();dirty=true}
                 } else if controls {
-                    if k==1 {
-                        if pt.x>=49.0 && pt.x<236.0 && y>=100.0 && y<265.0 {page=(y-100.0).to_u64()/55}
-                        if page==2 {
-                            if stock_at(pt.x,y) is .Some(i) {
-                                g.slot=i
-                                if from_play {controls=false;active=true;from_play=false}
+                    if page==2 && (k==1 || k==5) {
+                        if stock_at(pt.x,y) is .Some(i) {
+                            if focus.slot!=i || !focus.pointer {
+                                focus=focus_slot(i,true,std.perf.now_ns())
+                                dirty=true
                             }
-                            if started && y>=361.0 && y<416.0 && pt.x>=286.0 && pt.x<892.0 && craft(mut g) {play(place)}
+                            if k==1 {
+                                g.slot=i;dirty=true
+                                if from_play {controls=false;active=true;from_play=false;break}
+                            }
+                            continue
+                        } else if focus.pointer {
+                            focus=focus_slot(g.slot,false,std.perf.now_ns())
+                            dirty=true
+                        }
+                    }
+                    if k==1 {
+                        if tab_at(pt.x,y) is .Some(tab) {
+                            page=tab
+                            focus=focus_slot(g.slot,false,std.perf.now_ns())
+                        }
+                        if page==2 && started && recipe_at(pt.x,y) {
+                            if craft_ready(g.stock) && craft(mut g) {play(place)}
                         }
                         if y>476.0 {controls=false;active=from_play;from_play=false}
                         dirty=true
                     }
-                } else if hover(pt.x,y) is .Some(row) {
-                    dirty=dirty || selected!=row
-                    selected=row
-                    enter=k==1
+                } else if k==1 || k==5 {
+                    if hover(pt.x,y) is .Some(row) {
+                        dirty=dirty || selected!=row || !pointer
+                        pointer=true
+                        selected=row
+                        enter=k==1
+                    } else if pointer {pointer=false;dirty=true}
                 }
             } else {Mac.send(app,e)}
             if enter {accept=true;break}
@@ -267,33 +309,53 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                 if b && !prior_keys[1] && controls {controls=false;active=from_play;from_play=false;dirty=true}
                 for j in 5..7 {
                     if state[j] && !prior_keys[j] {
-                        if controls {page=(page+if j==5 {2} else {1})%3}
+                        pointer=false
+                        if controls {
+                            page=(page+if j==5 {2} else {1})%3
+                            focus=focus_slot(g.slot,false,std.perf.now_ns())
+                        }
                         else {selected=(selected+if j==5 {5} else {1})%6}
                         dirty=true
                     }
                 }
+                if controls && page==2 {
+                    if (l && !prior_keys[3]) || (r && !prior_keys[4]) {
+                        focus=cycle_slot(focus,r,std.perf.now_ns());dirty=true
+                    }
+                    if state[7] && !prior_keys[7] && started && craft_ready(g.stock) {
+                        if craft(mut g) {play(place)}
+                        dirty=true
+                    }
+                }
                 if a && !prior_keys[0] {
-                    if phase<120 {phase=120;dirty=true} else {accept=true}
+                    if phase<300 {phase=300;skipped=true;start=std.perf.now_ns();dirty=true} else {accept=true}
                 }
             }
             prior_keys=state
         } else {prior_keys=[false;8]}
         if accept {
-                if controls {controls=false;active=from_play;from_play=false}
-                else if selected==0 {active=true;started=true;status=""}
-                else if selected==1 {
-                    let data=std.sys.Fs.read_text("$home/.tidefall-trail-v1.save") ?? ""
-                    if unpack_trail(data) is .Some(saved) {g=move saved;started=true;active=true;debt=0;status=""}
+            if controls {
+                if page==2 {g.slot=focus.slot}
+                controls=false;active=from_play;from_play=false
+            } else if destination(selected,started) is .Some(route) {
+                if route is .Open || route is .Resume {active=true;started=true;status=""}
+                else if route is .Load {
+                    if load_expedition(home) is .Some(saved) {g=move saved;started=true;active=true;debt=0;status=""}
                     else {status="NO VALID SAVE FOUND"}
                 }
-                else if selected==2 && started {status=if store(g,home) {"WORLD SAVED"} else {"SAVE FAILED"}}
-                else if selected==2 {phase=0;start=std.perf.now_ns();selected=0;status=""}
-                else if selected==3 || selected==4 {controls=true;page=if selected==4 {2} else {0}}
-                else {return 0}
+                else if route is .Save {status=if store(g,home) {"WORLD SAVED"} else {"SAVE FAILED"}}
+                else if route is .Replay {phase=0;skipped=false;start=std.perf.now_ns();selected=0;pointer=false;status=""}
+                else if route is .Controls || route is .Inventory {
+                    controls=true;page=if route is .Inventory {2} else {0}
+                    focus=focus_slot(g.slot,false,std.perf.now_ns())
+                }
+                else if route is .Quit {return 0}
+            }
             dirty=true
         }
         if !bench && active && !system_pointer && Mac.active(w)==0 {active=false;dirty=true;selected=0}
         if captured!=(active && !bench && !system_pointer) {
+            if active && started && title.len()>0 {title=[]}
             captured=active && !system_pointer
             keys=[false;128]
             held=[false;128]
@@ -379,28 +441,38 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                 }
             }
         } else {
-            if phase<120 {
-                let next=std.num.min(120u64,(std.perf.now_ns()-start)/27000000).to_u32()
+            let now=std.perf.now_ns()
+            if !started {
+                let next=title_time(start,now,skipped)
                 dirty=dirty || phase!=next
                 phase=next
             }
+            if row_seen!=selected {
+                old_row=row_seen;row_seen=selected;row_start=now
+            }
+            let rail=rail_at(selected,old_row,pointer,now-row_start)
+            dirty=dirty || rail.amount!=previous_weight
+            previous_weight=rail.amount
+            if controls && page==2 {
+                let amount=focus_amount(focus,now)
+                dirty=dirty || amount!=last_amount
+                last_amount=amount
+            }
             if dirty {
-                if phase<120 {
-                    if !tidefall.compose_title(back,mut pixels,phase) {return 2}
-                    if phase>54 {title_label(mut pixels)}
-                    if phase>67 {
-                        keycap(mut pixels,115,196,"ENTER")
-                        text(mut pixels,201,202,"CONTINUE",2,0xfff4da)
-                    }
-                } else {
-                    for i in 0..pixels.len() {pixels[i]=title[i]}
-                    if controls {panel(mut pixels,page,g.stock,g.slot)}
-                    else {menu(mut pixels,selected,started,status)}
-                }
+                if started {
+                    if controls {
+                        let l=lens(g)
+                        expand_world(g,l,words,mut pixels,vloodx.chunks.seeded_liquid_eye(g.wild.session,l.x,l.y,l.z),0,false)
+                    } else {pause_screen(g,words,mut pixels,rail,status)}
+                } else if controls {
+                    if !expose_spring(mut title[0],phase) {return 2}
+                    spring_pixels(title[0],mut pixels,phase)
+                } else if !title_screen(mut title[0],mut pixels,phase,rail,status) {return 2}
+                if controls {panel(mut pixels,page,g.stock,g.slot,focus,last_amount)}
                 if paint(screen,pixels) is .None {return 13}
                 dirty=false
             }
-            let _=Mac.sleep(6000)
+            let _=Mac.sleep(if started {6000} else {1500})
         }
         Mac.update(app)
     }
