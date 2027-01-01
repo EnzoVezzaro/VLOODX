@@ -1,0 +1,276 @@
+namespace isles
+
+// One short-lived stdio session per turn. No shell, saved config, command
+// field or world-writing tool. Each configured CLI owns its login.
+@derive(std.Json)
+priv struct ViewEnv {TIDEFALL_AGENT_VIEW:str}
+@derive(std.Json)
+priv struct Peer {command:str,env:ViewEnv}
+@derive(std.Json)
+priv struct Servers {tidefall:Peer}
+@derive(std.Json)
+priv struct PeerConfig {mcpServers:Servers}
+priv struct Turn {
+    task:Obj
+    reader:Obj
+    read:str
+    plan:str
+    checking:bool
+    target:Option<Aim>
+    until:u64
+    provider:u64
+    output:Vec<u8>
+    scratch:str
+}
+priv fn ns(s:str)->Obj needs {Mac} {
+    let b=std.bytes.of_str(s)
+    if b.len()==0 {return string(c"")}
+    Mac.autorelease(Mac.utf(Mac.alloc(Mac.strings()),b,b.len(),4))
+}
+priv fn ascii(o:Obj)->str needs {Mac} {
+    let b=std.bytes.Bytes.with_capacity(Mac.length(o))
+    for i in 0..Mac.length(o) {
+        let c=Mac.character(o,i)
+        if c<32 || c>126 {return ""}
+        b.push_bytes([c.to_u8()])
+    }
+    try {std.bytes.Bytes.into_str(move b)?} catch {std.Malformed{..}=>{return ""}}
+}
+priv fn nonce()->str needs {Mac} {ascii(Mac.uuid_string(Mac.uuid(Mac.uuids())))}
+// Only fixed executable names and fixed install roots are allowed. No shell
+// string or user-controlled command line is interpreted by the game.
+priv fn client_path(home:str,driver:u64)->str needs {Mac} {
+    let bin=if driver==1 {"claude"}else if driver==2 {"codex"}else if driver==3 {"opencode"}else if driver==4 {"grok"}else if driver==5 {"gemini"}else{return ""}
+    for root in ["$home/.local/bin","/opt/homebrew/bin","/usr/local/bin"] {
+        let path="$root/$bin"
+        if Mac.executable_file(Mac.manager(Mac.managers()),ns(path))!=0 {return path}
+    }
+    ""
+}
+priv fn scratch_dir(nonce:str)->str needs {std.sys.Fs} {
+    if nonce=="" {return ""}
+    let path="/tmp/tidefall-agent-$nonce"
+    try {std.sys.Fs.create_dir_mode(path,448)?;path} catch {std.sys.IoError{..}=>{return ""}}
+}
+priv fn discard_scratch(path:str) needs {std.sys.Fs} {
+    // Only the freshly created UUID directory owned by this turn is removed.
+    if path=="" {return}
+    try {std.sys.Fs.remove_tree(path)?} catch {std.sys.IoError{..}=>{return}}
+}
+priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sys.Fs} {
+    let read=nonce();let plan=nonce()
+    if read=="" || plan=="" || read==plan {return .None}
+    let driver=provider_driver(a.provider)
+    if driver==255 {return .None}
+    let target:Option<Aim>=if a.connected {aim(g)}else{.None}
+    let surface=if target is .Some(h) {block_name(h.surface.to_u64())}else{"NONE"}
+    let snapshot=std.json.encode(AgentView{selected:if a.connected {block_name(material(g.slot))}else{"NONE"},
+        count:if a.connected {g.stock[material(g.slot)]}else{0u32},surface,allow_place:a.connected && a.permit,
+        read_receipt:read.clone(),plan_receipt:plan.clone()})
+    let exe=Mac.executable(Mac.bundle(Mac.bundles()))
+    let task=Mac.autorelease(Mac.init(Mac.alloc(Mac.tasks())))
+    Mac.cwd(task,string(c"/"))
+    let env=Mac.dictionary(Mac.dictionaries())
+    let input=""
+    let scratch=""
+    if driver==0 {
+        Mac.path(task,exe)
+        Mac.set_value(env,ns(snapshot),string(c"TIDEFALL_AGENT_VIEW"))
+        input=local_messages(if a.connected {agent_op(a.prompt)}else{"inspect"})
+    }else{
+        let path=ascii(exe)
+        let cli=client_path(home,driver)
+        if path=="" || home=="" || cli=="" {return .None}
+        scratch=scratch_dir(read)
+        if scratch=="" {return .None}
+        Mac.cwd(task,ns(scratch))
+        Mac.path(task,ns(cli))
+        Mac.set_value(env,ns(home),string(c"HOME"))
+        Mac.set_value(env,string(c"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),string(c"PATH"))
+        let args=Mac.array(Mac.arrays())
+        let query=if a.connected {a.prompt.clone()}else{"INSPECT"}
+        let instruction="Call only the Tidefall MCP tool exactly once. Use op place for a request to build one selected block, inspect for inventory or verification. Output only the receipt UUID from that tool. Do not access files, other tools, or services. Player request: $query"
+        if driver==1 {
+            let config=std.json.encode(PeerConfig{mcpServers:Servers{tidefall:Peer{command:path,env:ViewEnv{TIDEFALL_AGENT_VIEW:snapshot.clone()}}}})
+            for arg in ["-p","--restricted","--no-session-persistence","--disable-slash-commands","--strict-mcp-config","--permission-mode","dontAsk","--tools","","--allowedTools","mcp__tidefall__tidefall","--mcp-config"] {Mac.append(args,ns(arg))}
+            Mac.append(args,ns(config))
+            input=instruction
+        }else if driver==2 {
+            // Ignore global MCP config/plugins and disable shell, subagents,
+            // web search and user rules; authentication remains CLI-owned.
+            for arg in ["-a","never","exec","--ignore-user-config","--ignore-rules","--ephemeral","--no-read-memories","--no-subagents","--web-search","disabled","--disable","plugins","--disable","shell_tool","--disable","unified_exec","--sandbox","read-only","--skip-git-repo-check","-c"] {Mac.append(args,ns(arg))}
+            Mac.append(args,ns("mcp_servers.tidefall.command=${std.json.encode(path)}"))
+            Mac.append(args,ns("-c"));Mac.append(args,ns("mcp_servers.tidefall.env.TIDEFALL_AGENT_VIEW=${std.json.encode(snapshot)}"))
+            Mac.append(args,ns("-"))
+            input=instruction
+        }else if driver==4 {
+            // Grok supports GROK_AUTH_PATH. Use its existing sign-in file by
+            // reference; no copying or reading token contents in Tidefall.
+            // Everything else lives under the private, per-turn home, with
+            // no imported plugins, hooks, rules or other MCP servers.
+            let config="[mcp_servers.tidefall]\ncommand = ${std.json.encode(path)}\nenv = { TIDEFALL_AGENT_VIEW = ${std.json.encode(snapshot)} }\n[compat.claude]\nmcps = false\nhooks = false\nagents = false\nrules = false\nskills = false\n[compat.cursor]\nmcps = false\nhooks = false\nagents = false\nrules = false\nskills = false\n[compat.codex]\nhooks = false\nskills = false\n[features]\nshared_daemon = false\n[cli]\nuse_leader = false\n"
+            let made=try {
+                std.sys.Fs.create_dir_mode("$scratch/grok",448)?
+                std.sys.Fs.create_dir_mode("$scratch/home",448)?
+                std.sys.Fs.write("$scratch/grok/config.toml",std.bytes.of_str(config))?
+                std.sys.Fs.exists("$home/.grok/auth.json")?
+            } catch {std.sys.IoError{..}=>false}
+            if !made {discard_scratch(scratch);return .None}
+            Mac.set_value(env,ns("$scratch/home"),ns("HOME"));Mac.set_value(env,ns("$scratch/grok"),ns("GROK_HOME"))
+            Mac.set_value(env,ns("$home/.grok/auth.json"),ns("GROK_AUTH_PATH"))
+            for var in ["GROK_DISABLE_AUTOUPDATER","GROK_DISABLE_EXPERIMENTS"] {Mac.set_value(env,ns("1"),ns(var))}
+            for arg in ["--single",instruction,"--output-format","plain","--permission-mode","dontAsk","--max-turns","3","--no-memory","--no-plan","--disable-web-search","--sandbox","enabled","--tools","todo_write,tidefall__tidefall","--disallowed-tools","run_terminal_cmd,task,read_file,search_replace,list_dir,web_search,web_fetch","--allow","MCPTool(tidefall__tidefall)","--deny","Shell","--deny","Read","--deny","Write","--deny","Edit","--deny","Agent"] {Mac.append(args,ns(arg))}
+        }else if driver==5 {
+            // Gemini's documented CLI_HOME isolates configuration and storage.
+            // The empty core allowlist disables built-ins. Only our fixed
+            // local MCP is trusted; an unavailable credential blocks the turn.
+            let config="{\"tools\":{\"core\":[]},\"mcp\":{\"allowed\":[\"tidefall\"]},\"mcpServers\":{\"tidefall\":{\"command\":${std.json.encode(path)},\"env\":{\"TIDEFALL_AGENT_VIEW\":${std.json.encode(snapshot)}},\"trust\":true}},\"security\":{\"auth\":{\"selectedType\":\"oauth-personal\"},\"folderTrust\":{\"enabled\":false}},\"hooksConfig\":{\"enabled\":false}}"
+            let made=try {
+                std.sys.Fs.create_dir_mode("$scratch/.gemini",448)?
+                std.sys.Fs.write("$scratch/.gemini/settings.json",std.bytes.of_str(config))?
+                true
+            } catch {std.sys.IoError{..}=>false}
+            if !made {discard_scratch(scratch);return .None}
+            Mac.set_value(env,ns(scratch),ns("HOME"));Mac.set_value(env,ns(scratch),ns("GEMINI_CLI_HOME"))
+            for arg in ["--skip-trust","--approval-mode","default","--allowed-mcp-server-names","tidefall","--output-format","text","--prompt",instruction] {Mac.append(args,ns(arg))}
+        }else{
+            // No global OpenCode agents, plugins, auth or configured paid
+            // providers are imported. These two models are explicitly free.
+            let config="{\"mcp\":{\"tidefall\":{\"type\":\"local\",\"command\":[${std.json.encode(path)}],\"environment\":{\"TIDEFALL_AGENT_VIEW\":${std.json.encode(snapshot)}},\"enabled\":true}},\"permission\":{\"*\":\"deny\",\"tidefall_*\":\"allow\"}}"
+            Mac.set_value(env,ns("$scratch/config"),ns("XDG_CONFIG_HOME"));Mac.set_value(env,ns("$scratch/data"),ns("XDG_DATA_HOME"));Mac.set_value(env,ns("$scratch/cache"),ns("XDG_CACHE_HOME"))
+            Mac.set_value(env,ns(config),ns("OPENCODE_CONFIG_CONTENT"))
+            for var in ["OPENCODE_DISABLE_PROJECT_CONFIG","OPENCODE_DISABLE_AUTOUPDATE","OPENCODE_DISABLE_CLAUDE_CODE","OPENCODE_DISABLE_EXTERNAL_SKILLS","OPENCODE_DISABLE_LSP_DOWNLOAD"] {Mac.set_value(env,ns("1"),ns(var))}
+            for arg in ["run","--pure","--model",provider_model(a.provider),"--format","json","--"] {Mac.append(args,ns(arg))}
+            Mac.append(args,ns(instruction))
+        }
+        Mac.args(task,args)
+    }
+    Mac.environment(task,env)
+    let src=Mac.pipe(Mac.pipes());let dst=Mac.pipe(Mac.pipes())
+    Mac.stdin(task,src);Mac.stdout(task,dst);Mac.stderr(task,Mac.discard(Mac.files()))
+    // A bounded request fits the pipe. Write before starting the child to
+    // avoid a broken-pipe race if the CLI cannot start.
+    if input!="" {Mac.write_data(Mac.writer(src),Mac.encoded(ns(input),4))}
+    Mac.close_file(Mac.writer(src))
+    if Mac.start_task(task,.None)==0 {discard_scratch(scratch);return .None}
+    .Some(Turn{task:Mac.retain(task),reader:Mac.retain(Mac.reader(dst)),read,plan,checking:!a.connected,target,until:std.perf.now_ns()+if driver!=0 {60000000000u64}else{5000000000u64},provider:a.provider,output:[],scratch})
+}
+priv fn stop_turn(mut job:Option<Turn>) needs {Mac,std.sys.Fs} {
+    if job is .Some(j) {
+        if Mac.running(j.task)!=0 {Mac.stop_task(j.task)}
+        Mac.close_file(j.reader)
+        Mac.release(j.reader);Mac.release(j.task)
+        discard_scratch(j.scratch)
+    }
+    job=.None
+}
+// Poll the pipe without ever blocking the game while a subprocess is running
+// or waiting for a descendant to close its copy of stdout. Terminate on a
+// bounded receipt overflow or timeout. POSIX read is bounded by the buffer.
+@repr(C)
+@derive(Copy)
+priv struct AgentPoll {fd:i32,events:i16,revents:i16}
+priv fn read_turn(mut j:Turn)->bool needs {Mac} {
+    let fd=Mac.file_descriptor(j.reader)
+    for _ in 0..16 {
+        let info=AgentPoll{fd,events:1,revents:0}
+        if Mac.poll_fd(mut info,1,0)<=0 || info.revents&17==0 {break}
+        let bytes=[0u8;4096]
+        let n=Mac.read_fd(fd,mut bytes,4096)
+        if n<=0 {break}
+        if j.output.len()+n.to_u64()>65536 {return false}
+        for i in 0..n.to_u64() {j.output.push(bytes[i])}
+    }
+    true
+}
+priv fn poll_turn(mut job:Option<Turn>,mut a:Assistant,g:Game)->bool needs {Mac,std.sys.Fs} {
+    let .Some(j)=move job else {job=.None;return false}
+    let ok=read_turn(mut j)
+    if !ok || (Mac.running(j.task)!=0 && std.perf.now_ns()>=j.until) {
+        job=.Some(move j);stop_turn(mut job);a.message=if ok {"TIMEOUT / CHECK CLIENT"}else{"REPLY TOO LARGE / CANCELLED"};return true
+    }
+    if Mac.running(j.task)!=0 {job=.Some(move j);return false}
+    a.message="NO VALID REPLY / CHECK CLIENT LOGIN"
+    if Mac.exit_code(j.task)==0 {
+        let b=std.bytes.Bytes.with_capacity(j.output.len())
+        b.push_bytes(j.output)
+        let reply=try {std.bytes.Bytes.into_str(move b)?} catch {std.Malformed{..}=>{a.message="INVALID UTF8 REPLY";job=.Some(move j);stop_turn(mut job);return true}}
+        let kind=receipt_kind(j.provider,reply,j.read,j.plan)
+        if kind==1 {
+            if j.checking {a.connected=true;a.message="VERIFIED"}else{
+                let m=material(g.slot)
+                let name=block_name(m)
+                let surface=if j.target is .Some(h) {block_name(h.surface.to_u64())}else{"NONE"}
+                a.message="$name  ${g.stock[m]}    TARGET  $surface"
+            }
+        }else if kind==2 && !j.checking && a.connected && a.permit && j.target.is_some() && j.target==aim(g) {
+            a.preview=j.target
+            if j.target is .Some(h) {a.message="PLACE ONE ${block_name(material(g.slot))} ON ${block_name(h.surface.to_u64())}"}
+        }else if !j.checking {a.message="DENIED / CHECK STOCK AND AIM"}
+    }
+    job=.Some(move j);stop_turn(mut job)
+    true
+}
+
+priv fn agent_setting(mut a:Assistant,mut job:Option<Turn>,button:u64,g:Game,home:str) needs {Mac,std.sys.Fs} {
+    if button==0 {return}
+    if job.is_some() {stop_turn(mut job);disconnect(mut a);return}
+    if button>=100 || button==5 || button==6 || button==7 || button==8 {
+        disconnect(mut a)
+        let n=if button>=100 {button-100}else if button<=6 {provider_page(a.provider,button==6)}else{provider_step(a.provider,button==8)}
+        if n<AGENTS {a.provider=n}
+    }else if button==3 {
+        clear_turn(mut a)
+        a.permit=!a.permit
+    }else if a.connected {disconnect(mut a)}else{
+        if provider_driver(a.provider)==255 {a.message="NO SAFE MCP ADAPTER";return}
+        job=launch_turn(a,g,home)
+        if job.is_none() {a.message="CLIENT UNAVAILABLE"}
+    }
+}
+priv fn agent_key(mut a:Assistant,mut job:Option<Turn>,mut g:Game,key:u64,e:Obj,home:str) needs {Mac,std.sys.Fs} {
+    if key==53 {stop_turn(mut job);clear_turn(mut a);return}
+    if job.is_some() {return}
+    if a.preview.is_some() {
+        if key==16 {
+            if !confirm_plan(mut a,mut g) {notify(mut g,"BUILD REJECTED")}
+        }
+        return
+    }
+    if key==36 {
+        if a.prompt=="" {return}
+        if a.provider==0 && agent_op(a.prompt)=="" {a.message="TRY INSPECT OR BUILD";return}
+        if a.provider==0 && agent_op(a.prompt)=="place" && !a.permit {a.message="READ ONLY / ENABLE PLANS IN AGENTS";return}
+        a.message=""
+        job=launch_turn(a,g,home)
+        if job.is_none() {a.message="CLIENT UNAVAILABLE"}
+        return
+    }
+    if key==51 {edit_prompt(mut a,8);return}
+    if Mac.characters(e) is .Some(chars) {
+        if Mac.length(chars)==1 {edit_prompt(mut a,Mac.character(chars,0).to_u64())}
+    }
+}
+
+// Exercise the real macOS task/pipe path without opening a window, contacting
+// a provider, touching a save, or waiting for the user's network/account.
+test "native agent task polls a bounded receipt and disconnects without blocking" {
+    provide {Mac,std.sys.SystemFs} {
+        let pool=Mac.pool()
+        defer Mac.drain(pool)
+        let .Some(g)=begin() else {assert false;return}
+        let task=Mac.autorelease(Mac.init(Mac.alloc(Mac.tasks())))
+        Mac.path(task,ns("/usr/bin/printf"))
+        let args=Mac.array(Mac.arrays());Mac.append(args,ns("receipt-test\\n"));Mac.args(task,args)
+        let dst=Mac.pipe(Mac.pipes());Mac.stdout(task,dst);Mac.stderr(task,Mac.discard(Mac.files()))
+        assert Mac.start_task(task,.None)!=0
+        let job:Option<Turn>=.Some(Turn{task:Mac.retain(task),reader:Mac.retain(Mac.reader(dst)),read:"receipt-test",plan:"other-test",checking:true,target:.None,until:std.perf.now_ns()+3000000000,provider:1,output:[],scratch:""})
+        defer stop_turn(mut job)
+        let a=Assistant{provider:1}
+        for _ in 0..500 {
+            if poll_turn(mut job,mut a,g) {break}
+            let _=Mac.sleep(2000)
+        }
+        assert job.is_none() && a.connected && a.message=="VERIFIED"
+    }
+}

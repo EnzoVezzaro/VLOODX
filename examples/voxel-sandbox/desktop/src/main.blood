@@ -61,6 +61,9 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
     let page=0u64
     let focus=focus_slot(g.slot,false,0)
     let last_amount=256u64
+    let assistant=Assistant{}
+    let job:Option<Turn>=.None
+    defer stop_turn(mut job)
     let controls=false
     let from_play=false
     let selected=0u64
@@ -90,6 +93,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
         let frame=Mac.pool()
         defer Mac.drain(frame)
         let accept=false
+        if poll_turn(mut job,mut assistant,g) {dirty=true}
         let bounds=Mac.bounds(container)
         let fitted=fit_viewport(bounds.w,bounds.h)
         if fitted.w>0.0 && fitted.h>0.0 && (fitted.x!=viewport.x || fitted.y!=viewport.y || fitted.w!=viewport.w || fitted.h!=viewport.h) {
@@ -137,8 +141,20 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                 }
                 Mac.send(app,e);continue
             }
+            if assistant.typing && ((k>=1 && k<=7) || k==22 || k==12) {continue}
             if k==10 || k==11 {
                 let key=Mac.key(e).to_u64()
+                if !bench && assistant.typing {
+                    if k==10 && Mac.repeated(e)==0 && !command_held(Mac.mods(e)) {
+                        agent_key(mut assistant,mut job,mut g,key,e,home)
+                    }
+                    continue
+                }
+                if active && assistant.connected && key==44 && k==10 && Mac.repeated(e)==0 {
+                    clear_turn(mut assistant);assistant.typing=true
+                    keys=[false;128];mine=false;placing=false;jump_buffer=0;g.progress=0
+                    continue
+                }
                 if key<128 {keys[key]=k==10}
                 if bench {if key==53 {return 16};keys=[false;128];continue}
                 if k==11 || Mac.repeated(e)!=0 {continue}
@@ -160,6 +176,13 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                     else {return 0}
                     dirty=true
                 } else if !active {
+                    if controls && page==3 {
+                        let button=if key==123 {7u64}else if key==124 {8u64}else if key==35 {3u64}else if key==36 {4u64}else{0u64}
+                        if button!=0 {
+                            agent_setting(mut assistant,mut job,button,g,home)
+                            dirty=true;continue
+                        }
+                    }
                     if controls && page==2 {
                         if key==14 {controls=false;active=from_play;from_play=false;dirty=true;continue}
                         if key==8 && started {
@@ -176,7 +199,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                         pointer=false
                         let down=key==125 || key==1
                         if controls {
-                            page=(page+if down {1} else {2})%3
+                            page=(page+if down {1} else {3})%4
                             focus=focus_slot(g.slot,false,std.perf.now_ns())
                         } else {selected=(selected+if down {1} else {5})%6}
                     }
@@ -251,6 +274,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                             page=tab
                             focus=focus_slot(g.slot,false,std.perf.now_ns())
                         }
+                        if page==3 {agent_setting(mut assistant,mut job,agent_button(assistant,pt.x,y),g,home)}
                         if page==2 && started && recipe_at(pt.x,y) {
                             if craft_ready(g.stock) && craft(mut g) {play(place)}
                         }
@@ -273,7 +297,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
         let building=placing
         let look_x=0.0
         let look_y=0.0
-        if !bench && !system_pointer && Mac.active(w)!=0 && input_pad() is .Some(pad) {
+        if !bench && !assistant.typing && !system_pointer && Mac.active(w)!=0 && input_pad() is .Some(pad) {
             let a=Mac.pressed(Mac.a(pad))!=0
             let b=Mac.pressed(Mac.b(pad))!=0
             let lt=Mac.pressed(Mac.lt(pad))!=0
@@ -311,7 +335,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                     if state[j] && !prior_keys[j] {
                         pointer=false
                         if controls {
-                            page=(page+if j==5 {2} else {1})%3
+                            page=(page+if j==5 {3} else {1})%4
                             focus=focus_slot(g.slot,false,std.perf.now_ns())
                         }
                         else {selected=(selected+if j==5 {5} else {1})%6}
@@ -340,7 +364,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
             } else if destination(selected,started) is .Some(route) {
                 if route is .Open || route is .Resume {active=true;started=true;status=""}
                 else if route is .Load {
-                    if load_expedition(home) is .Some(saved) {g=move saved;started=true;active=true;debt=0;status=""}
+                    if load_expedition(home) is .Some(saved) {stop_turn(mut job);disconnect(mut assistant);g=move saved;started=true;active=true;debt=0;status=""}
                     else {status="NO VALID SAVE FOUND"}
                 }
                 else if route is .Save {status=if store(g,home) {"WORLD SAVED"} else {"SAVE FAILED"}}
@@ -354,6 +378,8 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
             dirty=true
         }
         if !bench && active && !system_pointer && Mac.active(w)==0 {active=false;dirty=true;selected=0}
+        if !active && assistant.typing {stop_turn(mut job);clear_turn(mut assistant)}
+        if !assistant.typing && job.is_some() && (!controls || page!=3) {stop_turn(mut job);disconnect(mut assistant)}
         if captured!=(active && !bench && !system_pointer) {
             if active && started && title.len()>0 {title=[]}
             captured=active && !system_pointer
@@ -384,6 +410,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
             // Preserve sub-tick time across pause. A suspended process pauses the game.
             if now-last<1000000000 {debt+=(now-last)*120}
             last=now
+            if assistant.typing {debt=0}
             while debt>=1000000000 {
                 g.yaw-=look_x*0.021
                 g.pitch=std.num.max(-1.52,std.num.min(1.52,g.pitch+look_y*0.015))
@@ -407,6 +434,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
             if !active {continue}
             let t=std.perf.now_ns()
             if !draw(mut g,mut words,mut pixels) {return 5}
+            agent_bar(mut pixels,assistant,job.is_some())
             let r=std.perf.now_ns()
             let .Some(d)=paint(screen,pixels) else {return 13}
             if bench {
@@ -468,7 +496,7 @@ priv fn run()->u8 needs {Mac,std.tasks.Tasks,std.sys.Env,std.sys.Stdio,std.sys.F
                     if !expose_spring(mut title[0],phase) {return 2}
                     spring_pixels(title[0],mut pixels,phase)
                 } else if !title_screen(mut title[0],mut pixels,phase,rail,status) {return 2}
-                if controls {panel(mut pixels,page,g.stock,g.slot,focus,last_amount)}
+                if controls {panel(mut pixels,page,g.stock,g.slot,focus,last_amount);if page==3 {agent_panel(mut pixels,assistant,job.is_some())}}
                 if paint(screen,pixels) is .None {return 13}
                 dirty=false
             }
@@ -483,6 +511,7 @@ priv fn uncapture() needs {Mac} {
     Mac.show(Mac.cursor())
 }
 pub fn main()->u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Fs} {
+    if std.sys.Env.var("TIDEFALL_AGENT_VIEW") is .Some(raw) {return agent_server(raw)}
     provide {Mac,std.tasks.PoolTasks} {run()}
 }
 
