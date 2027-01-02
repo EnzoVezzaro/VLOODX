@@ -25,6 +25,8 @@ priv fn nvidia_key(home:str)->Option<str> needs {std.sys.Fs} {
 priv struct Turn {
     task:Obj
     reader:Obj
+    err_reader:Option<Obj>=.None
+    err_output:Vec<u8>=[]
     read:str
     plan:str
     companion:str=""
@@ -69,8 +71,23 @@ priv fn client_path(home:str,driver:u64)->str needs {Mac} {
 priv fn agent_cli_home()->str needs {std.sys.Env} {
     std.sys.Env.var("HOME") ?? ""
 }
-priv fn installed_driver(home:str,provider:u64)->bool needs {Mac} {
-    provider_selectable(provider,home!="" && client_path(home,provider_driver(provider))!="")
+priv fn agent_refresh(mut a:Assistant,mut job:Option<Turn>) needs {Mac,std.sys.Fs,std.sys.Env} {
+    let items:Vec<AgentAdapter>=[]
+    let home=agent_cli_home()
+    if home!="" {
+        for n in [1u64,2,3,5,6] {
+            let path=client_path(home,provider_driver(n))
+            if path!="" {items.push(AgentAdapter{provider:n,path:move path})}
+        }
+    }
+    if agent_replace_cache(mut a,move items) {stop_turn(mut job)}
+    else if job.is_none() && !a.connected {a.message="INSTALLED CLIENTS / SELECT AND VERIFY"}
+}
+priv fn agent_installed_path(a:Assistant)->str needs {Mac} {
+    if a.provider==0 {return "BUILT IN"}
+    let path=agent_cached_path(a,a.provider)
+    if path!="" && Mac.executable_file(Mac.manager(Mac.managers()),ns(path))!=0 {return path}
+    ""
 }
 priv fn scratch_dir(nonce:str)->str needs {std.sys.Fs} {
     if nonce=="" {return ""}
@@ -82,7 +99,7 @@ priv fn discard_scratch(path:str) needs {std.sys.Fs} {
     if path=="" {return}
     try {std.sys.Fs.remove_tree(path)?} catch {std.sys.IoError{..}=>{return}}
 }
-priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sys.Fs} {
+priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sys.Fs,std.sys.Env} {
     let read=nonce();let plan=nonce();let peer=nonce()
     if read=="" || plan=="" || read==plan || peer=="" || peer==read || peer==plan {return .None}
     let driver=provider_driver(a.provider)
@@ -126,7 +143,7 @@ priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sy
         input=local_messages(if a.connected {agent_op(a.prompt)}else{"inspect"})
     }else{
         let path=ascii(exe)
-        let cli=client_path(home,driver)
+        let cli=agent_installed_path(a)
         if path=="" || home=="" || cli=="" {return .None}
         scratch=scratch_dir(read)
         if scratch=="" {return .None}
@@ -138,9 +155,14 @@ priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sy
         let query=if a.connected {a.prompt.clone()}else{"INSPECT"}
         let instruction="Call only Tidefall MCP. For gameplay first use companion_inspect to see the single shared human inventory, quarry tool unlock and companion near view, then companion with actions from the documented list, max 16. At most two tool calls. The companion has normal reach and no omniscient map. Build by mining, collecting, walking, looking and placing, never using coordinates. For connection verification use inspect. Output only the entire receipt string from that tool. Do not access files, other tools, or services. Player request: $query"
         if driver==1 {
+            // Claude's subscription login resolution depends on the real user
+            // name. Do not inherit the full environment or any credentials.
+            let user=std.sys.Env.var("USER") ?? ""
+            if user!="" {Mac.set_value(env,ns(user),string(c"USER"))}
             let config=std.json.encode(PeerConfig{mcpServers:Servers{tidefall:Peer{command:path,env:ViewEnv{TIDEFALL_AGENT_VIEW:snapshot.clone()}}}})
             for arg in ["-p","--restricted","--no-session-persistence","--disable-slash-commands","--strict-mcp-config","--permission-mode","dontAsk","--tools","","--allowedTools","mcp__tidefall__tidefall","--mcp-config"] {Mac.append(args,ns(arg))}
             Mac.append(args,ns(config))
+            for arg in claude_model_args(a) {Mac.append(args,ns(arg))}
             input=instruction
         }else if driver==2 {
             // Ignore global MCP config/plugins and disable shell, subagents,
@@ -152,6 +174,7 @@ priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sy
             Mac.append(args,ns("-c"))
             Mac.append(args,ns("mcp_servers.tidefall.command=${std.json.encode(path)}"))
             Mac.append(args,ns("-c"));Mac.append(args,ns("mcp_servers.tidefall.env.TIDEFALL_AGENT_VIEW=${std.json.encode(snapshot)}"))
+            for arg in codex_model_args(a) {Mac.append(args,ns(arg))}
             Mac.append(args,ns("-"))
             input=instruction
         }else if driver==4 {
@@ -171,6 +194,7 @@ priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sy
             Mac.set_value(env,ns("$home/.grok/auth.json"),ns("GROK_AUTH_PATH"))
             for var in ["GROK_DISABLE_AUTOUPDATER","GROK_DISABLE_EXPERIMENTS"] {Mac.set_value(env,ns("1"),ns(var))}
             for arg in ["--single",instruction,"--output-format","plain","--permission-mode","dontAsk","--max-turns","3","--no-memory","--no-plan","--disable-web-search","--sandbox","enabled","--tools","todo_write,tidefall__tidefall","--disallowed-tools","run_terminal_cmd,task,read_file,search_replace,list_dir,web_search,web_fetch","--allow","MCPTool(tidefall__tidefall)","--deny","Shell","--deny","Read","--deny","Write","--deny","Edit","--deny","Agent"] {Mac.append(args,ns(arg))}
+            for arg in codex_model_args(a) {Mac.append(args,ns(arg))}
         }else if driver==5 {
             // Gemini's documented CLI_HOME isolates configuration and storage.
             // The empty core allowlist disables built-ins. Only our fixed
@@ -184,6 +208,7 @@ priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sy
             if !made {discard_scratch(scratch);return .None}
             Mac.set_value(env,ns(scratch),ns("HOME"));Mac.set_value(env,ns(scratch),ns("GEMINI_CLI_HOME"))
             for arg in ["--skip-trust","--approval-mode","default","--allowed-mcp-server-names","tidefall","--output-format","text","--prompt",instruction] {Mac.append(args,ns(arg))}
+            for arg in codex_model_args(a) {Mac.append(args,ns(arg))}
         }else{
             // No global OpenCode agents, plugins, auth or configured paid
             // providers are imported. These two models are explicitly free.
@@ -207,19 +232,20 @@ priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sy
         Mac.args(task,args)
     }
     Mac.environment(task,env)
-    let src=Mac.pipe(Mac.pipes());let dst=Mac.pipe(Mac.pipes())
-    Mac.stdin(task,src);Mac.stdout(task,dst);Mac.stderr(task,Mac.discard(Mac.files()))
+    let src=Mac.pipe(Mac.pipes());let dst=Mac.pipe(Mac.pipes());let err=Mac.pipe(Mac.pipes())
+    Mac.stdin(task,src);Mac.stdout(task,dst);Mac.stderr(task,err)
     // A bounded request fits the pipe. Write before starting the child to
     // avoid a broken-pipe race if the CLI cannot start.
     if input!="" {Mac.write_data(Mac.writer(src),Mac.encoded(ns(input),4))}
     Mac.close_file(Mac.writer(src))
     if Mac.start_task(task,.None)==0 {discard_scratch(scratch);return .None}
-    .Some(Turn{task:Mac.retain(task),reader:Mac.retain(Mac.reader(dst)),read,plan,companion:peer,action_tick:g.tick,action_version:vloodx.chunks.seeded_session_stats(g.wild.session).dirty_version,checking:!a.connected,target,until:std.perf.now_ns()+if driver!=0 {60000000000u64}else{5000000000u64},provider:a.provider,output:[],scratch})
+    .Some(Turn{task:Mac.retain(task),reader:Mac.retain(Mac.reader(dst)),err_reader:.Some(Mac.retain(Mac.reader(err))),read,plan,companion:peer,action_tick:g.tick,action_version:vloodx.chunks.seeded_session_stats(g.wild.session).dirty_version,checking:!a.connected,target,until:std.perf.now_ns()+if driver!=0 {60000000000u64}else{5000000000u64},provider:a.provider,output:[],scratch})
 }
 priv fn stop_turn(mut job:Option<Turn>) needs {Mac,std.sys.Fs} {
     if job is .Some(j) {
         if Mac.running(j.task)!=0 {Mac.stop_task(j.task)}
         Mac.close_file(j.reader)
+        if j.err_reader is .Some(reader) {Mac.close_file(reader);Mac.release(reader)}
         Mac.release(j.reader);Mac.release(j.task)
         discard_scratch(j.scratch)
     }
@@ -244,17 +270,37 @@ priv fn read_turn(mut j:Turn)->bool needs {Mac} {
     }
     true
 }
+// Retain at most 8 KiB of diagnostics, drain excess without displaying it.
+// It may contain provider metadata; only pre-defined categories leave this function.
+priv fn read_turn_error(mut j:Turn) needs {Mac} {
+    let .Some(reader)=j.err_reader else {return}
+    let fd=Mac.file_descriptor(reader)
+    for _ in 0..16 {
+        let info=AgentPoll{fd,events:1,revents:0}
+        if Mac.poll_fd(mut info,1,0)<=0 || info.revents&17==0 {break}
+        let bytes=[0u8;4096]
+        let n=Mac.read_fd(fd,mut bytes,4096)
+        if n<=0 {break}
+        for i in 0..n.to_u64() {if j.err_output.len()<8192 {j.err_output.push(bytes[i])}}
+    }
+}
 priv fn poll_turn(mut job:Option<Turn>,mut a:Assistant,g:Game)->bool needs {Mac,std.sys.Fs} {
     let .Some(j)=move job else {job=.None;return false}
-    let ok=read_turn(mut j)
+    let ok=read_turn(mut j);read_turn_error(mut j)
     if !ok || (Mac.running(j.task)!=0 && std.perf.now_ns()>=j.until) {
         job=.Some(move j);stop_turn(mut job);a.message=if ok {"TIMEOUT / CHECK CLIENT"}else{"REPLY TOO LARGE / CANCELLED"};return true
     }
     if Mac.running(j.task)!=0 {job=.Some(move j);return false}
+    if !read_turn(mut j) {job=.Some(move j);stop_turn(mut job);a.message="REPLY TOO LARGE / CANCELLED";return true}
+    read_turn_error(mut j)
     a.message="NO VALID REPLY / CHECK CLIENT LOGIN"
     let b=std.bytes.Bytes.with_capacity(j.output.len())
     b.push_bytes(j.output)
     let reply=try {std.bytes.Bytes.into_str(move b)?} catch {std.Malformed{..}=>{a.message="INVALID UTF8 REPLY";job=.Some(move j);stop_turn(mut job);return true}}
+    let eb=std.bytes.Bytes.with_capacity(j.err_output.len())
+    eb.push_bytes(j.err_output)
+    let err=try {std.bytes.Bytes.into_str(move eb)?} catch {std.Malformed{..}=>{a.message="INVALID CLIENT DIAGNOSTICS";job=.Some(move j);stop_turn(mut job);return true}}
+    a.message=agent_failure(Mac.exit_code(j.task),reply,err)
     if j.provider!=49 && provider_driver(j.provider)==3 && (reply.contains("provider.free-limit") || reply.contains("Free usage limit reached")) {
         a.message="OPENCODE FREE LIMIT / TRY AFTER RESET"
         job=.Some(move j);stop_turn(mut job);return true
@@ -282,24 +328,149 @@ priv fn poll_turn(mut job:Option<Turn>,mut a:Assistant,g:Game)->bool needs {Mac,
     true
 }
 
+priv struct ModelProbe {
+    task:Obj
+    reader:Obj
+    provider:u64
+    until:u64
+    output:Vec<u8>=[]
+}
+priv fn stop_model_probe(mut probe:Option<ModelProbe>) needs {Mac} {
+    if probe is .Some(p) {
+        if Mac.running(p.task)!=0 {Mac.stop_task(p.task)}
+        Mac.close_file(p.reader);Mac.release(p.reader);Mac.release(p.task)
+    }
+    probe=.None
+}
+priv fn start_model_probe(provider:u64,home:str)->Option<ModelProbe> needs {Mac,std.sys.Env} {
+    let id=model_probe_id(provider)
+    if id=="" || home=="" {return .None}
+    let path=""
+    for root in ["$home/.local/bin","$home/.npm/bin","$home/bin","/opt/homebrew/bin","/usr/local/bin"] {
+        let candidate="$root/orca"
+        if Mac.executable_file(Mac.manager(Mac.managers()),ns(candidate))!=0 {path=candidate;break}
+    }
+    if path=="" {return .None}
+    let task=Mac.autorelease(Mac.init(Mac.alloc(Mac.tasks())))
+    Mac.path(task,ns(path));Mac.cwd(task,string(c"/"))
+    let args=Mac.array(Mac.arrays())
+    for arg in ["agent","models","--agent",id,"--json"] {Mac.append(args,ns(arg))}
+    Mac.args(task,args)
+    let env=Mac.dictionary(Mac.dictionaries())
+    Mac.set_value(env,ns(home),string(c"HOME"))
+    Mac.set_value(env,string(c"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),string(c"PATH"))
+    let user=std.sys.Env.var("USER") ?? ""
+    if user!="" {Mac.set_value(env,ns(user),string(c"USER"))}
+    Mac.environment(task,env)
+    let dst=Mac.pipe(Mac.pipes())
+    Mac.stdout(task,dst);Mac.stderr(task,Mac.discard(Mac.files()))
+    let src=Mac.pipe(Mac.pipes());Mac.stdin(task,src);Mac.close_file(Mac.writer(src))
+    if Mac.start_task(task,.None)==0 {return .None}
+    .Some(ModelProbe{task:Mac.retain(task),reader:Mac.retain(Mac.reader(dst)),provider,until:std.perf.now_ns()+10000000000})
+}
+priv fn poll_model_probe(mut probe:Option<ModelProbe>,mut a:Assistant,mut job:Option<Turn>)->bool needs {Mac,std.sys.Env,std.sys.Fs} {
+    if probe is .Some(p) {if p.provider!=agent_group(a.provider) {stop_model_probe(mut probe);a.discovery_busy=false}}
+    if a.discovery_requested {
+        a.discovery_requested=false;stop_model_probe(mut probe)
+        let group=agent_group(a.provider)
+        if group==0 {a.discovery_busy=false;return true}
+        let attempted=false
+        for i in a.attempted_catalogs {if i==group {attempted=true;break}}
+        if !attempted {a.attempted_catalogs.push(group)}
+        probe=start_model_probe(group,agent_cli_home())
+        a.discovery_busy=probe.is_some()
+        if probe.is_none() {a.message="ORCA CATALOG UNAVAILABLE / FIXED ROUTES ONLY"}
+        return true
+    }
+    let .Some(p)=move probe else {probe=.None;return false}
+    let ok=true
+    let fd=Mac.file_descriptor(p.reader)
+    for _ in 0..16 {
+        let info=AgentPoll{fd,events:1,revents:0}
+        if Mac.poll_fd(mut info,1,0)<=0 || info.revents&17==0 {break}
+        let bytes=[0u8;4096]
+        let n=Mac.read_fd(fd,mut bytes,4096)
+        if n<=0 {break}
+        if p.output.len()+n.to_u64()>65536 {ok=false;break}
+        for i in 0..n.to_u64() {p.output.push(bytes[i])}
+    }
+    if !ok || std.perf.now_ns()>=p.until {
+        probe=.Some(move p);stop_model_probe(mut probe);a.discovery_busy=false
+        a.message="ORCA CATALOG TIMEOUT / FIXED ROUTES ONLY";return true
+    }
+    if Mac.running(p.task)!=0 {probe=.Some(move p);return false}
+    if Mac.exit_code(p.task)==0 {
+        let b=std.bytes.Bytes.with_capacity(p.output.len());b.push_bytes(p.output)
+        let reply=try {std.bytes.Bytes.into_str(move b)?} catch {std.Malformed{..}=>{a.message="INVALID ORCA CATALOG ENCODING";probe=.Some(move p);stop_model_probe(mut probe);a.discovery_busy=false;return true}}
+        if model_catalog_reply(reply,p.provider) is .Some(rows) {
+            let n=rows.len();let was=a.connected
+            model_cache_set(mut a,p.provider,move rows)
+            if was && !a.connected && job.is_some() {stop_turn(mut job)}
+            a.message="$n ORCA MODEL IDS / ACCESS UNVERIFIED"
+        }else {a.message="ORCA CATALOG FORMAT UNSUPPORTED"}
+    }else {a.message="ORCA CATALOG UNAVAILABLE / FIXED ROUTES ONLY"}
+    probe=.Some(move p);stop_model_probe(mut probe);a.discovery_busy=false
+    true
+}
 priv fn agent_setting(mut a:Assistant,mut job:Option<Turn>,button:u64,g:Game) needs {Mac,std.sys.Fs,std.sys.Env} {
+    if button==10 || button==11 {agent_menu_open(mut a,button-9);return}
+    if button==15 || button==16 {
+        let n=agent_model_count(a)
+        if button==15 {a.model_scroll=if a.model_scroll>6 {a.model_scroll-6}else{0}}
+        else if a.model_scroll+6<n {a.model_scroll+=6}
+        return
+    }
+    if a.agent_menu!=0 && (button==7 || button==8 || button==13 || button==14) {
+        agent_menu_move(mut a,button==8 || button==14);return
+    }
+    let button=if a.agent_menu!=0 && button==4 {
+        let selected=agent_menu_commit(a);a.agent_menu=0;selected
+    }else{button}
+    if button>=1000 {
+        a.agent_menu=0
+        if explicit_catalog_route(a.provider) {
+            if job.is_some() {stop_turn(mut job)}
+            let _=agent_choose_extra(mut a,button-1000)
+        }else{a.message="MODEL ROUTE NOT IMPLEMENTED / CLI DEFAULT"}
+        return
+    }
+    if button==12 {a.agent_menu=0;return}
+    if button==13 || button==14 {
+        if agent_model_count(a)>1 && (explicit_catalog_route(a.provider) || provider_driver(a.provider)==3) {
+            let count=if explicit_catalog_route(a.provider) {agent_model_count(a)}else{fixed_model_count(a)}
+            let n=(agent_model_row(a)+if button==14 {1}else{count-1})%count
+            let next=agent_model_button(a,n)
+            if a.provider==1 {if job.is_some() {stop_turn(mut job)};if next>=1000 {let _=agent_choose_extra(mut a,next-1000)}else{let _=agent_choose_claude(mut a,next==251)}}
+            else if explicit_catalog_route(a.provider) {if job.is_some() {stop_turn(mut job)};if next>=1000 {let _=agent_choose_extra(mut a,next-1000)}else{let _=agent_choose_codex_default(mut a)}}
+            else {if job.is_some() {stop_turn(mut job)};let _=agent_choose_model(mut a,next-200)}
+        }
+        a.agent_menu=0;return
+    }
+    if button!=0 {a.agent_menu=0}
     if button==0 || (button==9 && (a.provider==0 || a.connected || job.is_some())) {return}
     if agent_cancel_check(mut a,button,job.is_some()) {stop_turn(mut job);return}
-    if button==5 || button==6 {agent_browse(mut a,button==6);return}
+    if button==5 {agent_refresh(mut a,mut job);if a.provider!=0 {a.discovery_requested=true};return}
+    if button==252 {
+        if a.provider==1 || !explicit_catalog_route(a.provider) || !agent_available(a,a.provider) {return}
+        if selected_catalog_model(a,a.provider)!="" && job.is_some() {stop_turn(mut job)}
+        let _=agent_choose_codex_default(mut a);return
+    }
+    if button==250 || button==251 {
+        if a.provider!=1 || !agent_available(a,1) {return}
+        if (a.claude_opus!=(button==251) || a.claude_model!="") && job.is_some() {stop_turn(mut job)}
+        let _=agent_choose_claude(mut a,button==251);return
+    }
+    if button>=200 {
+        let n=button-200
+        if provider_driver(a.provider)!=3 || provider_driver(n)!=3 || !agent_available(a,n) {return}
+        if a.provider!=n && job.is_some() {stop_turn(mut job)}
+        let _=agent_choose_model(mut a,n);return
+    }
     if button>=100 || button==7 || button==8 {
-        let home=agent_cli_home()
-        let n=if button>=100 {button-100}else{
-            let candidate=a.provider
-            for _ in 0..AGENTS {
-                candidate=provider_step(candidate,button==8)
-                if installed_driver(home,candidate) {break}
-            }
-            candidate
-        }
-        if n>=AGENTS || !installed_driver(home,n) {a.message="NOT INSTALLED / SELECT AN AVAILABLE CLI";return}
-        if job.is_some() {stop_turn(mut job)}
-        let _=agent_select(mut a,n,true)
-        return
+        let n=if button>=100 {button-100}else{agent_next(a,button==8)}
+        if !agent_available(a,n) {a.message="CLI UNAVAILABLE / REFRESH";return}
+        if agent_group(a.provider)!=agent_group(n) && job.is_some() {stop_turn(mut job)}
+        let _=agent_select(mut a,n);return
     }
     if job.is_some() {stop_turn(mut job);disconnect(mut a);return}
     if button==3 {
@@ -310,11 +481,11 @@ priv fn agent_setting(mut a:Assistant,mut job:Option<Turn>,button:u64,g:Game) ne
         // for an unsupported or absent installed CLI.
         if button==9 || a.pairing!="" {
             if a.pairing!="" {disconnect(mut a);return}
-            if !installed_driver(agent_cli_home(),a.provider) {a.message="CLI NOT INSTALLED / SELECT AVAILABLE CLIENT";return}
+            if agent_installed_path(a)=="" {a.message="CLI NOT INSTALLED / SELECT AVAILABLE CLIENT";return}
             a.pairing=nonce();a.deadline=std.perf.now_ns()+120000000000
             return
         }
-        if !installed_driver(agent_cli_home(),a.provider) {a.message="CLI NOT INSTALLED / SELECT AVAILABLE CLIENT";return}
+        if agent_installed_path(a)=="" {a.message="CLI NOT INSTALLED / SELECT AVAILABLE CLIENT";return}
         job=launch_turn(a,g,agent_cli_home())
         if job.is_none() {a.message="CLIENT UNAVAILABLE"}
     }
@@ -338,7 +509,7 @@ priv fn agent_key(mut a:Assistant,mut job:Option<Turn>,mut g:Game,key:u64,e:Obj)
             a.pending=nonce();a.deadline=std.perf.now_ns()+60000000000
             return
         }
-        if !installed_driver(agent_cli_home(),a.provider) {a.message="CLI NOT INSTALLED / SELECT AVAILABLE CLIENT";return}
+        if agent_installed_path(a)=="" {a.message="CLI NOT INSTALLED / SELECT AVAILABLE CLIENT";return}
         job=launch_turn(a,g,agent_cli_home())
         if job.is_none() {a.message="CLIENT UNAVAILABLE"}
         return
