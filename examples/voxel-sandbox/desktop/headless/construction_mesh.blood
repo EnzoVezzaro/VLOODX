@@ -120,4 +120,147 @@ priv fn mesh_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Std
     std.sys.Stdio.write_out("${std.json.encode(MeshGameReceipt{index,clients:3,members:3,events:3,claims:3,active:3,contacts:2,chat_lines:2,stock:0,digest,local_durable:true,remote_bodies:2,restart_local_active:1,expired_remote_bodies:0,avatar_pixels:count,direct_links:2,bytes,exchange_ns:move times,tick_count:g.tick,ordinary_movement:true})}\n") ?? ()
     0
 }
-pub fn main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env} {provide {std.tasks.PoolTasks} {mesh_main()}}
+pub fn main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env} {provide {std.tasks.PoolTasks} {if (std.sys.Env.var("TIDEFALL_GOSSIP_COUNT") ?? "")!="" {ring_main()}else{mesh_main()}}}
+
+// 8/16 actual game batch via bounded directed ring (two direct neighbor
+// links each). The same ordinary controller and native regional transaction
+// remain authoritative. The harness only creates a fresh group run challenge.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RingProofBody {domain:str,run:str,sender:str,recipient:str,nonce:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RingProof {body:RingProofBody,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RingFrameBody {domain:str,run:str,sender:str,recipient:str,nonce:str,round:u64,origin:ConstructionContact}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RingFrame {body:RingFrameBody,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RingAckBody {domain:str,run:str,sender:str,recipient:str,nonce:str,overlay:str,physical:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RingAck {body:RingAckBody,signature:str}
+@derive(std.Json)
+priv struct RingGameReceipt {index:u64,clients:u64,members:u64,events:u64,claims:u64,active:u64,chat_lines:u64,stock:u32,overlay:str,physical:str,total:u64,local_durable:bool,durable_neighbor_ack:bool,remote_bodies:u64,restart_local_active:u64,avatar_pixels:u64,rendered:bool,direct_links:u64,rounds:u64,bytes:u64,round_ns:Vec<u64>,merge_ns:u64,save_ns:u64,tick_count:u64,ordinary_movement:bool}
+priv fn fixture_num(text:str)->u64 {
+    let n=0u64
+    if std.bytes.of_str(text).len()==0 || std.bytes.of_str(text).len()>4 {return 9999}
+    for c in std.bytes.of_str(text) {if c<48 || c>57 {return 9999};n=n*10+(c-48).to_u64()};n
+}
+priv fn ring_write(fd:std.os.Fd,text:str)->bool needs {std.sys.Net} {try {peer_send(fd,std.bytes.of_str(text))?} catch {std.sys.IoError{..}=>false}}
+priv fn ring_read(fd:std.os.Fd)->Option<str> needs {std.sys.Net} {
+    let .Some(raw)=try {peer_recv(fd)?} catch {std.sys.IoError{..}=>.None} else {return .None}
+    let .Ok(text)=try std.bytes.to_str_ascii(raw) else {return .None};.Some(move text)
+}
+priv fn ring_proof(seed:[u8;32],me:str,other:str,run:str,nonce:str)->RingProof {
+    let b=RingProofBody{domain:"tidefall-game-ring-peer-v1",run:run.clone(),sender:me.clone(),recipient:other.clone(),nonce:nonce.clone()}
+    RingProof{body:b.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(b))}
+}
+priv fn ring_proof_valid(p:RingProof,me:str,other:str,run:str,nonce:str)->bool {
+    let b=p.body
+    b.domain=="tidefall-game-ring-peer-v1" && b.run==run && b.sender==other && b.recipient==me && b.nonce==nonce && vloodx.chunks.actor_verify_signature(other,std.json.encode(b),p.signature)
+}
+priv fn ring_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env,std.tasks.Tasks} {
+    let index=fixture_num(std.sys.Env.var("TIDEFALL_MESH_INDEX") ?? "");let count=fixture_num(std.sys.Env.var("TIDEFALL_GOSSIP_COUNT") ?? "")
+    let run=std.sys.Env.var("TIDEFALL_GOSSIP_RUN") ?? ""
+    if count<3 || count>16 || index>=count || vloodx.chunks.actor_key(run).is_none() {return 40}
+    let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
+    let home=std.sys.Env.var("TIDEFALL_DIRECT_HOME") ?? "";if home=="" {return 41}
+    let .Some(seed)=construction_identity("$home/identity") else {return 42}
+    let .Some(grid)=vloodx.chunks.earth_grid_load(raw) else {return 43}
+    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500}
+    let .Some(patch)=vloodx.chunks.earth_region_new(grid,a) else {return 44}
+    let x=4+(index%4)*7;let y=4+(index/4)*7
+    let .Some(p)=vloodx.chunks.earth_presence_new(patch,0,x,y) else {return 45}
+    let .Some(g)=begin_earth_at(raw,a.base_height_mm) else {return 46}
+    let .Some((ox,oy))=vloodx.chunks.seeded_earth_region_offset(g.wild.session,a) else {return 47}
+    if !stream(mut g.wild,window(ox/16,oy/16,0)) {return 48}
+    g.wild.body=p.position;g.wild.body.x+=ox.to_f64()*0.5;g.wild.body.y+=oy.to_f64()*0.5
+    if !construction_begin(mut g,seed,a,100) {return 49}
+    let before=g.wild.body.x;g.yaw=0.0;let keys=Vec.filled(128,false);keys[13]=true
+    for _ in 0..8 {if !tick(mut g,keys.view_of(),false) {return 50}}
+    if g.wild.body.x<=before || !mesh_play(mut g,patch,ox,oy,x,y) {return 51}
+    let .Some(own)=construction_origin(g,run,"HELLO RING $index") else {return 52}
+    let .Some(n)=peer_random_key() else {return 53}
+    let me=MeshHello{key:std.enc.hex_32(std.crypto.ed25519_public(seed)),nonce:std.enc.hex_32(n)}
+    let hello=std.json.encode(me)
+    try {
+        let l=std.sys.Net.listen(std.sys.SocketAddr.localhost((39400+index).to_u16()),std.sys.ListenOptions{backlog:2})?;defer std.sys.Net.close_quiet(move l)
+        let .Some(out)=mesh_dial((39400+(index+1)%count).to_u16()) else {return 54};defer std.sys.Net.close_quiet(move out)
+        let inbound=std.sys.Net.accept(l)?;defer std.sys.Net.close_quiet(move inbound)
+        if !ring_write(out,hello) {return 55}
+        let .Some(prev_text)=ring_read(inbound) else {return 56}
+        if !ring_write(inbound,hello) {return 57}
+        let .Some(next_text)=ring_read(out) else {return 58}
+        let .Ok(prev)=try std.json.decode<MeshHello>(prev_text) else {return 59}
+        let .Ok(next)=try std.json.decode<MeshHello>(next_text) else {return 60}
+        if prev.key==me.key || next.key==me.key || prev.key==next.key || vloodx.chunks.actor_key(prev.key).is_none() || vloodx.chunks.actor_key(next.key).is_none() || vloodx.chunks.actor_key(prev.nonce).is_none() || vloodx.chunks.actor_key(next.nonce).is_none() {return 61}
+        let nonce_out=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${me.nonce}|${next.nonce}|$run")))
+        let nonce_in=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${prev.nonce}|${me.nonce}|$run")))
+        if !ring_write(out,std.json.encode(ring_proof(seed,me.key,next.key,run,nonce_out))) {return 62}
+        let .Some(ptext)=ring_read(inbound) else {return 63}
+        let .Ok(proof)=try std.json.decode<RingProof>(ptext) else {return 64}
+        if !ring_proof_valid(proof,me.key,prev.key,run,nonce_in) {return 65}
+        if !ring_write(inbound,std.json.encode(ring_proof(seed,me.key,prev.key,run,nonce_in))) {return 66}
+        let .Some(ntext)=ring_read(out) else {return 67}
+        let .Ok(back)=try std.json.decode<RingProof>(ntext) else {return 68}
+        if !ring_proof_valid(back,me.key,next.key,run,nonce_out) {return 69}
+        let records:Vec<ConstructionContact>=[own.clone()];let forward=own.clone();let times:Vec<u64>=[];let bytes=0u64
+        for round in 1..count {
+            let b=RingFrameBody{domain:"tidefall-game-ring-record-v1",run:run.clone(),sender:me.key.clone(),recipient:next.key.clone(),nonce:nonce_out.clone(),round,origin:forward.clone()}
+            let signed=RingFrame{body:b.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(b))};let text=std.json.encode(signed)
+            let start=std.perf.now_ns()
+            if !ring_write(out,text) {return 70}
+            let .Some(raw)=ring_read(inbound) else {return 71}
+            let .Ok(f)=try std.json.decode<RingFrame>(raw) else {return 72}
+            let p=f.body
+            if p.domain!="tidefall-game-ring-record-v1" || p.run!=run || p.sender!=prev.key || p.recipient!=me.key || p.nonce!=nonce_in || p.round!=round ||
+               !vloodx.chunks.actor_verify_signature(prev.key,std.json.encode(p),f.signature) || !construction_origin_valid(g,p.origin,run) {return 73}
+            for old in records {if old.body.sender==p.origin.body.sender {return 74}}
+            records.push(p.origin.clone());forward=p.origin.clone();times.push(std.perf.now_ns()-start)
+            bytes+=std.bytes.of_str(text).len()+std.bytes.of_str(raw).len()+16
+        }
+        let start=std.perf.now_ns()
+        if !construction_admit_origins(mut g,records.view_of(),run,200) {return 75}
+        let merge_ns=std.perf.now_ns()-start
+        let .Some(s)=g.construction else {return 76}
+        if s.members.len()!=count || s.events.len()!=count || s.claims.len()!=count || s.active.len()!=count || s.tokens.len()!=count || s.origins.len()!=count || s.remote_bodies.len()!=count-1 ||
+           g.remote_peer.is_none() || g.discovered_peers.len()!=count-2 || g.stock[8]!=0 {return 77}
+        for r in s.origins {if std.bytes.of_str(r.body.chat).len()<10 {return 78}}
+        let overlay=vloodx.chunks.construction_digest(s.overlay)
+        let .Some(trial)=vloodx.chunks.actor_trial(grid,s.world,s.pack,s.address,s.members.view_of(),s.events.view_of()) else {return 79}
+        let .Some(cert)=vloodx.chunks.actor_certify(move trial) else {return 80}
+        let physical=cert.digest.clone();let total=cert.total
+        let rendered=index==0 || index==count-1;let avatar_pixels=0u64
+        if rendered {
+            let .Some(remote)=g.remote_peer else {return 81}
+            g.yaw=std.f64.atan2(remote.y-g.wild.body.y,remote.x-g.wild.body.x);g.pitch=-0.12
+            let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+            if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"ring-game-$index.ppm") {return 82}
+            let with_peers=pixels.clone();let other=g.discovered_peers.clone();g.remote_peer=.None;g.discovered_peers=[]
+            if !draw(mut g,mut words,mut pixels) {return 83}
+            for i in 0..pixels.len() {if pixels[i]!=with_peers[i] {avatar_pixels+=1}}
+            if avatar_pixels<20 {return 84};g.remote_peer=.Some(remote);g.discovered_peers=move other
+        }
+        let save="$home/local.db";let start=std.perf.now_ns()
+        if !construction_store(mut g,save) {return 85}
+        let .Some(restored)=construction_load(save,seed,4000000000) else {return 86}
+        let .Some(rs)=restored.construction else {return 87}
+        if rs.members.len()!=count || rs.events.len()!=count || rs.active.len()!=1 || rs.origins.len()!=count || vloodx.chunks.construction_digest(rs.overlay)!=overlay ||
+           restored.remote_peer.is_some() || restored.discovered_peers.len()!=0 {return 88}
+        let save_ns=std.perf.now_ns()-start
+        let ab=RingAckBody{domain:"tidefall-game-ring-durable-v1",run:run.clone(),sender:me.key.clone(),recipient:next.key.clone(),nonce:nonce_out.clone(),overlay:overlay.clone(),physical:physical.clone()}
+        let ack=RingAck{body:ab.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(ab))}
+        if !ring_write(out,std.json.encode(ack)) {return 89}
+        let .Some(ack_text)=ring_read(inbound) else {return 90}
+        let .Ok(other)=try std.json.decode<RingAck>(ack_text) else {return 91}
+        let b=other.body
+        if b.domain!=ab.domain || b.run!=run || b.sender!=prev.key || b.recipient!=me.key || b.nonce!=nonce_in || b.overlay!=overlay || b.physical!=physical ||
+           !vloodx.chunks.actor_verify_signature(prev.key,std.json.encode(b),other.signature) {return 92}
+        std.sys.Stdio.write_out("${std.json.encode(RingGameReceipt{index,clients:count,members:count,events:count,claims:count,active:count,chat_lines:count,stock:0,overlay,physical,total,local_durable:true,durable_neighbor_ack:true,remote_bodies:count-1,restart_local_active:1,avatar_pixels,rendered,direct_links:2,rounds:count-1,bytes,round_ns:move times,merge_ns,save_ns,tick_count:g.tick,ordinary_movement:true})}\n")?
+        0
+    } catch {std.sys.IoError{..}=>93}
+}
