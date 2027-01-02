@@ -35,6 +35,17 @@ elif [ "${TIDEFALL_EARTH_DISCOVERY:-0}" = 1 ]; then
   export TIDEFALL_EARTH_GRID="$root/data/earth/manhattan/earth-grid.json"
   cp headless/earth_discovery.blood "$stage/desktop/src/main.blood"
   sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_DISPLAY_PLAZA:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
+  cp headless/display_plaza_replay.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_PLAZA:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
+  cp headless/original_plaza_replay.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_SEAM:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
+  cp headless/earth_companion_seam_replay.blood "$stage/desktop/src/main.blood"
 elif [ "${TIDEFALL_EARTH_MIDTOWN:-0}" = 1 ]; then
   export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
   cp headless/earth_midtown_replay.blood "$stage/desktop/src/main.blood"

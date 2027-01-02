@@ -144,7 +144,7 @@ priv struct RingAckBody {domain:str,run:str,sender:str,recipient:str,nonce:str,o
 @std.Json(deny_unknown_fields)
 priv struct RingAck {body:RingAckBody,signature:str}
 @derive(std.Json)
-priv struct RingGameReceipt {index:u64,clients:u64,members:u64,events:u64,claims:u64,active:u64,chat_lines:u64,stock:u32,overlay:str,physical:str,total:u64,local_durable:bool,durable_neighbor_ack:bool,remote_bodies:u64,restart_local_active:u64,avatar_pixels:u64,rendered:bool,direct_links:u64,rounds:u64,bytes:u64,round_ns:Vec<u64>,merge_ns:u64,save_ns:u64,tick_count:u64,ordinary_movement:bool}
+priv struct RingGameReceipt {index:u64,clients:u64,group:u64,groups:u64,address:vloodx.chunks.EarthRegionAddress,neighbor_links:u64,neighbor_events:u64,neighbor_bytes:u64,members:u64,events:u64,claims:u64,active:u64,chat_lines:u64,stock:u32,overlay:str,physical:str,total:u64,local_durable:bool,durable_neighbor_ack:bool,remote_bodies:u64,restart_local_active:u64,avatar_pixels:u64,rendered:bool,direct_links:u64,rounds:u64,bytes:u64,round_ns:Vec<u64>,merge_ns:u64,save_ns:u64,tick_count:u64,ordinary_movement:bool}
 priv fn fixture_num(text:str)->u64 {
     let n=0u64
     if std.bytes.of_str(text).len()==0 || std.bytes.of_str(text).len()>4 {return 9999}
@@ -166,12 +166,14 @@ priv fn ring_proof_valid(p:RingProof,me:str,other:str,run:str,nonce:str)->bool {
 priv fn ring_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env,std.tasks.Tasks} {
     let index=fixture_num(std.sys.Env.var("TIDEFALL_MESH_INDEX") ?? "");let count=fixture_num(std.sys.Env.var("TIDEFALL_GOSSIP_COUNT") ?? "")
     let run=std.sys.Env.var("TIDEFALL_GOSSIP_RUN") ?? ""
+    let group=fixture_num(std.sys.Env.var("TIDEFALL_GOSSIP_GROUP") ?? "0");let groups=fixture_num(std.sys.Env.var("TIDEFALL_GOSSIP_GROUPS") ?? "1")
+    if groups==0 || groups>64 || group>=groups {return 94}
     if count<3 || count>16 || index>=count || vloodx.chunks.actor_key(run).is_none() {return 40}
     let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
     let home=std.sys.Env.var("TIDEFALL_DIRECT_HOME") ?? "";if home=="" {return 41}
     let .Some(seed)=construction_identity("$home/identity") else {return 42}
     let .Some(grid)=vloodx.chunks.earth_grid_load(raw) else {return 43}
-    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500}
+    let a=city_region(group,groups)
     let .Some(patch)=vloodx.chunks.earth_region_new(grid,a) else {return 44}
     let x=4+(index%4)*7;let y=4+(index/4)*7
     let .Some(p)=vloodx.chunks.earth_presence_new(patch,0,x,y) else {return 45}
@@ -187,9 +189,11 @@ priv fn ring_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Std
     let .Some(n)=peer_random_key() else {return 53}
     let me=MeshHello{key:std.enc.hex_32(std.crypto.ed25519_public(seed)),nonce:std.enc.hex_32(n)}
     let hello=std.json.encode(me)
+    if !city_barrier(home,"ready",std.sys.Env.var("TIDEFALL_CITY_START") ?? "") {return 95}
+    let port=39400+group*16
     try {
-        let l=std.sys.Net.listen(std.sys.SocketAddr.localhost((39400+index).to_u16()),std.sys.ListenOptions{backlog:2})?;defer std.sys.Net.close_quiet(move l)
-        let .Some(out)=mesh_dial((39400+(index+1)%count).to_u16()) else {return 54};defer std.sys.Net.close_quiet(move out)
+        let l=std.sys.Net.listen(std.sys.SocketAddr.localhost((port+index).to_u16()),std.sys.ListenOptions{backlog:2})?;defer std.sys.Net.close_quiet(move l)
+        let .Some(out)=mesh_dial((port+(index+1)%count).to_u16()) else {return 54};defer std.sys.Net.close_quiet(move out)
         let inbound=std.sys.Net.accept(l)?;defer std.sys.Net.close_quiet(move inbound)
         if !ring_write(out,hello) {return 55}
         let .Some(prev_text)=ring_read(inbound) else {return 56}
@@ -234,7 +238,7 @@ priv fn ring_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Std
         let .Some(trial)=vloodx.chunks.actor_trial(grid,s.world,s.pack,s.address,s.members.view_of(),s.events.view_of()) else {return 79}
         let .Some(cert)=vloodx.chunks.actor_certify(move trial) else {return 80}
         let physical=cert.digest.clone();let total=cert.total
-        let rendered=index==0 || index==count-1;let avatar_pixels=0u64
+        let rendered=if groups>1 {(std.sys.Env.var("TIDEFALL_CITY_RENDER") ?? "0")=="1"}else{index==0 || index==count-1};let avatar_pixels=0u64
         if rendered {
             let .Some(remote)=g.remote_peer else {return 81}
             g.yaw=std.f64.atan2(remote.y-g.wild.body.y,remote.x-g.wild.body.x);g.pitch=-0.12
@@ -260,7 +264,100 @@ priv fn ring_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Std
         let b=other.body
         if b.domain!=ab.domain || b.run!=run || b.sender!=prev.key || b.recipient!=me.key || b.nonce!=nonce_in || b.overlay!=overlay || b.physical!=physical ||
            !vloodx.chunks.actor_verify_signature(prev.key,std.json.encode(b),other.signature) {return 92}
-        std.sys.Stdio.write_out("${std.json.encode(RingGameReceipt{index,clients:count,members:count,events:count,claims:count,active:count,chat_lines:count,stock:0,overlay,physical,total,local_durable:true,durable_neighbor_ack:true,remote_bodies:count-1,restart_local_active:1,avatar_pixels,rendered,direct_links:2,rounds:count-1,bytes,round_ns:move times,merge_ns,save_ns,tick_count:g.tick,ordinary_movement:true})}\n")?
+        if !city_barrier(home,"local-ready",std.sys.Env.var("TIDEFALL_CITY_LOCAL") ?? "") {return 96}
+        let neighbor_links=0u64;let neighbor_events=0u64;let neighbor_bytes=0u64
+        if groups>1 && index==0 {
+            let .Some((links,edits,nbytes))=city_neighbors(g,records.view_of(),grid,seed,run,group,groups,home,overlay,physical) else {return 97}
+            neighbor_links=links;neighbor_events=edits;neighbor_bytes=nbytes
+        }
+        if !city_barrier(home,"city-ready",std.sys.Env.var("TIDEFALL_CITY_FINISH") ?? "") {return 98}
+        std.sys.Stdio.write_out("${std.json.encode(RingGameReceipt{index,clients:count,group,groups,address:a,neighbor_links,neighbor_events,neighbor_bytes,members:count,events:count,claims:count,active:count,chat_lines:count,stock:0,overlay,physical,total,local_durable:true,durable_neighbor_ack:true,remote_bodies:count-1,restart_local_active:1,avatar_pixels,rendered,direct_links:2,rounds:count-1,bytes,round_ns:move times,merge_ns,save_ns,tick_count:g.tick,ordinary_movement:true})}\n")?
         0
     } catch {std.sys.IoError{..}=>93}
+}
+
+// Neighbor regions form a contiguous serpentine sequence of 16m charts in
+// the same measured Earth pack. Only native peers exchange world records.
+priv fn city_region(group:u64,groups:u64)->vloodx.chunks.EarthRegionAddress {
+    if groups==1 {return vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500}}
+    let row=group/8;let col=if row%2==0 {group%8}else{7-group%8}
+    vloodx.chunks.EarthRegionAddress{east_mm:(col.to_i64()-4)*16000,north_mm:(row.to_i64()-2)*16000,base_height_mm:10500}
+}
+priv fn city_barrier(home:str,stage:str,signal:str)->bool needs {std.sys.Fs,std.tasks.Tasks} {
+    if signal=="" {return true}
+    // Harness coordinates benchmark simultaneity only. No game data passes
+    // through these empty local readiness markers.
+    if !construction_atomic("$home/$stage","ready") {return false}
+    let end=std.perf.now_ns()+300000000000
+    while std.perf.now_ns()<end {
+        if std.sys.Fs.exists(signal) ?? false {return true}
+        try {std.tasks.sleep(std.time.millis(20))?} catch {std.tasks.Cancelled{..}=>return false}
+    }
+    false
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CityNeighborBody {domain:str,run:str,sender:str,recipient:str,nonce:str,group:u64,address:vloodx.chunks.EarthRegionAddress,world:str,pack:str,overlay:str,physical:str,records:Vec<ConstructionContact>}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CityNeighborPacket {body:CityNeighborBody,signature:str}
+priv fn city_neighbor_contact(g:Game,records:[ConstructionContact],grid:vloodx.chunks.EarthGrid,fd:std.os.Fd,role:u64,seed:[u8;32],run:str,group:u64,other_group:u64,groups:u64,home:str,overlay:str,physical:str)->Option<(u64,u64)> needs {std.sys.Net,std.sys.Random,std.sys.Fs} {
+    let .Some(s)=g.construction else {return .None}
+    let .Some(n)=peer_random_key() else {return .None}
+    let me=MeshHello{key:s.key.clone(),nonce:std.enc.hex_32(n)}
+    let hello=std.json.encode(me)
+    let .Some(raw)=mesh_text(fd,role,hello) else {return .None}
+    let .Ok(other)=try std.json.decode<MeshHello>(raw) else {return .None}
+    if other.key==me.key || vloodx.chunks.actor_key(other.key).is_none() || vloodx.chunks.actor_key(other.nonce).is_none() {return .None}
+    let combined=if role==0 {"${me.nonce}|${other.nonce}|$run"}else{"${other.nonce}|${me.nonce}|$run"}
+    let nonce=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(combined)))
+    let rs:Vec<ConstructionContact>=[];for r in records {rs.push(r.clone())}
+    let b=CityNeighborBody{domain:"tidefall-city-neighbor-v1",run:run.clone(),sender:me.key.clone(),recipient:other.key.clone(),nonce:nonce.clone(),group,address:s.address,world:s.world.clone(),pack:s.pack.clone(),overlay:overlay.clone(),physical:physical.clone(),records:move rs}
+    let packet=CityNeighborPacket{body:b.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(b))};let outgoing=std.json.encode(packet)
+    let .Some(text)=mesh_text(fd,role,outgoing) else {return .None}
+    let .Ok(incoming)=try std.json.decode<CityNeighborPacket>(text) else {return .None}
+    let p=incoming.body
+    if p.domain!=b.domain || p.run!=run || p.sender!=other.key || p.recipient!=me.key || p.nonce!=nonce || p.group!=other_group || p.address!=city_region(other_group,groups) ||
+       p.world!=s.world || p.pack!=s.pack || p.records.len()<3 || p.records.len()>16 || !vloodx.chunks.actor_verify_signature(other.key,std.json.encode(p),incoming.signature) {return .None}
+    let members:Vec<str>=[];let events:Vec<vloodx.chunks.ActorSignedEvent>=[];let claims:Vec<vloodx.chunks.ConstructionClaim>=[];let leader=false
+    for r in p.records {
+        let a=r.body
+        if a.domain!="tidefall-construction-origin-v1" || a.world!=p.world || a.pack!=p.pack || a.address!=p.address || a.recipient!="" || a.nonce!=run || a.round!=1 ||
+           a.events.len()!=1 || a.claims.len()!=1 || !vloodx.chunks.actor_verify_signature(a.sender,std.json.encode(a),r.signature) {return .None}
+        for k in members {if k==a.sender {return .None}};members.push(a.sender.clone())
+        if a.sender==p.sender {leader=true}
+        if a.events[0].body.actor!=a.sender || vloodx.chunks.construction_claim_actor(a.claims[0])!=a.sender {return .None}
+        events.push(a.events[0].clone());claims.push(a.claims[0].clone())
+    }
+    if !leader {return .None}
+    let .Some(trial)=vloodx.chunks.actor_trial(grid,p.world,p.pack,p.address,members.view_of(),events.view_of()) else {return .None}
+    let scope_id="${p.world}|${p.pack}|${p.address.east_mm}|${p.address.north_mm}|${p.address.base_height_mm}"
+    let .Some(o)=vloodx.chunks.construction_replay_actor_overlay(claims.view_of(),trial,scope_id) else {return .None}
+    if vloodx.chunks.construction_digest(o)!=p.overlay || vloodx.chunks.construction_account(o)!=(members.len(),0u64,members.len()) {return .None}
+    let .Some(cert)=vloodx.chunks.actor_certify(move trial) else {return .None}
+    if cert.digest!=p.physical || cert.events.len()!=members.len() {return .None}
+    // Local durable neighbor observation, not a central or shared snapshot.
+    let path="$home/neighbor-$other_group.db"
+    if !construction_atomic(path,text) || (std.sys.Fs.read_text(path) ?? "")!=text {return .None}
+    .Some((cert.events.len(),std.bytes.of_str(outgoing).len()+std.bytes.of_str(text).len()+16))
+}
+priv fn city_neighbors(g:Game,records:[ConstructionContact],grid:vloodx.chunks.EarthGrid,seed:[u8;32],run:str,group:u64,groups:u64,home:str,overlay:str,physical:str)->Option<(u64,u64,u64)> needs {std.sys.Net,std.sys.Random,std.sys.Fs,std.tasks.Tasks} {
+    let links=0u64;let events=0u64;let bytes=0u64
+    try {
+        let l=std.sys.Net.listen(std.sys.SocketAddr.localhost((40200+group).to_u16()),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move l)
+        // Neighbor leaders form a path, not a hub. Even/odd edge order
+        // avoids circular blocking and degree exceeds two nowhere.
+        for parity in 0..2 {
+            if group%2==parity && group+1<groups {
+                let .Some(fd)=mesh_dial((40200+group+1).to_u16()) else {return .None};defer std.sys.Net.close_quiet(move fd)
+                let .Some((n,b))=city_neighbor_contact(g,records,grid,fd,1,seed,run,group,group+1,groups,home,overlay,physical) else {return .None}
+                links+=1;events+=n;bytes+=b
+            }else if group>0 && (group-1)%2==parity {
+                let fd=std.sys.Net.accept(l)?;defer std.sys.Net.close_quiet(move fd)
+                let .Some((n,b))=city_neighbor_contact(g,records,grid,fd,0,seed,run,group,group-1,groups,home,overlay,physical) else {return .None}
+                links+=1;events+=n;bytes+=b
+            }
+        }
+        .Some((links,events,bytes))
+    } catch {std.sys.IoError{..}=>.None}
 }
