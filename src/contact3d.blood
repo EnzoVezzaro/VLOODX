@@ -336,6 +336,173 @@ pub fn sphere_cube(particle:Body,cube:CubeBody,restitution:f64,friction:f64)->Op
     .Some(SphereCubePair {sphere:move pair.a,cube:cube_with(cube,pair.b),normal_impulse:pair.normal_impulse})
 }
 
+// In-place form of sphere_cube(...,0,0) for a parcel without spin. It keeps
+// the generic operation order, signed zeros included, so results are
+// bit-identical. Exterior geometry proves the unit normal and penetration
+// range; any case outside the proven domain uses the generic resolver
+// before either body changes. `unit` supplies radius and inverse inertia.
+// Body fields are public, so an invalid radius or nonzero spin also takes
+// the generic path. Only position and velocity are returned, not new spin.
+@inline(always)
+pub fn frictionless_parcel_cube(unit:Body,s:Vec3,u:Vec3,mut cube:CubeBody)->Option<(Vec3,Vec3)> {
+    let center=cube.body.position
+    let r=cube.body.radius
+    if r<=0.0 || !vec_valid(s) || !vec_valid(u) {return .None}
+    let d=sub(s,center)
+    let q=v(center.x+std.num.max(-r,std.num.min(r,d.x)),center.y+std.num.max(-r,std.num.min(r,d.y)),center.z+std.num.max(-r,std.num.min(r,d.z)))
+    let ra=sub(q,s)
+    let distance=norm(ra)
+    if distance>unit.radius {return .None}
+    let am=unit.inv_mass
+    let bm=cube.body.inv_mass
+    let ai=unit.inv_inertia
+    let bi=cube.body.inv_inertia
+    let total=am+bm
+    let rb=sub(q,center)
+    if !(distance>0.000000001) || !(unit.radius<=100.0) || !vec_valid(q) || !vec_valid(rb) ||
+        unit.omega.x!=0.0 || unit.omega.y!=0.0 || unit.omega.z!=0.0 ||
+        !(am>0.0 && am<=1000000.0 && bm>=0.0 && bm<=1000000.0 && ai>=0.0 && ai<=1e15 && bi>=0.0 && bi<=1e15) {
+        return generic_parcel_cube(unit,s,u,mut cube)
+    }
+    let n=mul(ra,1.0/distance)
+    let av=u
+    let bv=cube.body.velocity
+    let bw=cube.body.omega
+    let closing=dot(sub(add(bv,cross(bw,rb)),av),n)
+    if closing<0.0 {
+        let xa=cross(ra,n)
+        let xb=cross(rb,n)
+        let j= -closing/(total+ai*dot(xa,xa)+bi*dot(xb,xb))
+        let p=mul(n,j)
+        let back=mul(p,-1.0)
+        av=add(av,mul(back,am))
+        let aw=mul(cross(ra,back),ai)
+        bv=add(bv,mul(p,bm))
+        bw=add(bw,mul(cross(rb,p),bi))
+        let after=sub(add(bv,cross(bw,rb)),add(av,cross(aw,ra)))
+        let tv=sub(after,mul(n,dot(after,n)))
+        let speed=norm(tv)
+        if speed>0.0000001 {
+            if !std.f64.is_finite(speed) || !std.f64.is_finite(j) {return generic_parcel_cube(unit,s,u,mut cube)}
+            // Zero friction clamps the tangent impulse to negative zero.
+            let p2=mul(tv,-0.0)
+            av=add(av,mul(mul(p2,-1.0),am))
+            bv=add(bv,mul(p2,bm))
+            bw=add(bw,mul(cross(rb,p2),bi))
+        }
+    }
+    let correction=mul(n,(unit.radius-distance)/total)
+    cube.body.position=add(center,mul(correction,bm))
+    cube.body.velocity=bv
+    cube.body.omega=bw
+    .Some((sub(s,mul(correction,am)),av))
+}
+@inline(never)
+priv fn generic_parcel_cube(unit:Body,s:Vec3,u:Vec3,mut cube:CubeBody)->Option<(Vec3,Vec3)> {
+    let body=copy_body(unit)
+    body.position=s
+    body.velocity=u
+    let .Some(hit)=sphere_cube(body,cube,0.0,0.0) else {return .None}
+    let position=hit.sphere.position
+    let velocity=hit.sphere.velocity
+    cube=move hit.cube
+    .Some((position,velocity))
+}
+
+priv fn same_bits(a:Vec3,b:Vec3)->bool {
+    a.x.to_bits()==b.x.to_bits() && a.y.to_bits()==b.y.to_bits() && a.z.to_bits()==b.z.to_bits()
+}
+test "in-place parcel contact is bit-identical to the generic frictionless resolver" {
+    let hits=0u64
+    let misses=0u64
+    let interior=0u64
+    let seed=88172645463325252u64
+    for i in 0..40000 {
+        let n:[f64;15]=[0.0;15]
+        for k in 0..15 {
+            seed=seed^(seed<<13);seed=seed^(seed>>7);seed=seed^(seed<<17)
+            n[k]=(seed%2000001).to_f64()/1000000.0-1.0
+        }
+        // Exact lattice, rest and signed-zero states occur in settled water.
+        if i%5==0 {for k in 3..12 {n[k]=if (i/5+k)%3==0 {-0.0} else {0.0}}}
+        if i%7==0 {n[0]=0.0;n[1]=-0.0}
+        let edge=0.04+(n[12]+1.0)*0.1
+        let radius=0.01+(n[13]+1.0)*0.03
+        let reach=edge*0.5+radius
+        let center=v(1.0,2.0,0.5)
+        let position=add(center,mul(v(n[0],n[1],n[2]),reach*1.05))
+        let velocity=mul(v(n[3],n[4],n[5]),3.0)
+        let .Some(unit)=sphere(v(0.0,0.0,0.0),v(0.0,0.0,0.0),radius,0.05+(n[14]+1.0)) else {assert false;return}
+        let .Some(c)=cube_body(7,4,center,mul(v(n[6],n[7],n[8]),2.0),edge,1900.0) else {assert false;return}
+        c.body.omega=mul(v(n[9],n[10],n[11]),4.0)
+        if i%11==0 {c.body.inv_mass=0.0;c.body.inv_inertia=0.0}
+        let expected_cube=copy_cube(c)
+        let live=copy_body(unit)
+        live.position=position
+        live.velocity=velocity
+        let expected=sphere_cube(live,expected_cube,0.0,0.0)
+        let actual=frictionless_parcel_cube(unit,position,velocity,mut c)
+        if expected is .Some(e) {
+            let .Some((p,u))=actual else {assert false;return}
+            hits+=1
+            let d=sub(position,center)
+            if std.f64.abs(d.x)<edge*0.5 && std.f64.abs(d.y)<edge*0.5 && std.f64.abs(d.z)<edge*0.5 {interior+=1}
+            assert same_bits(p,e.sphere.position) && same_bits(u,e.sphere.velocity)
+            assert same_bits(c.body.position,e.cube.body.position) && same_bits(c.body.velocity,e.cube.body.velocity)
+            assert same_bits(c.body.omega,e.cube.body.omega)
+        } else {
+            assert actual.is_none()
+            misses+=1
+            assert same_bits(c.body.position,expected_cube.body.position) && same_bits(c.body.velocity,expected_cube.body.velocity)
+        }
+        assert c.id==7 && c.material==4 && c.density==1900.0 && c.body.radius==expected_cube.body.radius &&
+            c.body.inv_mass==expected_cube.body.inv_mass && c.body.inv_inertia==expected_cube.body.inv_inertia
+    }
+    assert hits>10000 && misses>1000 && interior>1000
+}
+
+test "in-place parcel contact matches the generic resolver for forged public units" {
+    // Body fields are public, so a caller can bypass the sphere constructor.
+    // Cases 0..6 must be rejected with the cube untouched. Spin acts along
+    // the frictionless tangent, so finite spin reaches the closing speed only
+    // by rounding at oblique contacts; non-finite spin suppresses the impulse.
+    // Case 10 is the legal control.
+    let nan=std.f64.from_bits(0x7ff8000000000000)
+    let inf=std.f64.from_bits(0x7ff0000000000000)
+    for k in 0..11 {
+        let .Some(unit)=sphere(v(0.0,0.0,0.0),v(0.0,0.0,0.0),0.05,0.1) else {assert false;return}
+        if k==0 {unit.radius=nan}
+        if k==1 {unit.radius=inf}
+        if k==2 {unit.radius=100.5}
+        if k==3 {unit.radius=0.0}
+        if k==4 {unit.radius= -0.05}
+        if k==5 {unit.omega=v(nan,0.0,0.0);unit.radius=nan}
+        if k==6 {unit.radius= -inf}
+        if k==7 {unit.omega=v(0.0,8.0,0.0)}
+        if k==8 {unit.omega=v(300.0,-500.0,700.0)}
+        if k==9 {unit.omega=v(nan,0.0,0.0)}
+        let .Some(c)=cube_body(7,4,v(0.5,0.5,0.5),v(0.2,0.1,-0.1),0.2,1900.0) else {assert false;return}
+        c.body.omega=v(0.5,-0.25,1.0)
+        let before=copy_cube(c)
+        let live=copy_body(unit)
+        live.position=if k==7 || k==8 {v(0.625,0.617,0.612)} else {v(0.64,0.53,0.52)}
+        live.velocity=v(-1.0,0.3,0.2)
+        let expected=sphere_cube(live,before,0.0,0.0)
+        let actual=frictionless_parcel_cube(unit,live.position,live.velocity,mut c)
+        assert expected.is_some()==(k>=7)
+        assert actual.is_some()==(k>=7)
+        if expected is .Some(e) {
+            let .Some((p,u))=actual else {assert false;return}
+            assert same_bits(p,e.sphere.position) && same_bits(u,e.sphere.velocity)
+            assert same_bits(c.body.position,e.cube.body.position) && same_bits(c.body.velocity,e.cube.body.velocity) &&
+                same_bits(c.body.omega,e.cube.body.omega)
+        } else {
+            assert same_bits(c.body.position,before.body.position) && same_bits(c.body.velocity,before.body.velocity) &&
+                same_bits(c.body.omega,before.body.omega)
+        }
+    }
+}
+
 test "ordinary water contact with solid cube exchanges equal opposite momentum" {
     // Small ordinary water parcel approaching a loose wooden cube.
     let .Some(p)=sphere(v(0.6,0.5,0.5),v(0.0,0.0,0.0),0.05,1.0) else {assert false;return}
