@@ -103,6 +103,24 @@ priv fn immersion_fraction(s:SeededSession,x:f64,y:f64,z:f64)->f64 {
     volume+=seeded_liquid_immersion_volume(s,x,y,z)
     std.num.min(1.0,volume/(0.56*0.56*1.8))
 }
+// A swimmer holding ascent toward a real, reachable bank can push up
+// with the same launch speed as a jump. This is a velocity, never a
+// position snap: ordinary swept collision still governs each step.
+// Inspect the vertical corridor at the current body and require real
+// support at the reachable forward landing; an unloaded page or overhang
+// cannot serve as a ledge. Limit reach to one standing body height.
+priv fn swim_bank_reachable(s:SeededSession,x:f64,y:f64,z:f64,tx:f64,ty:f64)->bool {
+    if body_mask(s,tx,ty,z,true)!=1 {return false}
+    for n in 1..37 {
+        let rise=n.to_f64()*0.05
+        let top=z+rise
+        if body_mask(s,x,y,top,true)!=0 {return false}
+        if body_mask(s,tx,ty,top,true)!=0 {continue}
+        if body_mask(s,tx,ty,top-0.05,true)==1 {return true}
+        return false
+    }
+    false
+}
 priv fn player_step_impl(s:SeededSession,state:SeededPlayerState,dx:f64,dy:f64,jump:bool,sprint:bool,fast:bool,water:bool,dive:bool)->Option<SeededPlayerState> {
     if !player_position_valid(state.x,state.y,state.z) || !std.f64.is_finite(dx) || !std.f64.is_finite(dy) || dx*dx+dy*dy>1.000001 ||
         !std.f64.is_finite(state.vx) || !std.f64.is_finite(state.vy) || !std.f64.is_finite(state.vz) ||
@@ -119,6 +137,12 @@ priv fn player_step_impl(s:SeededSession,state:SeededPlayerState,dx:f64,dy:f64,j
         vel[2]+=(if dive { -8.0 } else if jump {8.0} else {0.0})*wet/120.0
     }
     if jump && wet<0.4 && support&1!=0 && vel[2]<=0.0 {vel[2]=4.8}
+    if water && wet>0.0 && jump && !dive {
+        let tx=pos[0]+vel[0]/120.0;let ty=pos[1]+vel[1]/120.0
+        let bank=(dx!=0.0 && swim_bank_reachable(s,pos[0],pos[1],pos[2],tx,pos[1])) ||
+            (dy!=0.0 && swim_bank_reachable(s,pos[0],pos[1],pos[2],pos[0],ty))
+        if bank {vel[2]=std.num.max(vel[2],4.8)}
+    }
     let prior_z=vel[2]
     vel[2]=if wet==0.0 {std.num.max(-20.0,vel[2]-s.gravity_m_s2/120.0)}else{
         std.num.max(-20.0,(vel[2]+s.gravity_m_s2*(wet/0.96-1.0)/120.0)/(1.0+wet*4.0/120.0))
@@ -133,6 +157,25 @@ priv fn player_step_impl(s:SeededSession,state:SeededPlayerState,dx:f64,dy:f64,j
         pos[axis]=start+delta
         let hit=body_mask(s,pos[0],pos[1],pos[2],water)
         if hit!=0 {
+            // A real compacted surface can leave a lip of at most 20 mm.
+            // Walk up that tiny supported step using the same body geometry.
+            // Do not climb unknown regions, walls, overhangs or air; both
+            // the vertical corridor and the advanced body must be clear.
+            if axis<2 && hit==1 && wet==0.0 && delta!=0.0 && seeded_session_has_ecology(s) {
+                let top=(pos[2]*2.0).ceil()*0.5
+                let rise=top-pos[2]
+                if rise>0.000001 && rise<=0.020002 {
+                    let tx=pos[0];let ty=pos[1]
+                    let ox=if axis==0 {start}else{tx};let oy=if axis==1 {start}else{ty}
+                    if body_mask(s,ox,oy,pos[2]-0.000001,water)==1 &&
+                        body_mask(s,ox,oy,top,water)==0 &&
+                        body_mask(s,tx,ty,top,water)==0 &&
+                        body_mask(s,tx,ty,top-0.000001,water)==1 {
+                        pos[2]=top
+                        continue
+                    }
+                }
+            }
             let lo=0.0;let hi=1.0
             let start_layer=player_leading_index(start,axis,delta>0.0)
             let end_layer=player_leading_index(pos[axis],axis,delta>0.0)
@@ -335,4 +378,70 @@ test "native seeded gravity persists and controls inertial player motion and gra
     assert seeded_session_step_granular(mut restored)
     let .Some(fallen)=seeded_session_get(restored,7,7,5) else {assert false;return}
     assert fallen.id==sand.id
+}
+
+test "swimmer can leave a half metre shore without an invisible wall" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    for y in 1..12 {for x in 1..7 {for z in 1..3 {assert seeded_session_put(mut s,x,y,z,3)}}}
+    for y in 1..12 {for x in 7..14 {for z in 1..4 {assert seeded_session_put(mut s,x,y,z,1)}}}
+    let p=SeededPlayerState{x:3.21,y:3.0,z:0.7,vx:0.0,vy:0.0,vz:0.0,grounded:false,unavailable:false}
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    for _ in 0..240 {
+        let .Some(next)=seeded_swim_step(s,p,1.0,0.0,true,false,false) else {assert false;return}
+        p=next
+        assert swimming_overlap(s,p.x,p.y,p.z)==0 && !p.unavailable
+        if p.x>4.0 && p.z>=2.0 {break}
+    }
+    assert p.x>4.0 && p.z>=2.0
+    assert seeded_session_save(s)==.Some(before)
+}
+
+test "shore ascent cannot climb a tall solid wall or an overhead obstruction" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    for y in 1..12 {for x in 1..7 {for z in 1..3 {assert seeded_session_put(mut s,x,y,z,3)}}}
+    for y in 1..12 {for z in 1..9 {assert seeded_session_put(mut s,7,y,z,1)}}
+    let p=SeededPlayerState{x:3.21,y:3.0,z:0.7,vx:0.0,vy:0.0,vz:0.0,grounded:false,unavailable:false}
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    for _ in 0..240 {
+        let .Some(next)=seeded_swim_step(s,p,1.0,0.0,true,false,false) else {assert false;return}
+        p=next
+        assert swimming_overlap(s,p.x,p.y,p.z)==0 && !p.unavailable
+    }
+    assert p.x<=3.22 && p.z<2.0
+    assert seeded_session_save(s)==.Some(before)
+    for y in 1..12 {for z in 4..9 {assert seeded_session_erase(mut s,7,y,z)}}
+    for y in 1..12 {for x in 4..9 {assert seeded_session_put(mut s,x,y,6,1)}}
+    assert !swim_bank_reachable(s,3.21,3.0,0.7,3.23,3.0)
+}
+
+test "reactive soil permits walking from a compressed patch onto the adjacent uncompressed surface" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    for y in 4..12 {for x in 3..12 {
+        assert seeded_session_put(mut s,x,y,4,8)
+        if x<7 {for _ in 0..14 {assert seeded_session_footfall(mut s,x,y,4)}}
+    }}
+    let p=SeededPlayerState{x:2.5,y:3.5,z:2.48,vx:0.0,vy:0.0,vz:0.0,grounded:true,unavailable:false}
+    assert seeded_player_overlap(s,p.x,p.y,p.z)==0
+    for _ in 0..100 {
+        let .Some(next)=seeded_player_step(s,p,1.0,0.0,false,false) else {assert false;return}
+        p=next
+    }
+    assert p.x>4.5 && std.f64.abs(p.z-2.5)<0.000001
+    assert seeded_player_overlap(s,p.x,p.y,p.z)==0
+}
+
+test "reactive soil step cannot bypass a true wall or overhead obstruction" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    for y in 4..12 {for x in 3..12 {
+        assert seeded_session_put(mut s,x,y,4,8)
+        if x<7 {for _ in 0..14 {assert seeded_session_footfall(mut s,x,y,4)}}
+    }}
+    for y in 4..12 {for z in 5..10 {assert seeded_session_put(mut s,7,y,z,1)}}
+    let p=SeededPlayerState{x:2.5,y:3.5,z:2.48,vx:0.0,vy:0.0,vz:0.0,grounded:true,unavailable:false}
+    for _ in 0..100 {
+        let .Some(next)=seeded_player_step(s,p,1.0,0.0,false,false) else {assert false;return}
+        p=next
+    }
+    assert std.f64.abs(p.x-3.22)<0.000001 && std.f64.abs(p.z-2.48)<0.000001
+    assert seeded_player_overlap(s,p.x,p.y,p.z)==0
 }

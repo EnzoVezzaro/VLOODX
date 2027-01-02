@@ -1,0 +1,152 @@
+namespace vloodx.chunks
+
+// Bounded two-actor authored-region experiment. A transaction moves an
+// existing exposed dry solid cell onto a supported empty destination.
+// This is NOT the game mining/fragment/inventory protocol; it proves the
+// first conserved native transaction and deterministic offline conflict.
+@derive(Copy,std.Json,std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct EarthMove {
+    pub actor:u64,pub seq:u64,
+    pub sx:u64,pub sy:u64,pub sz:u64,pub dx:u64,pub dy:u64,pub dz:u64,
+    pub source_id:u64,pub material:u8
+}
+pub struct EarthReconciled {
+    pub patch:EarthRegion
+    pub events:Vec<EarthMove>
+    pub accepted:Vec<bool>
+    pub occupied:u64
+    pub digest:str
+}
+pub const EARTH_PEER_LIMIT:u64=4096
+priv fn earth_move_valid(m:EarthMove)->bool {
+    m.actor<2 && m.seq>0 && m.seq<=EARTH_PEER_LIMIT &&
+        m.sx<32 && m.sy<32 && m.sz<63 && m.dx<32 && m.dy<32 && m.dz>0 && m.dz<64 &&
+        m.source_id>0 && (m.material==1 || m.material==8) &&
+        (m.sx!=m.dx || m.sy!=m.dy || m.sz!=m.dz)
+}
+pub fn earth_region_top(r:EarthRegion,x:u64,y:u64)->Option<u64> {
+    if x>=32 || y>=32 {return .None}
+    for i in 0..64 {
+        let z=63-i
+        let .Some(c)=seeded_session_get(r.session,x,y,z) else {return .None}
+        if c.material!=0 {return .Some(z)}
+    }
+    .None
+}
+pub fn earth_move_plan(r:EarthRegion,actor:u64,seq:u64,sx:u64,sy:u64,dx:u64,dy:u64)->Option<EarthMove> {
+    let .Some(sz)=earth_region_top(r,sx,sy) else {return .None}
+    let .Some(top)=earth_region_top(r,dx,dy) else {return .None}
+    let .Some(c)=seeded_session_get(r.session,sx,sy,sz) else {return .None}
+    let m=EarthMove{actor,seq,sx,sy,sz,dx,dy,dz:top+1,source_id:c.id,material:c.material}
+    if earth_move_valid(m) {.Some(m)}else{.None}
+}
+priv fn earth_apply_move(mut r:EarthRegion,m:EarthMove)->bool {
+    if !earth_move_valid(m) {return false}
+    let .Some(s)=get(r.session.world,m.sx,m.sy,m.sz) else {return false}
+    let .Some(above)=get(r.session.world,m.sx,m.sy,m.sz+1) else {return false}
+    let .Some(d)=get(r.session.world,m.dx,m.dy,m.dz) else {return false}
+    let .Some(support)=get(r.session.world,m.dx,m.dy,m.dz-1) else {return false}
+    // Authored dry region only: identities, dry mass and thermal state
+    // remain exact. No moving a still-buried source or unsupported target.
+    if s.id!=m.source_id || s.material!=m.material || s.heat_mj!=0 || s.moisture_mg!=0 ||
+        above.material!=0 || d.material!=0 || (support.material!=1 && support.material!=8) ||
+        (m.sx==m.dx && m.sy==m.dy && m.sz==m.dz-1) {return false}
+    if !move_cell(mut r.session.world,m.sx,m.sy,m.sz,m.dx,m.dy,m.dz) {return false}
+    r.session.rgb_cache=.None;r.session.rgb_hint=.None
+    true
+}
+// Stable event identity (actor, sequence). A fork at an existing identity
+// rejects the WHOLE proposed history; no winner chosen from arrival order.
+// Rebuild from the exact immutable grid and address to avoid stale effects.
+// Every actor's prefix must be contiguous. Conflicting physical actions
+// are retained as denied receipts, never silently duplicated.
+pub fn earth_region_reconcile(g:EarthGrid,a:EarthRegionAddress,left:[EarthMove],right:[EarthMove])->Option<EarthReconciled> {
+    if left.len()>2*EARTH_PEER_LIMIT || right.len()>2*EARTH_PEER_LIMIT {return .None}
+    let by_id:Map<u64,EarthMove>=Map.new()
+    for side in 0..2 {
+        let commands=if side==0 {left}else{right}
+        for m in commands {
+            if !earth_move_valid(m) {return .None}
+            let id=m.seq*2+m.actor
+            if by_id.get_view(id) is .Some(old) {if old!=m {return .None}}
+            else {by_id.insert(id,m)}
+        }
+    }
+    let keys=by_id.keys();keys.sort()
+    let expected:[u64;2]=[1,1]
+    let events:Vec<EarthMove>=[]
+    for k in keys {
+        let .Some(m)=by_id.lookup(k) else {return .None}
+        if m.seq!=expected[m.actor] {return .None}
+        expected[m.actor]+=1;events.push(m)
+    }
+    let .Some(r)=earth_region_new(g,a) else {return .None}
+    let before=seeded_session_stats(r.session).occupied
+    let accepted:Vec<bool>=[]
+    for m in events {accepted.push(earth_apply_move(mut r,m))}
+    let after=seeded_session_stats(r.session).occupied
+    if before!=after {return .None}
+    let .Some(cp)=seeded_session_save(r.session) else {return .None}
+    let digest=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(cp)))
+    .Some(EarthReconciled{patch:move r,events:move events,accepted:move accepted,occupied:after,digest})
+}
+test "Earth peers converge actual native material moves and reject duplicate excavation" {
+    let g=earth_grid_fixture();let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let .Some(base)=earth_region_new(g,a) else {assert false;return}
+    let .Some(m0)=earth_move_plan(base,0,1,2,2,3,2) else {assert false;return}
+    let .Some(m1)=earth_move_plan(base,1,1,2,2,4,2) else {assert false;return}
+    let .Some(m2)=earth_move_plan(base,1,2,6,6,7,6) else {assert false;return}
+    let .Some(l)=earth_region_reconcile(g,a,[m0],[m1,m2]) else {assert false;return}
+    let .Some(r)=earth_region_reconcile(g,a,[m1,m2],[m0]) else {assert false;return}
+    assert l.digest==r.digest && l.events==r.events && l.accepted==[true,false,true]
+    assert (get(l.patch.session.world,m0.dx,m0.dy,m0.dz) ?? empty_cell()).id==m0.source_id
+    assert (get(l.patch.session.world,m1.dx,m1.dy,m1.dz) ?? empty_cell()).material==0
+    assert (get(l.patch.session.world,m0.sx,m0.sy,m0.sz) ?? empty_cell()).material==0
+    assert l.occupied==seeded_session_stats(base.session).occupied
+    let .Some(replay)=earth_region_reconcile(g,a,l.events,r.events) else {assert false;return}
+    assert replay.digest==l.digest && replay.events==l.events && replay.accepted==l.accepted
+    let fork=m0;fork.dx=5
+    assert earth_region_reconcile(g,a,[m0],[fork]).is_none()
+    assert earth_region_reconcile(g,a,[m2],[]).is_none()
+}
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthPresence {
+    pub actor:u64
+    pub position:SeededPlayerState
+}
+pub fn earth_presence_new(r:EarthRegion,actor:u64,x:u64,y:u64)->Option<EarthPresence> {
+    if actor>1 || x==0 || y==0 || x>=31 || y>=31 {return .None}
+    let px=x.to_f64()*0.5+0.25;let py=y.to_f64()*0.5+0.25
+    for i in 0..61 {
+        let z=(60-i).to_f64()*0.5
+        if seeded_player_overlap(r.session,px,py,z)!=0 || seeded_player_overlap(r.session,px,py,z-0.000001)!=1 {continue}
+        return .Some(EarthPresence{actor,position:SeededPlayerState{x:px,y:py,z,vx:0.0,vy:0.0,vz:0.0,grounded:true,unavailable:false}})
+    }
+    .None
+}
+// A contact uses real native player boxes and a metric limit. This bounded
+// helper admits only two distinct actors on the same authored region;
+// the signed envelope separately verifies the corresponding pack/address.
+pub fn earth_presence_contact(r:EarthRegion,a:EarthPresence,b:EarthPresence,radius_m:f64)->bool {
+    if a.actor>1 || b.actor>1 || a.actor==b.actor || !std.f64.is_finite(radius_m) || radius_m<=0.0 || radius_m>32.0 {return false}
+    let p=a.position;let q=b.position
+    if p.unavailable || q.unavailable || seeded_player_overlap(r.session,p.x,p.y,p.z)!=0 || seeded_player_overlap(r.session,q.x,q.y,q.z)!=0 {return false}
+    let dx=p.x-q.x;let dy=p.y-q.y;let dz=p.z-q.z
+    if std.f64.abs(dx)<0.56 && std.f64.abs(dy)<0.56 && std.f64.abs(dz)<1.8 {return false}
+    dx*dx+dy*dy+dz*dz<=radius_m*radius_m
+}
+test "Earth peer encounter admits nearby real player positions and rejects far or intersecting bodies" {
+    let g=earth_grid_fixture();let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let .Some(r)=earth_region_new(g,a) else {assert false;return}
+    let .Some(p)=earth_presence_new(r,0,10,10) else {assert false;return}
+    let .Some(q)=earth_presence_new(r,1,12,12) else {assert false;return}
+    assert earth_presence_contact(r,p,q,4.0)
+    assert !earth_presence_contact(r,p,q,0.5)
+    let same=q;same.position=p.position
+    assert !earth_presence_contact(r,p,same,4.0)
+    let blocked=q;blocked.position.z-=0.5
+    assert !earth_presence_contact(r,p,blocked,4.0)
+}

@@ -1,6 +1,6 @@
 # Tidefall: a virgin Earth at 1:1 scale
 
-**Status:** design discussion, not an implemented feature.  
+**Status:** staged native Earth prototype under development; not a released global multiplayer feature.
 **Scope:** a new Earth world mode in Tidefall, powered by Vloodx and written in Blood. Keep the current seeded islands playable and their saves compatible. This proposal does not block the current mining fixes or release.
 
 ## The game
@@ -104,9 +104,18 @@ Benchmark native generation, source tile bytes/cache hit, compressed mutable sta
 
 Decisions to discuss: whether the base planet is contemporary geography with synthetic natural restoration or a dated counterfactual; day/night and long-distance travel speeds; exact near-player activation radius and minimum physical material unit; privacy-safe regional spawn; conflict priority and offline resource finality; whether public worlds require a trusted witness service while private worlds remain peer-only. Initial Earth seed/data version must remain stable; changes to the sources cannot overwrite a player's home or excavation.
 
-The PR remains a draft design plus a standalone native P2P experiment. It does not import Earth data, enable multiplayer in the game, or change main's runtime. See [the native TCP benchmark](../benchmarks/tidefall-p2p/README.md). Build one measurable phase in each follow-up PR; preserve the current Tidefall experience and ongoing releases.
+The draft now contains native WGS84 and metre-chart geometry, an actual 1 km USGS bare-earth input and 800 m tangent chart, a bounded seeded-region physical prototype, and [initial real-cell signed P2P restart receipts](evidence/earth-initial/README.md). A larger streamed chart and playable Earth menu candidate are under test. This is not the full planet or general multiplayer. The earlier [native TCP benchmark](../benchmarks/tidefall-p2p/README.md) remains a separate synthetic reference. Preserve saved islands and the current released game.
 
 
 ## An agent inside Tidefall
 
 Add a **Connect agent** action to the game, building on Vloodx's existing MCP rather than maintaining a second physics API. Each player can choose Codex, Claude Code, OpenCode or another MCP client; a scoped local session should expose inspection and bounded construction or editing actions. The player sees the selected region, requested operation and preview before committing changes, and can revoke the session. Agents obey the same material, inventory, ownership, collision and replication rules as human players. No raw file/database access, remote shell, secret sharing or blanket permission. Agent-created changes become ordinary validated events in the local history. Test a small structure built from existing inventory, a rejected out-of-scope edit, a disconnect and recovery, and synchronization of that structure with another peer. This is a proposed interaction, not an implemented menu.
+
+## v0.9 release gates
+
+- [x] Verify actual public source elevation and content identity; global WGS84/ECEF/local metric transform, dateline/pole tests.
+- [x] Materialize a real bounded region in the native physical world; signed separate-peer conservative dry cell transaction, conflicting source rejection, restart and delta-only proof.
+- [x] Native chart page generation and preservation across measured-region seam; save wrapper binds chart identity.
+- [ ] Verify an actual Earth-mode gameplay expedition with normal controls, separate save, geographic HUD, cross-window walking, and no regression on islands.
+- [ ] Verify same-source region proximity, authenticated transport plus actual game edit replication, inventory/resource reconciliation and visible remote actor using the same gameplay authority.
+- [ ] Real two-machine connection and reconnect, performance/persistence bounds and exact CI; no release claim until verified. Fine planetary geographic tiles beyond the prototype and production secure identity need separately measured scope.

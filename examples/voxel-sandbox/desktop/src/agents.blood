@@ -1,0 +1,296 @@
+namespace isles
+
+// The game owns the world. The stdio peer sees one read-only snapshot and
+// can return a proposal for this turn only. No world handles cross the pipe.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AgentView {
+    selected:str
+    count:u32
+    surface:str
+    allow_place:bool
+    read_receipt:str
+    plan_receipt:str
+    companion_receipt:str=""
+    companion_surface:str="NONE"
+    companion_selected:str="NONE"
+    companion_available:bool=false
+    shared_stock:Vec<u32>=[]
+    companion_view:Vec<str>=[]
+    companion_pose:str=""
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Request {op:str,actions:Vec<str>=[]}
+@derive(std.Json)
+priv struct Answer {selected:str,count:u32,surface:str,receipt:str,stock:Vec<u32>=[],view:Vec<str>=[],pose:str=""}
+priv fn shared_count(stock:[u32],selected:str)->u32 {
+    if stock.len()!=14 {return 0}
+    for i in 1..13 {if block_name(i)==selected {return stock[i]}}
+    0
+}
+priv fn companion_tool_reply(v:AgentView,op:str,actions:[str])->Option<Answer> {
+    if !v.companion_available || v.companion_receipt=="" || v.shared_stock.len()!=14 {return .None}
+    if op=="companion_inspect" && actions.len()==0 {return .Some(Answer{selected:v.companion_selected.clone(),count:shared_count(v.shared_stock,v.companion_selected),surface:v.companion_surface.clone(),receipt:v.read_receipt.clone(),stock:v.shared_stock.clone(),view:v.companion_view.clone(),pose:v.companion_pose.clone()})}
+    if op!="companion" || !v.allow_place {return .None}
+    let receipt=companion_encode(v.companion_receipt,actions)
+    if receipt=="" {return .None}
+    .Some(Answer{selected:v.companion_selected.clone(),count:shared_count(v.shared_stock,v.companion_selected),surface:v.companion_surface.clone(),receipt,stock:v.shared_stock.clone(),view:v.companion_view.clone(),pose:v.companion_pose.clone()})
+}
+priv fn tool_reply(v:AgentView,op:str)->Option<Answer> {
+    if op!="inspect" && op!="place" {return .None}
+    let count=if v.shared_stock.len()==14 {shared_count(v.shared_stock,v.selected)}else{v.count}
+    if op=="place" && (!v.allow_place || count==0 || v.surface=="NONE") {return .None}
+    .Some(Answer{selected:v.selected.clone(),count,surface:v.surface.clone(),
+        receipt:if op=="place" {v.plan_receipt.clone()}else{v.read_receipt.clone()},stock:v.shared_stock.clone()})
+}
+priv fn agent_server(raw:str)->u8 needs {std.sys.Stdio} {
+    if std.bytes.of_str(raw).len()>2048 {return 2}
+    let v=try {std.json.decode<AgentView>(raw)?} catch {std.json.Bad{..}=>return 2}
+    if v.shared_stock.len()!=0 && !valid_stock(v.shared_stock,MERGED_BAG_LIMIT) {return 2}
+    if v.companion_available && v.shared_stock.len()!=14 {return 2}
+    try {
+        let schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"required":["op"],"properties":{"op":{"type":"string","enum":["inspect","place","companion_inspect","companion"]},"actions":{"type":"array","maxItems":16,"items":{"type":"string"}}}}"#)?
+        let catalog=mcp.Catalog.new(tools:[mcp.Tool.new("tidefall","Inspect the selected material, inventory count and aimed surface or propose placing one selected block. Shared player inventory indices (the companion uses this same bag): 0 pick, 1 stone, 2 sand, 3 water, 4 brick, 5 stucco, 6 glass, 7 road, 8 soil, 9 tile, 10 concrete, 11 leaves, 12 wood, 13 quartz. The view is a near 5x5 screen sample, row-major. Pose is the companion own HUD position in metres and orientation in degrees. For companion controls use companion_inspect or companion with actions (max 16): forward, back, left, right, jump, dive, turn_left, turn_right, look_up, look_down, mine, collect, craft, place, select_stone, select_wood, select_sand, select_brick, select_tile, select_glass, select_soil, select_leaves, select_stucco, select_road, select_concrete. Return receipt only. No direct writes.",move schema)])?
+        let session=mcp.Session.new(mcp.Session.Config.new("tidefall","1.0.0"),move catalog)?
+        let runner=mcp.stdio.Runner.new()
+        let calls=0u64
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call)=>{
+                    calls+=1
+                    if calls>4 {return 3}
+                    let result=if call.name!="tidefall" {mcp.Tool.Result.error("unknown_tool")}else{
+                        match try call.decode<Request>() {
+                            .Ok(args)=>if (if args.op=="companion" || args.op=="companion_inspect" {companion_tool_reply(v,args.op,args.actions)}else if args.actions.len()==0 {tool_reply(v,args.op)}else{Option<Answer>.None}) is .Some(answer) {
+                                mcp.Tool.Result.structured(answer) ?? mcp.Tool.Result.error("encoding")
+                            }else{mcp.Tool.Result.error("denied")},
+                            .Err(_)=>mcp.Tool.Result.error("invalid_arguments"),
+                        }
+                    }
+                    let _=session.reply_tool(call.id,move result)
+                },
+                _=>(),
+            }
+        }
+        0
+    } catch {
+        mcp.Error{..}=>1,
+        mcp.stdio.Error{..}=>1,
+    }
+}
+priv fn agent_op(prompt:str)->str {
+    if prompt=="INSPECT" || prompt=="INVENTORY" || prompt=="MATERIALS" || prompt=="INSPECCIONAR" || prompt=="INVENTARIO" || prompt=="MATERIALES" {return "inspect"}
+    if prompt=="BUILD" || prompt=="PLACE" || prompt=="PLACE BLOCK" || prompt=="BUILD HERE" || prompt=="CONSTRUIR" || prompt=="COLOCAR" || prompt=="COLOCAR BLOQUE" {return "place"}
+    ""
+}
+priv fn local_messages(op:str)->str {
+    let hello=r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"Tidefall","version":"1"}}}"#
+    let ready=r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    let args=std.json.encode(Request{op:op.clone()})
+    "$hello\n$ready\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"tidefall\",\"arguments\":$args}}\n"
+}
+@derive(Copy,Eq)
+priv struct Aim {
+    id:u64
+    x:u64
+    y:u64
+    z:u64
+    nx:i64
+    ny:i64
+    nz:i64
+    slot:u64
+    count:u32
+    tick:u64
+    version:u64
+    surface:u8
+}
+priv fn aim(g:Game)->Option<Aim> {
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return .None}
+    if h.kind!=1 || h.id==0 || h.id>=vloodx.chunks.FRAGMENT_BASE || h.distance_m>6.0 || h.material==3 {return .None}
+    .Some(Aim{id:h.id,x:h.x,y:h.y,z:h.z,nx:h.nx.to_i64(),ny:h.ny.to_i64(),nz:h.nz.to_i64(),slot:g.slot,
+        count:g.stock[material(g.slot)],tick:g.tick,version:vloodx.chunks.seeded_session_stats(g.wild.session).dirty_version,surface:h.material})
+}
+// Provider IDs audited against Orca's public TUI registry (b48d9ab7).
+// Catalog presence is not authentication or an adapter readiness claim.
+priv const AGENTS:u64=50
+priv fn provider_id(i:u64)->str {
+    let ids=["local","claude","codex","opencode","deepseek-free","gemini","grok","dsh","claude-agent-teams","codebuddy","openclaude","autohand","opencode2","mimo-code","minimax-code","pi","omp","qoder","qoder-cn","antigravity","aider","goose","amp","kilo","kiro","crush","aug","cline","codebuff","freebuff","command-code","continue","cursor","droid","kimi","mistral-vibe","qwen-code","rovo","hermes","openclaw","copilot","devin","ante","trae","muse","zcode","prime-agent","reasonix","jcode","opencode-nvidia"]
+    if i>=AGENTS {return ""}
+    ids[i].clone()
+}
+priv fn provider_name(i:u64)->str {
+    let names=["LOCAL MCP","CLAUDE CODE","CODEX","OPENCODE FREE","DEEPSEEK FREE","GEMINI","GROK BUILD","DEEPSEEK HARNESS","CLAUDE TEAMS","CODEBUDDY","OPENCLAUDE","AUTOHAND","OPENCODE 2","MIMO CODE","MINIMAX CODE","PI","OMP","QODER CLI","QODER CHINA","ANTIGRAVITY","AIDER","GOOSE","AMP","KILOCODE","KIRO","CHARM CRUSH","AUGGIE","CLINE","CODEBUFF","FREEBUFF","COMMAND CODE","CONTINUE","CURSOR","FACTORY DROID","KIMI","MISTRAL VIBE","QWEN CODE","ROVO DEV","HERMES","OPENCLAW","GITHUB COPILOT","DEVIN","ANTE","TRAE","MUSE","ZCODE","PRIME AGENT","REASONIX","JCODE","NVIDIA NEMOTRON 3.5"]
+    if i>=AGENTS {return "UNKNOWN"}
+    names[i].clone()
+}
+// Local, Claude, Codex, OpenCode (two explicit free models), Grok and Gemini use isolated
+// one-shot adapters. Other Orca entries fail closed rather than running a
+// guessed command or leaking the player's snapshot to an unknown transport.
+priv fn provider_driver(i:u64)->u64 {
+    if i<4 {return i}
+    if i==4 || i==49 {return 3}
+    if i==6 {return 4}
+    if i==5 {return 5}
+    255
+}
+priv fn provider_model(i:u64)->str {
+    if i==3 {return "opencode/mimo-v2.6-flash-free"}
+    if i==4 {return "opencode/deepseek-v4.1-flash-free"}
+    if i==49 {return "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"}
+    ""
+}
+priv fn provider_step(i:u64,right:bool)->u64 {
+    (i+if right {1}else{AGENTS-1})%AGENTS
+}
+priv fn provider_page(i:u64,right:bool)->u64 {
+    let pages=(AGENTS+7)/8
+    ((i/8+if right {1}else{pages-1})%pages)*8
+}
+
+priv struct Assistant {
+    provider:u64=0
+    connected:bool=false
+    permit:bool=false
+    typing:bool=false
+    preview:Option<Aim>=.None
+    actions:Vec<str>=[]
+    action_tick:u64=0
+    action_version:u64=0
+    prompt:str=""
+    message:str=""
+}
+priv fn clear_turn(mut a:Assistant) {
+    a.typing=false;a.preview=.None;a.actions=[];a.prompt="";a.message=""
+}
+priv fn disconnect(mut a:Assistant) {
+    clear_turn(mut a)
+    a.permit=false;a.connected=false
+}
+priv fn confirm_plan(mut a:Assistant,mut g:Game)->bool {
+    if a.actions.len()>0 {
+        let actions=a.actions.clone()
+        let allowed=a.connected && a.permit && a.action_tick==g.tick && a.action_version==vloodx.chunks.seeded_session_stats(g.wild.session).dirty_version
+        clear_turn(mut a)
+        if !allowed {notify(mut g,"STALE COMPANION PLAN / REQUEST AGAIN");return false}
+        return companion_enqueue(mut g,actions)
+    }
+    let plan=a.preview
+    clear_turn(mut a)
+    if !a.connected || !a.permit || plan.is_none() || plan!=aim(g) {return false}
+    // Use exactly the same bag transaction, range and swimmer collision
+    // checks as the player's right click. No coordinates from the peer.
+    edit(mut g,true)
+}
+
+priv fn edit_prompt(mut a:Assistant,c:u64) {
+    a.message=""
+    let b=std.bytes.of_str(a.prompt)
+    let n=b.len()
+    if c==8 && n>0 {
+        a.prompt=try {std.bytes.to_str_ascii(b[0..n-1])?} catch {std.Malformed{..}=>{a.message="INVALID INPUT";return}}
+    }else if n<52 {
+        let k=if c>=97 && c<=122 {c-32}else if c==225 || c==193 {65u64}else if c==233 || c==201 {69u64}else if c==237 || c==205 {73u64}else if c==243 || c==211 {79u64}else if c==250 || c==218 || c==252 || c==220 {85u64}else if c==241 || c==209 {78u64}else{c}
+        if k==32 || (k>=65 && k<=90) || (k>=48 && k<=57) || k==46 {
+            let unit=try {std.bytes.to_str_ascii([k.to_u8()])?} catch {std.Malformed{..}=>{a.message="INVALID INPUT";return}}
+            a.prompt="${a.prompt}$unit"
+        }
+    }
+}
+priv fn agent_button(a:Assistant,x:f64,y:f64)->u64 {
+    if x<276.0 || x>=892.0 {return 0}
+    if y>=114.0 && y<254.0 {
+        let row=(y-114.0).to_u64()/36
+        if x>=578.0 && x<590.0 {return 0}
+        if (y-114.0).to_u64()%36>=32 {return 0}
+        let col=if x<584.0 {0u64}else{1u64}
+        let n=a.provider/8*8+row*2+col
+        if n<AGENTS {return 100+n}
+    }
+    if y>=260.0 && y<292.0 {
+        if x<426.0 {return 5}
+        if x>=742.0 {return 6}
+    }
+    if y>=302.0 && y<336.0 {return 3}
+    if y>=345.0 && y<379.0 {return 4}
+    0
+}
+priv fn agent_panel(mut p:[u32],a:Assistant,busy:bool) {
+    let first=a.provider/8*8
+    for i in 0..8 {
+        let n=first+i
+        if n>=AGENTS {break}
+        let x=276+314*(i%2).to_i64()
+        let y=114+36*(i/2).to_i64()
+        plate(mut p,x,y,302,32,a.provider==n)
+        text(mut p,x+9,y+9,provider_name(n),2,if provider_driver(n)==255 {0xa8a0a8}else{0xfff3dd})
+    }
+    plate(mut p,276,260,150,32,false)
+    plate(mut p,742,260,150,32,false)
+    text(mut p,292,269,"PREV",2,0xfff3dd)
+    text(mut p,758,269,"NEXT",2,0xfff3dd)
+    text(mut p,478,269,"PAGE ${a.provider/8+1} / ${(AGENTS+7)/8}",2,0xb0c8d1)
+    plate(mut p,276,302,616,34,a.permit)
+    text(mut p,292,312,if a.permit {"P  ALLOW ACTION PLANS / CONFIRM EACH"}else{"P  READ ONLY / ENABLE BUILD PLANS"},2,0xfff3dd)
+    plate(mut p,276,345,616,34,provider_driver(a.provider)!=255)
+    text(mut p,292,355,if busy {"ENTER  CANCEL CHECK"}else if a.connected {"ENTER  DISCONNECT"}else if provider_driver(a.provider)==255 {"NO SAFE MCP ADAPTER / NOT CONNECTED"}else if a.provider==0 {"ENTER  VERIFY LOCAL MCP"}else{"ENTER  ALLOW PROMPT / VERIFY CLIENT"},2,0xfff3dd)
+    text(mut p,278,390,if busy {"VERIFYING MCP"}else if a.connected {"CONNECTED / PRESS SLASH IN GAME"}else if a.provider==0 {"OFFLINE / INSPECT OR BUILD"}else if provider_driver(a.provider)==255 {"CATALOG ONLY / NOT IMPLEMENTED"}else if a.provider==49 {"NVIDIA FREE DEV ENDPOINT / EXISTING KEY"}else if a.provider==3 || a.provider==4 {"FREE MODEL / ISOLATED MCP CONFIG"}else{"USES YOUR SIGNED IN CLI / MODEL ALLOWANCE"},2,if a.connected {0x69e5b8}else{0xfec47b})
+    text(mut p,278,421,a.message,2,0xffe4b1)
+}
+priv fn agent_bar(mut p:[u32],a:Assistant,busy:bool) {
+    if !a.connected {return}
+    if !a.typing {
+        ink(mut p,22,408,140,26,0x0b1926)
+        text(mut p,32,415,"/  AGENT",2,0x83dedc)
+        return
+    }
+    if a.actions.len()>0 {
+        ink(mut p,96,240,768,200,0x0b1926)
+        ink(mut p,96,240,4,200,0x44cdc5)
+        text(mut p,116,254,"COMPANION / SHARED BAG / ${a.actions.len()} ACTIONS",2,0x83dedc)
+        for i in 0..a.actions.len() {
+            let x=116+(i%3).to_i64()*236;let y=282+(i/3).to_i64()*19
+            text(mut p,x,y,"${i+1} ${companion_label(a.actions[i])}",1,0xfff3dd)
+        }
+        text(mut p,116,416,"Y  APPROVE ACTIONS     ESC  REJECT",2,0xffc579)
+        return
+    }
+    ink(mut p,96,328,768,112,0x0b1926)
+    ink(mut p,96,328,4,112,0x44cdc5)
+    text(mut p,116,344,if busy {"WAITING FOR MCP"}else if a.preview.is_some() {"REVIEW BUILD"}else if a.provider==0 {"LOCAL MCP / INSPECT OR BUILD"}else{provider_name(a.provider)},2,0x83dedc)
+    text(mut p,116,376,if a.message!="" {a.message.clone()}else if a.prompt=="" {"TYPE A REQUEST"}else{a.prompt.clone()},2,0xfff3dd)
+    text(mut p,116,409,if busy {"ESC  CANCEL"}else if a.preview.is_some() {"Y  CONFIRM ONE BLOCK     ESC  REJECT"}else{"ENTER  SEND    ESC  CLOSE"},2,0xffc579)
+}
+
+// OpenCode's JSON mode emits tool events and assistant-text events. A tool
+// result containing a nonce is not consent; only the final text is accepted.
+@derive(std.Json)
+priv struct ClientPart {text:str=""}
+@derive(std.Json)
+priv struct ClientEvent {@std.Json(rename:"type") kind:str,part:Option<ClientPart>}
+priv fn receipt_token(reply:str,read:str,plan:str)->u64 {
+    let token=reply.trim()
+    if read!="" && token==read {return 1}
+    if plan!="" && token==plan {return 2}
+    0
+}
+priv fn receipt_kind(provider:u64,reply:str,read:str,plan:str)->u64 {
+    let driver=provider_driver(provider)
+    if driver==0 {
+        // This is the private, native loopback exchange. JSON structured
+        // results contain the exact quoted token; require an exclusive one.
+        let r=reply.contains(std.json.encode(read))
+        let p=reply.contains(std.json.encode(plan))
+        return if r && !p {1u64}else if p && !r {2u64}else{0u64}
+    }
+    if driver==3 {
+        let last=""
+        for line in reply.lines() {
+            let event=try {std.json.decode<ClientEvent>(line)?} catch {std.json.Bad{..}=>{continue}}
+            if event.kind=="text" && event.part is .Some(p) {last=p.text.clone()}
+        }
+        return receipt_token(last,read,plan)
+    }
+    if driver==1 || driver==2 || driver==4 || driver==5 {return receipt_token(reply,read,plan)}
+    0
+}

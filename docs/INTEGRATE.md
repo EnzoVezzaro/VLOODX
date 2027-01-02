@@ -15,11 +15,11 @@ Download the matching **versioned** archive and SHA-256 checksums from [Releases
 - `agent/skills/`: agent workflows and executable example; `examples/sdk/native_consumer.c`.
 - Optional test tools: `build/vloodx-lab`, `studio/`. No need to run these to consume the SDK.
 
-v0.8.4 ships Linux x64 and Apple Silicon macOS binaries. For a user-local install, inspect the versioned v0.8.4 installer first, then run it when released. The installer selects the newest published release by default; set `VLOODX_VERSION=vX.Y.Z` to pin one. Discover the actual installed binary:
+v0.8.7 ships Linux x64 and Apple Silicon macOS binaries. For a user-local install, inspect the versioned v0.8.7 installer first, then run it when released. The installer selects the newest published release by default; set `VLOODX_VERSION=vX.Y.Z` to pin one. Discover the actual installed binary:
 
 ```sh
-curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.4/install.sh
-VLOODX_VERSION=v0.8.4 bash install.sh
+curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.7/install.sh
+VLOODX_VERSION=v0.8.7 bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 vloodx doctor
 ```
@@ -454,7 +454,7 @@ The experimental `vloodx_seeded_perspective_tiles_v1` C entry writes the same si
 
 ### Native seeded-world tool
 
-Development source exposes `vloodx_seeded` for one independent native 0.5 m seeded sparse authority (16 resident chunks), actual edits, ordinary granular stepping, player probe/step/placement, bounded diagnostic frames and exact real picks. Region and checkpoint bytes are transferred by the same native local MCP; the caller owns the page/checkpoint files and their durability. See the [seeded MCP contract](../agent/mcp/README.md#seeded-open-world-mcp-development-source) and [open-world qualification](TIDEFALL-OPEN-WORLD.md). The Linux v0.8.4 package includes the seeded session; older packages do not. Seeded loads reject resident quota/record counts above 16 before dense chunk allocation. MCP seed inputs and checkpoint import use JSON-safe integers; the status clock, version and movement counters use exact decimal strings. Native checkpoint and region packet text preserve full integer tokens.
+Development source exposes `vloodx_seeded` for one independent native 0.5 m seeded sparse authority (16 resident chunks), actual edits, ordinary granular stepping, player probe/step/placement, bounded diagnostic frames and exact real picks. Region and checkpoint bytes are transferred by the same native local MCP; the caller owns the page/checkpoint files and their durability. See the [seeded MCP contract](../agent/mcp/README.md#seeded-open-world-mcp-development-source) and [open-world qualification](TIDEFALL-OPEN-WORLD.md). Linux packages v0.8.5 and later include the seeded session. Seeded loads reject resident quota/record counts above 16 before dense chunk allocation. MCP seed inputs and checkpoint import use JSON-safe integers; the status clock, version and movement counters use exact decimal strings. Native checkpoint and region packet text preserve full integer tokens.
 
 The seeded tool additionally exposes explicit bounded stone connectivity and whole-component 0.5 m lattice relaxation with the ordinary granular tick. The two additive C SDK functions are `vloodx_seeded_rock_probe_v1` and `vloodx_seeded_rock_relax_v1`; see the [seeded stone contract](../agent/mcp/README.md#bounded-native-stone-connectivity-and-lattice-relaxation). These are coarse terrain operations, not continuous rigid fracture or subvoxel disaggregation.
 

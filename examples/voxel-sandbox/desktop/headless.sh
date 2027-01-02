@@ -19,10 +19,22 @@ cp -R "$root/src" "$stage/engine/"
 for source in ../controller/src/*.blood; do
   sed '/^@export("tide_/d' "$source" > "$stage/controller/src/${source##*/}"
 done
-for f in brand frontier hud interface island items light navigation play play_tests save spring_title viewport wordmark; do
+for f in agents companion companion_qa brand frontier hud interface island items light navigation play play_tests save spring_title viewport wordmark; do
   cp "src/$f.blood" "$stage/desktop/src/"
 done
-if [ "${TIDEFALL_SHORE:-0}" = 1 ]; then
+if [ "${TIDEFALL_EARTH_CAPTURE:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/manhattan/earth-grid.json"
+  cp headless/earth_replay.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_COMPANION_CASTLE:-0}" = 1 ]; then
+  test "${TIDEFALL_CAPTURE:-0}" = 0 && test "${TIDEFALL_SHORE:-0}" = 0 && test "${TIDEFALL_AGENTS_CAPTURE:-0}" = 0 || { echo 'Choose one capture mode' >&2; exit 1; }
+  cp headless/companion_castle.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_AGENTS_CAPTURE:-0}" = 1 ]; then
+  test "${TIDEFALL_CAPTURE:-0}" = 0 && test "${TIDEFALL_SHORE:-0}" = 0 || { echo 'Choose one capture mode' >&2; exit 1; }
+  cp headless/agent_capture.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_SHORE:-0}" = 1 ]; then
   test "${TIDEFALL_CAPTURE:-0}" = 0 || { echo 'Choose one capture mode' >&2; exit 1; }
   mkdir "$stage/test-save"
   test ! -e "$stage/test-save/.tidefall-trail-v1.save"

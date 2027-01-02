@@ -1,0 +1,11 @@
+# Earth measured region P2P evidence
+
+Native Blood fixture loads the real [Manhattan USGS 3DEP pack](../../../data/earth/manhattan/README.md), materializes a 16×16×32 m region (36,677 occupied 0.5 m cells), and uses the same seeded sparse physical world and checkpoint machinery as Vloodx. This is the final actual native RGB frame of the initial two-peer experiment.
+
+![Native region after the three accepted moves](region-native.png)
+
+Two native executables each start with independent local files, sign bounded messages, and reconcile real dry solid voxel moves (stable cell IDs). Both try to move the same exposed source; one loses deterministically. They restart and exchange no new events, then restart with two new disjoint operations. Native world digests and occupied cell totals agree at each phase; no-change files remain byte-identical. [Raw initial receipts](peer-restart-receipts.json). Initial one-way packets total 778 bytes per encounter, no-change 684 bytes; reconstruction plus canonical checkpoint hash takes about 68–111 ms in this Cloud run. These measurements exclude connection latency and are not a WAN benchmark. The unoptimized JSON checkpoint is ~19 MB per peer; reduce storage and avoid full replay on no-change encounters before claiming production performance.
+
+This tests actual native cells and source IDs, not full game mining/fragment inventory, shared player rendering, global multiplayer, or secure production network identity. Local fixed test Ed25519 identities and harness-generated encounter nonce are not provisioned player credentials. No claim unrestricted simultaneous physical simulation.
+
+A second actual two-process run adds native player body positions to signed requests and replies. It admits only different actors whose positions are collision-free and within 16 m on the same matching pack/address. The two peers again converge on the same checkpoints, maintain 36,677 occupied cells and deny the duplicate excavation. No-change now exchanges 936/938 signed wire bytes per peer, including actual actor pose; [receipts](peer-presence-restart-receipts.json). This verifies proximity-gated transport in the test harness, not an in-game Internet connection.

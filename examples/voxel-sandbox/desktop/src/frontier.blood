@@ -39,19 +39,32 @@ priv fn stream(mut f:Frontier,b:vloodx.chunks.RegionBounds)->bool {
     true
 }
 priv fn walk(mut f:Frontier,dx:f64,dy:f64,jump:bool,sprint:bool,dive:bool)->bool {
+    walk_guarded(mut f,dx,dy,jump,sprint,dive,.None)
+}
+priv fn walk_guarded(mut f:Frontier,dx:f64,dy:f64,jump:bool,sprint:bool,dive:bool,other:Option<vloodx.chunks.SeededPlayerState>)->bool {
     let a=f.bounds
-    let x=window_axis(a.x0,8192,2,f.body.x)
-    let y=window_axis(a.y0,8192,2,f.body.y)
-    let z=window_axis(a.z0,32,4,f.body.z)
+    let r=vloodx.chunks.seeded_session_recipe(f.session)
+    let x=window_axis(a.x0,(r.width+15)/16,2,f.body.x)
+    let y=window_axis(a.y0,(r.depth+15)/16,2,f.body.y)
+    let z=window_axis(a.z0,(r.height+15)/16,4,f.body.z)
     if (x!=a.x0 || y!=a.y0 || z!=a.z0) && !stream(mut f,window(x,y,z)) {return false}
+    walk_local(mut f,dx,dy,jump,sprint,dive,other,false)
+}
+priv fn walk_local(mut f:Frontier,dx:f64,dy:f64,jump:bool,sprint:bool,dive:bool,other:Option<vloodx.chunks.SeededPlayerState>,strict:bool)->bool {
     let .Some(next)=vloodx.chunks.seeded_swim_step(f.session,f.body,dx,dy,jump,sprint,dive) else {return false}
+    if strict && next.unavailable {return false}
     let before=f.body
+    if other is .Some(p) {
+        if companion_overlap(next,p) {
+            f.body.vx=0.0;f.body.vy=0.0;f.body.vz=0.0
+            return !strict
+        }
+    }
     f.body=next
     if next.grounded && (dx!=0.0 || dy!=0.0) && next.z>0.03 {
         let x=(next.x*2.0).floor().to_u64();let y=(next.y*2.0).floor().to_u64()
-        let z=((next.z-0.025)*2.0).floor().to_u64()
         if x!=(before.x*2.0).floor().to_u64() || y!=(before.y*2.0).floor().to_u64() || !before.grounded {
-            let _=vloodx.chunks.seeded_session_footfall(mut f.session,x,y,z)
+            let _=vloodx.chunks.seeded_session_surface_stamp(mut f.session,next.x,next.y,next.z,if sprint {1500}else{1000})
         }
     }
     true
@@ -70,6 +83,25 @@ priv fn begin()->Option<Game> {
         let g=new_game(Frontier{stamp:[0;8],session:move s,bounds:b,pages:[],body,pixels:Vec.filled(777600,0u64)})
         if !spring(mut g,top) {return .None}
         return .Some(move g)
+    }
+    .None
+}
+// Real metric chart with the ordinary game controller and paging. The
+// immutable pack is included in its separate checkpoint; no legacy save
+// can silently acquire an invented terrain source.
+priv fn begin_earth(raw:str)->Option<Game> {
+    let .Some(grid)=vloodx.chunks.earth_grid_load(raw) else {return .None}
+    let span_x=(grid.width-1)*grid.pitch_mm
+    let span_y=(grid.depth-1)*grid.pitch_mm
+    if span_x<32000 || span_y<32000 {return .None}
+    let cx=span_x.to_f64()/2000.0;let cy=span_y.to_f64()/2000.0
+    let b=window((cx/8.0).floor().to_u64()-1,(cy/8.0).floor().to_u64()-1,0)
+    let .Some(s)=vloodx.chunks.earth_world_new(grid,-8000,b) else {return .None}
+    for k in 0..62 {
+        let z=(64-k).to_f64()*0.5
+        if vloodx.chunks.seeded_player_overlap(s,cx,cy,z)!=0 || vloodx.chunks.seeded_player_overlap(s,cx,cy,z-0.01)!=1 {continue}
+        let body=vloodx.chunks.SeededPlayerState{x:cx,y:cy,z,vx:0.0,vy:0.0,vz:0.0,grounded:true,unavailable:false}
+        return .Some(new_game(Frontier{stamp:[0;8],session:move s,bounds:b,pages:[],body,pixels:Vec.filled(777600,0u64)}))
     }
     .None
 }
@@ -106,6 +138,9 @@ priv fn edit(mut g:Game,build:bool)->bool {
         let x=h.x.to_i64()+h.nx.to_i64()
         let y=h.y.to_i64()+h.ny.to_i64()
         let z=h.z.to_i64()+h.nz.to_i64()
+        if g.companion is .Some(c) {
+            if body_cell_overlap(c.body,x,y,z) {notify(mut g,"COMPANION IN THE WAY");return false}
+        }
         if x<0 || y<0 || z<0 || !vloodx.chunks.seeded_swimmer_put(mut g.wild.session,p.x,p.y,p.z,x.to_u64(),y.to_u64(),z.to_u64(),id.to_u8()) {notify(mut g,"NO SPACE HERE");return false}
     } else {
         if h.id!=g.target {g.target=h.id;g.progress=0}
@@ -129,8 +164,18 @@ priv fn edit(mut g:Game,build:bool)->bool {
                 vloodx.chunks.seeded_session_depression(g.wild.session,h.x,h.y,h.z)>0.0 && touches(g.wild.body,h.x,h.y,h.z) {
                 notify(mut g,"STEP OFF COMPACTED SOIL");return false
             }
-            if !vloodx.chunks.seeded_fragment_break(mut g.wild.session,h.x,h.y,h.z,h.id,h.nx,h.ny,h.nz) {
-                notify(mut g,if h.material==8 && h.id<vloodx.chunks.FRAGMENT_BASE {"SOIL FRACTURE BLOCKED"}else{"CANNOT SPLIT FURTHER"});return false
+            if !vloodx.chunks.seeded_fragment_mine(mut g.wild.session,h.x,h.y,h.z,h.id,h.nx,h.ny,h.nz) {
+                let reason="FRACTURE REFUSED"
+                if h.material==8 && vloodx.chunks.seeded_metric_water_count(g.wild.session,h.id)>0 {reason="WET SOIL NEEDS RELEASE SPACE"}
+                if vloodx.chunks.seeded_fragment_capacity_full(g.wild.session,h.x,h.y,h.z,h.id) {reason="CHIP LIMIT  F TO COLLECT"}
+                if h.id>=vloodx.chunks.FRAGMENT_BASE {
+                    for i in 0..vloodx.chunks.seeded_fragment_count(g.wild.session) {
+                        if vloodx.chunks.seeded_fragment(g.wild.session,i) is .Some(f) {
+                            if f.id==h.id && f.units==1 {reason="SMALLEST CHIP  F TO COLLECT";break}
+                        }
+                    }
+                }
+                notify(mut g,reason);return false
             }
             g.harvested=true
             notify(mut g,"FRACTURED")

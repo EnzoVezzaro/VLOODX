@@ -3,11 +3,14 @@ namespace vloodx.chunks
 // Coarse water is a conserved 0.5 m cell, not the continuous parcel solver.
 // Visit every resident water cell (including excavated channels and seams)
 // in deterministic bottom-up order, once per existing granular tick.
-// The continuous patch has its own authority and never enters this path.
+// The continuous patch retains its own authority; only resident coarse
+// water outside that domain can move. Admission across that seam must use
+// the existing transactional patch expansion, never a raw cell shift.
 pub fn seeded_coarse_water_step(mut s:SeededSession)->u64 {
-    if s.gravity_m_s2==0.0 || s.liquid.is_some() {return 0}
+    if s.gravity_m_s2==0.0 {return 0}
     let keys:Vec<u64>=[]
     for key in s.world.chunks.keys() {
+        if s.liquid is .Some(p) {if key_in_region(s.world,key,p.bounds) {continue}}
         let .Some(chunk)=s.world.chunks.get_view(key) else {continue}
         for i in 0..CHUNK_CELLS {
             if chunk.cells[i].material!=3 {continue}
@@ -18,11 +21,16 @@ pub fn seeded_coarse_water_step(mut s:SeededSession)->u64 {
     keys.sort()
     let t=s.world.tick
     let moved=0u64
+    let attempted=false
     for key in keys {
         let xyz=rock_xyz(s.world,key)
         let x=xyz[0];let y=xyz[1];let z=xyz[2]
         let .Some(c)=get(s.world,x,y,z) else {continue}
         if c.material!=3 || c.moved_tick==t || z==0 {continue}
+        if !attempted && seeded_liquid_patch_contains(s,x,y,z-1) && coarse_water_clear(s,x,y,z-1) {
+            attempted=true
+            if liquid_admit_coarse_neighbor(mut s,x,y,z) {return moved}
+        }
         if coarse_water_empty(s,x,y,z-1) && seeded_shift(mut s,x,y,z,x,y,z-1) {
             moved+=1;continue
         }
@@ -32,22 +40,167 @@ pub fn seeded_coarse_water_step(mut s:SeededSession)->u64 {
         let below=get(s.world,x,y,z-1)
         let deep=(above is .Some(a) && a.material==3)
         let column=(below is .Some(a) && a.material==3)
+        let flowed=false
         for j in 0..4 {
             let d=(t+j)%4
             let signed_x=x.to_i64()+if d==0 {1}else if d==1 {-1}else{0}
             let signed_y=y.to_i64()+if d==2 {1}else if d==3 {-1}else{0}
             if signed_x<0 || signed_y<0 {continue}
             let a=signed_x.to_u64();let b=signed_y.to_u64()
-            if !coarse_water_empty(s,a,b,z) {continue}
+            if !coarse_water_clear(s,a,b,z) {continue}
             let .Some(floor)=get(s.world,a,b,z-1) else {continue}
-            let fall=coarse_water_empty(s,a,b,z-1)
+            let fall=coarse_water_clear(s,a,b,z-1)
             if !deep && !fall && !(column && floor.material!=0 && floor.material!=3) {continue}
-            if seeded_shift(mut s,x,y,z,a,b,z) {moved+=1;break}
+            if seeded_liquid_patch_contains(s,a,b,z) {
+                if !attempted {attempted=true;if liquid_admit_coarse_neighbor(mut s,x,y,z) {return moved}}
+                continue
+            }
+            if seeded_shift(mut s,x,y,z,a,b,z) {moved+=1;flowed=true;break}
+        }
+        // A shallow cell on a flat lip may need to travel several cells
+        // before reaching a lower opening. Follow the nearest certified
+        // drop rather than freeze or wander at equal height.
+        if !flowed && !deep && !column {
+            if coarse_water_downhill_route(s,x,y,z,t) is .Some(next) {
+                let q=rock_xyz(s.world,next)
+                if seeded_shift(mut s,x,y,z,q[0],q[1],z) {moved+=1}
+            }
         }
     }
     moved
 }
+@derive(Copy)
+priv struct CoarseWaterRoute {key:u64,first:u64,depth:u64}
+priv fn coarse_water_downhill_route(s:SeededSession,x:u64,y:u64,z:u64,t:u64)->Option<u64> {
+    let source=linear_key(s.world,x,y,z)
+    let queue:Vec<CoarseWaterRoute>=[CoarseWaterRoute{key:source,first:source,depth:0}]
+    let seen:Map<u64,bool>=Map.new();seen.insert(source,true)
+    let index=0u64
+    while index<queue.len() {
+        let node=queue[index];index+=1
+        let xyz=rock_xyz(s.world,node.key)
+        if node.depth!=0 && coarse_water_empty(s,xyz[0],xyz[1],z-1) {return .Some(node.first)}
+        if node.depth>=8 {continue}
+        for j in 0..4 {
+            let d=(t+j)%4
+            let a=xyz[0].to_i64()+if d==0 {1}else if d==1 {-1}else{0}
+            let b=xyz[1].to_i64()+if d==2 {1}else if d==3 {-1}else{0}
+            if a<0 || b<0 || !coarse_water_empty(s,a.to_u64(),b.to_u64(),z) {continue}
+            if get(s.world,a.to_u64(),b.to_u64(),z-1).is_none() {continue}
+            let k=linear_key(s.world,a.to_u64(),b.to_u64(),z)
+            if seen.contains(k) {continue}
+            if queue.len()>=96 {return .None}
+            seen.insert(k,true);queue.push(CoarseWaterRoute{key:k,first:if node.depth==0 {k}else{node.first},depth:node.depth+1})
+        }
+    }
+    .None
+}
 priv fn coarse_water_empty(s:SeededSession,x:u64,y:u64,z:u64)->bool {
+    !seeded_liquid_patch_contains(s,x,y,z) && coarse_water_clear(s,x,y,z)
+}
+priv fn coarse_water_clear(s:SeededSession,x:u64,y:u64,z:u64)->bool {
     let .Some(c)=get(s.world,x,y,z) else {return false}
-    c.material==0 && !fragment_cell_overlap(s,x,y,z) && !seeded_angular_guard(s,x,y,z)
+    c.material==0 && !fragment_cell_overlap(s,x,y,z) && !seeded_angular_guard(s,x,y,z) && !seeded_liquid_overlap_cell(s,x,y,z)
+}
+
+test "coarse water outside a continuous patch falls into an excavated cavity" {
+    let r=TerrainRecipe{version:1,seed:7,width:32,depth:16,height:16}
+    let resident=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,resident,2) else {assert false;return}
+    for z in 1..16 {for y in 0..16 {for x in 0..32 {
+        let .Some(c)=seeded_session_get(s,x,y,z) else {assert false;return}
+        if c.material!=0 {assert seeded_session_erase(mut s,x,y,z)}
+    }}}
+    let patch=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_session_put(mut s,5,5,5,3)
+    assert seeded_session_put(mut s,24,8,4,1) && seeded_session_put(mut s,24,8,5,3)
+    assert seeded_liquid_patch_open(mut s,patch)
+    let .Some(water)=seeded_session_get(s,24,8,5) else {assert false;return}
+    let .Some(before)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert seeded_session_erase(mut s,24,8,4)
+    assert seeded_session_step_granular(mut s)
+    assert seeded_coarse_water_step(mut s)>0
+    let .Some(filled)=seeded_session_get(s,24,8,4) else {assert false;return}
+    let .Some(after)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert filled.material==3 && filled.id==water.id
+    assert before.parcels==after.parcels && before.mass_kg==after.mass_kg
+}
+
+test "continuous water follows an open resident seam without duplicate mass" {
+    let r=TerrainRecipe{version:1,seed:7,width:32,depth:16,height:16}
+    let resident=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,resident,2) else {assert false;return}
+    for z in 1..16 {for y in 0..16 {for x in 0..32 {
+        let .Some(c)=seeded_session_get(s,x,y,z) else {assert false;return}
+        if c.material!=0 {assert seeded_session_erase(mut s,x,y,z)}
+    }}}
+    for y in 3..8 {for x in 11..23 {
+        assert seeded_session_put(mut s,x,y,3,1)
+        if x<16 {assert seeded_session_put(mut s,x,y,4,1)}
+        if x==11 || y==3 || y==7 {for z in 5..8 {assert seeded_session_put(mut s,x,y,z,1)}}
+    }}
+    for y in 4..7 {for z in 5..7 {
+        for x in 12..16 {assert seeded_session_put(mut s,x,y,z,3)}
+        assert seeded_session_put(mut s,16,y,z,1)
+    }}
+    let patch=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_liquid_patch_open(mut s,patch)
+    let .Some(before)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert !seeded_liquid_patch_follow_flow(mut s)
+    for y in 4..7 {for z in 5..7 {assert seeded_session_erase(mut s,16,y,z)}}
+    assert seeded_liquid_patch_follow_flow(mut s)
+    assert seeded_liquid_patch_contains(s,16,5,5)
+    for _ in 0..120 {assert seeded_liquid_patch_step(mut s)}
+    let .Some(after)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert after.mass_kg==before.mass_kg && after.parcels==before.parcels
+    let crossed=false
+    for i in 0..after.parcels {if seeded_liquid_voxel(s,i) is .Some(q) {if (q.lo.x+q.hi.x)*0.5>8.0 {crossed=true}}}
+    assert crossed
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved.clone()) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(saved)
+}
+
+test "coarse water over an open parcel seam admits its source without duplicating it" {
+    let r=TerrainRecipe{version:1,seed:7,width:16,depth:16,height:32}
+    let resident=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:1}
+    let .Some(s)=seeded_session_new(r,resident,2) else {assert false;return}
+    for z in 1..32 {for y in 0..16 {for x in 0..16 {
+        let .Some(c)=seeded_session_get(s,x,y,z) else {assert false;return}
+        if c.material!=0 {assert seeded_session_erase(mut s,x,y,z)}
+    }}}
+    assert seeded_session_put(mut s,5,5,5,3)
+    assert seeded_session_put(mut s,7,7,16,3)
+    let .Some(old)=seeded_session_get(s,7,7,16) else {assert false;return}
+    let patch=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    assert seeded_liquid_patch_open(mut s,patch)
+    let .Some(before)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_shift(mut s,7,7,16,7,7,15) && seeded_session_save(s)==.Some(before)
+    assert seeded_session_step_granular(mut s)
+    let _=seeded_coarse_water_step(mut s)
+    let .Some(admitted)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert admitted.mass_kg==250.0 && admitted.parcels==16 && admitted.roots==2 && admitted.injected_roots==0
+    let .Some(empty)=seeded_session_get(s,7,7,16) else {assert false;return}
+    assert empty.material==0
+    let .Some(p)=s.liquid else {assert false;return}
+    assert p.roots[1].id==old.id
+    for _ in 0..120 {assert seeded_liquid_patch_step(mut s)}
+    let .Some(after)=seeded_liquid_patch_stats(s) else {assert false;return}
+    assert after.mass_kg==250.0 && after.parcels==16
+    let crossed=false
+    for i in 8..16 {if seeded_liquid_voxel(s,i) is .Some(q) {if q.hi.z<8.0 {crossed=true}}}
+    assert crossed
+}
+
+test "shallow coarse water follows a flat excavated channel to a lower cavity" {
+    let .Some(s)=player_fixture() else {assert false;return}
+    for x in 1..12 {for y in 3..6 {
+        if x!=9 || y!=4 {assert seeded_session_put(mut s,x,y,4,1)}
+        if x==1 || x==11 || y!=4 {assert seeded_session_put(mut s,x,y,5,1)}
+    }}
+    assert seeded_session_put(mut s,3,4,5,3)
+    let .Some(before)=seeded_session_get(s,3,4,5) else {assert false;return}
+    for _ in 0..7 {assert seeded_session_step_granular(mut s);let _=seeded_coarse_water_step(mut s)}
+    let .Some(after)=seeded_session_get(s,9,4,4) else {assert false;return}
+    assert after.material==3 && after.id==before.id
 }
