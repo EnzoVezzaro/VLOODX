@@ -1,0 +1,154 @@
+namespace tidefall_route
+// Loopback-only three-client address bootstrap. The unrelated peer is not
+// an authority and never receives direct peer application data.
+priv const ROOT_PORT:u16=39231
+priv const PEER_PORT:u16=39232
+priv const WORLD:str="tidefall-route-local-fixture-v1"
+priv fn route_region()->vloodx.chunks.EarthRegionAddress {vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500}}
+priv fn pack()->str {std.enc.hex_32([44u8;32])}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Hello {key:str,nonce:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DirectBody {domain:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,sender:str,recipient:str,challenge:str,text:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Direct {body:DirectBody,signature:str}
+@derive(std.Json)
+priv struct RouteReceipt {role:str,matching:u64,direct:bool,peer_key:str,received:str,bootstrap_bytes:u64,direct_bytes:u64,world_data_at_bootstrap:u64,bootstrap_closed_before_direct:bool}
+priv fn send_text(fd:std.os.Fd,s:str)->bool needs {std.sys.Net} {
+    let p=std.bytes.of_str(s);if p.len()==0 || p.len()>16384 {return false}
+    let h=std.bytes.Bytes.with_capacity(8);h.push_u64_le(p.len());let raw=std.bytes.Bytes.into_vec(move h)
+    write(fd,raw.view_of()) && write(fd,p)
+}
+priv fn read_text(fd:std.os.Fd)->Option<str> needs {std.sys.Net,std.tasks.Tasks} {
+    let .Some(h)=recv_exact_for(fd,8,3000000000) else {return .None}
+    let n=scalar(h.view_of(),0);if n==0 || n>16384 {return .None}
+    let .Some(raw)=recv_exact_for(fd,n,3000000000) else {return .None}
+    let .Ok(t)=try std.bytes.to_str_ascii(raw) else {return .None}
+    .Some(move t)
+}
+priv fn hello(seed:[u8;32])->Option<Hello> needs {std.sys.Random} {
+    let .Some(n)=random() else {return .None}
+    .Some(Hello{key:std.enc.hex_32(std.crypto.ed25519_public(seed)),nonce:std.enc.hex_32(n)})
+}
+priv fn valid_hello(h:Hello)->bool {vloodx.chunks.actor_key(h.key).is_some() && vloodx.chunks.actor_key(h.nonce).is_some()}
+priv fn route_root(seed:[u8;32],world:str,pack_hash:str)->u8 needs {std.sys.Net,std.sys.Random,std.tasks.Tasks,std.sys.Stdio} {
+    let t=vloodx.chunks.earth_route_new(world);let elsewhere=route_region();elsewhere.east_mm=16000
+    if !vloodx.chunks.earth_route_self_admit(mut t,seed,pack_hash,elsewhere,1,1,"127.0.0.1:39231",std.perf.now_ns()) {return 2}
+    try {
+        let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(ROOT_PORT),std.sys.ListenOptions{backlog:2})?;defer std.sys.Net.close_quiet(move l)
+        std.sys.Net.set_nonblocking(l,true)?
+        std.sys.Stdio.write_out("ready\n")?
+        let bytes=0u64
+        for i in 0..2 {
+            let .Some(fd)=accept_until(l,std.perf.now_ns()+6000000000) else {return 3}
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.set_nonblocking(fd,true)?
+            let .Some(h)=hello(seed) else {return 4}
+            if !send_text(fd,std.json.encode(h)) {return 5}
+            let .Some(raw)=read_text(fd) else {return 6}
+            let .Ok(reg)=try std.json.decode<vloodx.chunks.EarthRouteRegistration>(raw) else {return 7}
+            if !vloodx.chunks.earth_route_register(mut t,reg,h.nonce,std.perf.now_ns()) {return 9}
+            let .Some(reply)=vloodx.chunks.earth_route_answer(t,seed,reg.body.query,h.nonce,std.perf.now_ns()) else {return 10}
+            if reply.body.addresses.len()!=i {return 11}
+            let payload=std.json.encode(reply)
+            if !send_text(fd,payload) {return 12}
+            bytes+=std.bytes.of_str(raw).len()+std.bytes.of_str(payload).len()+16
+        }
+        std.sys.Stdio.write_out("${std.json.encode(RouteReceipt{role:"unrelated-peer-bootstrap",matching:1,direct:false,peer_key:"",received:"",bootstrap_bytes:bytes,direct_bytes:0,world_data_at_bootstrap:0,bootstrap_closed_before_direct:false})}\n")?
+        0
+    } catch {std.sys.IoError{..}=>13}
+}
+priv fn register(seed:[u8;32],endpoint:str)->Option<(Vec<vloodx.chunks.EarthInterest>,u64)> needs {std.sys.Net,std.tasks.Tasks} {
+    try {
+        let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(ROOT_PORT),.Some(std.os.Timespec{sec:1,nsec:0}))?;defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd,true)?
+        let .Some(raw)=read_text(fd) else {return .None}
+        let .Ok(h)=try std.json.decode<Hello>(raw) else {return .None}
+        if !valid_hello(h) {return .None}
+        let .Some(q)=vloodx.chunks.earth_route_query(seed,WORLD,pack(),route_region(),h.nonce) else {return .None}
+        let ad=vloodx.chunks.earth_interest_sign(seed,WORLD,pack(),route_region(),1,1,endpoint)
+        let .Some(reg)=vloodx.chunks.earth_route_registration(seed,ad,q) else {return .None}
+        let text=std.json.encode(reg)
+        if !send_text(fd,text) {return .None}
+        let .Some(res)=read_text(fd) else {return .None}
+        let .Ok(reply)=try std.json.decode<vloodx.chunks.EarthRouteReply>(res) else {return .None}
+        let .Some(ads)=vloodx.chunks.earth_route_accept(reply,q,h.key) else {return .None}
+        .Some((move ads,std.bytes.of_str(raw).len()+std.bytes.of_str(text).len()+std.bytes.of_str(res).len()+24))
+    } catch {std.sys.IoError{..}=>.None}
+}
+priv fn direct_packet(seed:[u8;32],recipient:str,n:str,text:str)->Direct {
+    let body=DirectBody{domain:"tidefall-direct-path-proof-v1",world:WORLD,pack:pack(),address:route_region(),sender:std.enc.hex_32(std.crypto.ed25519_public(seed)),recipient:recipient.clone(),challenge:n.clone(),text:text.clone()}
+    Direct{body:body.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(body))}
+}
+priv fn direct_ok(d:Direct,me:str,peer:str,n:str,text:str)->bool {
+    let b=d.body
+    b.domain=="tidefall-direct-path-proof-v1" && b.world==WORLD && b.pack==pack() && b.address==route_region() &&
+    b.sender==peer && b.recipient==me && b.challenge==n && b.text==text && vloodx.chunks.actor_verify_signature(peer,std.json.encode(b),d.signature)
+}
+priv fn direct_contact(fd:std.os.Fd,seed:[u8;32],expected:str,initiator:bool,boot_bytes:u64,closed:bool)->u8 needs {std.sys.Net,std.sys.Random,std.tasks.Tasks,std.sys.Stdio} {
+    let .Some(me)=hello(seed) else {return 20}
+    let own_hello=std.json.encode(me)
+    if !send_text(fd,own_hello) {return 21}
+    let .Some(raw)=read_text(fd) else {return 22}
+    let .Ok(other)=try std.json.decode<Hello>(raw) else {return 23}
+    if !valid_hello(other) || other.key==me.key || (expected!="" && other.key!=expected) {return 24}
+    let combined=if initiator {"${me.nonce}|${other.nonce}"}else{"${other.nonce}|${me.nonce}"}
+    let nonce=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(combined)))
+    let text=if initiator {"hello from discovered A"}else{"hello from discovered C"}
+    let message=std.json.encode(direct_packet(seed,other.key,nonce,text))
+    if !send_text(fd,message) {return 25}
+    let .Some(incoming)=read_text(fd) else {return 26}
+    let .Ok(d)=try std.json.decode<Direct>(incoming) else {return 27}
+    let wanted=if initiator {"hello from discovered C"}else{"hello from discovered A"}
+    if !direct_ok(d,me.key,other.key,nonce,wanted) || direct_ok(d,me.key,other.key,std.enc.hex_32([0u8;32]),wanted) {return 28}
+    std.sys.Stdio.write_out("${std.json.encode(RouteReceipt{role:if initiator {"A"}else{"C"},matching:if initiator {1u64}else{0u64},direct:true,peer_key:other.key.clone(),received:wanted,bootstrap_bytes:boot_bytes,direct_bytes:std.bytes.of_str(own_hello).len()+std.bytes.of_str(raw).len()+std.bytes.of_str(message).len()+std.bytes.of_str(incoming).len()+32,world_data_at_bootstrap:0,bootstrap_closed_before_direct:closed})}\n") ?? ()
+    0
+}
+priv fn peer_c(seed:[u8;32])->u8 needs {std.sys.Net,std.sys.Random,std.tasks.Tasks,std.sys.Stdio} {
+    try {
+        let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(PEER_PORT),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move l)
+        std.sys.Net.set_nonblocking(l,true)?
+        let .Some((ads,bytes))=register(seed,"127.0.0.1:39232") else {return 30}
+        if ads.len()!=0 {return 31}
+        std.sys.Stdio.write_out("registered\n")?
+        let .Some(fd)=accept_until(l,std.perf.now_ns()+6000000000) else {return 32}
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd,true)?
+        direct_contact(fd,seed,"",false,bytes,false)
+    } catch {std.sys.IoError{..}=>33}
+}
+priv fn bootstrap_gone()->bool needs {std.sys.Net,std.tasks.Tasks} {
+    let end=std.perf.now_ns()+1000000000
+    while std.perf.now_ns()<end {
+        let fd=try {Option<std.os.Fd>.Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(ROOT_PORT),.Some(std.os.Timespec{sec:0,nsec:100000000}))?)} catch {std.sys.IoError{..}=>.None}
+        match move fd {.None=>return true,.Some(socket)=>std.sys.Net.close_quiet(move socket)}
+        try {std.tasks.sleep(std.time.millis(10))?} catch {std.tasks.Cancelled{..}=>return false}
+    }
+    false
+}
+priv fn peer_a(seed:[u8;32])->u8 needs {std.sys.Net,std.sys.Random,std.tasks.Tasks,std.sys.Stdio} {
+    let .Some((ads,bytes))=register(seed,"dial-only") else {return 40}
+    if ads.len()!=1 || ads[0].body.endpoint!="127.0.0.1:39232" {return 41}
+    if !bootstrap_gone() {return 43}
+    // Parse the returned signed candidate, not a separate configured peer.
+    // Public endpoints are deliberately refused by this loopback harness.
+    let addr=try {std.sys.SocketAddr.parse(ads[0].body.endpoint)?} catch {std.Malformed{..}=>return 44}
+    try {
+        let fd=std.sys.Net.connect(addr,.Some(std.os.Timespec{sec:1,nsec:0}))?;defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd,true)?
+        direct_contact(fd,seed,ads[0].body.actor,true,bytes,true)
+    } catch {std.sys.IoError{..}=>42}
+}
+priv fn route_main(args:Vec<str>)->u8 needs {std.sys.Net,std.sys.Random,std.tasks.Tasks,std.sys.Stdio} {
+    let .Some(k)=random() else {return 50}
+    if args.len()==2 && args[0]=="bootstrap-game" && vloodx.chunks.actor_key(args[1]).is_some() {return route_root(k,"tidefall-earth-construction-preview-v1",args[1])}
+    if args.len()!=1 {return 51}
+    if args[0]=="bootstrap" {return route_root(k,WORLD,pack())}
+    if args[0]=="c" {return peer_c(k)}
+    if args[0]=="a" {return peer_a(k)}
+    52
+}
+pub fn main()->u8 needs {std.sys.Net,std.sys.Random,std.sys.Stdio,std.sys.Env} {provide {std.tasks.PoolTasks} {route_main(std.os.args())}}

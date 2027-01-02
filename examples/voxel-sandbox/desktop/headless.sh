@@ -19,10 +19,48 @@ cp -R "$root/src" "$stage/engine/"
 for source in ../controller/src/*.blood; do
   sed '/^@export("tide_/d' "$source" > "$stage/controller/src/${source##*/}"
 done
-for f in agents companion companion_qa brand frontier hud interface island items light navigation play play_tests peer_avatar peer_transport peer_game peer_live peer_ui peer_save_worker save spring_title viewport wordmark; do
+for f in agents auto_earth game_construction earth_discovery companion companion_qa brand frontier hud interface island items light navigation play play_tests peer_avatar peer_transport peer_game peer_live peer_ui peer_save_worker save spring_title viewport wordmark; do
   cp "src/$f.blood" "$stage/desktop/src/"
 done
-if [ "${TIDEFALL_EARTH_MIDTOWN:-0}" = 1 ]; then
+if [ "${TIDEFALL_TALL_SIGNED_SLAB:-0}" = 1 ]; then
+  cp headless/tall_signed_region.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_AUTO_EARTH:-0}" = 1 ]; then
+  cp headless/auto_earth_qualification.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_CONSTRUCTION_MESH:-0}" = 1 ]; then
+  cp headless/construction_mesh.blood "$stage/desktop/src/main.blood"
+  cat headless/parked_game.blood >> "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_CONSTRUCTION_DIRECT:-0}" = 1 ]; then
+  cp headless/construction_network.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_CONSTRUCTION_CAPTURE:-0}" = 1 ]; then
+  cp headless/construction_overlay.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_DISCOVERY:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/manhattan/earth-grid.json"
+  cp headless/earth_discovery.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_DISPLAY_PLAZA:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
+  cp headless/display_plaza_replay.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_IMPORT:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
+  cp headless/earth_district_import_replay.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_DISTRICT:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
+  cp headless/showcase_district_replay.blood "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_PLAZA:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
+  cp headless/original_plaza_replay.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_SEAM:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
+  cp headless/earth_companion_seam_replay.blood "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_MIDTOWN:-0}" = 1 ]; then
   export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
   cp headless/earth_midtown_replay.blood "$stage/desktop/src/main.blood"
   sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
@@ -63,7 +101,21 @@ sed -n '/^priv fn shortcut(/,$p' src/main.blood >> "$stage/desktop/src/main.bloo
 cd "$stage"
 export BLOOD_JOBS=${BLOOD_JOBS:-2}
 "$blood" check isles
+if [ "${TIDEFALL_EARTH_DISTRICT:-0}" = 1 ]; then "$blood" test vloodx --engine native -k "Showcase" --timeout 120; fi
+if [ "${TIDEFALL_EARTH_IMPORT:-0}" = 1 ]; then
+  "$blood" test vloodx --engine native -k "Earth tall" --timeout 240
+  "$blood" test vloodx --engine native -k "Earth chart" --timeout 240
+  "$blood" test vloodx --engine native -k "Earth natural" --timeout 240
+  "$blood" test vloodx --engine native -k "native genesis" --timeout 240
+  "$blood" test vloodx --engine native -k "Showcase" --timeout 240
+fi
 "$blood" test isles tidefall --engine native --timeout 120
 "$blood" build isles.main --release --opt 3 -o "$out/tidefall-replay"
 cd "$out"
-if [ "${TIDEFALL_EARTH_COOP:-0}" != 1 ] && [ "${TIDEFALL_EARTH_LIVE:-0}" != 1 ]; then ./tidefall-replay | tee replay.log; fi
+if [ "${TIDEFALL_TALL_SIGNED_SLAB:-0}" != 1 ] && [ "${TIDEFALL_AUTO_EARTH:-0}" != 1 ] && [ "${TIDEFALL_CONSTRUCTION_MESH:-0}" != 1 ] && [ "${TIDEFALL_CONSTRUCTION_DIRECT:-0}" != 1 ] && [ "${TIDEFALL_EARTH_COOP:-0}" != 1 ] && [ "${TIDEFALL_EARTH_LIVE:-0}" != 1 ] && [ "${TIDEFALL_EARTH_DISCOVERY:-0}" != 1 ]; then
+  if [ "${TIDEFALL_EARTH_IMPORT:-0}" = 1 ] && [ "$(uname -s)" = Linux ] && [ -x /usr/bin/time ]; then
+    /usr/bin/time -f 'IMPORT max_rss_kib=%M' ./tidefall-replay 2>&1 | tee replay.log
+  else
+    ./tidefall-replay | tee replay.log
+  fi
+fi

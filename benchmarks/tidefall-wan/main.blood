@@ -1,0 +1,171 @@
+namespace tidefall_wan
+
+// Presence only. No filesystem, world editing, real coordinates, or public bind.
+priv const TTL:u64=3000000000
+priv const RATE:u64=100000000
+priv const LIMIT:u64=32
+priv const PORT:u16=43290
+priv const SIZE:u64=224
+priv const RESPONSE:u64=257
+priv const DOMAIN:u64=0x31564e5257464454
+priv struct Presence {key:[u8;32],world:[u8;32],pack:[u8;32],rx:u64,ry:u64,seen:u64}
+priv fn random()->Option<[u8;32]> needs {std.sys.Random} {
+    let raw=try {std.sys.Random.bytes(32)?} catch {std.os.Errno{..}=>return .None}
+    if raw.len()!=32 {return .None}
+    let k=[0u8;32];for i in 0..32 {k[i]=raw[i]};.Some(k)
+}
+priv fn array(raw:[u8],at:u64)->[u8;32] {let out=[0u8;32];for i in 0..32 {out[i]=raw[at+i]};out}
+priv fn scalar(raw:[u8],at:u64)->u64 {let v=0u64;for i in 0..8 {v+=raw[at+i].to_u64()<<(i*8)};v}
+priv fn digest(s:str)->[u8;32] {std.crypto.sha256(std.bytes.of_str(s))}
+priv fn seed(i:u64)->[u8;32] {let s=[0u8;32];s[0]=i.to_u8();s}
+priv fn frame(k:[u8;32],nonce:[u8;32],world:[u8;32],pack:[u8;32],x:u64,y:u64)->Vec<u8> {
+    let bytes=std.bytes.Bytes.with_capacity(SIZE);bytes.push_u64_le(DOMAIN)
+    for value in [std.crypto.ed25519_public(k),nonce,world,pack] {for c in value {bytes.push_byte(c)}}
+    bytes.push_u64_le(x);bytes.push_u64_le(y);bytes.push_u64_le(0)
+    let msg=std.bytes.Bytes.into_vec(move bytes);let sig=std.crypto.ed25519_sign_bytes(k,msg.view_of())
+    let out=std.bytes.Bytes.with_capacity(SIZE)
+    out.push_bytes(msg.view_of());for c in sig {out.push_byte(c)};std.bytes.Bytes.into_vec(move out)
+}
+priv fn verify(raw:[u8],nonce:[u8;32],now:u64)->Option<Presence> {
+    if raw.len()!=SIZE || scalar(raw,0)!=DOMAIN || array(raw,40)!=nonce || scalar(raw,152)!=0 {return .None}
+    let key=array(raw,8);let world=array(raw,72);let pack=array(raw,104)
+    let x=scalar(raw,136);let y=scalar(raw,144)
+    if x>100000 || y>100000 {return .None}
+    let body=std.bytes.Bytes.with_capacity(160);let sig=std.bytes.Bytes.with_capacity(64)
+    for i in 0..160 {body.push_byte(raw[i])};for i in 160..224 {sig.push_byte(raw[i])}
+    let m=std.bytes.Bytes.into_vec(move body);let s=std.bytes.Bytes.into_vec(move sig)
+    if std.crypto.ed25519_verify_bytes(key,m.view_of(),s.view_of())!=.Valid {return .None}
+    .Some(Presence{key,world,pack,rx:x,ry:y,seen:now})
+}
+priv fn admit(mut entries:Vec<Presence>,p:Presence)->bool {
+    let expired:Option<u64>=.None
+    for i in 0..entries.len() {
+        let q=entries[i]
+        if p.seen<q.seen {return false}
+        if q.key==p.key {
+            if p.seen-q.seen<RATE {return false}
+            entries[i]=p.clone();return true
+        }
+        if p.seen-q.seen>=TTL {expired=.Some(i)}
+    }
+    if expired is .Some(i) {entries[i]=p.clone();return true}
+    if entries.len()>=LIMIT {return false}
+    entries.push(p.clone());true
+}
+priv fn nearby(entries:Vec<Presence>,p:Presence)->Vec<[u8;32]> {
+    let found:Vec<[u8;32]>= []
+    for q in entries {
+        if p.seen>=q.seen && p.seen-q.seen<TTL && q.key!=p.key && q.world==p.world && q.pack==p.pack && q.rx==p.rx && q.ry==p.ry && found.len()<8 {found.push(q.key)}
+    }
+    found
+}
+priv fn test_protocol() {
+    let entries:Vec<Presence>=[]
+    let n=seed(90);let a=digest("natural-earth");let b=digest("chart-recipe")
+    let frame1=frame(seed(1),n,a,b,80,50)
+    let .Some(p1)=verify(frame1.view_of(),n,100) else {assert false;return}
+    assert admit(mut entries,p1);assert nearby(entries,p1).len()==0
+    assert verify(frame1.view_of(),seed(91),100).is_none()
+    let tamper=frame1.clone();tamper[200]=tamper[200]^1
+    assert verify(tamper.view_of(),n,101).is_none()
+    assert verify([1u8],n,101).is_none()
+    assert verify(frame(seed(9),n,a,b,100001,0).view_of(),n,101).is_none()
+    assert !admit(mut entries,p1)
+    let .Some(p2)=verify(frame(seed(2),n,a,b,80,50).view_of(),n,102) else {assert false;return}
+    assert admit(mut entries,p2);assert nearby(entries,p2).len()==1
+    let .Some(p3)=verify(frame(seed(3),n,a,b,80,50).view_of(),n,103) else {assert false;return}
+    assert admit(mut entries,p3);assert nearby(entries,p3).len()==2
+    let .Some(p4)=verify(frame(seed(4),n,a,b,81,50).view_of(),n,104) else {assert false;return}
+    assert admit(mut entries,p4);assert nearby(entries,p4).len()==0
+    let .Some(p5)=verify(frame(seed(5),n,digest("other world"),b,80,50).view_of(),n,105) else {assert false;return}
+    assert admit(mut entries,p5);assert nearby(entries,p5).len()==0
+    let .Some(p6)=verify(frame(seed(6),n,a,digest("other chart"),80,50).view_of(),n,106) else {assert false;return}
+    assert admit(mut entries,p6);assert nearby(entries,p6).len()==0
+    for i in 7..33 {
+        let .Some(p)=verify(frame(seed(i),n,a,b,80,50).view_of(),n,107) else {assert false;return}
+        assert admit(mut entries,p)
+    }
+    assert entries.len()==LIMIT
+    let .Some(p7)=verify(frame(seed(33),n,a,b,80,50).view_of(),n,108) else {assert false;return}
+    assert !admit(mut entries,p7);assert nearby(entries,p7).len()==8
+    let .Some(p8)=verify(frame(seed(34),n,a,b,80,50).view_of(),n,TTL+108) else {assert false;return}
+    assert admit(mut entries,p8);assert nearby(entries,p8).len()==0 && entries.len()==LIMIT
+}
+// Deliberately fixed wire sizes. Nonblocking reads stop on EOF, error or deadline.
+priv fn recv_exact(fd:std.os.Fd,n:u64)->Option<Vec<u8>> needs {std.sys.Net,std.tasks.Tasks} {recv_exact_for(fd,n,500000000)}
+priv fn recv_exact_for(fd:std.os.Fd,n:u64,timeout:u64)->Option<Vec<u8>> needs {std.sys.Net,std.tasks.Tasks} {
+    let bytes=std.bytes.Bytes.with_capacity(n);let deadline=std.perf.now_ns()+timeout
+    while bytes.len()<n && std.perf.now_ns()<deadline {
+        let rc=try {Option<u64>.Some(std.sys.Net.recv_upto(fd,mut bytes,n-bytes.len())?)} catch {std.sys.IoError{kind,..}=>{if kind!=.WouldBlock {return .None};.None}}
+        if rc==.Some(0) {return .None}
+        if rc.is_none() {try {std.tasks.sleep(std.time.millis(1))?} catch {std.tasks.Cancelled{..}=>return .None}}
+    }
+    if bytes.len()!=n {return .None}
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+priv fn write(fd:std.os.Fd,raw:[u8])->bool needs {std.sys.Net} {
+    try {std.sys.Net.send(fd,raw)?;true} catch {std.sys.IoError{..}=>false}
+}
+priv fn once(fd:std.os.Fd,mut entries:Vec<Presence>) needs {std.sys.Net,std.sys.Random,std.tasks.Tasks} {
+    if !try {std.sys.Net.set_nonblocking(fd,true)?;true} catch {std.sys.IoError{..}=>false} {return}
+    let .Some(n)=random() else {return}
+    let nonce=std.bytes.Bytes.with_capacity(32);for c in n {nonce.push_byte(c)}
+    let raw=std.bytes.Bytes.into_vec(move nonce)
+    if !write(fd,raw.view_of()) {return}
+    let .Some(msg)=recv_exact(fd,SIZE) else {return}
+    let .Some(p)=verify(msg.view_of(),n,std.perf.now_ns()) else {return}
+    if !admit(mut entries,p) {return}
+    let found=nearby(entries,p);let response=std.bytes.Bytes.with_capacity(RESPONSE)
+    response.push_byte(found.len().to_u8())
+    for i in 0..8 {let k=if i<found.len() {found[i]}else{[0u8;32]};for c in k {response.push_byte(c)}}
+    let out=std.bytes.Bytes.into_vec(move response);let _=write(fd,out.view_of())
+}
+priv fn accept_until(l:std.os.Fd,deadline:u64)->Option<std.os.Fd> needs {std.sys.Net,std.tasks.Tasks} {
+    while std.perf.now_ns()<deadline {
+        let result=try {Option<std.os.Fd>.Some(std.sys.Net.accept_nonblocking(l)?)} catch {std.sys.IoError{kind,..}=>{if kind!=.WouldBlock {return .None};.None}}
+        match move result {.Some(fd)=>return .Some(move fd), .None=>()}
+        try {std.tasks.sleep(std.time.millis(2))?} catch {std.tasks.Cancelled{..}=>return .None}
+    }
+    .None
+}
+priv fn run(args:Vec<str>)->u8 needs {std.sys.Stdio,std.sys.Net,std.sys.Random,std.tasks.Tasks,std.sys.Fs} {
+    if args.len()==1 && args[0]=="overlay-test" {return overlay_run()}
+    if args.len()==4 && args[0]=="gossip" {return gossip_peer(gossip_u64(args[1]),gossip_u64(args[2]),args[3])}
+    if args.len()==2 && args[0]=="ledger-profile" {return ledger_profile(args[1])}
+    if args.len()==1 && args[0]=="relay" {return relay_run()}
+    if args.len()==3 && (args[0]=="encounter" || args[0]=="unrelated") {return encounter_run(args[0]=="unrelated",args[1],args[2])}
+    if args.len()==1 && args[0]=="test" {test_protocol();std.sys.Stdio.write_out("protocol tests passed\n") ?? ();return 0}
+    if args.len()==1 && args[0]=="server" {
+        // Finite fixture only. At most six connections, no port forwarding.
+        return try {
+            let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT),std.sys.ListenOptions{backlog:4})?
+            defer std.sys.Net.close_quiet(move l)
+            std.sys.Net.set_nonblocking(l,true)?
+            let entries:Vec<Presence>=[]
+            let deadline=std.perf.now_ns()+10000000000
+            std.sys.Stdio.write_out("ready\n")?
+            for _ in 0..6 {
+                let .Some(fd)=accept_until(l,deadline) else {return 8}
+                once(fd,mut entries);std.sys.Net.close_quiet(move fd)
+            }
+            0
+        } catch {std.sys.IoError{..}=>1}
+    }
+    if args.len()==1 && (args[0]=="peer" || args[0]=="far") {
+        return try {
+            let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(PORT),.Some(std.os.Timespec{sec:0,nsec:500000000}))?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.set_nonblocking(fd,true)?
+            let .Some(nonce)=recv_exact(fd,32) else {return 2}
+            let .Some(k)=random() else {return 3}
+            let request=frame(k,array(nonce.view_of(),0),digest("natural-earth"),digest("chart-recipe"),if args[0]=="peer" {80}else{81},50)
+            if !write(fd,request.view_of()) {return 4}
+            let .Some(out)=recv_exact(fd,RESPONSE) else {return 5}
+            std.sys.Stdio.write_out("${out[0]}\n")?;0
+        } catch {std.sys.IoError{..}=>6}
+    }
+    7
+}
+pub fn main()->u8 needs {std.sys.Stdio,std.sys.Net,std.sys.Random,std.sys.Env,std.sys.Fs} {
+    provide {std.tasks.PoolTasks} {run(std.os.args())}
+}

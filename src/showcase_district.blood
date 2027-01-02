@@ -1,0 +1,683 @@
+namespace vloodx.chunks
+
+// EXPERIMENTAL DISTRICT RECIPE plus its standalone visual fixture. The
+// fixture is not an Earth world. earth_district.blood imports the same
+// authored cells into an ordinary, opt-in Earth chart.
+//
+// A wholly fictional exterior district, authored as PREBUILT fixture cells at
+// the ordinary 0.5 m pitch. It was not mined or placed by a player or agent.
+// Massing is solid: there are no interiors, plans, or structural details, and
+// no real building is represented. The measured chart supplies only the
+// geographic anchor and one street datum; the street itself is authored level.
+//
+// One dense byte lattice is authoritative. Collision windows and light are
+// derived from it. The fixture itself has no serializer.
+pub const SHOWCASE_WIDTH:u64=768
+pub const SHOWCASE_DEPTH:u64=320
+pub const SHOWCASE_HEIGHT:u64=352
+// First air layer above the level street, in cells.
+pub const SHOWCASE_STREET:u64=3
+
+pub struct ShowcaseDistrict {
+    pub width:u64
+    pub depth:u64
+    pub height:u64
+    pub grid_hash:str
+    pub anchor:vloodx.earth.GeoPoint
+    // ENU position of cell (0,0) and the street-surface elevation.
+    pub origin_east_mm:i64
+    pub origin_north_mm:i64
+    pub street_mm:i64
+    // Measured relief flattened by the authored level street.
+    pub relief_min_mm:i64
+    pub relief_max_mm:i64
+    pub prebuilt_cells:u64
+    priv cells:Vec<u8>
+    priv bricks:Vec<u64>
+    priv light:Vec<f64>
+    // Exact cells changed after authoring, including air, by linear index.
+    priv changes:Map<u64,Cell>
+    priv next_id:u64
+}
+@derive(Copy)
+pub struct ShowcaseOptic {pub material:u8,pub rgb:u64,pub glow:f64}
+
+// Codes 1..12 are ordinary placed materials. Codes above 12 are authored
+// finishes, each mapped onto one ordinary physical material for collision.
+priv const SC_ROAD:u8=20
+priv const SC_WHITE:u8=21
+priv const SC_YELLOW:u8=22
+priv const SC_WALK:u8=23
+priv const SC_JOINT:u8=24
+priv const SC_PLAZA:u8=25
+priv const SC_WARM:u8=36
+priv const SC_LAMP:u8=40
+priv const SC_LEAF:u8=41
+priv const SC_POT:u8=42
+priv const SC_SEAT:u8=43
+priv const SC_RED:u8=44
+priv const SC_TRIM:u8=45
+priv const SC_SIGN:u8=64
+pub fn showcase_optic(code:u8)->ShowcaseOptic {
+    if code>=64 && code<80 {
+        let inks:[u64;16]=[0xe84b91,0x355be2,0x48d277,0xe07535,0xe5ce45,0xf2ebdd,0x8952d4,0x37bfd5,0xda4b40,0x1d253c,0xedabc9,0xb2e58a,0x397fe4,0xffb95f,0x562747,0x18584c]
+        return ShowcaseOptic{material:6,rgb:inks[(code-64).to_u64()],glow:1.0}
+    }
+    let m=if code==20 {7u8}else if code==23 || code==24 || code==25 {9u8}else if code==31 {4u8}else if code==30 {5u8}
+        else if code==33 || code==34 || code==35 || code==36 || code==40 {6u8}else if code==41 {11u8}else if code==43 {12u8}
+        else if code<13 {code}else{10u8}
+    let rgb=if code==20 {0x24262cu64}else if code==21 {0xe6e6e0u64}else if code==22 {0xe2ae1eu64}
+        else if code==23 {0x8d8f94u64}else if code==24 {0x6b6e75u64}else if code==25 {0xa3a59fu64}
+        else if code==30 {0xb89a72u64}else if code==31 {0x6e4534u64}else if code==32 {0x34363eu64}
+        else if code==33 {0x86b4d8u64}else if code==34 {0x2c5684u64}else if code==35 {0x11151eu64}
+        else if code==36 {0xffc873u64}else if code==37 {0xa8a49cu64}else if code==40 {0xfff4dcu64}
+        else if code==41 {0x2f7a32u64}else if code==42 {0x23262bu64}else if code==43 {0x8a5c32u64}
+        else if code==44 {0xa52a24u64}else if code==45 {0x1b1c21u64}
+        else if code==1 {0x8a8a88u64}else if code==4 {0xa8553fu64}else if code==5 {0xd8c9aau64}else if code==6 {0x9fd0e0u64}
+        else if code==7 {0x3a3c42u64}else if code==8 {0x6c5236u64}else if code==9 {0xc8ccd2u64}else if code==10 {0x9b9b97u64}
+        else if code==11 {0x3c8a3au64}else if code==12 {0x94683au64}else{0xff00ffu64}
+    let glow=if code==36 {0.75}else if code==40 {2.2}else{0.0}
+    ShowcaseOptic{material:m,rgb,glow}
+}
+
+priv fn sc_index(d:ShowcaseDistrict,x:u64,y:u64,z:u64)->u64 {(z*d.depth+y)*d.width+x}
+priv fn sc_brick(d:ShowcaseDistrict,x:u64,y:u64,z:u64)->u64 {((z/8)*(d.depth/8)+y/8)*(d.width/8)+x/8}
+pub fn showcase_code(d:ShowcaseDistrict,x:u64,y:u64,z:u64)->u8 {
+    if x>=d.width || y>=d.depth || z>=d.height {return 0}
+    d.cells[sc_index(d,x,y,z)]
+}
+// Clipped authoring write. Maintains the exact occupied count of each brick.
+priv fn sc_set(mut d:ShowcaseDistrict,x:u64,y:u64,z:u64,code:u8) {
+    if x>=d.width || y>=d.depth || z>=d.height {return}
+    let i=sc_index(d,x,y,z);let old=d.cells[i]
+    if old==code {return}
+    let b=sc_brick(d,x,y,z)
+    if old==0 {d.bricks[b]+=1}
+    if code==0 {d.bricks[b]-=1}
+    d.cells[i]=code
+}
+// Clipped authoring target. Every write is a pure function of its district
+// coordinate and order, so any window equals that part of the full lattice.
+priv struct DistrictCanvas {
+    x0:u64
+    y0:u64
+    z0:u64
+    x1:u64
+    y1:u64
+    z1:u64
+    cells:Vec<u8>
+}
+priv fn sc_canvas(x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64)->DistrictCanvas {
+    DistrictCanvas{x0,y0,z0,x1,y1,z1,cells:Vec.filled((x1-x0)*(y1-y0)*(z1-z0),0u8)}
+}
+priv fn sc_paint(mut d:DistrictCanvas,x:u64,y:u64,z:u64,code:u8) {
+    if x<d.x0 || y<d.y0 || z<d.z0 || x>=d.x1 || y>=d.y1 || z>=d.z1 {return}
+    d.cells[((z-d.z0)*(d.y1-d.y0)+y-d.y0)*(d.x1-d.x0)+x-d.x0]=code
+}
+priv fn sc_box(mut d:DistrictCanvas,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64,code:u8) {
+    let ax=std.num.max(x0,d.x0);let ay=std.num.max(y0,d.y0);let az=std.num.max(z0,d.z0)
+    let bx=std.num.min(x1,d.x1);let by=std.num.min(y1,d.y1);let bz=std.num.min(z1,d.z1)
+    if ax>=bx || ay>=by || az>=bz {return}
+    for z in az..bz {for y in ay..by {for x in ax..bx {sc_paint(mut d,x,y,z,code)}}}
+}
+
+// Original abstract screen art: no letters, logos, or trademarks.
+priv fn sc_ink(seed:u64,u:u64,v:u64,w:u64,h:u64)->u8 {
+    let a=SC_SIGN+(terrain_hash(seed,1,0,71)%9).to_u8()
+    let b=SC_SIGN+((terrain_hash(seed,1,0,71)%9+1+terrain_hash(seed,2,0,72)%7)%16).to_u8()
+    let c=SC_SIGN+(9+terrain_hash(seed,3,0,73)%7).to_u8()
+    let kind=terrain_hash(seed,4,0,74)%7
+    if kind==0 {
+        // Broken checker over a solid lower band.
+        if v*4<h {return c}
+        let on=(u+v)%2==0 && terrain_hash(seed,u/3,v/3,75)%4!=0
+        return if on {a}else{b}
+    }
+    if kind==1 {
+        // Hanging columns of colour over a darker field.
+        let drop=terrain_hash(seed,u/2,0,76)%(h/2+1)+h/5
+        return if h-v<=drop {a}else if (u+v)%7==0 {c}else{b}
+    }
+    if kind==2 {
+        // Mirrored tile mosaic.
+        let m=if u*2<w {u}else{w-1-u}
+        let r=terrain_hash(seed,m,v,77)%8
+        return if r<4 {a}else if r<6 {b}else{c}
+    }
+    if kind==3 {
+        // Concentric squares.
+        let du=if u*2<w {w-1-u*2}else{u*2+1-w}
+        let dv=if v*2<h {h-1-v*2}else{v*2+1-h}
+        let q=std.num.max(du,dv)/4%3
+        return if q==0 {a}else if q==1 {b}else{c}
+    }
+    if kind==4 {
+        // Uneven bar field.
+        let top=terrain_hash(seed,u/2,1,78)%h
+        return if v<=top {if v*3>h*2 {c}else{a}}else{b}
+    }
+    if kind==5 {
+        // Diagonal ribbons.
+        let q=(u+v)/3%4
+        return if q==0 {a}else if q==2 {c}else{b}
+    }
+    // Large patchwork.
+    let r=terrain_hash(seed,u/3,v/4,79)%5
+    if r<2 {a}else if r<4 {b}else{c}
+}
+// A framed luminous panel. face 0: plane normal to y; face 1: normal to x.
+// One art pixel spans `grain` cells so large screens read at distance.
+priv fn sc_screen(mut d:DistrictCanvas,face:u64,x:u64,y:u64,z:u64,length:u64,tall:u64,grain:u64,seed:u64) {
+    if length<3 || tall<3 || grain==0 {return}
+    let wide=if face==0 {length}else{2u64};let deep=if face==0 {2u64}else{length}
+    if x>=d.x1 || y>=d.y1 || z>=d.z1 || x+wide<=d.x0 || y+deep<=d.y0 || z+tall<=d.z0 {return}
+    // Interior size may not be divisible by grain. The final partial art
+    // pixel still needs its own index; ceil division keeps u<w and v<h.
+    let art_w=1+(length-3)/grain
+    let art_h=1+(tall-3)/grain
+    for v in 0..tall {for u in 0..length {
+        let border=v==0 || v+1==tall || u==0 || u+1==length
+        let code=if border {SC_TRIM}else{sc_ink(seed,(u-1)/grain,(v-1)/grain,art_w,art_h)}
+        for k in 0..2 {
+            if face==0 {sc_paint(mut d,x+u,y+k,z+v,code)}else{sc_paint(mut d,x+k,y+u,z+v,code)}
+        }
+    }}
+}
+
+// Solid exterior massing with windows recessed by one real cell.
+// Styles: 0 punched masonry, 1 dark vertical fins, 2 banded blue glass.
+priv fn sc_mass(mut d:DistrictCanvas,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64,style:u64,wall:u8,seed:u64) {
+    let ax=std.num.max(x0,d.x0);let ay=std.num.max(y0,d.y0);let az=std.num.max(z0,d.z0)
+    let bx=std.num.min(x1,d.x1);let by=std.num.min(y1,d.y1);let bz=std.num.min(z1,d.z1)
+    if ax>=bx || ay>=by || az>=bz {return}
+    for z in az..bz {for y in ay..by {for x in ax..bx {
+        let ex=std.num.min(x-x0,x1-1-x);let ey=std.num.min(y-y0,y1-1-y)
+        let edge=std.num.min(ex,ey)
+        if edge>1 {sc_paint(mut d,x,y,z,wall);continue}
+        let along=if ey<=ex {x-x0}else{y-y0}
+        let corner=ex<2 && ey<2
+        let v=z-z0
+        let open=!corner && z+2<z1 && (if style==0 {along%4>=2 && v%6>=2}else if style==1 {along%3!=0 && v%8!=0}else{v%7!=0})
+        if !open {
+            let band=style==2 && v%7==0
+            sc_paint(mut d,x,y,z,if band {33u8}else{wall});continue
+        }
+        if style==2 {
+            // Flush glass: broad vertical reflections, sparse lit offices.
+            let lit=terrain_hash(seed,along/4,v/7,81)%100<9
+            sc_paint(mut d,x,y,z,if lit {SC_WARM}else if terrain_hash(seed,along/3,0,82)%3==0 {33u8}else{34u8});continue
+        }
+        if edge==0 {continue}
+        let lit=terrain_hash(seed,along/(if style==0 {4u64}else{3u64}),v/(if style==0 {6u64}else{8u64}),83)%100<(if style==0 {18u64}else{11u64})
+        sc_paint(mut d,x,y,z,if lit {SC_WARM}else{35u8})
+    }}}
+}
+// One lot on either side of the avenue. `left` buildings face +y.
+priv fn sc_lot(mut d:DistrictCanvas,left:bool,x0:u64,x1:u64,near:u64,seed:u64) {
+    let s=SHOWCASE_STREET
+    let deep=50+terrain_hash(seed,x0,0,89)%5*2
+    let podium=30+terrain_hash(seed,x0,0,91)%5*6
+    let tower=120+terrain_hash(seed,x0,1,92)%9*20
+    let style=terrain_hash(seed,x0,2,93)%3
+    let wall=if style==0 {if terrain_hash(seed,x0,3,94)%2==0 {30u8}else{31u8}}else if style==1 {32u8}else{34u8}
+    let y0=if left {near-deep}else{near};let y1=if left {near}else{near+deep}
+    sc_mass(mut d,x0,y0,s,x1,y1,s+podium,1,if style==0 {37u8}else{45u8},seed+x0)
+    // Setbacks produce layered silhouettes, not a single flat slab.
+    let back=6+terrain_hash(seed,x0,4,90)%5*2
+    let ty0=if left {y0}else{y0+back};let ty1=if left {y1-back}else{y1}
+    sc_mass(mut d,x0+2,ty0,s+podium,x1-2,ty1,s+tower,style,wall,seed+x0+1)
+    let crown=24+terrain_hash(seed,x0,4,95)%4*10
+    sc_mass(mut d,x0+10,ty0+10,s+tower,x1-10,ty1-10,s+tower+crown,style,wall,seed+x0+2)
+    sc_box(mut d,(x0+x1)/2,(ty0+ty1)/2,s+tower+crown,(x0+x1)/2+2,(ty0+ty1)/2+2,s+tower+crown+24,SC_TRIM)
+    // Podium screens, split into unequal neighbouring panels above 5 m.
+    let face=if left {y1}else{y0-2}
+    let split=x0+(x1-x0)*(2+terrain_hash(seed,x0,5,96)%2)/5
+    // Vary the street frontage rhythm: some lots carry one broad canvas;
+    // others have smaller split panels with different lower margins.
+    if terrain_hash(seed,x0,1,86)%3==0 {
+        sc_screen(mut d,0,x0+3,face,s+11,x1-x0-6,podium-14,3,seed+x0*3+1)
+    }else{
+        sc_screen(mut d,0,x0+1,face,s+10,split-x0-2,podium-12,2,seed+x0*3+1)
+        sc_screen(mut d,0,split,face,s+12+terrain_hash(seed,x0,6,97)%5,x1-split-1,podium-10,2,seed+x0*3+2)
+    }
+    // A tall tower screen on most lots, anchored to the setback face.
+    let high=if left {ty1}else{ty0-2}
+    if terrain_hash(seed,x0,7,98)%4!=0 {
+        sc_screen(mut d,0,x0+6,high,s+podium+4,(x1-x0)/2,40+terrain_hash(seed,x0,8,99)%4*12,3,seed+x0*3+3)
+    }
+    // Blade screens project over the walk and face along the avenue.
+    let blades=terrain_hash(seed,x0,5,85)%3
+    for k in 0..blades {
+        let bx=x0+4+k*((x1-x0)/2)
+        let by=if left {y1+2}else{y0-10}
+        let tall=16+terrain_hash(seed,bx,9,100)%5*6
+        let wide=6+terrain_hash(seed,bx,11,104)%3*2
+        sc_screen(mut d,1,bx,by,s+14+k*4,wide,tall,1,seed+bx*5+4)
+    }
+    // Canopy and lit frontage at pedestrian height; no doors or interiors.
+    let cy=if left {y1}else{y0-4}
+    sc_box(mut d,x0+2,cy,s+8,x1-2,cy+4,s+9,SC_TRIM)
+    let gy=if left {y1-1}else{y0}
+    for x in x0+2..x1-2 {if (x-x0)%6!=0 {for z in s+1..s+6 {sc_paint(mut d,x,gy,z,if (x-x0)/6%3==1 {SC_SIGN+((x/6+seed)%8).to_u8()}else{SC_WARM})}}}
+}
+priv fn sc_lamp(mut d:DistrictCanvas,x:u64,y:u64,toward:bool) {
+    let s=SHOWCASE_STREET
+    // A pole is at the native minimum 0.5 m pitch. Make the arm/head
+    // shorter and narrower rather than pretending to model sub-cell poles.
+    sc_box(mut d,x,y,s,x+1,y+1,s+10,SC_TRIM)
+    let a=if toward {y}else{y-3}
+    sc_box(mut d,x,a,s+10,x+1,a+4,s+11,SC_TRIM)
+    let b=if toward {y+2}else{y-3}
+    sc_box(mut d,x,b,s+9,x+1,b+2,s+10,SC_LAMP)
+}
+// Real low planter cells with stepped foliage, and a 2 m bench with the
+// seat at 0.5 m and a 1 m back. Nothing here is a camera-facing decal.
+priv fn sc_planter(mut d:DistrictCanvas,x:u64,y:u64,wide:u64) {
+    let s=SHOWCASE_STREET
+    sc_box(mut d,x,y,s,x+wide,y+4,s+1,SC_POT)
+    sc_box(mut d,x+1,y,s+1,x+wide-1,y+4,s+2,SC_LEAF)
+    sc_box(mut d,x,y+1,s+1,x+wide,y+3,s+2,SC_LEAF)
+    sc_box(mut d,x+1,y+1,s+2,x+wide-1,y+3,s+3,SC_LEAF)
+}
+priv fn sc_bench(mut d:DistrictCanvas,x:u64,y:u64,code:u8) {
+    let s=SHOWCASE_STREET
+    sc_box(mut d,x,y,s,x+4,y+2,s+1,code)
+    sc_box(mut d,x,y+1,s+1,x+4,y+2,s+2,code)
+    sc_box(mut d,x,y,s,x+1,y+2,s+1,SC_TRIM)
+    sc_box(mut d,x+3,y,s,x+4,y+2,s+1,SC_TRIM)
+}
+priv fn sc_cross(x:u64)->bool {(x>=200 && x<224) || (x>=400 && x<424) || (x>=600 && x<624)}
+priv fn sc_ground(x:u64,y:u64)->u8 {
+    let lane=y>=120 && y<156
+    let cross=sc_cross(x)
+    if lane || cross {
+        // Pedestrian crossings on all four sides of each junction.
+        for c in [200u64,400,600] {
+            if lane && ((x+10>=c && x+2<c) || (x>=c+26 && x<c+34)) {return if y%4<2 {SC_WHITE}else{SC_ROAD}}
+            if x>=c && x<c+24 && ((y>=110 && y<118) || (y>=158 && y<166)) {return if x%4<2 {SC_WHITE}else{SC_ROAD}}
+        }
+        if lane && !cross {
+            if y==137 || y==138 {return SC_YELLOW}
+            if (y==128 || y==147) && x%14<6 {return SC_WHITE}
+        }
+        return SC_ROAD
+    }
+    if y>=156 && y<206 {return if x%6==0 || y%6==0 {SC_WALK}else{SC_PLAZA}}
+    if x%4==0 || y%4==0 {SC_JOINT}else{SC_WALK}
+}
+// The entire authored recipe. Clipping lets small fixtures run the same code.
+priv fn sc_author(mut d:DistrictCanvas,seed:u64) {
+    if d.z0<3 {for y in d.y0..d.y1 {for x in d.x0..d.x1 {
+        let top=sc_ground(x,y)
+        sc_paint(mut d,x,y,0,10);sc_paint(mut d,x,y,1,10);sc_paint(mut d,x,y,2,top)
+    }}}
+    // Independently stagger the two fictional street banks. Each cross
+    // street remains open; no real building locations are represented.
+    let ls:[u64;12]=[0,41,107,154,226,273,337,426,470,542,626,677]
+    let le:[u64;12]=[38,104,151,198,270,334,398,467,539,598,674,740]
+    let rs:[u64;12]=[0,63,114,158,226,291,355,426,491,547,626,690]
+    let re:[u64;12]=[60,111,155,198,288,352,398,488,544,598,687,740]
+    for i in 0..12 {
+        let ln=96+terrain_hash(seed,i,2,112)%5*2
+        let rn=218+terrain_hash(seed,i,3,113)%5*2
+        sc_lot(mut d,true,ls[i],le[i],ln,seed+i*17)
+        sc_lot(mut d,false,rs[i],re[i],rn,seed+1000+i*19)
+        // A second, taller rank seen above the setbacks supplies skyline.
+        let h=200+terrain_hash(seed,i,0,110)%7*18
+        sc_mass(mut d,ls[i]+4,4,SHOWCASE_STREET,le[i]-4,44,SHOWCASE_STREET+h,2,34,seed+2000+i)
+        let h=180+terrain_hash(seed,i,1,111)%8*18
+        sc_mass(mut d,rs[i]+4,278,SHOWCASE_STREET,re[i]-4,318,SHOWCASE_STREET+h,i%3,if i%3==0 {31u8}else if i%3==1 {32u8}else{34u8},seed+3000+i)
+    }
+    // Avenue terminus: an original stepped glass tower with stacked screens.
+    let s=SHOWCASE_STREET
+    sc_mass(mut d,650,120,s,720,188,s+200,2,34,seed+41)
+    sc_mass(mut d,656,128,s+200,714,180,s+276,2,34,seed+42)
+    sc_mass(mut d,664,138,s+276,706,170,s+316,1,32,seed+43)
+    sc_box(mut d,684,153,s+316,686,155,s+346,SC_TRIM)
+    let z=s+12
+    for k in 0..9 {
+        let tall=if k%3==0 {24u64}else if k%3==1 {16u64}else{20u64}
+        sc_screen(mut d,1,648,138,z,32,tall,2,seed+500+k*7)
+        z+=tall+2
+    }
+    for x in 0..24 {
+        let px=10+x*26+terrain_hash(seed,x,0,114)%7
+        if sc_cross(px) || sc_cross(px+3) {continue}
+        sc_lamp(mut d,px,117,true);sc_lamp(mut d,px,158,false)
+    }
+    // Plaza planters and seats leave a wide clear walking line at y=164..174.
+    for i in 0..20 {
+        let px=22+i*28
+        if sc_cross(px) || sc_cross(px+15) {continue}
+        sc_planter(mut d,px,182,4+i%3)
+        if i%3==0 {sc_planter(mut d,px+7,194,5)}
+        for k in 0..2 {
+            let sy=178+k*12
+            sc_bench(mut d,px+8+k%2*3,sy,if i%4==0 {SC_RED}else{SC_SEAT})
+        }
+    }
+}
+priv fn sc_build(width:u64,depth:u64,height:u64,seed:u64,hash:str,anchor:vloodx.earth.GeoPoint,east:i64,north:i64,street:i64,low:i64,high:i64)->Option<ShowcaseDistrict> {
+    if width<64 || depth<64 || height<64 || width>SHOWCASE_WIDTH || depth>SHOWCASE_DEPTH || height>SHOWCASE_HEIGHT ||
+        width%16!=0 || depth%16!=0 || height%16!=0 {return .None}
+    let n=width*depth*height
+    let canvas=sc_canvas(0,0,0,width,depth,height)
+    sc_author(mut canvas,seed)
+    let d=ShowcaseDistrict{width,depth,height,grid_hash:hash.clone(),anchor,origin_east_mm:east,origin_north_mm:north,street_mm:street,relief_min_mm:low,relief_max_mm:high,
+        prebuilt_cells:0,cells:move canvas.cells,bricks:Vec.filled(n/512,0u64),light:Vec.filled(n/512*3,0.0),changes:Map.new(),next_id:n+1}
+    for z in 0..height {for y in 0..depth {for x in 0..width {
+        if d.cells[sc_index(d,x,y,z)]!=0 {d.bricks[sc_brick(d,x,y,z)]+=1}
+    }}}
+    let total=0u64
+    for b in d.bricks {total+=b}
+    d.prebuilt_cells=total
+    showcase_relight(mut d)
+    .Some(move d)
+}
+// Centre the fixture on a validated chart. The chart is only read.
+pub fn showcase_new(g:EarthGrid,seed:u64)->Option<ShowcaseDistrict> {
+    let .Some(hash)=earth_grid_hash(g) else {return .None}
+    if seed>1000000000 {return .None}
+    let ce=g.origin_east_mm+((g.width-1)*g.pitch_mm/2).to_i64()
+    let cn=g.origin_north_mm+((g.depth-1)*g.pitch_mm/2).to_i64()
+    let east=ce-(SHOWCASE_WIDTH*250).to_i64();let north=cn-(SHOWCASE_DEPTH*250).to_i64()
+    let .Some(street)=earth_height_unchecked(g,ce,cn) else {return .None}
+    let low=street;let high=street
+    for y in 0..SHOWCASE_DEPTH/16 {for x in 0..SHOWCASE_WIDTH/16 {
+        let .Some(h)=earth_height_unchecked(g,east+(x*8000+4000).to_i64(),north+(y*8000+4000).to_i64()) else {return .None}
+        low=std.num.min(low,h);high=std.num.max(high,h)
+    }}
+    sc_build(SHOWCASE_WIDTH,SHOWCASE_DEPTH,SHOWCASE_HEIGHT,seed,hash,g.anchor,east,north,street,low,high)
+}
+
+// Derived 4 m emissive spill. Solid bricks block propagation. This is a
+// bounded display approximation, not radiative transfer and not physics.
+pub fn showcase_relight(mut d:ShowcaseDistrict) {
+    let n=d.bricks.len();let nx=d.width/8;let ny=d.depth/8;let nz=d.height/8
+    let source:Vec<f64>=Vec.filled(n*3,0.0)
+    for z in 0..d.height {for y in 0..d.depth {for x in 0..d.width {
+        let code=d.cells[sc_index(d,x,y,z)]
+        if code!=36 && code!=40 && code<64 {continue}
+        let o=showcase_optic(code);let b=sc_brick(d,x,y,z)*3
+        source[b]+=o.glow*((o.rgb>>16)&255).to_f64()/16320.0
+        source[b+1]+=o.glow*((o.rgb>>8)&255).to_f64()/16320.0
+        source[b+2]+=o.glow*(o.rgb&255).to_f64()/16320.0
+    }}}
+    let now:Vec<f64>=Vec.filled(n*3,0.0)
+    for _ in 0..8 {
+        let next:Vec<f64>=Vec.filled(n*3,0.0)
+        for z in 0..nz {for y in 0..ny {for x in 0..nx {
+            let b=(z*ny+y)*nx+x
+            if d.bricks[b]>440 {continue}
+            for c in 0..3 {
+                let sum=0.0
+                if x>0 {sum+=now[(b-1)*3+c]}
+                if x+1<nx {sum+=now[(b+1)*3+c]}
+                if y>0 {sum+=now[(b-nx)*3+c]}
+                if y+1<ny {sum+=now[(b+nx)*3+c]}
+                if z>0 {sum+=now[(b-nx*ny)*3+c]}
+                if z+1<nz {sum+=now[(b+nx*ny)*3+c]}
+                next[b*3+c]=source[b*3+c]+now[b*3+c]*0.22+sum*0.115
+            }
+        }}}
+        now=move next
+    }
+    d.light=move now
+}
+pub fn showcase_light(d:ShowcaseDistrict,x:f64,y:f64,z:f64)->[f64;3] {
+    let out:[f64;3]=[0.0,0.0,0.0]
+    let p:[f64;3]=[x/4.0-0.5,y/4.0-0.5,z/4.0-0.5]
+    let n:[u64;3]=[d.width/8,d.depth/8,d.height/8]
+    let total=0.0
+    for k in 0..8 {
+        let w=1.0;let at:[u64;3]=[0,0,0];let inside=true
+        for a in 0..3 {
+            let base=p[a].floor();let f=p[a]-base
+            let high=((k>>a)&1)==1
+            let i=base.to_i64()+if high {1i64}else{0i64}
+            if i<0 || i>=n[a].to_i64() {inside=false}else{at[a]=i.to_u64()}
+            w*=if high {f}else{1.0-f}
+        }
+        if !inside {continue}
+        let b=(at[2]*n[1]+at[1])*n[0]+at[0]
+        if d.bricks[b]>440 {continue}
+        total+=w
+        for c in 0..3 {out[c]+=w*d.light[b*3+c]}
+    }
+    if total>0.001 {for c in 0..3 {out[c]/=total}}
+    out
+}
+
+// Exact lattice DDA with 4 m empty-brick skips. `t` uses the caller's ray
+// parameter; axis 3 means the ray began inside a solid cell.
+@derive(Copy)
+pub struct ShowcaseHit {pub code:u8,pub t:f64,pub x:u64,pub y:u64,pub z:u64,pub axis:u64}
+pub fn showcase_trace(d:ShowcaseDistrict,o:[f64;3],q:[f64;3],near:f64,far:f64)->ShowcaseHit {
+    let miss=ShowcaseHit{code:0,t:far,x:0,y:0,z:0,axis:3}
+    let size:[i64;3]=[d.width.to_i64(),d.depth.to_i64(),d.height.to_i64()]
+    let p:[f64;3]=[o[0]*2.0,o[1]*2.0,o[2]*2.0];let v:[f64;3]=[q[0]*2.0,q[1]*2.0,q[2]*2.0]
+    let t=near;let end=far;let axis=3u64
+    for a in 0..3 {
+        let hi=size[a].to_f64()
+        if v[a]==0.0 {
+            if p[a]<0.0 || p[a]>=hi {return miss}
+            continue
+        }
+        let t0=(0.0-p[a])/v[a];let t1=(hi-p[a])/v[a]
+        let lo=std.num.min(t0,t1)
+        if lo>t {t=lo;axis=a}
+        end=std.num.min(end,std.num.max(t0,t1))
+    }
+    if t>=end {return miss}
+    let c:[i64;3]=[0,0,0]
+    for a in 0..3 {
+        c[a]=std.num.max(0i64,std.num.min(size[a]-1,(p[a]+v[a]*t).floor().to_i64()))
+        if a==axis {c[a]=if v[a]>0.0 {0i64}else{size[a]-1}}
+    }
+    for _ in 0..4096 {
+        let x=c[0].to_u64();let y=c[1].to_u64();let z=c[2].to_u64()
+        let s=1i64
+        if d.bricks[sc_brick(d,x,y,z)]==0 {s=8}
+        else{
+            let code=d.cells[sc_index(d,x,y,z)]
+            if code!=0 {return ShowcaseHit{code,t,x,y,z,axis}}
+        }
+        let next=1.0e30;let ax=0u64
+        for a in 0..3 {
+            if v[a]==0.0 {continue}
+            let base=c[a]/s*s
+            let edge=if v[a]>0.0 {base+s}else{base}
+            let u=(edge.to_f64()-p[a])/v[a]
+            if u<next {next=u;ax=a}
+        }
+        if next>=end {return miss}
+        t=std.num.max(t,next);axis=ax
+        for a in 0..3 {
+            let base=c[a]/s*s
+            if a==ax {c[a]=if v[a]>0.0 {base+s}else{base-1}}
+            else if s==8 {c[a]=std.num.max(base,std.num.min(base+7,(p[a]+v[a]*t).floor().to_i64()))}
+        }
+        if c[ax]<0 || c[ax]>=size[ax] {return miss}
+    }
+    miss
+}
+
+// Ordinary 120 Hz player collision over a real 16 x 16 x 32 m session window.
+// The session stays private: its recipe metadata must never be checkpointed.
+pub struct ShowcaseWalk {
+    pub body:SeededPlayerState
+    pub window_changes:u64
+    priv bounds:RegionBounds
+    priv session:SeededSession
+}
+priv fn sc_bounds(d:ShowcaseDistrict,x:f64,y:f64)->RegionBounds {
+    // Nearest 8 m chunk corner: at least 4 m remains on every open side.
+    let a=std.num.max(1u64,std.num.min(d.width/16-1,(x/8.0+0.5).floor().to_u64()))-1
+    let b=std.num.max(1u64,std.num.min(d.depth/16-1,(y/8.0+0.5).floor().to_u64()))-1
+    RegionBounds{x0:a,y0:b,z0:0,x1:a+1,y1:b+1,z1:3}
+}
+priv fn sc_session(d:ShowcaseDistrict,b:RegionBounds)->Option<SeededSession> {
+    let r=TerrainRecipe{version:1,seed:0,width:d.width,depth:d.depth,height:d.height}
+    let .Some(w)=terrain_window_begin(r,b,16) else {return .None}
+    let visited:Map<u64,bool>=Map.new()
+    for cz in b.z0..b.z1+1 {for cy in b.y0..b.y1+1 {for cx in b.x0..b.x1+1 {
+        let key=chunk_key(w,cx*16,cy*16,cz*16);visited.insert(key,true)
+        let chunk=empty_chunk()
+        for i in 0..CHUNK_CELLS {
+            let at=sc_index(d,cx*16+i%16,cy*16+i/16%16,cz*16+i/256)
+            let code=d.cells[at]
+            if code==0 {continue}
+            chunk.cells[i]=d.changes.lookup(at) ?? Cell{id:at+1,material:showcase_optic(code).material,moved_tick:0}
+            chunk.occupied+=1;w.dirty_version+=1
+        }
+        if chunk.occupied!=0 {
+            chunk.dirty_version=w.dirty_version;w.occupied+=chunk.occupied;w.active_chunks+=1
+            add_active(mut w,key);w.chunks.insert(key,move chunk)
+        }
+    }}}
+    w.next_id=d.next_id
+    w.dirty_version=std.num.max(w.dirty_version,w.next_id-1)
+    .Some(SeededSession{recipe:r,gravity_m_s2:9.81,world:move w,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_empty(),fragment_heat:fragment_heat_empty(),fragment_contact_heat:fragment_contact_heat_empty(),liquid:.None,ecology:ecology_new()})
+}
+pub fn showcase_walk_begin(d:ShowcaseDistrict,x:f64,y:f64)->Option<ShowcaseWalk> {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || x<0.5 || y<0.5 || x>d.width.to_f64()*0.5-0.5 || y>d.depth.to_f64()*0.5-0.5 {return .None}
+    let bounds=sc_bounds(d,x,y)
+    let .Some(s)=sc_session(d,bounds) else {return .None}
+    let body=SeededPlayerState{x,y,z:SHOWCASE_STREET.to_f64()*0.5,vx:0.0,vy:0.0,vz:0.0,grounded:true,unavailable:false}
+    if seeded_player_overlap(s,body.x,body.y,body.z)!=0 {return .None}
+    .Some(ShowcaseWalk{body,window_changes:0,bounds,session:move s})
+}
+pub fn showcase_walk_step(d:ShowcaseDistrict,mut w:ShowcaseWalk,dx:f64,dy:f64,jump:bool,sprint:bool)->bool {
+    let .Some(next)=seeded_player_step(w.session,w.body,dx,dy,jump,sprint) else {return false}
+    w.body=next
+    let b=sc_bounds(d,next.x,next.y)
+    if b.x0!=w.bounds.x0 || b.y0!=w.bounds.y0 {
+        let .Some(s)=sc_session(d,b) else {return false}
+        w.session=move s;w.bounds=b;w.window_changes+=1
+    }
+    true
+}
+// Player-rule edit seam for the later controller proof. Reach comes from
+// this body's eye, body overlap uses seeded_player_put, and the resulting
+// exact cell is retained across windows. The CALLER owns inventory debit.
+// Granular sand, water and ice are refused because this world never steps.
+pub fn showcase_player_place(mut d:ShowcaseDistrict,mut w:ShowcaseWalk,yaw:f64,pitch:f64,material:u8)->bool {
+    if material<1 || material>12 || material==2 || material==3 {return false}
+    let .Some(h)=showcase_player_pick(d,w,yaw,pitch) else {return false}
+    let c:[i64;3]=[h.x.to_i64(),h.y.to_i64(),h.z.to_i64()]
+    let q=sc_look(yaw,pitch)
+    c[h.axis]+=(if q[h.axis]>0.0 { -1i64 }else{1i64})
+    if c[0]<0 || c[1]<0 || c[2]<0 || c[0]>=d.width.to_i64() || c[1]>=d.depth.to_i64() || c[2]>=d.height.to_i64() {return false}
+    let x=c[0].to_u64();let y=c[1].to_u64();let z=c[2].to_u64()
+    if !seeded_player_put(mut w.session,w.body.x,w.body.y,w.body.z,x,y,z,material) {return false}
+    sc_commit(mut d,w,x,y,z)
+}
+pub fn showcase_player_erase(mut d:ShowcaseDistrict,mut w:ShowcaseWalk,yaw:f64,pitch:f64)->Option<u8> {
+    let .Some(h)=showcase_player_pick(d,w,yaw,pitch) else {return .None}
+    // The bottom slab prevents a body from leaving the bounded world.
+    if h.z==0 {return .None}
+    let .Some(old)=seeded_session_get(w.session,h.x,h.y,h.z) else {return .None}
+    if old.material==0 || !seeded_session_erase(mut w.session,h.x,h.y,h.z) || !sc_commit(mut d,w,h.x,h.y,h.z) {return .None}
+    .Some(old.material)
+}
+priv fn sc_look(yaw:f64,pitch:f64)->[f64;3] {
+    let c=std.f64.cos(pitch)
+    [std.f64.cos(yaw)*c,std.f64.sin(yaw)*c,std.f64.sin(pitch)]
+}
+pub fn showcase_player_pick(d:ShowcaseDistrict,w:ShowcaseWalk,yaw:f64,pitch:f64)->Option<ShowcaseHit> {
+    if !std.f64.is_finite(yaw) || !std.f64.is_finite(pitch) {return .None}
+    let h=showcase_trace(d,[w.body.x,w.body.y,w.body.z+1.6],sc_look(yaw,pitch),0.0,6.0)
+    if h.code==0 || h.axis>2 {return .None}
+    .Some(h)
+}
+priv fn sc_commit(mut d:ShowcaseDistrict,w:ShowcaseWalk,x:u64,y:u64,z:u64)->bool {
+    let .Some(cell)=seeded_session_get(w.session,x,y,z) else {return false}
+    d.changes.insert(sc_index(d,x,y,z),cell)
+    d.next_id=w.session.world.next_id
+    sc_set(mut d,x,y,z,cell.material)
+    true
+}
+
+priv fn sc_fixture()->Option<ShowcaseDistrict> {
+    sc_build(64,160,64,7,"fixture",vloodx.earth.GeoPoint{lat_deg:40.758,lon_deg:-73.9855,height_m:0.0},0,0,0,0,0)
+}
+test "Showcase district is deterministic and brick occupancy matches every authored cell" {
+    let .Some(a)=sc_fixture() else {assert false;return}
+    let .Some(b)=sc_fixture() else {assert false;return}
+    let counts:Vec<u64>=Vec.filled(a.bricks.len(),0u64)
+    for z in 0..a.height {for y in 0..a.depth {for x in 0..a.width {
+        let code=showcase_code(a,x,y,z)
+        assert code==showcase_code(b,x,y,z)
+        if code!=0 {
+            counts[sc_brick(a,x,y,z)]+=1
+            let o=showcase_optic(code)
+            assert o.rgb!=0xff00ff && o.material>=1 && o.material<=12 && o.material!=2 && o.material!=3
+        }
+    }}}
+    for i in 0..counts.len() {assert counts[i]==a.bricks[i]}
+    assert a.prebuilt_cells>20480
+}
+test "Showcase trace matches a slow lattice march and reports the crossed face" {
+    let .Some(d)=sc_fixture() else {assert false;return}
+    let down=showcase_trace(d,[10.25,69.25,10.0],[0.0,0.0,-1.0],0.0,50.0)
+    assert down.code!=0 && down.z==2 && down.axis==2 && std.f64.abs(down.t-8.5)<1e-9
+    for i in 0..48 {
+        let q=sc_look(i.to_f64()*0.1309+0.003,(i%7).to_f64()*0.11-0.35)
+        let o:[f64;3]=[15.3,69.2,6.7]
+        let h=showcase_trace(d,o,q,0.0,120.0)
+        let limit=if h.code==0 {120.0}else{h.t-0.002}
+        let t=0.0
+        while t<limit {
+            let x=o[0]+q[0]*t;let y=o[1]+q[1]*t;let z=o[2]+q[2]*t
+            if x<0.0 || y<0.0 || z<0.0 || x>=32.0 || y>=80.0 || z>=32.0 {break}
+            // Samples within 5 mm of a lattice plane are legitimately ambiguous.
+            let clear=true
+            for p in [x,y,z] {let f=p*2.0-(p*2.0).floor();if f<0.01 || f>0.99 {clear=false}}
+            if clear {assert showcase_code(d,(x*2.0).floor().to_u64(),(y*2.0).floor().to_u64(),(z*2.0).floor().to_u64())==0}
+            t+=0.04
+        }
+        if h.code!=0 {assert h.code==showcase_code(d,h.x,h.y,h.z)}
+    }
+}
+test "Showcase walk crosses windows and retains exact placed identity" {
+    let .Some(d)=sc_fixture() else {assert false;return}
+    let .Some(w)=showcase_walk_begin(d,4.0,71.5) else {assert false;return}
+    let yaw=0.0;let pitch= -0.7
+    let .Some(h)=showcase_player_pick(d,w,yaw,pitch) else {assert false;return}
+    assert h.z==2
+    assert !showcase_player_place(mut d,mut w,yaw,pitch,2)
+    assert showcase_player_place(mut d,mut w,yaw,pitch,10)
+    assert showcase_code(d,h.x,h.y,3)==10
+    let .Some(before)=seeded_session_get(w.session,h.x,h.y,3) else {assert false;return}
+    assert before.id>d.width*d.depth*d.height
+    // Step sideways around the real new obstacle, then travel the avenue.
+    for _ in 0..60 {assert showcase_walk_step(d,mut w,0.0,-1.0,false,false)}
+    for _ in 0..600 {assert showcase_walk_step(d,mut w,1.0,0.0,false,false)}
+    assert w.body.x>20.0 && w.window_changes>0
+    for _ in 0..600 {assert showcase_walk_step(d,mut w,-1.0,0.0,false,false)}
+    let .Some(after)=seeded_session_get(w.session,h.x,h.y,3) else {assert false;return}
+    assert after.id==before.id && after.material==10
+}
+
+test "Showcase partial grain screen keeps edge art indices bounded" {
+    let d=sc_canvas(0,0,0,64,160,64)
+    // Exercise odd and small interior sizes and all seven screen motifs,
+    // including the mirrored art branch that previously underflowed.
+    for seed in [1u64,2,3,6,8,11,19] {for grain in 1..6 {for length in 3..14 {for tall in 3..12 {
+        sc_screen(mut d,0,8,8,8,length,tall,grain,seed)
+        assert d.cells[((8+tall-2)*160+8)*64+8+length-2]>=SC_SIGN
+    }}}}
+}
+
+test "Showcase original furniture keeps the pedestrian aisle clear" {
+    let .Some(d)=sc_build(64,224,64,7,"furniture",vloodx.earth.GeoPoint{lat_deg:40.758,lon_deg:-73.9855,height_m:0.0},0,0,0,0,0) else {assert false;return}
+    for x in 0..64 {for y in 164..175 {for z in 3..7 {
+        assert showcase_code(d,x,y,z)==0
+    }}}
+    // Crossing stripes and dark asphalt stay distinct geometry/material.
+    assert sc_ground(194,120)==SC_WHITE
+    assert sc_ground(194,122)==SC_ROAD
+    // At least one genuine raised bench back and stepped planter.
+    assert showcase_code(d,31,179,4)==SC_RED
+    assert showcase_code(d,23,183,5)==SC_LEAF
+}

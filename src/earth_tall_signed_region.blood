@@ -1,0 +1,94 @@
+namespace vloodx.chunks
+
+// Bounded local qualification: the signed manifest must cover exactly the
+// existing 32x32x64 transaction slab at z=0. The chart is still 512 cells
+// tall; unsigned vertical bands remain outside this transaction contract.
+pub fn earth_district_slab_scope(v:EarthDistrictVerified)->str {"tidefall-tall-slab-v1|${v.manifest_id}"}
+pub fn earth_district_slab_material(m:u8)->bool {m==1 || m==8 || m==7 || m==9 || m==10}
+priv fn district_slab_world(world:str)->bool {
+    std.bytes.of_str(world).len()==86 && world.starts_with("tidefall-tall-slab-v1|")
+}
+priv fn district_slab_event_valid(b:ActorEventBody)->bool {
+    if !district_slab_world(b.world) || !earth_district_slab_material(b.material) || b.kind!=1 {return false}
+    // Reuse the legacy exact physical reach/bounds/sequence checks. Never
+    // allow the widened material predicate in the legacy actor world.
+    let e=EarthTransfer{actor:0,seq:b.seq,kind:1,x:b.x,y:b.y,z:b.z,id:b.id,material:1}
+    earth_event_valid(EarthEventBody{domain:"tidefall-earth-inventory-event-v1",pack:b.pack.clone(),address:b.address,event:e,pose:b.pose})
+}
+pub fn earth_district_slab_bounds(v:EarthDistrictVerified)->RegionBounds {v.bounds}
+pub fn earth_district_slab_offset(v:EarthDistrictVerified,s:SeededSession,a:EarthRegionAddress)->Option<(u64,u64)> {
+    let .Some(c)=s.earth else {return .None}
+    if s.recipe!=v.recipe || s.recipe.height!=512 || c.grid_hash!=v.chart.grid_hash ||
+       c.base_height_mm!=v.chart.base_height_mm || a.base_height_mm!=c.base_height_mm ||
+       std.json.encode(c.district)!=std.json.encode(v.chart.district) ||
+       v.bounds.x1!=v.bounds.x0+1 || v.bounds.y1!=v.bounds.y0+1 || v.bounds.z0!=0 || v.bounds.z1!=3 ||
+       v.count!=16 {return .None}
+    let x=v.bounds.x0*16;let y=v.bounds.y0*16
+    if x+32>s.recipe.width || y+32>s.recipe.depth ||
+       a.east_mm!=c.grid.origin_east_mm+x.to_i64()*500 || a.north_mm!=c.grid.origin_north_mm+y.to_i64()*500 ||
+       a.east_mm%16000!=0 || a.north_mm%16000!=0 {return .None}
+    .Some((x,y))
+}
+priv fn district_slab_reference(v:EarthDistrictVerified,a:EarthRegionAddress)->Option<EarthRegion> {
+    let b=v.bounds;let c=v.chart;let r=v.recipe
+    if r.height!=512 || b.x1!=b.x0+1 || b.y1!=b.y0+1 || b.z0!=0 || b.z1!=3 || v.count!=16 ||
+       a.base_height_mm!=c.base_height_mm || a.east_mm!=c.grid.origin_east_mm+(b.x0*16).to_i64()*500 ||
+       a.north_mm!=c.grid.origin_north_mm+(b.y0*16).to_i64()*500 ||
+       a.east_mm%16000!=0 || a.north_mm%16000!=0 {return .None}
+    let local=TerrainRecipe{version:1,seed:0,width:32,depth:32,height:64}
+    let bounds=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:1,z1:3}
+    let .Some(w)=terrain_window_begin(local,bounds,16) else {return .None}
+    let visited:Map<u64,bool>=Map.new()
+    let leaves:Vec<str>=[]
+    for cz in 0..4 {for cy in 0..2 {for cx in 0..2 {
+        let k=ChunkCoord{x:b.x0+cx,y:b.y0+cy,z:cz}
+        let .Some((materials,finishes))=district_genesis(c,r,k) else {return .None}
+        leaves.push(district_leaf(k,materials,finishes))
+        let key=chunk_key(w,cx*16,cy*16,cz*16);visited.insert(key,true)
+        let chunk=empty_chunk()
+        for i in 0..CHUNK_CELLS {
+            let m=materials[i];if m==0 {continue}
+            let x=k.x*16+i%16;let y=k.y*16+i/16%16;let z=k.z*16+i/256
+            chunk.cells[i]=Cell{id:earth_chart_id(r,x,y,z),material:m,moved_tick:0}
+            chunk.occupied+=1;w.dirty_version+=1
+        }
+        if chunk.occupied!=0 {
+            chunk.dirty_version=w.dirty_version;w.occupied+=chunk.occupied
+            w.active_chunks+=1;add_active(mut w,key);w.chunks.insert(key,move chunk)
+        }
+    }}}
+    if district_root(leaves)!=v.root {return .None}
+    w.next_id=r.width*r.depth*r.height+1
+    w.dirty_version=std.num.max(w.dirty_version,w.next_id-1)
+    let session=SeededSession{recipe:local,gravity_m_s2:9.81,world:move w,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_empty(),fragment_heat:fragment_heat_empty(),fragment_contact_heat:fragment_contact_heat_empty(),liquid:.None,ecology:ecology_new()}
+    .Some(EarthRegion{grid_hash:c.grid_hash.clone(),address:a,anchor:c.grid.anchor,session:move session})
+}
+pub fn earth_district_slab_trial(v:EarthDistrictVerified,a:EarthRegionAddress,members:[str],events:[ActorSignedEvent])->Option<ActorTrial> {
+    if members.len()==0 || members.len()>ACTOR_FIXTURE_MAX || events.len()>ACTOR_FIXTURE_EVENTS {return .None}
+    let .Some(p)=district_slab_reference(v,a) else {return .None}
+    actor_trial_region(move p,earth_district_slab_scope(v),v.chart.grid_hash,a,members,events)
+}
+pub fn earth_district_slab_commit(v:EarthDistrictVerified,mut session:SeededSession,a:EarthRegionAddress,members:[str],old:[ActorSignedEvent],next:[ActorSignedEvent],players:[SeededPlayerState])->bool {
+    if members.len()==0 || members.len()>ACTOR_FIXTURE_MAX || old.len()>ACTOR_FIXTURE_EVENTS || next.len()>ACTOR_FIXTURE_EVENTS || earth_district_slab_offset(v,session,a).is_none() {return false}
+    for e in old {
+        let found=false
+        for n in next {if std.json.encode(e)==std.json.encode(n) {found=true;break}}
+        if !found {return false}
+    }
+    let .Some(before)=earth_district_slab_trial(v,a,members,old) else {return false}
+    let .Some(after)=earth_district_slab_trial(v,a,members,next) else {return false}
+    earth_regional_trial_commit(mut session,a,before.patch,after.patch,before.held.len(),after.held.len(),players)
+}
+// New variant does not accept a claim on an existing authored solid, or
+// unsupported/reach-unproved remote placement. This fixture only exercises
+// surface-supported stone/soil roots, not arbitrary towers or all materials.
+pub fn earth_district_slab_claims_clear(trial:ActorTrial,claims:[ConstructionClaim])->bool {
+    for claim in claims {
+        let c=construction_claim_cell(claim)
+        if c.x>=32 || c.y>=32 || c.z==0 || c.z>=64 {return false}
+        let .Some(cell)=get(trial.patch.session.world,c.x,c.y,c.z) else {return false}
+        let .Some(support)=get(trial.patch.session.world,c.x,c.y,c.z-1) else {return false}
+        if cell.material!=0 || !earth_district_slab_material(support.material) {return false}
+    }
+    true
+}

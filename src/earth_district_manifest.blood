@@ -1,0 +1,199 @@
+namespace vloodx.chunks
+
+// Experimental bounded, owner-opt-in certificate for PREBUILT fictional
+// genesis. This is not a shared-world admission or a player construction
+// record. The ordinary signed journal remains the only path to multiplayer
+// edits; imported regions are still refused until that journal supports tall
+// charts and a caller explicitly trusts a manifest owner.
+//
+// A signed root covers one small contiguous chunk window, not the whole
+// district. Proofs can be cached and sent between peers without a dense city
+// snapshot, and verified with a pinned public key and the same measured grid.
+pub const EARTH_DISTRICT_MANIFEST_MAX:u64=64
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthDistrictManifestBody {
+    pub domain:str
+    pub world:str
+    pub pack:str
+    pub owner:str
+    pub base_height_mm:i64
+    pub height:u64
+    pub district:EarthDistrict
+    pub bounds:RegionBounds
+    pub count:u64
+    pub root:str
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthDistrictManifest {pub body:EarthDistrictManifestBody,pub signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthDistrictChunkProof {pub coord:ChunkCoord,pub leaf:str,pub siblings:Vec<str>}
+pub struct EarthDistrictCommitment {pub manifest:EarthDistrictManifest,priv leaves:Vec<str>}
+// Verified, opaque local objects: not an authority to write world state.
+pub struct EarthDistrictVerified {priv chart:EarthChart,priv recipe:TerrainRecipe,priv bounds:RegionBounds,priv count:u64,priv root:str,priv manifest_id:str}
+pub struct EarthDistrictVerifiedChunk {pub coord:ChunkCoord,pub leaf:str,priv root:str,priv materials:Vec<u8>,priv finishes:Vec<u8>}
+@derive(Copy)
+pub struct EarthDistrictNaturalCell {pub id:u64,pub material:u8,pub finish:u8}
+
+priv fn district_digest(raw:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw)))}
+priv fn district_digest_valid(raw:str)->bool {std.bytes.of_str(raw).len()==64 && std.enc.is_lower_hex(raw)}
+priv fn district_world_valid(world:str)->bool {std.bytes.of_str(world).len()>0 && std.bytes.of_str(world).len()<=128}
+priv fn district_bounds_count(r:TerrainRecipe,q:EarthDistrict,b:RegionBounds)->u64 {
+    if b.x0>b.x1 || b.y0>b.y1 || b.z0>b.z1 || b.x1>=(r.width+15)/16 || b.y1>=(r.depth+15)/16 || b.z1>=(r.height+15)/16 {return 0}
+    let n=(b.x1-b.x0+1)*(b.y1-b.y0+1)*(b.z1-b.z0+1)
+    if n>EARTH_DISTRICT_MANIFEST_MAX {return 0}
+    // Do not certify unrelated geography or implicitly grant occupancy.
+    for y in b.y0..b.y1+1 {for x in b.x0..b.x1+1 {if !earth_district_near(q,x*16,y*16,16) {return 0}}}
+    n
+}
+priv fn district_proof_index(b:RegionBounds,c:ChunkCoord)->Option<u64> {
+    if c.x<b.x0 || c.x>b.x1 || c.y<b.y0 || c.y>b.y1 || c.z<b.z0 || c.z>b.z1 {return .None}
+    .Some(((c.z-b.z0)*(b.y1-b.y0+1)+c.y-b.y0)*(b.x1-b.x0+1)+c.x-b.x0)
+}
+priv fn district_genesis(c:EarthChart,r:TerrainRecipe,k:ChunkCoord)->Option<(Vec<u8>,Vec<u8>)> {
+    let .Some(q)=c.district else {return .None}
+    let .Some(materials)=earth_chart_base_chunk(c,r,k) else {return .None}
+    let finishes=earth_district_codes(q,k) ?? Vec.filled(CHUNK_CELLS,0u8)
+    for i in 0..CHUNK_CELLS {if finishes[i]!=0 {materials[i]=showcase_optic(finishes[i]).material}}
+    .Some((move materials,move finishes))
+}
+priv fn district_leaf(k:ChunkCoord,materials:[u8],finishes:[u8])->str {
+    let m=std.enc.hex_32(std.crypto.sha256(materials))
+    let f=std.enc.hex_32(std.crypto.sha256(finishes))
+    district_digest("tidefall-earth-district-chunk-v1:${k.x}:${k.y}:${k.z}:${m}:${f}")
+}
+priv fn district_node(left:str,right:str)->str {district_digest("tidefall-earth-district-node-v1:${left}:${right}")}
+priv fn district_tree_next(layer:[str])->Vec<str> {
+    let next:Vec<str>=[]
+    for i in 0..(layer.len()+1)/2 {let a=i*2;let b=std.num.min(a+1,layer.len()-1);next.push(district_node(layer[a],layer[b]))}
+    move next
+}
+priv fn district_root(leaves:[str])->str {
+    let layer:Vec<str>=[];for leaf in leaves {layer.push(leaf.clone())}
+    while layer.len()>1 {layer=district_tree_next(layer)}
+    layer[0].clone()
+}
+pub fn earth_district_commit_window(chart:EarthChart,world:str,seed:[u8;32],bounds:RegionBounds,allow_prebuilt:bool)->Option<EarthDistrictCommitment> {
+    if !allow_prebuilt || !district_world_valid(world) {return .None}
+    let .Some(r)=earth_chart_recipe(chart) else {return .None}
+    let .Some(q)=chart.district else {return .None}
+    if earth_district_probe(q)!=q.probe_sha256 {return .None}
+    let count=district_bounds_count(r,q,bounds);if count==0 {return .None}
+    let leaves:Vec<str>=[]
+    for z in bounds.z0..bounds.z1+1 {for y in bounds.y0..bounds.y1+1 {for x in bounds.x0..bounds.x1+1 {
+        let k=ChunkCoord{x,y,z};let .Some((m,f))=district_genesis(chart,r,k) else {return .None}
+        leaves.push(district_leaf(k,m,f))
+    }}}
+    let body=EarthDistrictManifestBody{domain:"tidefall-earth-prebuilt-district-manifest-v1",world:world.clone(),pack:chart.grid_hash.clone(),
+        owner:std.enc.hex_32(std.crypto.ed25519_public(seed)),base_height_mm:chart.base_height_mm,height:r.height,district:earth_district_clone(q),
+        bounds,count,root:district_root(leaves)}
+    let signature=actor_signature(seed,std.json.encode(body))
+    .Some(EarthDistrictCommitment{manifest:EarthDistrictManifest{body:move body,signature},leaves:move leaves})
+}
+pub fn earth_district_window_proof(c:EarthDistrictCommitment,k:ChunkCoord)->Option<EarthDistrictChunkProof> {
+    let .Some(index)=district_proof_index(c.manifest.body.bounds,k) else {return .None}
+    let leaf=c.leaves[index].clone()
+    let siblings:Vec<str>=[];let layer=c.leaves.clone()
+    let at=index
+    while layer.len()>1 {
+        let other=if at%2==1 {at-1}else{std.num.min(at+1,layer.len()-1)}
+        siblings.push(layer[other].clone());layer=district_tree_next(layer);at=at/2
+    }
+    .Some(EarthDistrictChunkProof{coord:k,leaf,siblings:move siblings})
+}
+pub fn earth_district_verify_manifest(chart:EarthChart,manifest:EarthDistrictManifest,world:str,expected_owner:str,allow_prebuilt:bool)->Option<EarthDistrictVerified> {
+    if !allow_prebuilt || !district_world_valid(world) || actor_key(expected_owner).is_none() {return .None}
+    let b=manifest.body
+    if b.domain!="tidefall-earth-prebuilt-district-manifest-v1" || b.world!=world || b.owner!=expected_owner ||
+       b.pack!=chart.grid_hash || b.base_height_mm!=chart.base_height_mm || !district_digest_valid(b.root) ||
+       !actor_verify_signature(expected_owner,std.json.encode(b),manifest.signature) {return .None}
+    let .Some(r)=earth_chart_recipe(chart) else {return .None}
+    let .Some(q)=chart.district else {return .None}
+    if r.height!=b.height || std.json.encode(q)!=std.json.encode(b.district) || earth_district_probe(q)!=q.probe_sha256 {return .None}
+    let n=district_bounds_count(r,q,b.bounds);if n==0 || n!=b.count {return .None}
+    let owned=EarthChart{grid:earth_grid_copy(chart.grid),grid_hash:chart.grid_hash.clone(),base_height_mm:chart.base_height_mm,height:chart.height,district:earth_district_copy(chart.district)}
+    .Some(EarthDistrictVerified{chart:move owned,recipe:r,bounds:b.bounds,count:n,root:b.root.clone(),manifest_id:district_digest(std.json.encode(manifest))})
+}
+pub fn earth_district_verify_chunk(v:EarthDistrictVerified,p:EarthDistrictChunkProof)->Option<EarthDistrictVerifiedChunk> {
+    let .Some(at)=district_proof_index(v.bounds,p.coord) else {return .None}
+    if !district_digest_valid(p.leaf) || p.siblings.len()>6 {return .None}
+    let hash=p.leaf.clone();let n=v.count;let consumed=0u64
+    while n>1 {
+        if consumed>=p.siblings.len() {return .None}
+        let sib=p.siblings[consumed]
+        if !district_digest_valid(sib) || (at%2==0 && at+1==n && sib!=hash) {return .None}
+        hash=if at%2==1 {district_node(sib,hash)}else{district_node(hash,sib)}
+        at=at/2;n=(n+1)/2;consumed+=1
+    }
+    if consumed!=p.siblings.len() || hash!=v.root {return .None}
+    // The inclusion proof alone isn't a license to inject arbitrary data.
+    // Rebuild the exact immutable physical+finish genesis from the local
+    // measured chart and versioned authored recipe.
+    let .Some((materials,finishes))=district_genesis(v.chart,v.recipe,p.coord) else {return .None}
+    if district_leaf(p.coord,materials,finishes)!=p.leaf {return .None}
+    .Some(EarthDistrictVerifiedChunk{coord:p.coord,leaf:p.leaf.clone(),root:v.root.clone(),materials:move materials,finishes:move finishes})
+}
+pub fn earth_district_certified_cell(v:EarthDistrictVerified,c:EarthDistrictVerifiedChunk,x:u64,y:u64,z:u64)->Option<EarthDistrictNaturalCell> {
+    if c.root!=v.root || x>=v.recipe.width || y>=v.recipe.depth || z>=v.recipe.height || x/16!=c.coord.x || y/16!=c.coord.y || z/16!=c.coord.z {return .None}
+    let i=local_index(x,y,z);let material=c.materials[i]
+    .Some(EarthDistrictNaturalCell{id:if material==0 {0u64}else{earth_chart_id(v.recipe,x,y,z)},material,finish:c.finishes[i]})
+}
+// Read-only identity guard: never regenerates an edited, unavailable or
+// replaced physical cell. Even same-material placement is not genesis.
+pub fn earth_district_cell_intact(v:EarthDistrictVerified,c:EarthDistrictVerifiedChunk,s:SeededSession,x:u64,y:u64,z:u64)->bool {
+    let .Some(chart)=s.earth else {return false}
+    if s.recipe!=v.recipe || chart.grid_hash!=v.chart.grid_hash || chart.base_height_mm!=v.chart.base_height_mm ||
+        std.json.encode(chart.district)!=std.json.encode(v.chart.district) {return false}
+    let .Some(expected)=earth_district_certified_cell(v,c,x,y,z) else {return false}
+    let .Some(actual)=get(s.world,x,y,z) else {return false}
+    actual.id==expected.id && actual.material==expected.material
+}
+test "Earth tall signed district window proves canonical cells without admitting multiplayer" {
+    let g=earth_tall_fixture()
+    let .Some(q)=earth_district_plan(g,-8000,7) else {assert false;return}
+    let x=q.cell_x+4;let y=q.cell_y+169;let z=q.street_z-1
+    let bounds=RegionBounds{x0:x/16,y0:y/16,z0:z/16,x1:x/16+2,y1:y/16,z1:z/16}
+    let .Some(s)=earth_world_district(g,-8000,bounds,q) else {assert false;return}
+    let .Some(chart)=earth_chart_copy(s.earth) else {assert false;return}
+    let seed=[7u8;32];let owner=std.enc.hex_32(std.crypto.ed25519_public(seed))
+    assert earth_district_commit_window(chart,"qa-earth",seed,bounds,false).is_none()
+    let .Some(commit)=earth_district_commit_window(chart,"qa-earth",seed,bounds,true) else {assert false;return}
+    assert commit.manifest.body.count==3 && district_digest_valid(commit.manifest.body.root)
+    assert earth_district_verify_manifest(chart,commit.manifest,"qa-earth",owner,false).is_none()
+    assert earth_district_verify_manifest(chart,commit.manifest,"other-world",owner,true).is_none()
+    assert earth_district_verify_manifest(chart,commit.manifest,"qa-earth",std.enc.hex_32(std.crypto.ed25519_public([8u8;32])),true).is_none()
+    let .Some(v)=earth_district_verify_manifest(chart,commit.manifest,"qa-earth",owner,true) else {assert false;return}
+    let k=ChunkCoord{x:x/16,y:y/16,z:z/16}
+    let .Some(proof)=earth_district_window_proof(commit,k) else {assert false;return}
+    assert proof.siblings.len()==2
+    let .Some(verified)=earth_district_verify_chunk(v,proof) else {assert false;return}
+    let .Some(c)=earth_district_certified_cell(v,verified,x,y,z) else {assert false;return}
+    assert c.id==earth_chart_id(s.recipe,x,y,z) && c.material!=0 && c.finish!=0
+    assert earth_district_cell_intact(v,verified,s,x,y,z)
+    assert earth_district_certified_cell(v,verified,x+16,y,z).is_none()
+    // Alter a proof coordinate and a sibling independently.
+    let bad=proof.clone();bad.coord.x+=1
+    assert earth_district_verify_chunk(v,bad).is_none()
+    let bad=proof.clone();bad.siblings[0]=proof.leaf.clone()
+    assert earth_district_verify_chunk(v,bad).is_none()
+    let bad=proof.clone();bad.siblings.push(proof.leaf.clone())
+    assert earth_district_verify_chunk(v,bad).is_none()
+    // The odd last leaf has a strict self-sibling, not a variable tree.
+    let .Some(last)=earth_district_window_proof(commit,ChunkCoord{x:k.x+2,y:k.y,z:k.z}) else {assert false;return}
+    assert last.siblings[0]==last.leaf && earth_district_verify_chunk(v,last).is_some()
+    assert earth_district_window_proof(commit,ChunkCoord{x:k.x+3,y:k.y,z:k.z}).is_none()
+    let changed=commit.manifest.clone();changed.body.root=proof.leaf.clone()
+    assert earth_district_verify_manifest(chart,changed,"qa-earth",owner,true).is_none()
+    let altered=chart.clone();altered.base_height_mm+=500
+    assert earth_district_verify_manifest(altered,commit.manifest,"qa-earth",owner,true).is_none()
+    // Same-material replacement loses the canonical natural identity.
+    assert seeded_session_erase(mut s,x,y,z)
+    assert !earth_district_cell_intact(v,verified,s,x,y,z)
+    assert seeded_session_put(mut s,x,y,z,c.material)
+    assert !earth_district_cell_intact(v,verified,s,x,y,z)
+    assert earth_district_cell_intact(v,verified,s,x+1,y,z)
+    let a=EarthRegionAddress{east_mm:chart.grid.origin_east_mm+(x/32*32).to_i64()*500,north_mm:chart.grid.origin_north_mm+(y/32*32).to_i64()*500,base_height_mm:chart.base_height_mm}
+    assert seeded_earth_region_offset(s,a).is_none()
+}

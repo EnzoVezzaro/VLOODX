@@ -1,0 +1,263 @@
+namespace isles
+
+// Presence discovery on a private IPv4 subnet. Explicitly no authority to
+// mutate another player's world. A chart hash plus versioned domain isolates
+// incompatible Earth recipes; coordinates are in-game chart millimetres.
+priv const DISCOVERY_PORT:u64=43210
+priv const DISCOVERY_SLOTS:u64=8
+priv const DISCOVERY_LIMIT:u64=32
+priv const DISCOVERY_TTL_NS:u64=3000000000
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EarthBeacon {
+    domain:str,world:str,pack:str,public_b64:str,instance:str,challenge:str,echo:str,seq:u64,
+    rx:i64,ry:i64,x_mm:i64,y_mm:i64,z_mm:i64
+}
+priv struct DiscoveredPeer {key:[u8;32],instance:str,seq:u64,seen:u64,body:vloodx.chunks.SeededPlayerState}
+priv struct EarthDiscovery {
+    fd:std.os.Fd
+    seed:[u8;32]
+    public_b64:str
+    instance:str
+    pack:str
+    seq:u64=0
+    challenge:str=""
+    prior_challenge:str=""
+    challenge_at:u64=0
+    next_send:u64=0
+    next_recv:u64=0
+    peers:Vec<DiscoveredPeer>=[]
+}
+priv fn discovery_hex(s:str)->bool {
+    if std.bytes.of_str(s).len()!=64 {return false}
+    for c in std.bytes.of_str(s) {if !(c>=48 && c<=57) && !(c>=97 && c<=102) {return false}}
+    true
+}
+priv fn discovery_packet(b:EarthBeacon,key:[u8;32])->Vec<u8> {
+    let raw=std.bytes.of_str(std.json.encode(b));let sig=std.crypto.ed25519_sign_bytes(key,raw)
+    let bytes=std.bytes.Bytes.with_capacity(raw.len()+64);bytes.push_bytes(raw)
+    for c in sig {bytes.push_byte(c)}
+    std.bytes.Bytes.into_vec(move bytes)
+}
+priv fn discovery_decode(packet:[u8],pack:str,me:str)->Option<EarthBeacon> {
+    if packet.len()<65 || packet.len()>1200 {return .None}
+    let bytes=std.bytes.Bytes.with_capacity(packet.len()-64);let sig=std.bytes.Bytes.with_capacity(64)
+    for i in 0..packet.len()-64 {bytes.push_byte(packet[i])}
+    for i in packet.len()-64..packet.len() {sig.push_byte(packet[i])}
+    let msg=std.bytes.Bytes.into_vec(move bytes);let signature=std.bytes.Bytes.into_vec(move sig)
+    let .Ok(raw)=try std.bytes.to_str_ascii(msg) else {return .None}
+    let .Ok(b)=try std.json.decode<EarthBeacon>(raw) else {return .None}
+    if b.domain!="tidefall-earth-presence-v1" || b.world!="tidefall-natural-earth-v1" || b.pack!=pack || b.public_b64==me || b.seq==0 ||
+       !discovery_hex(b.instance) || (b.echo!="" && (!discovery_hex(b.echo) || b.challenge!="")) ||
+       (b.echo=="" && !discovery_hex(b.challenge)) ||
+       b.rx<0 || b.ry<0 || b.rx>100000 || b.ry>100000 {return .None}
+    if b.echo=="" && (b.x_mm!=0 || b.y_mm!=0 || b.z_mm!=0) {return .None}
+    if b.echo!="" && (b.x_mm<0 || b.y_mm<0 || b.z_mm<0 || b.x_mm>1600000000 || b.y_mm>1600000000 || b.z_mm>32000 || b.x_mm/16000!=b.rx || b.y_mm/16000!=b.ry) {return .None}
+    let .Some(key)=peer_key(b.public_b64) else {return .None}
+    if std.crypto.ed25519_verify_bytes(key,msg.view_of(),signature.view_of())!=.Valid {return .None}
+    .Some(move b)
+}
+priv fn discovery_addr(a:std.sys.SocketAddr)->bool {
+    if a is .V4{ip,port} {
+        if port.to_u64()<DISCOVERY_PORT || port.to_u64()>=DISCOVERY_PORT+DISCOVERY_SLOTS {return false}
+        let x=ip.octets()
+        return x[0]==127 || x[0]==10 || (x[0]==192 && x[1]==168) || (x[0]==172 && x[1]>=16 && x[1]<=31)
+    }
+    false
+}
+priv fn discovery_bind()->Option<std.os.Fd> needs {std.sys.Net} {
+    // A small bounded port pool lets several independent local clients run
+    // without requiring portable SO_REUSEPORT support for UDP.
+    for i in 0..DISCOVERY_SLOTS {
+        let bound=try {Option<std.os.Fd>.Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified((DISCOVERY_PORT+i).to_u16()))?)} catch {std.sys.IoError{..}=>.None}
+        let .Some(fd)=move bound else {continue}
+        if try {std.sys.Net.set_nonblocking(fd,true)?;std.sys.Net.set_broadcast(fd,true)?;true} catch {std.sys.IoError{..}=>false} {return .Some(move fd)}
+        std.sys.Net.close_quiet(move fd)
+    }
+    .None
+}
+priv fn discovery_start(g:Game,home:str)->Option<EarthDiscovery> needs {std.sys.Fs,std.sys.Random,std.sys.Net} {
+    let .Some(pack)=vloodx.chunks.seeded_earth_grid_hash(g.wild.session) else {return .None}
+    if !peer_identity_create(home) {return .None}
+    let .Some(id)=peer_identity(home) else {return .None}
+    let .Some(seed)=peer_key(id.seed_b64) else {return .None}
+    let .Some(random)=peer_random_key() else {return .None}
+    let .Some(fd)=discovery_bind() else {return .None}
+    .Some(EarthDiscovery{fd:move fd,seed,public_b64:id.public_b64.clone(),instance:std.enc.hex_32(random),pack:move pack})
+}
+priv fn discovery_close(move d:EarthDiscovery) needs {std.sys.Net} {std.sys.Net.close_quiet(move d.fd)}
+priv fn discovery_beacon(mut d:EarthDiscovery,g:Game,echo:str)->Vec<u8> {
+    let p=g.wild.body;d.seq+=1
+    let x=(p.x*1000.0).to_i64();let y=(p.y*1000.0).to_i64();let z=(p.z*1000.0).to_i64()
+    discovery_packet(EarthBeacon{domain:"tidefall-earth-presence-v1",world:"tidefall-natural-earth-v1",pack:d.pack.clone(),public_b64:d.public_b64.clone(),instance:d.instance.clone(),challenge:if echo=="" {d.challenge.clone()}else{""},echo:echo.clone(),seq:d.seq,rx:x/16000,ry:y/16000,x_mm:if echo=="" {0}else{x},y_mm:if echo=="" {0}else{y},z_mm:if echo=="" {0}else{z}},d.seed)
+}
+priv fn discovery_near_cell(g:Game,b:EarthBeacon)->bool {
+    let x=(g.wild.body.x*1000.0).to_i64()/16000;let y=(g.wild.body.y*1000.0).to_i64()/16000
+    b.rx>=x-1 && b.rx<=x+1 && b.ry>=y-1 && b.ry<=y+1
+}
+priv fn discovery_pose(g:Game,b:EarthBeacon)->Option<vloodx.chunks.SeededPlayerState> {
+    let p=vloodx.chunks.SeededPlayerState{x:b.x_mm.to_f64()/1000.0,y:b.y_mm.to_f64()/1000.0,z:b.z_mm.to_f64()/1000.0,vx:0.0,vy:0.0,vz:0.0,grounded:false,unavailable:false}
+    if discovery_visible(g,p) {.Some(p)}else{.None}
+}
+priv fn discovery_visible(g:Game,p:vloodx.chunks.SeededPlayerState)->bool {
+    let h=g.wild.body
+    let dx=p.x-h.x;let dy=p.y-h.y;let dz=p.z-h.z
+    dx*dx+dy*dy+dz*dz<=256.0 && !companion_overlap(h,p) && vloodx.chunks.seeded_player_overlap(g.wild.session,p.x,p.y,p.z)==0
+}
+priv fn discovery_fresh(echo:str,current:str,prior:str,issued:u64,now:u64)->bool {
+    echo!="" && (echo==current || echo==prior) && now>=issued && now-issued<=1500000000
+}
+priv fn discovery_record(mut peers:Vec<DiscoveredPeer>,key:[u8;32],instance:str,seq:u64,p:vloodx.chunks.SeededPlayerState,now:u64)->bool {
+    let expired:Option<u64>=.None
+    for i in 0..peers.len() {
+        let q=peers[i]
+        if q.key==key && q.instance==instance {
+            if seq<=q.seq {return false}
+            peers[i]=DiscoveredPeer{key,instance:instance.clone(),seq,seen:now,body:p};return true
+        }
+        if q.key==key && now-q.seen<DISCOVERY_TTL_NS {return false}
+        if now-q.seen>=DISCOVERY_TTL_NS {expired=.Some(i)}
+    }
+    if peers.len()>=DISCOVERY_LIMIT {
+        // A record cannot be replaced while its response challenge is
+        // replayable. After the TTL, captured answers are already stale.
+        let .Some(i)=expired else {return false}
+        peers[i]=DiscoveredPeer{key,instance:instance.clone(),seq,seen:now,body:p};return true
+    }
+    peers.push(DiscoveredPeer{key,instance:instance.clone(),seq,seen:now,body:p})
+    true
+}
+priv fn discovery_admit(mut d:EarthDiscovery,g:Game,b:EarthBeacon,now:u64)->bool {
+    if !discovery_fresh(b.echo,d.challenge,d.prior_challenge,d.challenge_at,now) || !discovery_near_cell(g,b) {return false}
+    let .Some(key)=peer_key(b.public_b64) else {return false}
+    let .Some(p)=discovery_pose(g,b) else {return false}
+    discovery_record(mut d.peers,key,b.instance,b.seq,p,now)
+}
+priv fn discovery_tick(mut d:EarthDiscovery,mut g:Game)->bool needs {std.sys.Net,std.sys.Random} {
+    let now=std.perf.now_ns()
+    if now>=d.next_send {
+        if peer_random_key() is .Some(random) {
+        d.prior_challenge=if now-d.challenge_at<=1000000000 {d.challenge.clone()}else{""};d.challenge=std.enc.hex_32(random);d.challenge_at=now
+        let packet=discovery_beacon(mut d,g,"")
+        for i in 0..DISCOVERY_SLOTS {
+            let p=(DISCOVERY_PORT+i).to_u16()
+            std.sys.Net.send_to(d.fd,std.sys.SocketAddr.localhost(p),packet.view_of()) ?? 0
+            std.sys.Net.send_to(d.fd,std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xffffffffu32),p),packet.view_of()) ?? 0
+        }
+        }
+        d.next_send=now+500000000
+    }
+    if now<d.next_recv {return false}
+    d.next_recv=now+30000000
+    // Bounded decoding/verification work per poll. Unsolicited packets
+    // never reach the physical ledger or local filesystem.
+    for _ in 0..8 {
+        let bytes=std.bytes.Bytes.with_capacity(1200)
+        let received=try {Option<std.sys.DatagramInfo>.Some(std.sys.Net.recv_from(d.fd,mut bytes,1200)?)} catch {std.sys.IoError{..}=>.None}
+        let .Some(info)=received else {break}
+        if !discovery_addr(info.addr) {continue}
+        let packet=std.bytes.Bytes.into_vec(move bytes)
+        let .Some(b)=discovery_decode(packet.view_of(),d.pack,d.public_b64) else {continue}
+        if !discovery_near_cell(g,b) {continue}
+        if b.echo=="" {
+            let response=discovery_beacon(mut d,g,b.challenge)
+            std.sys.Net.send_to(d.fd,info.addr,response.view_of()) ?? 0
+        }else{let _=discovery_admit(mut d,g,b,now)}
+    }
+    let next:Vec<vloodx.chunks.SeededPlayerState>=[]
+    for q in d.peers {
+        if now-q.seen<DISCOVERY_TTL_NS && discovery_visible(g,q.body) {
+            if next.len()<8 {next.push(q.body)}
+        }
+    }
+    let changed=next.len()!=g.discovered_peers.len()
+    if !changed {for i in 0..next.len() {
+        let a=next[i];let b=g.discovered_peers[i]
+        if a.x!=b.x || a.y!=b.y || a.z!=b.z {changed=true;break}
+    }}
+    g.discovered_peers=move next
+    changed
+}
+priv fn discovery_stop(mut session:Option<EarthDiscovery>,mut g:Game) needs {std.sys.Net} {
+    let old=move session;session=.None
+    match move old {.Some(d)=>discovery_close(move d),.None=>()}
+    g.discovered_peers=[]
+}
+priv fn discovery_poll(mut session:Option<EarthDiscovery>,mut g:Game,home:str,enabled:bool,mut retry:u64)->bool needs {std.sys.Net,std.sys.Fs,std.sys.Random} {
+    if !enabled || !vloodx.chunks.seeded_earth_world(g.wild.session) {
+        let changed=session.is_some() || g.discovered_peers.len()>0
+        discovery_stop(mut session,mut g);return changed
+    }
+    let now=std.perf.now_ns()
+    let opening=session.is_none() && now>=retry
+    if opening {
+        let old=move session
+        match move old {.Some(d)=>discovery_close(move d),.None=>()}
+        session=discovery_start(g,home);retry=now+5000000000
+    }
+    let .Some(d)=move session else {session=.None;return false}
+    let changed=discovery_tick(mut d,mut g);session=.Some(move d);opening || changed
+}
+
+// Opt-out is a local preference, never part of the shared physical state.
+priv fn discovery_setting(home:str)->bool needs {std.sys.Fs} {
+    home!="" && !(std.sys.Fs.exists("$home/.tidefall-earth-offline") ?? true)
+}
+priv fn discovery_set(home:str,enabled:bool)->bool needs {std.sys.Fs} {
+    if home=="" {return false}
+    let path="$home/.tidefall-earth-offline"
+    if enabled {
+        if !(std.sys.Fs.exists(path) ?? true) {return true}
+        try {std.sys.Fs.remove(path)?;true} catch {std.sys.IoError{..}=>false}
+    }else{try {std.sys.Fs.write(path,b"offline")?;true} catch {std.sys.IoError{..}=>false}}
+}
+priv fn discovery_panel(mut p:[u32],enabled:bool,online:bool,count:u64) {
+    plate(mut p,279,170,608,38,online)
+    text(mut p,295,182,if !enabled {"N  LOCAL NETWORK OFF"}else if online {"N  LAN ONLY / $count NEARBY"}else{"N  LAN ONLY / WAN NOT READY"},2,0xfff5e4)
+}
+
+test "Earth discovery accepts signed matching coarse announcements, rejects wrong world, forged key, hidden pose and malformed data" {
+    let key=[41u8;32];let other=peer_public_b64([42u8;32])
+    let pack=std.enc.hex_32([11u8;32]);let instance=std.enc.hex_32([12u8;32]);let ch=std.enc.hex_32([13u8;32])
+    let b=EarthBeacon{domain:"tidefall-earth-presence-v1",world:"tidefall-natural-earth-v1",pack:pack.clone(),public_b64:peer_public_b64(key),instance,challenge:ch,echo:"",seq:1,rx:25,ry:25,x_mm:0,y_mm:0,z_mm:0}
+    let packet=discovery_packet(b,key)
+    assert discovery_decode(packet.view_of(),pack,other).is_some()
+    assert discovery_decode(packet.view_of(),"other-pack",other).is_none()
+    assert discovery_decode(packet.view_of(),pack,b.public_b64).is_none()
+    let forged=discovery_packet(b,[42u8;32])
+    assert discovery_decode(forged.view_of(),pack,other).is_none()
+    b.x_mm=400000
+    let pose_in_broadcast=discovery_packet(b,key)
+    assert discovery_decode(pose_in_broadcast.view_of(),pack,other).is_none()
+    b.challenge="";b.echo=std.enc.hex_32([14u8;32]);b.y_mm=400000;b.z_mm=15000
+    let response=discovery_packet(b,key)
+    assert discovery_decode(response.view_of(),pack,other).is_some()
+    b.ry=26
+    let inconsistent=discovery_packet(b,key)
+    assert discovery_decode(inconsistent.view_of(),pack,other).is_none()
+    assert discovery_decode([0u8;1201],pack,other).is_none()
+    assert discovery_addr(std.sys.SocketAddr.localhost(DISCOVERY_PORT.to_u16()))
+    assert !discovery_addr(std.sys.SocketAddr.localhost(43190u16))
+    assert !discovery_addr(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x08080808u32),DISCOVERY_PORT.to_u16()))
+}
+
+
+test "Earth discovery freshness and bounded presence records prevent duplicate refresh and accept later encounters" {
+    assert discovery_fresh("current","current","previous",100u64,200u64)
+    assert discovery_fresh("previous","current","previous",100u64,200u64)
+    assert !discovery_fresh("other","current","previous",100u64,200u64)
+    assert !discovery_fresh("current","current","previous",100u64,1500000101u64)
+    assert !discovery_fresh("","current","",100u64,200u64)
+    let pose=vloodx.chunks.SeededPlayerState{x:12.0,y:12.0,z:10.0,vx:0.0,vy:0.0,vz:0.0,grounded:false,unavailable:false}
+    let peers:Vec<DiscoveredPeer>=[];let key=[0u8;32]
+    assert discovery_record(mut peers,key,"first",1,pose,100u64)
+    assert !discovery_record(mut peers,key,"first",1,pose,200u64) && peers[0].seen==100u64
+    assert !discovery_record(mut peers,key,"other",1,pose,300u64)
+    for i in 1..DISCOVERY_LIMIT {
+        let actor=[i.to_u8();32]
+        assert discovery_record(mut peers,actor,"first",1,pose,300u64)
+    }
+    assert peers.len()==DISCOVERY_LIMIT && !discovery_record(mut peers,[90u8;32],"later",1,pose,400u64)
+    assert discovery_record(mut peers,[90u8;32],"later",1,pose,DISCOVERY_TTL_NS+400u64)
+    assert peers.len()==DISCOVERY_LIMIT
+}

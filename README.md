@@ -27,13 +27,15 @@ Vloodx is a reusable physical-pixel engine written in [Blood](https://github.com
 
 Vloodx is an **agent-first engine SDK**, with native CLI, MCP and verified skills included in the distribution. Matter Lab is an optional developer testing interface, not part of the product runtime.
 
-Download the versioned [v0.9.1 pre-alpha distribution](https://github.com/EnzoVezzaro/vloodx/releases/tag/v0.9.1) for Linux x64 and Apple Silicon macOS, or see [all releases](https://github.com/EnzoVezzaro/vloodx/releases). Packages contain the native SDK, CLI and MCP; query capabilities rather than assuming an older binary has current source features.
+Download the versioned [v0.10.0 pre-alpha distribution](https://github.com/EnzoVezzaro/vloodx/releases/tag/v0.10.0) for Linux x64 and Apple Silicon macOS, or see [all releases](https://github.com/EnzoVezzaro/vloodx/releases). Packages contain the native SDK, CLI and MCP; query capabilities rather than assuming an older binary has current source features.
 
-**Linux x64 or Apple Silicon macOS (v0.9.1):**
+**Tidefall Midtown City preview.** The title menu offers an explicit local Midtown City destination, separate from the original measured Earth Midtown expedition. The district is original, prebuilt test geometry on the measured Earth chart. Its normal game camera, edits and save/recovery are exercised by native tests. Shared construction and 500-client scaling have local qualification coverage; automatic public Internet encounters and city-wide shared admission are not enabled. See [the import and scope notes](docs/EARTH-DISTRICT-IMPORT.md).
+
+**Linux x64 or Apple Silicon macOS (v0.10.0):**
 
 ```sh
-curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.9.1/install.sh
-VLOODX_VERSION=v0.9.1 bash install.sh
+curl -fLO https://github.com/EnzoVezzaro/vloodx/releases/download/v0.10.0/install.sh
+VLOODX_VERSION=v0.10.0 bash install.sh
 ```
 
 Then, on either platform:
@@ -60,7 +62,7 @@ vloodx-agent setup codex # opt-in: register MCP + integration skill
 
 For headless native 3D automation, pipe a bounded JSON world batch into `vloodx world`; see [CLI world workflow](docs/HEADLESS-WORLD-CLI.md).
 
-Agents can call the bundled native MCP tools `vloodx_simulate` and `vloodx_world` to create, edit, step and inspect isolated state. Development source declares 17 native tools (93 declared operations in the owning `vloodx_world` tool; actual operations depend on the current authority), including `vloodx_stream` for bounded empty regions, isolated sleeping-stone pages and strictly inactive cold-liquid paging, and `vloodx_regionized` for bounded native cold regional ownership, actual intra-tile fluid support, guarded ranked pre-contact union with actual v3 compression histories only when final native rows remain exact, and checkpoint restart (not arbitrary coupled halos). The new `vloodx_seeded` tool exposes a native seed-generated sparse world, real cell edits, player operations, bounded diagnostic frames and exact picking and bounded caller-owned region/checkpoint transport. These seeded operations are included in the v0.9.1 Linux package; older builds expose fewer capabilities. Always query `vloodx_capabilities` for the actual version and supported world operations. See the [agent-first integration guide](docs/INTEGRATE.md) and [MCP contract](agent/mcp/README.md). Registration is explicit; the installer does not change your agent settings. Use `vloodx-agent teardown codex|claude` to remove only a registration created by the helper and left unchanged.
+Agents can call the bundled native MCP tools `vloodx_simulate` and `vloodx_world` to create, edit, step and inspect isolated state. Development source declares 17 native tools (93 declared operations in the owning `vloodx_world` tool; actual operations depend on the current authority), including `vloodx_stream` for bounded empty regions, isolated sleeping-stone pages and strictly inactive cold-liquid paging, and `vloodx_regionized` for bounded native cold regional ownership, actual intra-tile fluid support, guarded ranked pre-contact union with actual v3 compression histories only when final native rows remain exact, and checkpoint restart (not arbitrary coupled halos). The new `vloodx_seeded` tool exposes a native seed-generated sparse world, real cell edits, player operations, bounded diagnostic frames and exact picking and bounded caller-owned region/checkpoint transport. These seeded operations are included in the v0.10.0 Linux package; older builds expose fewer capabilities. Always query `vloodx_capabilities` for the actual version and supported world operations. See the [agent-first integration guide](docs/INTEGRATE.md) and [MCP contract](agent/mcp/README.md). Registration is explicit; the installer does not change your agent settings. Use `vloodx-agent teardown codex|claude` to remove only a registration created by the helper and left unchanged.
 
 ### Embed Vloodx in your application
 

@@ -1,0 +1,238 @@
+namespace tidefall_wan
+
+// Construction occupancy is a separate ephemeral overlay over persistent
+// native terrain. A locally observed disconnect is not global consensus.
+priv const LEASE_NS:u64=3000000000
+@derive(Copy,std.Json,std.Eq)
+priv struct OverlayCell {x:u64,y:u64,z:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LeaseBody {domain:str,scope_id:str,actor:str,epoch:u64,seq:u64,kind:u8}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LeaseEvent {body:LeaseBody,signature:str}
+priv struct Lease {actor:str,epoch:u64,seq:u64,seen:u64,left:bool,proof:Option<LeaseEvent>=.None}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ClaimBody {domain:str,scope_id:str,actor:str,epoch:u64,seq:u64,cell:OverlayCell,token:u64,material:u8,
+    prior:str,depth:u64,release_kind:u8,prior_epoch:u64,leave:Option<LeaseEvent>=.None}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Claim {body:ClaimBody,signature:str}
+@derive(std.Json)
+priv struct CellWinner {cell:OverlayCell,claim:Claim,id:str}
+priv struct Overlay {winners:Vec<CellWinner>,retired:Vec<u64>,used:Vec<u64>,digest:str}
+@derive(std.Json)
+priv struct OverlayReceipt {graceful_leave:bool,crash_expiry:bool,reconnect_untouched:bool,rebuild_overlap_permanent:bool,
+    partition_converged:bool,simultaneous_conflict_converged:bool,replay_rejected:bool,fork_rejected:bool,
+    tokens:u64,active_or_dormant:u64,retired:u64,unspent:u64}
+priv fn lease_sign(seed:[u8;32],scope_id:str,epoch:u64,seq:u64,kind:u8)->LeaseEvent {
+    let body=LeaseBody{domain:"tidefall-scope_id-presence-v1",scope_id:scope_id.clone(),actor:std.enc.hex_32(std.crypto.ed25519_public(seed)),epoch,seq,kind}
+    let signature=vloodx.chunks.actor_signature(seed,std.json.encode(body))
+    LeaseEvent{body:move body,signature}
+}
+priv fn lease_valid(e:LeaseEvent,scope_id:str)->bool {
+    e.body.domain=="tidefall-scope_id-presence-v1" && e.body.scope_id==scope_id && e.body.epoch>0 && e.body.seq>0 &&
+    e.body.kind>=1 && e.body.kind<=3 && vloodx.chunks.actor_verify_signature(e.body.actor,std.json.encode(e.body),e.signature)
+}
+priv fn lease_active(l:Lease,now:u64)->bool { !l.left && now>=l.seen && now-l.seen<LEASE_NS }
+priv fn lease_find(entries:Vec<Lease>,actor:str)->Option<u64> {
+    for i in 0..entries.len() {if entries[i].actor==actor {return .Some(i)}}
+    .None
+}
+priv fn lease_apply(mut entries:Vec<Lease>,e:LeaseEvent,scope_id:str,now:u64)->bool {
+    if !lease_valid(e,scope_id) {return false}
+    let b=e.body
+    if lease_find(entries,b.actor) is .Some(i) {
+        let prior=entries[i]
+        if now<prior.seen || b.epoch<prior.epoch {return false}
+        if b.kind==1 {
+            if b.epoch<=prior.epoch || b.seq!=1 {return false}
+        }else{
+            if b.epoch!=prior.epoch || b.seq<=prior.seq || prior.left {return false}
+            if b.kind==2 && !lease_active(prior,now) {return false}
+        }
+        entries[i]=Lease{actor:b.actor.clone(),epoch:b.epoch,seq:b.seq,seen:now,left:b.kind==3,
+            proof:if b.kind==3 {.Some(e.clone())}else{.None}}
+        return true
+    }
+    if entries.len()>=512 || b.kind!=1 || b.seq!=1 {return false}
+    entries.push(Lease{actor:b.actor.clone(),epoch:b.epoch,seq:b.seq,seen:now,left:false})
+    true
+}
+priv fn claim_id(c:Claim)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(c.body))))}
+priv fn sign_claim(seed:[u8;32],move body:ClaimBody)->Claim {
+    let signature=vloodx.chunks.actor_signature(seed,std.json.encode(body))
+    Claim{body:move body,signature}
+}
+priv fn owner_token(tokens:[vloodx.chunks.ActorHeld],actor:str,id:u64,material:u8)->bool {
+    for t in tokens {if t.id==id && t.owner==actor && t.material==material {return true}}
+    false
+}
+priv fn cell_index(winners:Vec<CellWinner>,cell:OverlayCell)->Option<u64> {
+    for i in 0..winners.len() {if winners[i].cell==cell {return .Some(i)}}
+    .None
+}
+priv fn token_index(tokens:[vloodx.chunks.ActorHeld],id:u64)->Option<u64> {
+    for i in 0..tokens.len() {if tokens[i].id==id {return .Some(i)}}
+    .None
+}
+priv fn has_u64(values:[u64],x:u64)->bool {for v in values {if v==x {return true}};false}
+priv fn overlay_owner(o:Overlay,leases:Vec<Lease>,cell:OverlayCell,now:u64)->str {
+    let .Some(i)=cell_index(o.winners,cell) else {return ""}
+    let w=o.winners[i]
+    let .Some(l)=lease_find(leases,w.claim.body.actor) else {return ""}
+    if lease_active(leases[l],now) {w.claim.body.actor.clone()}else{""}
+}
+priv fn valid_claim(c:Claim,tokens:[vloodx.chunks.ActorHeld],scope_id:str)->bool {
+    let b=c.body
+    if b.domain!="tidefall-construction-claim-v1" || b.scope_id!=scope_id || b.epoch==0 || b.seq==0 || b.depth==0 || b.depth>4096 ||
+       b.cell.x>=32 || b.cell.y>=32 || b.cell.z==0 || b.cell.z>=64 ||
+       !owner_token(tokens,b.actor,b.token,b.material) || !vloodx.chunks.actor_verify_signature(b.actor,std.json.encode(b),c.signature) {return false}
+    if b.prior=="" {return b.depth==1 && b.release_kind==0 && b.prior_epoch==0 && b.leave.is_none()}
+    if std.bytes.of_str(b.prior).len()!=64 || b.depth<2 || b.prior_epoch==0 {return false}
+    if b.release_kind==1 {
+        let .Some(l)=b.leave else {return false}
+        return lease_valid(l,scope_id) && l.body.kind==3 && l.body.epoch==b.prior_epoch
+    }
+    // Authenticated claim records a client's local expiry observation; this
+    // is not a proof that every other peer observed the same disconnect.
+    b.release_kind==2 && b.leave.is_none()
+}
+priv fn replay_overlay(claims:[Claim],tokens:[vloodx.chunks.ActorHeld],scope_id:str)->Option<Overlay> {
+    if claims.len()>8192 || tokens.len()>8192 {return .None}
+    for i in 0..tokens.len() {for j in 0..i {if tokens[i].id==tokens[j].id {return .None}}}
+    let checked:Vec<Claim>=[]
+    for claim in claims {
+        if !valid_claim(claim,tokens,scope_id) {return .None}
+        let dup=false
+        for prior in checked {
+            if prior.body.actor==claim.body.actor && prior.body.epoch==claim.body.epoch && prior.body.seq==claim.body.seq {
+                if claim_id(prior)!=claim_id(claim) || prior.signature!=claim.signature {return .None}
+                dup=true
+            }
+        }
+        if !dup {checked.push(claim.clone())}
+    }
+    checked.sort_by(|a:Claim,b:Claim|->std.Ordering {
+        if a.body.depth<b.body.depth {return .Less}
+        if a.body.depth>b.body.depth {return .Greater}
+        let actor=std.bytes.cmp(std.bytes.of_str(a.body.actor),std.bytes.of_str(b.body.actor))
+        if actor!=.Equal {return actor}
+        if a.body.epoch<b.body.epoch {return .Less}
+        if a.body.epoch>b.body.epoch {return .Greater}
+        if a.body.seq<b.body.seq {.Less}else if a.body.seq>b.body.seq {.Greater}else{.Equal}
+    })
+    let winners:Vec<CellWinner>=[];let retired:Vec<u64>=[];let used:Vec<u64>=[]
+    for c in checked {
+        let b=c.body
+        if has_u64(used.view_of(),b.token) {continue}
+        used.push(b.token)
+        let .Some(i)=cell_index(winners,b.cell) else {
+            if b.prior=="" {winners.push(CellWinner{cell:b.cell,claim:c.clone(),id:claim_id(c)})}
+            else{retired.push(b.token)}
+            continue
+        }
+        let prior=winners[i]
+        let allowed=b.prior==prior.id && b.depth==prior.claim.body.depth+1 && b.prior_epoch>=prior.claim.body.epoch &&
+            (if b.release_kind==1 {b.leave is .Some(l) && l.body.actor==prior.claim.body.actor}else{b.release_kind==2})
+        if allowed {retired.push(prior.claim.body.token);winners[i]=CellWinner{cell:b.cell,claim:c.clone(),id:claim_id(c)}}
+        else{retired.push(b.token)}
+    }
+    if winners.len()+retired.len()!=used.len() || used.len()>tokens.len() {return .None}
+    retired.sort();used.sort()
+    let digest=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${std.json.encode(winners)}|${std.json.encode(retired)}|${std.json.encode(used)}")))
+    .Some(Overlay{winners:move winners,retired:move retired,used:move used,digest})
+}
+priv fn plan_overlay(o:Overlay,leases:Vec<Lease>,tokens:[vloodx.chunks.ActorHeld],seed:[u8;32],scope_id:str,cell:OverlayCell,id:u64,seq:u64,now:u64)->Option<Claim> {
+    let owner=std.enc.hex_32(std.crypto.ed25519_public(seed))
+    let .Some(l)=lease_find(leases,owner) else {return .None}
+    if !lease_active(leases[l],now) || overlay_owner(o,leases,cell,now)!="" || has_u64(o.used.view_of(),id) {return .None}
+    let .Some(t)=token_index(tokens,id) else {return .None}
+    if tokens[t].owner!=owner {return .None}
+    let prior="";let depth=1u64;let reason=0u8;let prior_epoch=0u64;let leave:Option<LeaseEvent>=.None
+    if cell_index(o.winners,cell) is .Some(i) {
+        let old=o.winners[i]
+        let .Some(old_lease)=lease_find(leases,old.claim.body.actor) else {return .None}
+        if lease_active(leases[old_lease],now) {return .None}
+        prior=old.id.clone();depth=old.claim.body.depth+1;prior_epoch=leases[old_lease].epoch
+        reason=if leases[old_lease].left {1}else{2}
+        if reason==1 {leave=leases[old_lease].proof.clone()}
+    }
+    let b=ClaimBody{domain:"tidefall-construction-claim-v1",scope_id:scope_id.clone(),actor:owner,epoch:leases[l].epoch,seq,cell,token:id,
+        material:tokens[t].material,prior,depth,release_kind:reason,prior_epoch,leave:move leave}
+    .Some(sign_claim(seed,move b))
+}
+priv fn my_tokens(tokens:[vloodx.chunks.ActorHeld],key:str)->Vec<u64> {
+    let out:Vec<u64>=[];for t in tokens {if t.owner==key {out.push(t.id)}};out.sort();out
+}
+priv fn overlay_cell(s:vloodx.chunks.EarthRegion,x:u64,y:u64)->Option<OverlayCell> {
+    let .Some(top)=vloodx.chunks.earth_region_top(s,x,y) else {return .None}
+    if top>=63 {return .None}
+    .Some(OverlayCell{x,y,z:top+1})
+}
+priv fn overlay_test()->Option<OverlayReceipt> {
+    let g=vloodx.chunks.actor_square_grid();let world="tidefall-synthetic-square-v1"
+    let .Some(pack)=vloodx.chunks.earth_grid_hash(g) else {return .None}
+    let scope_id="$world|$pack|0|0"
+    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let .Some(base)=vloodx.chunks.earth_region_new(g,a) else {return .None}
+    let seeds=[seed(41),seed(42),seed(43)]
+    let members:Vec<str>=[];let events:Vec<vloodx.chunks.ActorSignedEvent>=[]
+    for i in 0..3 {
+        members.push(std.enc.hex_32(std.crypto.ed25519_public(seeds[i])))
+        for j in 0..3 {
+            let .Some(e)=actor_event(base,seeds[i],world,pack,a,j+1,3+i*4+j,3) else {return .None}
+            events.push(move e)
+        }
+    }
+    let .Some(trial)=vloodx.chunks.actor_trial(g,world,pack,a,members.view_of(),events.view_of()) else {return .None}
+    let tokens=trial.held.clone()
+    if tokens.len()!=9 {return .None}
+    let ta=my_tokens(tokens.view_of(),members[0]);let tb=my_tokens(tokens.view_of(),members[1]);let tc=my_tokens(tokens.view_of(),members[2])
+    let .Some(c1)=overlay_cell(trial.patch,5,8) else {return .None}
+    let .Some(c2)=overlay_cell(trial.patch,6,8) else {return .None}
+    let .Some(c3)=overlay_cell(trial.patch,7,8) else {return .None}
+    let leases:Vec<Lease>=[]
+    for i in 0..3 {if !lease_apply(mut leases,lease_sign(seeds[i],scope_id,1,1,1),scope_id,100) {return .None}}
+    let .Some(empty)=replay_overlay([],tokens.view_of(),scope_id) else {return .None}
+    let .Some(a1)=plan_overlay(empty,leases,tokens.view_of(),seeds[0],scope_id,c1,ta[0],1,100) else {return .None}
+    let .Some(a2)=plan_overlay(empty,leases,tokens.view_of(),seeds[0],scope_id,c2,ta[1],2,100) else {return .None}
+    let .Some(built)=replay_overlay([a1.clone(),a2.clone()],tokens.view_of(),scope_id) else {return .None}
+    if overlay_owner(built,leases,c1,100)!=members[0] || plan_overlay(built,leases,tokens.view_of(),seeds[1],scope_id,c1,tb[0],1,100).is_some() {return .None}
+    if !lease_apply(mut leases,lease_sign(seeds[0],scope_id,1,2,3),scope_id,110) || overlay_owner(built,leases,c1,110)!="" {return .None}
+    let .Some(b1)=plan_overlay(built,leases,tokens.view_of(),seeds[1],scope_id,c1,tb[0],1,110) else {return .None}
+    let .Some(rebuilt)=replay_overlay([b1.clone(),a2.clone(),a1.clone()],tokens.view_of(),scope_id) else {return .None}
+    if !lease_apply(mut leases,lease_sign(seeds[0],scope_id,2,1,1),scope_id,120) ||
+       overlay_owner(rebuilt,leases,c1,120)!=members[1] || overlay_owner(rebuilt,leases,c2,120)!=members[0] ||
+       !has_u64(rebuilt.retired.view_of(),ta[0]) || lease_apply(mut leases,lease_sign(seeds[0],scope_id,1,3,2),scope_id,121) {return .None}
+    // A crashes; B/C remain present by authenticated fresh heartbeats.
+    let later=LEASE_NS+121
+    if lease_active(leases[0],later) || lease_apply(mut leases,lease_sign(seeds[0],scope_id,2,2,2),scope_id,later) {return .None}
+    if !lease_apply(mut leases,lease_sign(seeds[1],scope_id,2,1,1),scope_id,later) ||
+       !lease_apply(mut leases,lease_sign(seeds[2],scope_id,2,1,1),scope_id,later) {return .None}
+    let .Some(b2)=plan_overlay(rebuilt,leases,tokens.view_of(),seeds[1],scope_id,c2,tb[1],2,later) else {return .None}
+    let .Some(c2claim)=plan_overlay(rebuilt,leases,tokens.view_of(),seeds[2],scope_id,c2,tc[0],1,later) else {return .None}
+    let .Some(merged)=replay_overlay([a1.clone(),a2.clone(),b1.clone(),b2.clone(),c2claim.clone()],tokens.view_of(),scope_id) else {return .None}
+    let .Some(reverse)=replay_overlay([c2claim.clone(),b2.clone(),b1.clone(),a2.clone(),a1.clone()],tokens.view_of(),scope_id) else {return .None}
+    if merged.digest!=reverse.digest || !has_u64(merged.retired.view_of(),ta[1]) || merged.winners.len()!=2 {return .None}
+    if !lease_apply(mut leases,lease_sign(seeds[0],scope_id,3,1,1),scope_id,later+1) || overlay_owner(merged,leases,c2,later+1)==members[0] {return .None}
+    // Concurrent root claims from partitioned views: one winner, one retired.
+    let .Some(a3)=plan_overlay(merged,leases,tokens.view_of(),seeds[0],scope_id,c3,ta[2],1,later+1) else {return .None}
+    let .Some(c3claim)=plan_overlay(merged,leases,tokens.view_of(),seeds[2],scope_id,c3,tc[1],2,later+1) else {return .None}
+    let claims=[a1,a2,b1,b2,c2claim,a3.clone(),c3claim.clone()]
+    let .Some(final)=replay_overlay(claims,tokens.view_of(),scope_id) else {return .None}
+    let reverse_claims=[claims[6].clone(),claims[5].clone(),claims[4].clone(),claims[3].clone(),claims[2].clone(),claims[1].clone(),claims[0].clone(),a3.clone()]
+    let .Some(final_again)=replay_overlay(reverse_claims,tokens.view_of(),scope_id) else {return .None}
+    if final.digest!=final_again.digest || final.winners.len()!=3 || final.retired.len()!=4 || final.used.len()!=7 {return .None}
+    let altered=a3.body.clone();altered.cell=c2
+    let fork=sign_claim(seeds[0],move altered)
+    if replay_overlay([a3,fork],tokens.view_of(),scope_id).is_some() {return .None}
+    .Some(OverlayReceipt{graceful_leave:true,crash_expiry:true,reconnect_untouched:true,rebuild_overlap_permanent:true,
+       partition_converged:true,simultaneous_conflict_converged:true,replay_rejected:true,fork_rejected:true,
+       tokens:tokens.len(),active_or_dormant:final.winners.len(),retired:final.retired.len(),unspent:tokens.len()-final.used.len()})
+}
+priv fn overlay_run()->u8 needs {std.sys.Stdio} {
+    let .Some(receipt)=overlay_test() else {return 95}
+    std.sys.Stdio.write_out("${std.json.encode(receipt)}\n") ?? ();0
+}

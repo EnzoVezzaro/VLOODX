@@ -23,7 +23,7 @@ This starts a new world with the native particle basin and physical contact-limi
 
 ## The Living Isles
 
-Open World starts one seeded Vloodx session. Load Game restores that session from
+Local Isles starts one seeded Vloodx session. Load Game restores that session from
 `~/.tidefall-trail-v1.save`. Escape pauses, Resume returns to play and Save Game
 writes the current expedition. Saving is manual. Replaying the intro advances
 no physics. Earlier trail saves retain their original terrain and edits. They
@@ -55,6 +55,17 @@ the journal, whose cold pages consume memory as exploration proceeds.
 The native 480 × 270 visibility pass feeds a 960 × 540 logical display. The window can be resized or enter native fullscreen, with aspect-preserving letterboxing and pointer coordinates mapped back to the same game canvas. The fullscreen shortcut pauses an active expedition without changing camera or physics. Cached
 pixels require an unchanged camera and world revision. Region switches
 invalidate them. Surface colour can change without rerunning visibility.
+
+## Earth automatic encounters (development pilot)
+
+The primary title action opens Earth NYC; Earth DR selects the other measured region. Native Blood discovery starts automatically with Earth and does not require an invitation. Two players on the same trusted private IPv4 network who walk within 16 m of each other in the same terrain chart can see authenticated avatars. The nearby display is explicitly presence only: the independently saved edits and inventory are not reconciled by this automatic path. Settings/Controls → Peers → N turns it off. Apple’s local-network permission may be requested on first use; denying it leaves your own game available offline. Public Internet rendezvous, NAT traversal, continuous geography, general material synchronization and real-device tests remain separate gates. The older explicit dry-root two-player edit pilot is documented in [Earth Peers](../../../docs/TIDEFALL-EARTH-PEERS.md).
+
+The Cloud native two-process test uses fresh profile directories with no pre-arranged identity, address or pair file. It checks ordinary gameplay movement, actual sign/verify and socket I/O, avatar pixels, exact independent save bytes and expiry after the other process exits. To build and repeat it:
+
+```sh
+TIDEFALL_EARTH_DISCOVERY=1 ./desktop/headless.sh /tmp/tidefall-discovery
+python3 desktop/headless/earth_discovery.py /tmp/tidefall-discovery/tidefall-replay ../../data/earth/manhattan/earth-grid.json /tmp/tidefall-discovery-receipts
+```
 
 ## Agents (experimental)
 

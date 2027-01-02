@@ -1,0 +1,139 @@
+namespace vloodx.chunks
+
+// Experimental generalized native actor ledger, compiled only into WAN
+// benchmark staging. Reuses earth_transfer_apply, not a new physics model.
+pub const ACTOR_FIXTURE_MAX:u64=512
+pub const ACTOR_FIXTURE_EVENTS:u64=8192
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ActorEventBody {
+    pub domain:str,pub world:str,pub pack:str,pub address:EarthRegionAddress,
+    pub actor:str,pub seq:u64,pub kind:u8,pub x:u64,pub y:u64,pub z:u64,
+    pub id:u64,pub material:u8,pub pose:EarthEventPose
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ActorSignedEvent {pub body:ActorEventBody,pub signature:str}
+@derive(std.Json,std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct ActorHeld {pub id:u64,pub owner:str,pub material:u8}
+pub struct ActorTrial {
+    pub patch:EarthRegion,pub events:Vec<ActorSignedEvent>,pub receipts:Vec<bool>,pub held:Vec<ActorHeld>
+}
+pub struct ActorCertified {
+    pub checkpoint:str,pub digest:str,pub events:Vec<ActorSignedEvent>,pub receipts:Vec<bool>,pub held:Vec<ActorHeld>,pub total:u64
+}
+pub fn actor_key(raw:str)->Option<[u8;32]> {
+    if std.bytes.of_str(raw).len()!=64 {return .None}
+    let .Ok(b)=try std.enc.hex_decode_vec(raw) else {return .None}
+    if b.len()!=32 {return .None}
+    let key=[0u8;32];for i in 0..32 {key[i]=b[i]}
+    if std.enc.hex_32(key)!=raw {return .None}
+    .Some(key)
+}
+pub fn actor_signature(key:[u8;32],raw:str)->str {
+    let sig=std.crypto.ed25519_sign_bytes(key,std.bytes.of_str(raw))
+    let b=std.bytes.Bytes.with_capacity(64);for c in sig {b.push_byte(c)}
+    let out=std.bytes.Bytes.into_vec(move b)
+    std.enc.base64_str(out.view_of(),std.enc.Base64.Standard)
+}
+pub fn actor_verify_signature(key:str,raw:str,sig:str)->bool {
+    let .Some(k)=actor_key(key) else {return false}
+    if std.bytes.of_str(sig).len()!=88 {return false}
+    let .Ok(bytes)=try std.enc.base64_decode_vec(std.bytes.of_str(sig),std.enc.Base64.Standard) else {return false}
+    if bytes.len()!=64 || std.enc.base64_str(bytes.view_of(),std.enc.Base64.Standard)!=sig {return false}
+    std.crypto.ed25519_verify_bytes(k,std.bytes.of_str(raw),bytes.view_of())==.Valid
+}
+priv fn actor_transfer(b:ActorEventBody,dense:u64)->EarthTransfer {
+    EarthTransfer{actor:dense,seq:b.seq,kind:b.kind,x:b.x,y:b.y,z:b.z,id:b.id,material:b.material}
+}
+priv fn actor_body_valid(b:ActorEventBody,world:str,pack:str,a:EarthRegionAddress)->bool {
+    if b.domain!="tidefall-earth-actor-event-v1" || b.world!=world || b.pack!=pack || b.address!=a || actor_key(b.actor).is_none() {return false}
+    if district_slab_world(world) {return district_slab_event_valid(b)}
+    // Validate the same native shape and physical reach as legacy event
+    // authentication; actor 0 here is only a structural validation shim.
+    earth_event_valid(EarthEventBody{domain:"tidefall-earth-inventory-event-v1",pack:pack.clone(),address:a,event:actor_transfer(b,0),pose:b.pose})
+}
+pub fn actor_event_sign(seed:[u8;32],world:str,pack:str,a:EarthRegionAddress,move t:EarthTransfer,pose:EarthEventPose)->Option<ActorSignedEvent> {
+    let b=ActorEventBody{domain:"tidefall-earth-actor-event-v1",world:world.clone(),pack:pack.clone(),address:a,
+        actor:std.enc.hex_32(std.crypto.ed25519_public(seed)),seq:t.seq,kind:t.kind,x:t.x,y:t.y,z:t.z,id:t.id,material:t.material,pose}
+    if !actor_body_valid(b,world,pack,a) {return .None}
+    let signature=actor_signature(seed,std.json.encode(b))
+    .Some(ActorSignedEvent{body:move b,signature})
+}
+pub fn actor_event_verify(e:ActorSignedEvent,world:str,pack:str,a:EarthRegionAddress)->bool {
+    actor_body_valid(e.body,world,pack,a) && actor_verify_signature(e.body.actor,std.json.encode(e.body),e.signature)
+}
+pub fn actor_trial(g:EarthGrid,world:str,pack:str,a:EarthRegionAddress,members:[str],events:[ActorSignedEvent])->Option<ActorTrial> {
+    if members.len()==0 || members.len()>ACTOR_FIXTURE_MAX || events.len()>ACTOR_FIXTURE_EVENTS || district_slab_world(world) || earth_grid_hash(g)!=.Some(pack.clone()) {return .None}
+    let .Some(p)=earth_region_new(g,a) else {return .None}
+    actor_trial_region(move p,world,pack,a,members,events)
+}
+priv fn actor_trial_region(move p:EarthRegion,world:str,pack:str,a:EarthRegionAddress,members:[str],events:[ActorSignedEvent])->Option<ActorTrial> {
+    if members.len()==0 || members.len()>ACTOR_FIXTURE_MAX || events.len()>ACTOR_FIXTURE_EVENTS || p.grid_hash!=pack || p.address!=a {return .None}
+    let actors:Vec<str>=[]
+    for member in members {if actor_key(member).is_none() {return .None};actors.push(member.clone())}
+    actors.sort()
+    let lookup:Map<str,u64>=Map.new()
+    for i in 0..actors.len() {
+        if i>0 && actors[i]==actors[i-1] {return .None}
+        lookup.insert(actors[i].clone(),i)
+    }
+    let index:Map<u64,ActorSignedEvent>=Map.new()
+    for e in events {
+        let .Some(i)=lookup.lookup(e.body.actor) else {return .None}
+        if !actor_event_verify(e,world,pack,a) {return .None}
+        let k=e.body.seq*ACTOR_FIXTURE_MAX+i
+        if index.get_view(k) is .Some(prior) {if std.json.encode(prior)!=std.json.encode(e) {return .None}}
+        else {index.insert(k,e.clone())}
+    }
+    let keys=index.keys();keys.sort()
+    let cursors:Vec<u64>=Vec.filled(actors.len(),1u64)
+    let ordered:Vec<ActorSignedEvent>=[]
+    let before=p.session.world.occupied
+    let held:Vec<EarthHeld>=[];let receipts:Vec<bool>=[]
+    for k in keys {
+        let .Some(e)=index.lookup(k) else {return .None}
+        let i=k%ACTOR_FIXTURE_MAX
+        if e.body.seq!=cursors[i] {return .None}
+        cursors[i]+=1
+        receipts.push(earth_transfer_apply(mut p,mut held,actor_transfer(e.body,i)))
+        ordered.push(move e)
+    }
+    if p.session.world.occupied+held.len()!=before {return .None}
+    let stable:Vec<ActorHeld>=[]
+    for h in held {stable.push(ActorHeld{id:h.id,owner:actors[h.actor].clone(),material:h.material})}
+    .Some(ActorTrial{patch:move p,events:move ordered,receipts:move receipts,held:move stable})
+}
+// Only worker-side certification; caller owns a fully validated unpublished
+// trial. Persistent ownership uses the actual public key, not dense ranks.
+pub fn actor_certify(move trial:ActorTrial)->Option<ActorCertified> {
+    let .Some(cp)=seeded_session_save(trial.patch.session) else {return .None}
+    let hash=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(cp)))
+    let digest=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$hash|${std.json.encode(trial.events)}|${std.json.encode(trial.receipts)}|${std.json.encode(trial.held)}")))
+    let n=trial.patch.session.world.occupied+trial.held.len()
+    .Some(ActorCertified{checkpoint:move cp,digest,events:move trial.events,receipts:move trial.receipts,held:move trial.held,total:n})
+}
+// Explicit synthetic stylized square, no map or structures copied from NYC.
+// Coordinates anchor the fixture near Times Square but elevations are fake.
+pub fn actor_square_grid()->EarthGrid {
+    let g=earth_grid_fixture()
+    g.anchor=vloodx.earth.GeoPoint{lat_deg:40.758,lon_deg:-73.9855,height_m:0.0}
+    g.source="Synthetic stylized virtual square (not a geospatial survey)"
+    g.source_sha256=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("tidefall-square-fixture-v1")))
+    g
+}
+
+// Verify both histories from the chart before admitting a signed regional edit.
+// No untrusted cell values or remote world snapshots cross this boundary.
+pub fn actor_trial_commit(mut session:SeededSession,a:EarthRegionAddress,world:str,pack:str,members:[str],old:[ActorSignedEvent],next:[ActorSignedEvent],players:[SeededPlayerState])->bool {
+    for e in old {
+        let found=false
+        for n in next {if std.json.encode(e)==std.json.encode(n) {found=true;break}}
+        if !found {return false}
+    }
+    let .Some(grid)=seeded_earth_grid(session) else {return false}
+    let .Some(before)=actor_trial(grid,world,pack,a,members,old) else {return false}
+    let .Some(after)=actor_trial(grid,world,pack,a,members,next) else {return false}
+    earth_regional_trial_commit(mut session,a,before.patch,after.patch,before.held.len(),after.held.len(),players)
+}

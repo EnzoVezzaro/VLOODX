@@ -1,0 +1,79 @@
+namespace isles
+
+@derive(std.Json)
+priv struct ConstructionReceipt {
+    pack:str,source:u64,material:u8,region_x:i64,region_y:i64,stock_after:u32,
+    occupied_pixels:u64,dormant_pixels:u64,reconnected_pixels:u64,
+    active_collision:bool,dormant_collision:bool,reconnected_collision:bool,
+    native_terrain_unchanged:bool,legacy_save_guard:bool,token_accounted:bool
+}
+priv fn projection_pixels(words:[u64])->u64 {
+    let n=0u64;for i in 0..129600 {if words[i*5+1]>=CONSTRUCTION_PICK_BASE && words[i*5+1]<CONSTRUCTION_PICK_BASE+0x100000000 {n+=1}};n
+}
+priv fn construction_replay()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.tasks.Tasks} {
+    let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
+    let .Some(grid)=vloodx.chunks.earth_grid_load(raw) else {return 1}
+    let .Some(pack)=vloodx.chunks.earth_grid_hash(grid) else {return 2}
+    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500}
+    let .Some(patch)=vloodx.chunks.earth_region_new(grid,a) else {return 3}
+    let .Some(p)=vloodx.chunks.earth_presence_new(patch,0,10,10) else {return 4}
+    let .Some(g)=begin_earth_at(raw,a.base_height_mm) else {return 5}
+    let .Some((ox,oy))=vloodx.chunks.seeded_earth_region_offset(g.wild.session,a) else {return 6}
+    if !stream(mut g.wild,window(ox/16,oy/16,0)) {return 7}
+    g.wild.body=p.position;g.wild.body.x+=ox.to_f64()*0.5;g.wild.body.y+=oy.to_f64()*0.5
+    let seed=[77u8;32]
+    if !construction_begin(mut g,seed,a,100) {return 8}
+    let .Some(event)=vloodx.chunks.earth_collect_plan(patch,0,1,13,10) else {return 9}
+    let dx=(event.x+ox).to_f64()*0.5+0.25-g.wild.body.x
+    let dy=(event.y+oy).to_f64()*0.5+0.25-g.wild.body.y
+    let dz=(event.z+1).to_f64()*0.5-0.001-(g.wild.body.z+1.6)
+    g.yaw=std.f64.atan2(dy,dx);g.pitch=std.f64.atan2(dz,(dx*dx+dy*dy).sqrt())
+    let .Some(hit)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return 10}
+    if hit.id!=event.id {return 11}
+    for _ in 0..tidefall.work(hit.material.to_u32(),g.stock[0]).to_u64() {let _=edit(mut g,false)}
+    if !g.harvested || vloodx.chunks.seeded_fragment_stats(g.wild.session).volume_units!=512 ||
+       !collect_fragments(mut g) || g.stock[event.material.to_u64()]!=1 {return 12}
+    let .Some(s)=g.construction else {return 13}
+    if s.events.len()!=1 || s.tokens.len()!=1 || s.tokens[0].id!=event.id {return 14}
+    let target_x=14u64;let target_y=10u64
+    let .Some(top)=vloodx.chunks.earth_region_top(patch,target_x,target_y) else {return 15}
+    let tx=(target_x+ox).to_f64()*0.5+0.25-g.wild.body.x
+    let ty=(target_y+oy).to_f64()*0.5+0.25-g.wild.body.y
+    let tz=(top+1).to_f64()*0.5-0.001-(g.wild.body.z+1.6)
+    g.yaw=std.f64.atan2(ty,tx);g.pitch=std.f64.atan2(tz,(tx*tx+ty*ty).sqrt())
+    let .Some(target)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return 16}
+    if target.x!=target_x+ox || target.y!=target_y+oy || target.z!=top || target.nz!=1.0 {return 17}
+    let .Some(before)=vloodx.chunks.seeded_session_save(g.wild.session) else {return 18}
+    if !edit(mut g,true) || g.stock[event.material.to_u64()]!=0 {return 19}
+    let .Some(active)=g.construction else {return 20}
+    if active.active.len()!=1 || vloodx.chunks.construction_account(active.overlay)!=(1u64,0u64,1u64) ||
+       active.active[0].token!=event.id || active.active[0].material!=event.material {return 21}
+    // The same player body contact used by the movement integration must
+    // reject an occupied cell. Actual ordinary placement left native terrain air.
+    let mutating_body=g.wild.body
+    mutating_body.x=(target_x+ox).to_f64()*0.5+0.25;mutating_body.y=(target_y+oy).to_f64()*0.5+0.25
+    mutating_body.z=(top+1).to_f64()*0.5+0.10
+    if !construction_cell_overlap(active,mutating_body) {return 22}
+    let scope_id=active.scope_id.clone()
+    let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+    if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"construction-active-native.ppm") {return 23}
+    let visible=projection_pixels(words)
+    if visible<10 {return 24}
+    if !construction_presence(mut g,vloodx.chunks.construction_lease_sign(seed,scope_id,1,2,3),110) {return 25}
+    let .Some(dormant)=g.construction else {return 26}
+    if dormant.active.len()!=0 || construction_cell_overlap(dormant,mutating_body) {return 27}
+    if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"construction-dormant-native.ppm") {return 28}
+    let hidden=projection_pixels(words)
+    if hidden!=0 || !construction_presence(mut g,vloodx.chunks.construction_lease_sign(seed,scope_id,2,1,1),120) {return 29}
+    let .Some(reconnected)=g.construction else {return 30}
+    if reconnected.active.len()!=1 || !construction_cell_overlap(reconnected,mutating_body) ||
+       !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"construction-reconnected-native.ppm") {return 31}
+    let again=projection_pixels(words)
+    if again!=visible || vloodx.chunks.seeded_session_save(g.wild.session)!=.Some(before.clone()) || encode_game(g).is_some() ||
+       g.stock[event.material.to_u64()]!=0 {return 32}
+    std.sys.Stdio.write_out("${std.json.encode(ConstructionReceipt{pack:pack.clone(),source:event.id,material:event.material,region_x:a.east_mm,region_y:a.north_mm,
+        stock_after:g.stock[event.material.to_u64()],occupied_pixels:visible,dormant_pixels:hidden,reconnected_pixels:again,
+        active_collision:true,dormant_collision:false,reconnected_collision:true,native_terrain_unchanged:true,legacy_save_guard:true,token_accounted:true})}\n") ?? ()
+    0
+}
+pub fn main()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env} {provide {std.tasks.PoolTasks} {construction_replay()}}

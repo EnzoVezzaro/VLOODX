@@ -1,0 +1,189 @@
+namespace vloodx.chunks
+
+// Peer-owned, in-memory region address directory. This holds no terrain,
+// inventory, chat, account record or world authority. A client may bootstrap
+// from any reachable peer; other peers need not trust its claimed identity
+// until a reciprocal challenge succeeds. No implicit public listener.
+pub const EARTH_ROUTE_MAX:u64=512
+pub const EARTH_ROUTE_REPLY_MAX:u64=8
+priv const ROUTE_TTL:u64=3000000000
+priv struct EarthRouteSeen {ad:EarthInterest,seen:u64}
+priv struct EarthRouteRank {ad:EarthInterest,rank:str}
+pub struct EarthRouteTable {world:str,records:Vec<EarthRouteSeen>=[]}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthRouteQueryBody {pub domain:str,pub world:str,pub pack:str,pub address:EarthRegionAddress,pub actor:str,pub nonce:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthRouteQuery {pub body:EarthRouteQueryBody,pub signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthRouteReplyBody {pub domain:str,pub world:str,pub pack:str,pub address:EarthRegionAddress,pub actor:str,pub recipient:str,pub nonce:str,pub addresses:Vec<EarthInterest>}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthRouteReply {pub body:EarthRouteReplyBody,pub signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthRouteRegistrationBody {pub domain:str,pub ad:EarthInterest,pub query:EarthRouteQuery}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthRouteRegistration {pub body:EarthRouteRegistrationBody,pub signature:str}
+pub fn earth_route_new(world:str)->EarthRouteTable {EarthRouteTable{world:world.clone()}}
+priv fn earth_route_scope(world:str,pack:str,a:EarthRegionAddress)->bool {
+    std.bytes.of_str(world).len()>0 && std.bytes.of_str(world).len()<=128 && actor_key(pack).is_some() &&
+    a.east_mm%16000==0 && a.north_mm%16000==0 && a.base_height_mm%500==0 &&
+    a.east_mm>= -1000000000 && a.east_mm<=1000000000 && a.north_mm>= -1000000000 && a.north_mm<=1000000000 &&
+    a.base_height_mm>= -12000000 && a.base_height_mm<=10000000
+}
+priv fn earth_route_ad_valid(world:str,ad:EarthInterest)->bool {
+    let b=ad.body
+    b.world==world && earth_route_scope(b.world,b.pack,b.address) && earth_interest_valid(earth_interest_table(world,b.pack,b.address),ad)
+}
+// Records keyed by actor, not region: moving to another virtual region
+// replaces old location with increasing signed epoch/seq. Expired slots
+// retain watermarks until capacity forces authenticated recycling. A router
+// caches a bounded local shard, never the world-wide membership truth.
+priv fn earth_route_admit_verified(mut t:EarthRouteTable,ad:EarthInterest,now:u64)->bool {
+    if !earth_route_ad_valid(t.world,ad) {return false}
+    let b=ad.body
+    for i in 0..t.records.len() {
+        let q=t.records[i]
+        if q.ad.body.actor==b.actor {
+            if now<q.seen || b.epoch<q.ad.body.epoch || (b.epoch==q.ad.body.epoch && b.seq<=q.ad.body.seq) {return false}
+            t.records[i]=EarthRouteSeen{ad:ad.clone(),seen:now};return true
+        }
+    }
+    if t.records.len()>=EARTH_ROUTE_MAX {
+        // Only a newly authenticated one-use challenge reaches here. An
+        // expired identity's watermark may be recycled; replaying its old
+        // packet cannot authenticate against a different fresh challenge.
+        let expired:Option<u64>=.None
+        for i in 0..t.records.len() {
+            let q=t.records[i]
+            if now>=q.seen && now-q.seen>=ROUTE_TTL {
+                if expired.is_none() {expired=.Some(i)}else if expired is .Some(j) {if q.seen<t.records[j].seen {expired=.Some(i)}}
+            }
+        }
+        let .Some(i)=expired else {return false}
+        t.records[i]=EarthRouteSeen{ad:ad.clone(),seen:now};return true
+    }
+    t.records.push(EarthRouteSeen{ad:ad.clone(),seen:now});true
+}
+pub fn earth_route_query(seed:[u8;32],world:str,pack:str,a:EarthRegionAddress,nonce:str)->Option<EarthRouteQuery> {
+    if !earth_route_scope(world,pack,a) || actor_key(nonce).is_none() {return .None}
+    let body=EarthRouteQueryBody{domain:"tidefall-earth-route-query-v1",world:world.clone(),pack:pack.clone(),address:a,actor:std.enc.hex_32(std.crypto.ed25519_public(seed)),nonce:nonce.clone()}
+    .Some(EarthRouteQuery{body:body.clone(),signature:actor_signature(seed,std.json.encode(body))})
+}
+// Local self registration cannot be supplied by a remote actor.
+pub fn earth_route_self_admit(mut t:EarthRouteTable,seed:[u8;32],pack:str,a:EarthRegionAddress,epoch:u64,seq:u64,endpoint:str,now:u64)->bool {
+    let ad=earth_interest_sign(seed,t.world,pack,a,epoch,seq,endpoint)
+    earth_route_admit_verified(mut t,ad,now)
+}
+pub fn earth_route_registration(seed:[u8;32],ad:EarthInterest,q:EarthRouteQuery)->Option<EarthRouteRegistration> {
+    let actor=std.enc.hex_32(std.crypto.ed25519_public(seed))
+    if ad.body.actor!=actor || q.body.actor!=actor || ad.body.world!=q.body.world || ad.body.pack!=q.body.pack || ad.body.address!=q.body.address {return .None}
+    let b=EarthRouteRegistrationBody{domain:"tidefall-earth-route-register-v2",ad:ad.clone(),query:q.clone()}
+    .Some(EarthRouteRegistration{body:b.clone(),signature:actor_signature(seed,std.json.encode(b))})
+}
+// The network caller generates an unpredictable fresh nonce per connection
+// and consumes it exactly once; unsigned relayed advertisements never renew
+// a router record. Registration proof binds the precise endpoint and query.
+pub fn earth_route_register(mut t:EarthRouteTable,r:EarthRouteRegistration,nonce:str,now:u64)->bool {
+    let b=r.body;let ad=b.ad;let q=b.query.body
+    if b.domain!="tidefall-earth-route-register-v2" || q.domain!="tidefall-earth-route-query-v1" || q.nonce!=nonce || actor_key(nonce).is_none() ||
+        q.world!=t.world || q.actor!=ad.body.actor || q.world!=ad.body.world || q.pack!=ad.body.pack || q.address!=ad.body.address ||
+        !actor_verify_signature(q.actor,std.json.encode(q),b.query.signature) || !actor_verify_signature(q.actor,std.json.encode(b),r.signature) {return false}
+    earth_route_admit_verified(mut t,ad,now)
+}
+pub fn earth_route_answer(t:EarthRouteTable,seed:[u8;32],q:EarthRouteQuery,nonce:str,now:u64)->Option<EarthRouteReply> {
+    let b=q.body
+    if b.domain!="tidefall-earth-route-query-v1" || b.world!=t.world || !earth_route_scope(b.world,b.pack,b.address) ||
+       b.nonce!=nonce || actor_key(nonce).is_none() || !actor_verify_signature(b.actor,std.json.encode(b),q.signature) {return .None}
+    let ads:Vec<EarthRouteRank>=[]
+    for r in t.records {
+        let a=r.ad.body
+        if now>=r.seen && now-r.seen<ROUTE_TTL && a.actor!=b.actor && a.pack==b.pack && a.address==b.address {
+            let rank=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${b.actor}|${b.nonce}|${a.actor}")))
+            ads.push(EarthRouteRank{ad:r.ad.clone(),rank})
+        }
+    }
+    ads.sort_by(|x:EarthRouteRank,y:EarthRouteRank|->std.Ordering {std.bytes.cmp(std.bytes.of_str(x.rank),std.bytes.of_str(y.rank))})
+    let out:Vec<EarthInterest>=[]
+    for i in 0..std.num.min(ads.len(),EARTH_ROUTE_REPLY_MAX) {out.push(ads[i].ad.clone())}
+    let body=EarthRouteReplyBody{domain:"tidefall-earth-route-reply-v1",world:b.world.clone(),pack:b.pack.clone(),address:b.address,actor:std.enc.hex_32(std.crypto.ed25519_public(seed)),recipient:b.actor.clone(),nonce:b.nonce.clone(),addresses:move out}
+    .Some(EarthRouteReply{body:body.clone(),signature:actor_signature(seed,std.json.encode(body))})
+}
+pub fn earth_route_accept(r:EarthRouteReply,q:EarthRouteQuery,router:str)->Option<Vec<EarthInterest>> {
+    let b=r.body;let p=q.body
+    if b.domain!="tidefall-earth-route-reply-v1" || b.world!=p.world || b.pack!=p.pack || b.address!=p.address ||
+       b.actor!=router || b.recipient!=p.actor || b.nonce!=p.nonce || b.addresses.len()>EARTH_ROUTE_REPLY_MAX ||
+       !actor_verify_signature(router,std.json.encode(b),r.signature) {return .None}
+    let out:Vec<EarthInterest>=[]
+    for a in b.addresses {
+        if !earth_route_ad_valid(b.world,a) || a.body.actor==p.actor || a.body.pack!=p.pack || a.body.address!=p.address {return .None}
+        for prior in out {if prior.body.actor==a.body.actor {return .None}}
+        out.push(a.clone())
+    }
+    // This is a dial candidate, not a live lease or authenticated endpoint.
+    .Some(move out)
+}
+test "Earth peer bootstrap returns only signed same-region paths and does not revive moved or expired advertisements" {
+    let world="tidefall-route-local-fixture";let pack=std.enc.hex_32([54u8;32]);let wrong=std.enc.hex_32([55u8;32]);let nonce=std.enc.hex_32([88u8;32])
+    let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500};let b=EarthRegionAddress{east_mm:16000,north_mm:0,base_height_mm:10500}
+    let t=earth_route_new(world);let first=[1u8;32];let moved=[2u8;32];let router=[3u8;32];let traveler=[4u8;32]
+    assert earth_route_self_admit(mut t,first,pack,a,1,1,"opaque-A",100)
+    let old=earth_interest_sign(moved,world,pack,a,1,1,"opaque-B")
+    assert earth_route_admit_verified(mut t,old,100)
+    assert earth_route_self_admit(mut t,moved,pack,b,1,2,"opaque-B",101)
+    assert !earth_route_admit_verified(mut t,old,102)
+    assert earth_route_self_admit(mut t,router,wrong,a,1,1,"opaque-other-chart",100)
+    let .Some(q)=earth_route_query(traveler,world,pack,a,nonce) else {assert false;return}
+    let .Some(reply)=earth_route_answer(t,router,q,nonce,102) else {assert false;return}
+    let key=std.enc.hex_32(std.crypto.ed25519_public(router))
+    let .Some(ads)=earth_route_accept(reply,q,key) else {assert false;return}
+    assert ads.len()==1 && ads[0].body.endpoint=="opaque-A"
+    assert earth_route_answer(t,router,q,std.enc.hex_32([99u8;32]),102).is_none()
+    assert earth_route_accept(reply,q,std.enc.hex_32(std.crypto.ed25519_public(first))).is_none()
+    let .Some(empty)=earth_route_answer(t,router,q,nonce,100+ROUTE_TTL) else {assert false;return}
+    assert empty.body.addresses.len()==0
+}
+
+test "Earth route expired historical capacity recycles only through fresh actor proof and rotates bounded replies" {
+    let world="tidefall-fresh-route";let pack=std.enc.hex_32([55u8;32]);let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500}
+    let t=earth_route_new(world);let router=[3u8;32];let traveler=[4u8;32]
+    let first=[0u8;32];let first_nonce=std.enc.hex_32([1u8;32]);let .Some(q)=earth_route_query(first,world,pack,a,first_nonce) else {assert false;return}
+    let .Some(old)=earth_route_registration(first,earth_interest_sign(first,world,pack,a,1,1,"opaque-first"),q) else {assert false;return}
+    assert earth_route_register(mut t,old,first_nonce,0)
+    for i in 1..700 {
+        let key=[0u8;32];key[0]=(i%256).to_u8();key[1]=(i/256).to_u8()
+        let n=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("fresh-$i")))
+        let .Some(q)=earth_route_query(key,world,pack,a,n) else {assert false;return}
+        let .Some(r)=earth_route_registration(key,earth_interest_sign(key,world,pack,a,1,1,"opaque-$i"),q) else {assert false;return}
+        assert earth_route_register(mut t,r,n,i*ROUTE_TTL)
+    }
+    assert t.records.len()==EARTH_ROUTE_MAX
+    let fresh=std.enc.hex_32([2u8;32]);assert !earth_route_register(mut t,old,fresh,700*ROUTE_TTL)
+    // Old caller with the original key may intentionally rejoin with a fresh
+    // signed proof; this is a dial candidate, not an automatic presence lease.
+    let .Some(q2)=earth_route_query(first,world,pack,a,fresh) else {assert false;return}
+    let .Some(r2)=earth_route_registration(first,earth_interest_sign(first,world,pack,a,2,1,"opaque-first-new"),q2) else {assert false;return}
+    assert earth_route_register(mut t,r2,fresh,700*ROUTE_TTL)
+    let f=earth_route_new(world)
+    for i in 0..64 {let seed=[99u8;32];seed[0]=i.to_u8();assert earth_route_self_admit(mut f,seed,pack,a,1,1,"opaque-$i",100)}
+    let seen:Map<str,bool>=Map.new()
+    for i in 0..128 {
+        let nonce=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("fair-$i")))
+        let .Some(q)=earth_route_query(traveler,world,pack,a,nonce) else {assert false;return}
+        let .Some(r)=earth_route_answer(f,router,q,nonce,100) else {assert false;return}
+        assert r.body.addresses.len()==EARTH_ROUTE_REPLY_MAX
+        for ad in r.body.addresses {seen.insert(ad.body.actor.clone(),true)}
+    }
+    assert seen.len()==64
+    let full=earth_route_new(world)
+    for i in 0..EARTH_ROUTE_MAX {
+        let seed=[88u8;32];seed[0]=(i%256).to_u8();seed[1]=(i/256).to_u8()
+        assert earth_route_self_admit(mut full,seed,pack,a,1,1,"opaque-$i",100)
+    }
+    assert !earth_route_self_admit(mut full,[66u8;32],pack,a,1,1,"opaque-full",101)
+    assert earth_route_self_admit(mut full,[66u8;32],pack,a,1,1,"opaque-expired",100+ROUTE_TTL)
+}

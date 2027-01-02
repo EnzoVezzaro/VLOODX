@@ -1,0 +1,165 @@
+namespace isles
+// Ordinary Earth game, ordinary controls, ordinary save file. The district is
+// a prebuilt local QA import; only the one edit below is player work.
+priv fn import_walk(mut g:Game,target:f64)->bool {
+    let keys:[bool;128]=[false;128];keys[13]=true
+    let forward=target>g.wild.body.x
+    g.yaw=if forward {0.0}else{3.141592653589793}
+    for _ in 0..12000 {
+        if (forward && g.wild.body.x>=target) || (!forward && g.wild.body.x<=target) {return true}
+        let before=g.wild.body.x
+        if !tick(mut g,keys,false) {return false}
+        // A real 0.5 m ground step needs the ordinary jump key.
+        keys[49]=g.wild.body.grounded && std.f64.abs(g.wild.body.x-before)<0.002
+    }
+    false
+}
+priv fn import_wait(mut g:Game,ticks:u64)->bool {
+    let keys:[bool;128]=[false;128]
+    for _ in 0..ticks {if !tick(mut g,keys,false) {return false}}
+    true
+}
+priv fn import_frame(mut g:Game,yaw:f64,pitch:f64,name:str)->bool needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio} {
+    g.yaw=yaw;g.pitch=pitch
+    let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+    let t=std.perf.now_ns()
+    if !draw(mut g,mut words,mut pixels) {return false}
+    let draw_ns=std.perf.now_ns()-t
+    std.sys.Stdio.write_out("IMPORT FRAME name=${name} draw_ns=${draw_ns} far_m=${render_camera(g).far_m}\n") ?? ()
+    save_frame(pixels,name)
+}
+// Actual measured chart, ordinary body/camera. Compare every packed
+// RGB/kind/identity/material/metric depth/distance word at the old range,
+// then require every old first hit to stay exact at the longer range.
+priv fn import_frustum_oracle(mut g:Game)->bool needs {std.tasks.Tasks,std.sys.Stdio} {
+    let near=camera(g);let far=render_camera(g)
+    let a=Vec.filled(777600,0u64);let b=Vec.filled(777600,0u64);let c=Vec.filled(777600,0u64)
+    let t=std.perf.now_ns()
+    if vloodx.voxel.seeded_perspective_preview_words_journal_trial(mut g.wild.session,near,g.wild.pages,false,mut a).is_none() {return false}
+    let near_ns=std.perf.now_ns()-t;let t=std.perf.now_ns()
+    if vloodx.voxel.seeded_perspective_preview_words_frustum_trial(mut g.wild.session,near,g.wild.pages,mut b).is_none() {return false}
+    let frustum_near_ns=std.perf.now_ns()-t
+    for i in 0..a.len() {if a[i]!=b[i] {std.sys.Stdio.write_out("IMPORT FRUSTUM near_mismatch_word=${i}\n") ?? ();return false}}
+    let t=std.perf.now_ns()
+    if vloodx.voxel.seeded_perspective_preview_words_frustum_trial(mut g.wild.session,far,g.wild.pages,mut c).is_none() {return false}
+    let far_ns=std.perf.now_ns()-t
+    let old_hits=0u64;let new_hits=0u64;let farthest=0.0
+    for i in 0..129600 {
+        let j=i*6
+        if a[j+1]==1 || a[j+1]==3 {
+            old_hits+=1
+            for k in 0..6 {if a[j+k]!=c[j+k] {std.sys.Stdio.write_out("IMPORT FRUSTUM far_mismatch_pixel=${i} word=${k}\n") ?? ();return false}}
+        }else if c[j+1]==1 || c[j+1]==3 {new_hits+=1}
+        if c[j+1]==1 || c[j+1]==3 {farthest=std.num.max(farthest,std.f64.from_bits(c[j+4]))}
+    }
+    std.sys.Stdio.write_out("IMPORT FRUSTUM near_equal_words=${a.len()} old_hits=${old_hits} new_hits=${new_hits} farthest_m=${farthest} ordinary_ns=${near_ns} sparse_near_ns=${frustum_near_ns} sparse_far_ns=${far_ns}\n") ?? ()
+    old_hits>0 && new_hits>1000 && farthest>near.far_m
+}
+priv fn import_replay()->u8 needs {std.tasks.Tasks,std.sys.Stdio,std.sys.Fs,std.sys.Env} {
+    let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
+    // Select both from the exact ordinary title routing, not an
+    // environment flag, and use the same open/recover path as the app.
+    let .Some(plain_row)=hover_menu(100.0,home_entry_y(7).to_f64()+10.0,false) else {return 42}
+    let .Some(city_row)=hover_menu(100.0,home_entry_y(8).to_f64()+10.0,false) else {return 43}
+    let .Some(plain_route)=destination(plain_row,false) else {return 44}
+    let .Some(city_route)=destination(city_row,false) else {return 45}
+    if earth_destination_slot(plain_route)!=.Some(3u64) || earth_destination_slot(city_route)!=.Some(4u64) ||
+       std.sys.Env.var("TIDEFALL_QA_DISTRICT")==.Some("1") {return 46}
+    let .Some(plain)=open_earth_destination(raw,".",plain_route) else {return 1}
+    // The isolated CI output contains a real slot-3 save. Its exact bytes
+    // must survive independently while creating and saving slot 4.
+    if !store(plain,".") {return 50}
+    let plain_save=std.sys.Fs.read_text(earth_save_path(".",3)) ?? ""
+    if plain_save=="" {return 51}
+    let .Some(g)=open_earth_destination(raw,".",city_route) else {return 2}
+    if city_local_only(plain) || !city_local_only(g) {return 47}
+    let .Some(title)=new_title() else {return 48}
+    let title_pixels=Vec.filled(518400,0u32)
+    if !title_screen(mut title,mut title_pixels,300,rail_at(city_row,city_row,true,150000000),"LOCAL CITY / NO SHARED WORLD") ||
+        !save_frame(title_pixels,"earth-import-menu.ppm") {return 49}
+    let .Some(q)=vloodx.chunks.seeded_earth_district(g.wild.session) else {return 3}
+    // Same measured pack and coordinates, separate local save file.
+    if vloodx.chunks.seeded_earth_grid_hash(plain.wild.session)!=vloodx.chunks.seeded_earth_grid_hash(g.wild.session) ||
+        earth_save_slot(plain.wild.session)!=3 || earth_save_slot(g.wild.session)!=4 {return 4}
+    let start=g.wild.body
+    let .Some(geo)=vloodx.chunks.seeded_earth_geo(g.wild.session,start.x,start.y) else {return 5}
+    let edge=q.cell_x.to_f64()*0.5
+    // Outside the entire 32 m graded apron, compare the full starting
+    // column with the ordinary unmodified chart at the same coordinates.
+    if start.x>=edge-vloodx.chunks.EARTH_DISTRICT_APRON.to_f64()*0.5 {return 33}
+    let .Some(grid)=vloodx.chunks.earth_grid_load(raw) else {return 34}
+    let .Some(natural)=vloodx.chunks.earth_world_new(grid,earth_slot_base(3),g.wild.bounds) else {return 35}
+    let nx=(start.x*2.0).floor().to_u64();let ny=(start.y*2.0).floor().to_u64()
+    for z in 0..64 {
+        let .Some(a)=vloodx.chunks.seeded_session_get(natural,nx,ny,z) else {return 36}
+        let .Some(b)=vloodx.chunks.seeded_session_get(g.wild.session,nx,ny,z) else {return 37}
+        if a.id!=b.id || a.material!=b.material {return 38}
+    }
+    let .Some(same_geo)=vloodx.chunks.seeded_earth_geo(natural,start.x,start.y) else {return 39}
+    if same_geo.lat_deg!=geo.lat_deg || same_geo.lon_deg!=geo.lon_deg {return 40}
+    if !import_frame(mut g,0.0,0.06,"earth-import-approach.ppm") {return 6}
+    if !import_walk(mut g,edge+20.0) {return 7}
+    g.yaw=0.0;g.pitch=0.10
+    if !import_frustum_oracle(mut g) {return 41}
+    if !import_frame(mut g,0.0,0.10,"earth-import-inside.ppm") || !import_wait(mut g,60) {return 8}
+    // Mine one imported paving cell with the normal held action.
+    g.yaw=0.0;g.pitch= -0.9
+    let .Some(hit)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return 9}
+    let recipe=vloodx.chunks.seeded_session_recipe(g.wild.session)
+    let lattice=recipe.width*recipe.depth*recipe.height
+    if hit.kind!=1 || hit.x<q.cell_x || hit.id!=(hit.z*recipe.depth+hit.y)*recipe.width+hit.x+1 {return 10}
+    let keys:[bool;128]=[false;128]
+    let mined=false
+    for _ in 0..400 {
+        if !tick(mut g,keys,true) {return 11}
+        if g.harvested {mined=true;break}
+    }
+    if !mined || terrain(g.wild.session,hit.x,hit.y,hit.z)!=0 {return 12}
+    if !import_wait(mut g,120) {return 13}
+    let stock=g.stock[hit.material.to_u64()]
+    let gathered=false
+    for i in 0..60 {
+        g.pitch= -0.6-i.to_f64()*0.012
+        if collect_fragments(mut g) {gathered=true;break}
+    }
+    if !gathered || g.stock[hit.material.to_u64()]!=stock+1 {
+        std.sys.Stdio.write_out("IMPORT COLLECT ${g.notice}\n") ?? ();return 14
+    }
+    // Place that one collected unit beside the route.
+    g.yaw=1.5707963267948966;g.pitch= -0.8
+    let .Some(face)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return 15}
+    if face.kind!=1 || face.nz<=0.0 || !edit(mut g,true) {return 16}
+    let .Some(placed)=vloodx.chunks.seeded_session_get(g.wild.session,face.x,face.y,face.z+1) else {return 17}
+    if placed.material!=hit.material || placed.id<=lattice || g.stock[hit.material.to_u64()]!=stock {return 18}
+    g.pitch=0.0
+    if !import_walk(mut g,edge+60.0) {return 19}
+    if terrain(g.wild.session,hit.x,hit.y,hit.z)!=255 {return 20}
+    if !import_frame(mut g,0.0,0.16,"earth-import-deeper.ppm") {return 21}
+    // The normal writer and loader, under the output directory only.
+    if !store(g,".") {return 22}
+    if (std.sys.Fs.read_text(earth_save_path(".",3)) ?? "")!=plain_save || load_earth_expedition(".",3).is_none() {return 23}
+    let .Some(back)=open_earth_destination(raw,".",city_route) else {return 24}
+    let .Some(save)=encode_game(g) else {return 25}
+    let save_bytes=std.bytes.of_str(save).len()
+    if encode_game(back)!=.Some(save) {return 26}
+    let .Some(kept)=vloodx.chunks.seeded_earth_district(back.wild.session) else {return 27}
+    if kept.probe_sha256!=q.probe_sha256 {return 28}
+    back.pitch=0.0
+    if !import_walk(mut back,edge+23.0) {return 29}
+    let .Some(again)=vloodx.chunks.seeded_session_get(back.wild.session,face.x,face.y,face.z+1) else {return 30}
+    if terrain(back.wild.session,hit.x,hit.y,hit.z)!=0 || again.id!=placed.id || again.material!=placed.material {return 31}
+    if !import_frame(mut back,2.2,-0.45,"earth-import-restored-edit.ppm") {return 32}
+    // A deliberately invalid file in a separate isolated fixture directory
+    // must never be replaced by a new city.
+    try {
+        std.sys.Fs.create_dir_mode("invalid-route",448)?
+        std.sys.Fs.write(earth_save_path("invalid-route",4),std.bytes.of_str("invalid city fixture"))?
+    } catch {std.sys.IoError{..}=>return 52}
+    if open_earth_destination(raw,"invalid-route",city_route).is_some() ||
+       (std.sys.Fs.read_text(earth_save_path("invalid-route",4)) ?? "")!="invalid city fixture" {return 53}
+    std.sys.Stdio.write_out("EARTH IMPORT prebuilt=1 local_menu=1 flag_free=1 slot3_preserved=1 invalid_save_preserved=1 player_edits=2 same_pack=1 untouched_column=1 same_geo=1 signed=0 start=${geo.lat_deg}/${geo.lon_deg} cell_x=${q.cell_x} cell_y=${q.cell_y} street_z=${q.street_z} probe=${q.probe_sha256} walked_out_m=${g.wild.body.x-start.x} pages=${g.wild.pages.len()} save_bytes=${save_bytes} exact_save=1 edit_restored=1\n") ?? ()
+    0
+}
+pub fn main()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env} {
+    provide {std.tasks.PoolTasks} {import_replay()}
+}

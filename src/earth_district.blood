@@ -1,0 +1,213 @@
+namespace vloodx.chunks
+
+// A compact import record inside an ordinary Earth chart. It names one
+// versioned authored recipe, its seed and its fixed global chart cells. Chunks
+// are regenerated independently through the normal genesis page path; edits
+// live in ordinary cells, packets and checkpoints. The measured grid and its
+// hash are untouched, so this is an overlay on the same base pack.
+//
+// This record is NOT signed and is not a shared-world claim. It is an
+// owner-authorized local QA import of prebuilt fictional matter.
+pub const EARTH_DISTRICT_VERSION:u64=1
+// Ground is graded over this many cells outside the footprint, one 0.5 m step
+// for each 2 m, so the level street joins measured terrain.
+pub const EARTH_DISTRICT_APRON:u64=64
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthDistrict {
+    pub version:u64
+    pub seed:u64
+    pub cell_x:u64
+    pub cell_y:u64
+    // First air cell above the level street.
+    pub street_z:u64
+    // Digest of 64 fixed chunks. It detects recipe drift, not every cell.
+    pub probe_sha256:str
+}
+priv fn earth_district_copy(d:Option<EarthDistrict>)->Option<EarthDistrict> {
+    let .Some(q)=d else {return .None}
+    .Some(earth_district_clone(q))
+}
+priv fn earth_district_clone(q:EarthDistrict)->EarthDistrict {
+    EarthDistrict{version:q.version,seed:q.seed,cell_x:q.cell_x,cell_y:q.cell_y,street_z:q.street_z,probe_sha256:q.probe_sha256.clone()}
+}
+priv fn earth_district_valid(q:EarthDistrict,r:TerrainRecipe)->bool {
+    q.version==EARTH_DISTRICT_VERSION && q.seed<=1000000000 && q.cell_x%16==0 && q.cell_y%16==0 &&
+        q.cell_x>=EARTH_DISTRICT_APRON && q.cell_y>=EARTH_DISTRICT_APRON &&
+        q.cell_x<=r.width && q.cell_y<=r.depth &&
+        q.cell_x+SHOWCASE_WIDTH+EARTH_DISTRICT_APRON<=r.width && q.cell_y+SHOWCASE_DEPTH+EARTH_DISTRICT_APRON<=r.depth &&
+        q.street_z>SHOWCASE_STREET && q.street_z<=61 && q.street_z-SHOWCASE_STREET+SHOWCASE_HEIGHT<=r.height &&
+        std.bytes.of_str(q.probe_sha256).len()==64 && std.enc.is_lower_hex(q.probe_sha256)
+}
+priv fn earth_district_probe(q:EarthDistrict)->str {
+    let bytes:Vec<u8>=[]
+    for n in 0..64 {
+        let x=(n*41+5)%48*16;let y=(n*7+3)%20*16;let z=n%16*16
+        let canvas=sc_canvas(x,y,z,x+16,y+16,z+16)
+        sc_author(mut canvas,q.seed)
+        for c in canvas.cells {bytes.push(c)}
+    }
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+// Outside the footprint the natural top is clamped toward the street. Inside
+// it, natural ground stops below the authored slab.
+priv fn earth_district_grade(q:EarthDistrict,x:u64,y:u64,natural:u64)->u64 {
+    let ex=if x<q.cell_x {q.cell_x-x}else if x>=q.cell_x+SHOWCASE_WIDTH {x-q.cell_x-SHOWCASE_WIDTH+1}else{0u64}
+    let ey=if y<q.cell_y {q.cell_y-y}else if y>=q.cell_y+SHOWCASE_DEPTH {y-q.cell_y-SHOWCASE_DEPTH+1}else{0u64}
+    let gap=std.num.max(ex,ey)
+    if gap==0 {return q.street_z-SHOWCASE_STREET}
+    if gap>EARTH_DISTRICT_APRON {return natural}
+    let slack=(gap-1)/4
+    let low=if q.street_z>slack+1 {q.street_z-slack}else{1u64}
+    std.num.max(low,std.num.min(q.street_z+slack,natural))
+}
+// True when a square of `span` cells holds imported or graded ground.
+priv fn earth_district_near(q:EarthDistrict,x:u64,y:u64,span:u64)->bool {
+    x+span+EARTH_DISTRICT_APRON>q.cell_x && x<q.cell_x+SHOWCASE_WIDTH+EARTH_DISTRICT_APRON &&
+        y+span+EARTH_DISTRICT_APRON>q.cell_y && y<q.cell_y+SHOWCASE_DEPTH+EARTH_DISTRICT_APRON
+}
+priv fn earth_district_holds(q:EarthDistrict,k:ChunkCoord)->bool {
+    let x=k.x*16;let y=k.y*16;let z=k.z*16;let base=q.street_z-SHOWCASE_STREET
+    x>=q.cell_x && x<q.cell_x+SHOWCASE_WIDTH && y>=q.cell_y && y<q.cell_y+SHOWCASE_DEPTH &&
+        z+16>base && z<base+SHOWCASE_HEIGHT
+}
+// Authored finish codes of one global chunk in local-index order. Zero means
+// the import adds nothing there. Physical matter is showcase_optic(code).
+pub fn earth_district_codes(q:EarthDistrict,k:ChunkCoord)->Option<Vec<u8>> {
+    if !earth_district_holds(q,k) {return .None}
+    let base=q.street_z-SHOWCASE_STREET;let z=k.z*16
+    let lo=if z>base {z-base}else{0u64}
+    let hi=std.num.min(SHOWCASE_HEIGHT,z+16-base)
+    let x=k.x*16-q.cell_x;let y=k.y*16-q.cell_y
+    let canvas=sc_canvas(x,y,lo,x+16,y+16,hi)
+    sc_author(mut canvas,q.seed)
+    let shift=(lo+base-z)*256
+    let out:Vec<u8>=Vec.filled(CHUNK_CELLS,0u8)
+    for i in 0..canvas.cells.len() {out[i+shift]=canvas.cells[i]}
+    .Some(move out)
+}
+// Fixed placement: centred on the chart, snapped to chunks, with the street at
+// the measured elevation of the chart centre.
+pub fn earth_district_plan(g:EarthGrid,base_height_mm:i64,seed:u64)->Option<EarthDistrict> {
+    if !earth_grid_valid(g) || g.pitch_mm%500!=0 || seed>1000000000 {return .None}
+    let w=(g.width-1)*g.pitch_mm/500;let d=(g.depth-1)*g.pitch_mm/500
+    if w<SHOWCASE_WIDTH+2*EARTH_DISTRICT_APRON+32 || d<SHOWCASE_DEPTH+2*EARTH_DISTRICT_APRON+32 {return .None}
+    let .Some(h)=earth_height_unchecked(g,g.origin_east_mm+(w/2).to_i64()*500,g.origin_north_mm+(d/2).to_i64()*500) else {return .None}
+    if h-base_height_mm<2000 || h-base_height_mm>30000 {return .None}
+    let q=EarthDistrict{version:EARTH_DISTRICT_VERSION,seed,cell_x:(w/2-SHOWCASE_WIDTH/2)/16*16,cell_y:(d/2-SHOWCASE_DEPTH/2)/16*16,
+        street_z:((h-base_height_mm+250)/500).to_u64(),probe_sha256:""}
+    q.probe_sha256=earth_district_probe(q)
+    .Some(move q)
+}
+pub fn earth_world_tall(g:EarthGrid,base_height_mm:i64,b:RegionBounds)->Option<SeededSession> {
+    let .Some(hash)=earth_grid_hash(g) else {return .None}
+    earth_world_from_chart(EarthChart{grid:earth_grid_copy(g),grid_hash:hash,base_height_mm,height:.Some(EARTH_TALL_HEIGHT)},b)
+}
+pub fn earth_world_district(g:EarthGrid,base_height_mm:i64,b:RegionBounds,q:EarthDistrict)->Option<SeededSession> {
+    let .Some(hash)=earth_grid_hash(g) else {return .None}
+    if earth_district_probe(q)!=q.probe_sha256 {return .None}
+    earth_world_from_chart(EarthChart{grid:earth_grid_copy(g),grid_hash:hash,base_height_mm,height:.Some(EARTH_TALL_HEIGHT),district:.Some(earth_district_clone(q))},b)
+}
+pub fn seeded_earth_district(s:SeededSession)->Option<EarthDistrict> {
+    let .Some(c)=s.earth else {return .None}
+    earth_district_copy(c.district)
+}
+
+priv fn earth_tall_fixture()->EarthGrid {
+    let samples:Vec<i64>=[]
+    for y in 0..33 {for x in 0..33 {samples.push(8000+(x*125).to_i64()-(y*60).to_i64())}}
+    EarthGrid{version:1,source:"synthetic tall test",source_sha256:"0000000000000000000000000000000000000000000000000000000000000000",vertical_datum:"fixture",anchor:vloodx.earth.GeoPoint{lat_deg:40.758,lon_deg:-73.9855,height_m:0.0},origin_east_mm:-256000,origin_north_mm:-256000,pitch_mm:16000,width:33,depth:33,samples_mm:move samples}
+}
+// The exact pre-extension shape, kept to prove unchanged legacy bytes.
+@derive(std.Json)
+priv struct EarthChartBefore {grid:EarthGrid,grid_hash:str,base_height_mm:i64}
+test "Earth tall chart leaves legacy bytes and natural identity unchanged" {
+    let g=earth_grid_fixture();let b=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:1,z1:3}
+    let hash=earth_grid_hash(g) ?? ""
+    let old=std.json.encode(EarthChartBefore{grid:earth_grid_copy(g),grid_hash:hash.clone(),base_height_mm:-8000})
+    assert std.json.encode(EarthChart{grid:earth_grid_copy(g),grid_hash:hash.clone(),base_height_mm:-8000})==old
+    assert earth_chart_recipe(EarthChart{grid:earth_grid_copy(g),grid_hash:hash.clone(),base_height_mm:-8000,height:.Some(64)}).is_none()
+    let .Some(a)=earth_world_new(g,-8000,b) else {assert false;return}
+    let .Some(t)=earth_world_tall(g,-8000,b) else {assert false;return}
+    assert a.recipe.height==64 && t.recipe.height==512 && a.world.next_id<t.world.next_id
+    for z in 0..64 {for x in 0..32 {
+        let .Some(p)=get(a.world,x,3,z) else {assert false;return}
+        let .Some(q)=get(t.world,x,3,z) else {assert false;return}
+        assert p.id==q.id && p.material==q.material
+    }}
+    let .Some(saved)=seeded_session_save(t) else {assert false;return}
+    let .Some(back)=seeded_session_load(saved.clone()) else {assert false;return}
+    assert back.recipe.height==512 && seeded_session_save(back)==.Some(saved)
+}
+test "Earth tall district chunks equal one continuous authored lattice" {
+    let whole=sc_canvas(0,0,0,64,160,64)
+    sc_author(mut whole,7)
+    let q=EarthDistrict{version:1,seed:7,cell_x:128,cell_y:352,street_z:23,probe_sha256:""}
+    let seen=0u64
+    for cz in 1u64..5 {for cy in 0u64..10 {for cx in 0u64..4 {
+        let .Some(codes)=earth_district_codes(q,ChunkCoord{x:8+cx,y:22+cy,z:cz}) else {assert false;return}
+        for i in 0..CHUNK_CELLS {
+            let z=cz*16+i/256
+            let expected=if z<20 || z>=84 {0u8}else{whole.cells[((z-20)*160+cy*16+i/16%16)*64+cx*16+i%16]}
+            if z<84 {assert codes[i]==expected}
+            if expected!=0 {seen+=1}
+        }
+    }}}
+    assert seen>20000
+}
+test "Earth tall district streams upward, keeps edits across eviction and refuses unsigned regions" {
+    let g=earth_tall_fixture()
+    let .Some(q)=earth_district_plan(g,-8000,7) else {assert false;return}
+    // Column through the terminus tower, above the former 32 m ceiling.
+    let cx=(q.cell_x+680)/16;let cy=(q.cell_y+152)/16
+    let low=RegionBounds{x0:cx,y0:cy,z0:1,x1:cx,y1:cy,z1:2}
+    let high=RegionBounds{x0:cx,y0:cy,z0:6,x1:cx,y1:cy,z1:7}
+    let .Some(s)=earth_world_district(g,-8000,low,q) else {assert false;return}
+    let x=cx*16+4;let y=cy*16+4
+    let .Some(up)=seeded_session_prepare(s,high) else {assert false;return}
+    let .Some(first)=seeded_session_switch(mut s,high,up.world_version,up.tick,up.token,[]) else {assert false;return}
+    let .Some(cell)=get(s.world,x,y,100) else {assert false;return}
+    assert cell.material!=0 && cell.id==earth_chart_id(s.recipe,x,y,100)
+    assert seeded_session_erase(mut s,x,y,100)
+    assert seeded_session_put(mut s,x,y,100,12)
+    let .Some(edit)=get(s.world,x,y,100) else {assert false;return}
+    assert edit.id>s.recipe.width*s.recipe.depth*s.recipe.height
+    let packets:Vec<str>=[]
+    for p in first.outgoing {packets.push(p.packet.clone())}
+    let .Some(down)=seeded_session_prepare(s,low) else {assert false;return}
+    let .Some(second)=seeded_session_switch(mut s,low,down.world_version,down.tick,down.token,packets) else {assert false;return}
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(r)=seeded_session_load(saved.clone()) else {assert false;return}
+    assert seeded_session_save(r)==.Some(saved)
+    let again:Vec<str>=[]
+    for p in second.outgoing {again.push(p.packet.clone())}
+    let .Some(back)=seeded_session_prepare(r,high) else {assert false;return}
+    assert seeded_session_switch(mut r,high,back.world_version,back.tick,back.token,again).is_some()
+    let .Some(kept)=get(r.world,x,y,100) else {assert false;return}
+    assert kept.id==edit.id && kept.material==12
+    // Same measured pack; only the imported area lacks a shared offset.
+    assert seeded_earth_grid_hash(r)==earth_grid_hash(g)
+    let inside=EarthRegionAddress{east_mm:g.origin_east_mm+(q.cell_x/32*32).to_i64()*500,north_mm:g.origin_north_mm+(q.cell_y/32*32).to_i64()*500,base_height_mm:-8000}
+    assert seeded_earth_region_offset(r,inside).is_none()
+    assert seeded_earth_region_offset(r,EarthRegionAddress{east_mm:g.origin_east_mm,north_mm:g.origin_north_mm,base_height_mm:-8000})==.Some((0u64,0u64))
+}
+test "Earth tall district preview matches later genesis and altered records are refused" {
+    let g=earth_tall_fixture()
+    let .Some(q)=earth_district_plan(g,-8000,7) else {assert false;return}
+    let cx=q.cell_x/16;let cy=(q.cell_y+80)/16
+    let a=RegionBounds{x0:cx,y0:cy,z0:1,x1:cx,y1:cy,z1:2}
+    let b=RegionBounds{x0:cx+1,y0:cy,z0:1,x1:cx+1,y1:cy,z1:2}
+    let .Some(s)=earth_world_district(g,-8000,a,q) else {assert false;return}
+    let .Some(p)=seeded_preview_index(s,(cx*16+8).to_i64(),(cy*16+8).to_i64(),32,40) else {assert false;return}
+    assert seeded_preview_authored(p)
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    assert seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]).is_some()
+    for z in 16..48 {for y in cy*16..cy*16+16 {for x in cx*16+16..cx*16+32 {
+        let .Some(c)=get(s.world,x,y,z) else {assert false;return}
+        assert seeded_preview_cell(p,x,y,z)==.Some(c.material)
+    }}}
+    let bad=earth_district_clone(q)
+    bad.seed=8
+    assert earth_world_district(g,-8000,a,bad).is_none()
+}

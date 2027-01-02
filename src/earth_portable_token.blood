@@ -1,0 +1,136 @@
+namespace vloodx.chunks
+
+// Connected single-hop adjacent-region portable token proof. Native root IDs
+// are globally unique within a chart. This does NOT grant globally exclusive
+// spend under partition/rollback; conflicting exports require reconciliation
+// before either is authoritative. Do not use as a production global ledger.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PortableTransferBody {pub domain:str,pub world:str,pub pack:str,pub owner:str,pub source:EarthRegionAddress,pub destination:EarthRegionAddress,pub token:u64,pub material:u8,pub seq:u64,pub source_digest:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PortableTransfer {pub body:PortableTransferBody,pub signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PortableProof {pub transfer:PortableTransfer,pub members:Vec<str>,pub events:Vec<ActorSignedEvent>,pub claims:Vec<ConstructionClaim>}
+priv struct PortableEntry {transfer:PortableTransfer,proof:PortableProof}
+pub struct PortableLedger {entries:Vec<PortableEntry>=[]}
+@derive(Copy,std.Eq)
+pub enum PortableAdmission {New,Already,Conflict,Invalid}
+priv fn portable_adjacent(a:EarthRegionAddress,b:EarthRegionAddress)->bool {
+    // Both addresses are untrusted wire data. Validate the chart bounds
+    // before signed subtraction, avoiding overflow on malformed endpoints.
+    for q in [a,b] {
+        if q.east_mm< -1000000000 || q.east_mm>1000000000 ||
+           q.north_mm< -1000000000 || q.north_mm>1000000000 ||
+           q.base_height_mm< -12000000 || q.base_height_mm>10000000 {return false}
+    }
+    a.base_height_mm==b.base_height_mm && ((a.east_mm==b.east_mm && (a.north_mm-b.north_mm==16000 || b.north_mm-a.north_mm==16000)) ||
+    (a.north_mm==b.north_mm && (a.east_mm-b.east_mm==16000 || b.east_mm-a.east_mm==16000)))
+}
+priv fn portable_source_digest(trial:ActorTrial,o:ConstructionOverlay,world:str,pack:str,a:EarthRegionAddress)->str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("tidefall-portable-source-v1|$world|$pack|${std.json.encode(a)}|${std.json.encode(trial.events)}|${std.json.encode(trial.receipts)}|${std.json.encode(trial.held)}|${construction_digest(o)}")))
+}
+priv fn portable_source(grid:EarthGrid,world:str,pack:str,a:EarthRegionAddress,members:[str],events:[ActorSignedEvent],claims:[ConstructionClaim],owner:str,id:u64)->Option<(u8,str)> {
+    let .Some(trial)=actor_trial(grid,world,pack,a,members,events) else {return .None}
+    let scope_id="$world|$pack|${a.east_mm}|${a.north_mm}|${a.base_height_mm}"
+    let .Some(o)=construction_replay_actor_overlay(claims,trial,scope_id) else {return .None}
+    if construction_spent(o,id) {return .None}
+    for t in trial.held {if t.id==id && t.owner==owner {return .Some((t.material,portable_source_digest(trial,o,world,pack,a)))}}
+    .None
+}
+pub fn portable_export_sign(grid:EarthGrid,seed:[u8;32],world:str,pack:str,source:EarthRegionAddress,destination:EarthRegionAddress,members:[str],events:[ActorSignedEvent],claims:[ConstructionClaim],token:u64)->Option<PortableProof> {
+    if !portable_adjacent(source,destination) || earth_region_new(grid,destination).is_none() {return .None}
+    let owner=std.enc.hex_32(std.crypto.ed25519_public(seed))
+    let .Some((material,digest))=portable_source(grid,world,pack,source,members,events,claims,owner,token) else {return .None}
+    let b=PortableTransferBody{domain:"tidefall-portable-transfer-v1",world:world.clone(),pack:pack.clone(),owner,source,destination,token,material,seq:1,source_digest:digest}
+    let x=PortableTransfer{body:b.clone(),signature:actor_signature(seed,std.json.encode(b))}
+    let ms:Vec<str>=[];for m in members {ms.push(m.clone())}
+    let es:Vec<ActorSignedEvent>=[];for e in events {es.push(e.clone())}
+    let cs:Vec<ConstructionClaim>=[];for c in claims {cs.push(c.clone())}
+    .Some(PortableProof{transfer:move x,members:move ms,events:move es,claims:move cs})
+}
+pub fn portable_ledger_new()->PortableLedger {PortableLedger{}}
+pub fn portable_admit(mut ledger:PortableLedger,grid:EarthGrid,world:str,pack:str,p:PortableProof)->PortableAdmission {
+    let b=p.transfer.body
+    if b.domain!="tidefall-portable-transfer-v1" || b.world!=world || b.pack!=pack || b.seq!=1 || !portable_adjacent(b.source,b.destination) ||
+       !actor_verify_signature(b.owner,std.json.encode(b),p.transfer.signature) || earth_region_new(grid,b.destination).is_none() {return .Invalid}
+    let .Some((material,digest))=portable_source(grid,world,pack,b.source,p.members.view_of(),p.events.view_of(),p.claims.view_of(),b.owner,b.token) else {return .Invalid}
+    if material!=b.material || digest!=b.source_digest {return .Invalid}
+    for e in ledger.entries {
+        if e.transfer.body.token==b.token {
+            if std.json.encode(e.transfer)==std.json.encode(p.transfer) {return .Already}
+            return .Conflict
+        }
+    }
+    if ledger.entries.len()>=8192 {return .Invalid}
+    ledger.entries.push(PortableEntry{transfer:p.transfer.clone(),proof:p.clone()});.New
+}
+// Source loses spendability immediately after durable reservation. Destination
+// gains exactly the same token ID; local actor stock is always derived, never
+// copied from a previous bag or from a peer's supplied count.
+pub fn portable_tokens(ledger:PortableLedger,region_address:EarthRegionAddress,trial:ActorTrial)->Option<Vec<ActorHeld>> {
+    let tokens:Vec<ActorHeld>=[]
+    for t in trial.held {
+        let exported=false
+        for e in ledger.entries {let b=e.transfer.body;if b.token==t.id && b.source==region_address {
+            if b.owner!=t.owner || b.material!=t.material {return .None};exported=true;break
+        }}
+        if !exported {tokens.push(t.clone())}
+    }
+    for e in ledger.entries {
+        let b=e.transfer.body
+        if b.destination==region_address {
+            for t in tokens {if t.id==b.token {return .None}}
+            tokens.push(ActorHeld{id:b.token,owner:b.owner.clone(),material:b.material})
+        }
+    }
+    .Some(move tokens)
+}
+pub fn portable_available(ledger:PortableLedger,region_address:EarthRegionAddress,trial:ActorTrial,overlay:ConstructionOverlay,owner:str)->Option<Vec<ActorHeld>> {
+    let .Some(tokens)=portable_tokens(ledger,region_address,trial) else {return .None}
+    let out:Vec<ActorHeld>=[]
+    for t in tokens {if t.owner==owner && !construction_spent(overlay,t.id) {out.push(t.clone())}}
+    .Some(move out)
+}
+// Connected pilot excludes unresolved origin conflicts and already-spent
+// source claims. Canonical partitioned portable claims need a separate
+// reconciler. This still uses the existing signed construction overlay.
+pub fn portable_overlay(ledger:PortableLedger,region_address:EarthRegionAddress,trial:ActorTrial,claims:[ConstructionClaim],scope_id:str)->Option<ConstructionOverlay> {
+    let .Some(tokens)=portable_tokens(ledger,region_address,trial) else {return .None}
+    construction_replay_overlay(claims,tokens.view_of(),scope_id)
+}
+
+test "Connected adjacent region reserved native root imports and spends once without copying stock" {
+    let grid=actor_square_grid();let .Some(pack)=earth_grid_hash(grid) else {assert false;return}
+    let world="tidefall-portable-connected";let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000};let b=EarthRegionAddress{east_mm:16000,north_mm:0,base_height_mm:-8000}
+    assert !portable_adjacent(EarthRegionAddress{east_mm:9223372036854775807i64,north_mm:0,base_height_mm:-8000},EarthRegionAddress{east_mm: -9223372036854775807i64,north_mm:0,base_height_mm:-8000})
+    let seed=[73u8;32];let owner=std.enc.hex_32(std.crypto.ed25519_public(seed));let .Some(p)=earth_region_new(grid,a) else {assert false;return}
+    let .Some(root)=earth_collect_plan(p,0,1,2,2) else {assert false;return}
+    let pose=EarthEventPose{x_mm:1250,y_mm:1750,feet_mm:(root.z.to_i64()+1)*500}
+    let .Some(event)=actor_event_sign(seed,world,pack,a,root,pose) else {assert false;return}
+    let .Some(src)=actor_trial(grid,world,pack,a,[owner.clone()],[event.clone()]) else {assert false;return}
+    let .Some(dst)=actor_trial(grid,world,pack,b,[owner.clone()],[]) else {assert false;return}
+    let ascope="$world|$pack|0|0|-8000";let bscope="$world|$pack|16000|0|-8000"
+    let .Some(ao)=construction_replay_actor_overlay([],src,ascope) else {assert false;return}
+    let .Some(bo)=construction_replay_actor_overlay([],dst,bscope) else {assert false;return}
+    let sl=portable_ledger_new();let dl=portable_ledger_new()
+    let .Some(before)=portable_available(sl,a,src,ao,owner) else {assert false;return};assert before.len()==1
+    let .Some(proof)=portable_export_sign(grid,seed,world,pack,a,b,[owner.clone()],[event.clone()],[],root.id) else {assert false;return}
+    assert portable_admit(mut sl,grid,world,pack,proof)==.New
+    let .Some(reserved)=portable_available(sl,a,src,ao,owner) else {assert false;return};assert reserved.len()==0
+    assert portable_admit(mut dl,grid,world,pack,proof)==.New
+    assert portable_admit(mut dl,grid,world,pack,proof)==.Already
+    let .Some(imported)=portable_available(dl,b,dst,bo,owner) else {assert false;return};assert imported.len()==1 && imported[0].id==root.id && imported[0].material==root.material
+    let leases:Vec<ConstructionLease>=[];assert construction_lease_apply(mut leases,construction_lease_sign(seed,bscope,1,1,1),bscope,100)
+    let .Some(claim)=construction_plan_overlay(bo,leases,imported.view_of(),seed,bscope,ConstructionCell{x:3,y:3,z:root.z+1},root.id,1,100) else {assert false;return}
+    let .Some(occupied)=portable_overlay(dl,b,dst,[claim.clone()],bscope) else {assert false;return}
+    let .Some(after)=portable_available(dl,b,dst,occupied,owner) else {assert false;return};assert after.len()==0
+    assert construction_account(occupied)==(1u64,0u64,1u64) && portable_overlay(sl,a,src,[claim.clone()],ascope).is_none()
+    let .Some(replay)=portable_overlay(dl,b,dst,[claim.clone(),claim.clone()],bscope) else {assert false;return};assert construction_digest(replay)==construction_digest(occupied)
+    let forged=proof.clone();forged.transfer.body.material=9
+    assert portable_admit(mut dl,grid,world,pack,forged)==.Invalid
+    let other=EarthRegionAddress{east_mm:0,north_mm:16000,base_height_mm:-8000}
+    let .Some(fork)=portable_export_sign(grid,seed,world,pack,a,other,[owner.clone()],[event],[],root.id) else {assert false;return}
+    assert portable_admit(mut sl,grid,world,pack,fork)==.Conflict
+}

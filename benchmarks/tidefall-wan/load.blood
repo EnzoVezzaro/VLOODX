@@ -1,0 +1,171 @@
+namespace tidefall_wan
+
+// Load harness reuses the EXACT native presence frame/verify/admit/nearby
+// helpers. All test connections are outbound/inbound loopback only.
+priv const LOAD_PORT:u16=43292
+priv const LOAD_WAIT:u64=10000000000
+@derive(std.Json)
+priv struct LoadClientReceipt {
+    connections:u64,rounds:u64,mode:str,frames:u64,failures:u64,active_ns:u64,
+    connect_ns:u64,p50_ns:u64,p95_ns:u64,p99_ns:u64,request_bytes:u64,response_bytes:u64
+}
+@derive(std.Json)
+priv struct LoadServerReceipt {
+    accepted:u64,connections:u64,frames:u64,failures:u64,active_ns:u64,
+    idle_ns:u64,mode:str,region_buckets:u64,verify_p50_ns:u64,verify_p95_ns:u64,
+    region_p50_ns:u64,region_p95_ns:u64,send_p50_ns:u64,send_p95_ns:u64
+}
+priv fn close_sockets(move sockets:Vec<std.os.Fd>) needs {std.sys.Net} {
+    for fd in move sockets {std.sys.Net.close_quiet(move fd)}
+}
+priv fn load_sleep(ms:u64)->bool needs {std.tasks.Tasks} {
+    try {std.tasks.sleep(std.time.millis(ms.to_i64()))?;true} catch {std.tasks.Cancelled{..}=>false}
+}
+priv fn load_u64(s:str)->u64 {try {std.num.parse_u64(s)?} catch {std.Malformed{..}=>0,std.Overflow{..}=>0}}
+priv fn load_packet(index:u64,r:u64)->Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(SIZE)
+    b.push_u64_le(index);b.push_u64_le(r)
+    for j in 16..SIZE {b.push_byte(((index+r+j)%251).to_u8())}
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn load_nonce_bytes(n:[u8;32])->Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(32);for c in n {b.push_byte(c)}
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn load_response(found:Vec<[u8;32]>)->Vec<u8> {
+    let response=std.bytes.Bytes.with_capacity(RESPONSE);response.push_byte(found.len().to_u8())
+    for i in 0..8 {let k=if i<found.len() {found[i]}else{[0u8;32]};for c in k {response.push_byte(c)}}
+    std.bytes.Bytes.into_vec(move response)
+}
+priv fn load_server(count:u64,rounds:u64,signed:bool,idle_ms:u64,delay:u64)->u8 needs {std.sys.Net,std.sys.Stdio,std.sys.Random,std.tasks.Tasks} {
+    try {
+        let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(LOAD_PORT),std.sys.ListenOptions{backlog:1024})?
+        defer std.sys.Net.close_quiet(move l)
+        std.sys.Net.set_nonblocking(l,true)?
+        std.sys.Stdio.write_out("ready\n")?
+        let sockets:Vec<std.os.Fd>=Vec.new_linear()
+        defer close_sockets(move sockets)
+        let deadline=std.perf.now_ns()+LOAD_WAIT
+        for _ in 0..count {
+            let .Some(fd)=accept_until(l,deadline) else {return 10}
+            sockets.push_linear(move fd)
+        }
+        let fds=sockets.view_linear()
+        for i in 0..count {if !write(fds[i],[1u8]) {return 11}}
+        std.sys.Stdio.write_out("connected\n")?
+        let idle_start=std.perf.now_ns()
+        if !load_sleep(idle_ms) {return 12}
+        let idle_ns=std.perf.now_ns()-idle_start
+        let group_count=(count+15)/16
+        let groups:Vec<Vec<Presence>>=[]
+        for _ in 0..group_count {groups.push([])}
+        let world=digest("tidefall-natural-earth-v1");let pack=digest("load-chart")
+        for i in 0..count {if !write(fds[i],[2u8]) {return 13}}
+        std.sys.Stdio.write_out("active\n")?
+        let verification:Vec<u64>=[];let region_cost:Vec<u64>=[];let send_cost:Vec<u64>=[]
+        let frames=0u64;let start=std.perf.now_ns()
+        for r in 0..rounds {
+            let nonces:Vec<[u8;32]>=[]
+            if signed {
+                if r>0 && !load_sleep(110) {return 14}
+                for i in 0..count {
+                    let .Some(n)=random() else {return 15}
+                    nonces.push(n)
+                    if !write(fds[i],load_nonce_bytes(n).view_of()) {return 16}
+                }
+            }
+            if delay>0 && !load_sleep(delay) {return 17}
+            for i in 0..count {
+                let .Some(request)=recv_exact_for(fds[i],SIZE,LOAD_WAIT) else {return 18}
+                if signed {
+                    let verify_start=std.perf.now_ns()
+                    let .Some(p)=verify(request.view_of(),nonces[i],verify_start) else {return 19}
+                    verification.push(std.perf.now_ns()-verify_start)
+                    let region_start=std.perf.now_ns()
+                    if p.world!=world || p.pack!=pack || p.rx!=i/16 || p.ry!=0 {return 20}
+                    let bucket=groups[i/16].clone()
+                    if !admit(mut bucket,p) {return 21}
+                    let found=nearby(bucket,p);groups[i/16]=move bucket
+                    let reply=load_response(found);region_cost.push(std.perf.now_ns()-region_start)
+                    let send_start=std.perf.now_ns()
+                    if !write(fds[i],reply.view_of()) {return 22}
+                    send_cost.push(std.perf.now_ns()-send_start)
+                }else{
+                    if request!=load_packet(i,r) || !write(fds[i],request.view_of()) {return 23}
+                }
+                frames+=1
+            }
+        }
+        let elapsed=std.perf.now_ns()-start
+        verification.sort();region_cost.sort();send_cost.sort()
+        let mode=if signed {"signed-presence"}else{"raw-echo"}
+        std.sys.Stdio.write_out("${std.json.encode(LoadServerReceipt{accepted:count,connections:count,frames,failures:0,active_ns:elapsed,idle_ns,mode,region_buckets:if signed {group_count}else{0},verify_p50_ns:load_percentile(verification,50),verify_p95_ns:load_percentile(verification,95),region_p50_ns:load_percentile(region_cost,50),region_p95_ns:load_percentile(region_cost,95),send_p50_ns:load_percentile(send_cost,50),send_p95_ns:load_percentile(send_cost,95)})}\n")?
+        0
+    } catch {std.sys.IoError{..}=>24}
+}
+priv fn load_percentile(samples:Vec<u64>,p:u64)->u64 {if samples.len()==0 {0}else{samples[(samples.len()-1)*p/100]}}
+priv fn load_client(count:u64,rounds:u64,signed:bool)->u8 needs {std.sys.Net,std.sys.Stdio,std.sys.Random,std.tasks.Tasks} {
+    try {
+        let sockets:Vec<std.os.Fd>=Vec.new_linear()
+        defer close_sockets(move sockets)
+        let keys:Vec<[u8;32]>=[];let public_keys:Vec<[u8;32]>=[];let connect_start=std.perf.now_ns()
+        for _ in 0..count {
+            let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(LOAD_PORT),.Some(std.os.Timespec{sec:1,nsec:0}))?
+            // Ownership must enter the cleanup vector before a later return.
+            sockets.push_linear(move fd)
+            if signed {let .Some(k)=random() else {return 30};keys.push(k);public_keys.push(std.crypto.ed25519_public(k))}
+        }
+        let fds=sockets.view_linear()
+        for i in 0..count {std.sys.Net.set_nonblocking(fds[i],true)?}
+        let connected=std.perf.now_ns()-connect_start
+        for i in 0..count {let .Some(ok)=recv_exact_for(fds[i],1,LOAD_WAIT) else {return 31};if ok[0]!=1 {return 32}}
+        for i in 0..count {let .Some(ok)=recv_exact_for(fds[i],1,LOAD_WAIT) else {return 33};if ok[0]!=2 {return 34}}
+        let samples:Vec<u64>=[]
+        let world=digest("tidefall-natural-earth-v1");let pack=digest("load-chart")
+        let start=std.perf.now_ns()
+        for r in 0..rounds {
+            let starts:Vec<u64>=[]
+            for i in 0..count {
+                let request=if signed {
+                    let .Some(n)=recv_exact_for(fds[i],32,LOAD_WAIT) else {return 35}
+                    frame(keys[i],array(n.view_of(),0),world,pack,i/16,0)
+                }else{load_packet(i,r)}
+                starts.push(std.perf.now_ns())
+                if !write(fds[i],request.view_of()) {return 36}
+            }
+            for i in 0..count {
+                let .Some(reply)=recv_exact_for(fds[i],if signed {RESPONSE}else{SIZE},LOAD_WAIT) else {return 37}
+                if signed {
+                    let first=(i/16)*16;let end=std.num.min(count,first+16)
+                    let expected=std.num.min(8,if r==0 {i-first}else{end-first-1})
+                    if reply[0].to_u64()!=expected {return 38}
+                    let seen:Vec<[u8;32]>=[]
+                    for j in 0..expected {
+                        let key=array(reply.view_of(),1+j*32);let valid=false
+                        for k in first..end {if k!=i && public_keys[k]==key {valid=true;break}}
+                        if !valid {return 41}
+                        for prior in seen {if prior==key {return 42}}
+                        seen.push(key)
+                    }
+                }
+                else if reply!=load_packet(i,r) {return 39}
+                samples.push(std.perf.now_ns()-starts[i])
+            }
+        }
+        let elapsed=std.perf.now_ns()-start
+        samples.sort()
+        std.sys.Stdio.write_out("${std.json.encode(LoadClientReceipt{connections:count,rounds,mode:if signed {"signed-presence"}else{"raw-echo"},frames:samples.len(),failures:0,active_ns:elapsed,connect_ns:connected,p50_ns:load_percentile(samples,50),p95_ns:load_percentile(samples,95),p99_ns:load_percentile(samples,99),request_bytes:SIZE,response_bytes:if signed {RESPONSE}else{SIZE}})}\n")?
+        0
+    } catch {std.sys.IoError{..}=>40}
+}
+priv fn load_run(args:Vec<str>)->u8 needs {std.sys.Net,std.sys.Stdio,std.sys.Random,std.tasks.Tasks} {
+    if args.len()!=6 {return 1}
+    let count=load_u64(args[1]);let rounds=load_u64(args[2])
+    let signed=args[3]=="signed"
+    let idle=load_u64(args[4]);let delay=load_u64(args[5])
+    if count<1 || count>1024 || rounds<1 || rounds>100 || idle<100 || idle>5000 || delay>500 ||
+       (!signed && args[3]!="raw") {return 2}
+    if args[0]=="server" {return load_server(count,rounds,signed,idle,delay)}
+    if args[0]=="client" {return load_client(count,rounds,signed)}
+    3
+}

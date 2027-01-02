@@ -24,7 +24,7 @@ priv fn preview_macro_level(virgin:[u8],top:[u64],cx0:u64,cy0:u64,cz0:u64,cw:u64
         for j in y-cy0..y-cy0+span {for i in x-cx0..x-cx0+span {
             if top[j*cw+i]>z*16 {certified=false}
             for k in z-cz0..z-cz0+span {
-                if virgin[(k*cd+j)*cw+i]==0 {certified=false}
+                if virgin[(k*cd+j)*cw+i]!=1 {certified=false}
             }
         }}
         if certified {clear[(mz*md+my)*mw+mx]=1}
@@ -54,6 +54,7 @@ pub struct SeededPreviewIndex {
     priv chunk_depth:u64
     priv chunk_height:u64
     priv heights:Vec<u64>
+    // 0 visited, 1 recipe column, 2 never-visited chunk of an import.
     priv virgin:Vec<u8>
     priv brick_x0:u64
     priv brick_y0:u64
@@ -66,9 +67,84 @@ pub struct SeededPreviewIndex {
     priv cold_slots:Vec<u64>
     priv cold_material:Vec<u8>
     priv cold_empty_bricks:Vec<u64>
+    priv cold_natural:Vec<u64>
+    // Exact genesis cells where a column cannot describe authored matter.
+    // Slot 1 is empty; >=2 indexes one 4096-byte snapshot and its 4^3 mask.
+    priv authored_slots:Vec<u64>
+    priv authored_material:Vec<u8>
+    priv authored_empty:Vec<u64>
+    // Optical finishes for all authored chunks in this bounded view.
+    // Never used to restore matter or override edited identities.
+    priv finish_slots:Vec<u64>
+    priv finish_codes:Vec<u8>
+}
+pub fn seeded_preview_authored(p:SeededPreviewIndex)->bool {p.authored_slots.len()>0}
+priv fn preview_authored_cell(p:SeededPreviewIndex,i:u64,x:u64,y:u64,z:u64)->SeededPreviewCell {
+    let slot=p.authored_slots[i]
+    let mask=if slot==1 {std.u64.MAX}else{p.authored_empty[slot-2]}
+    let m=if slot==1 {0u8}else{p.authored_material[(slot-2)*CHUNK_CELLS+local_index(x,y,z)]}
+    let edge=0u8
+    if m==0 {
+        if mask==std.u64.MAX && preview_full_block(x,y,z,16,p.x0,p.y0,p.z0,p.x0+p.width,p.y0+p.depth,p.z0+p.height) {edge=16}
+        else if preview_full_block(x,y,z,4,p.x0,p.y0,p.z0,p.x0+p.width,p.y0+p.depth,p.z0+p.height) {
+            let k=(x%16)/4+4*((y%16)/4)+16*((z%16)/4)
+            if mask&(1u64<<k)!=0 {edge=4}
+        }
+    }
+    SeededPreviewCell{material:m,empty_edge:edge}
 }
 pub fn seeded_preview_index(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64)->Option<SeededPreviewIndex> {
     seeded_preview_index_batch_trial(s,cx,cy,cz,radius,true)
+}
+// Derived optical bounds only. All ray hits still use the ordinary native
+// traversal. The camera-basis frustum clips candidate authored chunks using
+// conservative AABB plane support; excluded chunks are unresolved, not air.
+@derive(Copy)
+pub struct EarthOpticalFrustum {
+    pub origin:vloodx.contact3d.Vec3
+    pub forward:vloodx.contact3d.Vec3
+    pub right:vloodx.contact3d.Vec3
+    pub up:vloodx.contact3d.Vec3
+    pub half_x:f64
+    pub half_y:f64
+    pub far_m:f64
+}
+priv fn preview_plane_support(n:vloodx.contact3d.Vec3)->f64 {4.0*(std.f64.abs(n.x)+std.f64.abs(n.y)+std.f64.abs(n.z))}
+priv fn preview_frustum_holds(f:EarthOpticalFrustum,k:ChunkCoord)->bool {
+    let c=vloodx.contact3d.sub(vloodx.contact3d.v(k.x.to_f64()*8.0+4.0,k.y.to_f64()*8.0+4.0,k.z.to_f64()*8.0+4.0),f.origin)
+    let depth=vloodx.contact3d.dot(f.forward,c);let extent=preview_plane_support(f.forward)
+    if depth+extent< -0.000001 || depth-extent>f.far_m+0.000001 {return false}
+    for n in [vloodx.contact3d.add(vloodx.contact3d.mul(f.forward,f.half_x),f.right),
+        vloodx.contact3d.sub(vloodx.contact3d.mul(f.forward,f.half_x),f.right),
+        vloodx.contact3d.add(vloodx.contact3d.mul(f.forward,f.half_y),f.up),
+        vloodx.contact3d.sub(vloodx.contact3d.mul(f.forward,f.half_y),f.up)] {
+        if vloodx.contact3d.dot(n,c)+preview_plane_support(n)< -0.000001 {return false}
+    }
+    true
+}
+pub fn seeded_preview_frustum_index(s:SeededSession,f:EarthOpticalFrustum)->Option<SeededPreviewIndex> {
+    if seeded_earth_district(s).is_none() || !(f.far_m>0.0 && f.far_m<=128.0 && f.half_x>0.0 && f.half_x<=1.5 && f.half_y>0.0 && f.half_y<=1.0) {return .None}
+    for v in [f.origin,f.forward,f.right,f.up] {if !std.f64.is_finite(v.x) || !std.f64.is_finite(v.y) || !std.f64.is_finite(v.z) || std.f64.abs(v.x)>1000000.0 || std.f64.abs(v.y)>1000000.0 || std.f64.abs(v.z)>1000000.0 {return .None}}
+    for v in [f.forward,f.right,f.up] {if std.f64.abs(vloodx.contact3d.norm(v)-1.0)>0.000001 {return .None}}
+    if std.f64.abs(vloodx.contact3d.dot(f.forward,f.right))>0.000001 || std.f64.abs(vloodx.contact3d.dot(f.forward,f.up))>0.000001 || std.f64.abs(vloodx.contact3d.dot(f.right,f.up))>0.000001 {return .None}
+    let lo=f.origin;let hi=f.origin
+    for a in [-f.half_x,f.half_x] {for b in [-f.half_y,f.half_y] {
+        let q=vloodx.contact3d.add(f.forward,vloodx.contact3d.add(vloodx.contact3d.mul(f.right,a),vloodx.contact3d.mul(f.up,b)))
+        let p=vloodx.contact3d.add(f.origin,vloodx.contact3d.mul(q,f.far_m))
+        lo.x=std.num.min(lo.x,p.x);lo.y=std.num.min(lo.y,p.y);lo.z=std.num.min(lo.z,p.z)
+        hi.x=std.num.max(hi.x,p.x);hi.y=std.num.max(hi.y,p.y);hi.z=std.num.max(hi.z,p.z)
+    }}
+    // Cover the complete continuous frustum (including exact boundary
+    // ownership) plus two native cells, clipped to the physical world.
+    if hi.x*2.0+2.0<0.0 || hi.y*2.0+2.0<0.0 || hi.z*2.0+2.0<0.0 ||
+        lo.x*2.0-2.0>(s.recipe.width-1).to_f64() || lo.y*2.0-2.0>(s.recipe.depth-1).to_f64() || lo.z*2.0-2.0>(s.recipe.height-1).to_f64() {return .None}
+    let x0=std.num.max(0.0,lo.x*2.0-2.0).floor().to_u64();let y0=std.num.max(0.0,lo.y*2.0-2.0).floor().to_u64();let z0=std.num.max(0.0,lo.z*2.0-2.0).floor().to_u64()
+    let x1=std.num.min((s.recipe.width-1).to_f64(),hi.x*2.0+2.0).ceil().to_u64();let y1=std.num.min((s.recipe.depth-1).to_f64(),hi.y*2.0+2.0).ceil().to_u64();let z1=std.num.min((s.recipe.height-1).to_f64(),hi.z*2.0+2.0).ceil().to_u64()
+    if x0>x1 || y0>y1 || z0>z1 {return .None}
+    let width=x1-x0+1;let depth=y1-y0+1
+    // Limit actual column memory independent of the world extent.
+    if width*depth>1000000 {return .None}
+    seeded_preview_index_box(s,x0,y0,z0,x1,y1,z1,true,.Some(f))
 }
 pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64,batch:bool)->Option<SeededPreviewIndex> {
     if radius<1 || radius>192 {return .None}
@@ -80,6 +156,9 @@ pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,rad
     let x1=std.num.min(s.recipe.width.to_i64()-1,cx+r).to_u64()
     let y1=std.num.min(s.recipe.depth.to_i64()-1,cy+r).to_u64()
     let z1=std.num.min(s.recipe.height.to_i64()-1,cz+r).to_u64()
+    seeded_preview_index_box(s,x0,y0,z0,x1,y1,z1,batch,.None)
+}
+priv fn seeded_preview_index_box(s:SeededSession,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64,batch:bool,frustum:Option<EarthOpticalFrustum>)->Option<SeededPreviewIndex> {
     let width=x1-x0+1;let depth=y1-y0+1;let height=z1-z0+1
     let heights:Vec<u64>=if s.earth is .Some(chart) {
         let result:Vec<u64>=Vec.with_capacity(width*depth)
@@ -97,6 +176,43 @@ pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,rad
         let key=(z*s.world.chunks_y+y)*s.world.chunks_x+x
         virgin.push(if s.visited.contains(key) {0u8}else{1u8})
     }}}
+    let authored_slots:Vec<u64>=[];let authored_material:Vec<u8>=[];let authored_empty:Vec<u64>=[]
+    let finish_slots:Vec<u64>=[];let finish_codes:Vec<u8>=[]
+    if s.earth is .Some(chart) {if chart.district is .Some(q) {
+        authored_slots=Vec.filled(virgin.len(),0u64)
+        finish_slots=Vec.filled(virgin.len(),0u64)
+        for z in cz0..cz0+ch {for y in cy0..cy0+cd {for x in cx0..cx0+cw {
+            let i=((z-cz0)*cd+y-cy0)*cw+x-cx0
+            let at=ChunkCoord{x,y,z}
+            if !earth_district_holds(q,at) {continue}
+            if frustum is .Some(f) {if !preview_frustum_holds(f,at) {
+                // Leave actual visited/cold data unresolved as before.
+                // Unvisited excluded authored chunks must never synthesize
+                // a terrain-column hit or a coarse empty certificate.
+                if virgin[i]!=0 {virgin[i]=3}
+                continue
+            }}
+            let .Some(codes)=earth_district_codes(q,at) else {return .None}
+            let has_finish=false
+            for code in codes {if code!=0 {has_finish=true;break}}
+            if has_finish {
+                finish_slots[i]=finish_codes.len()/CHUNK_CELLS+1
+                for code in codes {finish_codes.push(code)}
+            }
+            if virgin[i]==0 {continue}
+            let .Some(cells)=earth_chart_base_chunk(chart,s.recipe,at) else {return .None}
+            let empty=std.u64.MAX
+            for j in 0..CHUNK_CELLS {
+                if codes[j]!=0 {cells[j]=showcase_optic(codes[j]).material}
+                if cells[j]!=0 {let k=(j%16)/4+4*((j/16)%16/4)+16*(j/256/4);empty=empty&(~(1u64<<k))}
+            }
+            virgin[i]=2
+            if empty==std.u64.MAX {authored_slots[i]=1;continue}
+            authored_slots[i]=authored_empty.len()+2
+            for m in cells {authored_material.push(m)}
+            authored_empty.push(empty)
+        }}}
+    }}
     // Conservative top of all ground/vegetation in each globally aligned
     // 4x4 column group, including partial groups (which are not skipped).
     let bx0=x0/4;let by0=y0/4
@@ -124,12 +240,12 @@ pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,rad
         let i=(z*cd+y)*cw+x
         let gx=x+cx0;let gy=y+cy0;let gz=z+cz0
         let px=gx*16;let py=gy*16;let pz=gz*16
-        if virgin[i]==0 || chunk_top[y*cw+x]>pz || !preview_full_block(px,py,pz,16,x0,y0,z0,x1+1,y1+1,z1+1) {continue}
+        if virgin[i]!=1 || chunk_top[y*cw+x]>pz || !preview_full_block(px,py,pz,16,x0,y0,z0,x1+1,y1+1,z1+1) {continue}
         largest_empty[i]=16
         if preview_full_block(px,py,pz,32,x0,y0,z0,x1+1,y1+1,z1+1) && preview_macro_clear(macro32,gx,gy,gz,2) {largest_empty[i]=32}
         if preview_full_block(px,py,pz,64,x0,y0,z0,x1+1,y1+1,z1+1) && preview_macro_clear(macro64,gx,gy,gz,4) {largest_empty[i]=64}
     }}}
-    .Some(SeededPreviewIndex{x0,y0,z0,width,depth,height,cx0,cy0,cz0,chunk_width:cw,chunk_depth:cd,chunk_height:ch,heights:move heights,virgin:move virgin,brick_x0:bx0,brick_y0:by0,brick_width:bw,brick_depth:bd,brick_top:move brick_top,chunk_top:move chunk_top,largest_empty:move largest_empty,cold_slots:[],cold_material:[],cold_empty_bricks:[]})
+    .Some(SeededPreviewIndex{x0,y0,z0,width,depth,height,cx0,cy0,cz0,chunk_width:cw,chunk_depth:cd,chunk_height:ch,heights:move heights,virgin:move virgin,brick_x0:bx0,brick_y0:by0,brick_width:bw,brick_depth:bd,brick_top:move brick_top,chunk_top:move chunk_top,largest_empty:move largest_empty,cold_slots:[],cold_material:[],cold_empty_bricks:[],cold_natural:[],authored_slots:move authored_slots,authored_material:move authored_material,authored_empty:move authored_empty,finish_slots:move finish_slots,finish_codes:move finish_codes})
 }
 // Only the opt-in journal path may display a previously visited chunk.
 // Slot 0 is unavailable, slot 1 is known empty, and >=2 indexes a
@@ -149,6 +265,7 @@ priv struct ColdOpticalPage {
     packet:str
     material:Vec<u8>
     empty_bricks:u64
+    natural:Vec<u64>
 }
 // At most 64 MiB of packet text, plus 512 KiB of material bytes.
 // Oversized pages still render via the authenticated miss path.
@@ -156,7 +273,17 @@ priv const COLD_OPTICAL_PAGES:u64=128
 // Created only from the exact native outgoing eviction record in its
 // staged world; never from a caller packet or an unvalidated reservation.
 priv struct ColdOpticalSeed {key:u64,page:ColdOpticalPage}
-priv fn cold_optical_eviction(w:World,p:PreparedEviction)->Option<ColdOpticalSeed> {
+priv fn cold_natural_mask(w:World,key:u64,chunk:Chunk)->Vec<u64> {
+    let cx=key%w.chunks_x;let cy=key/w.chunks_x%w.chunks_y;let cz=key/(w.chunks_x*w.chunks_y)
+    let out:Vec<u64>=Vec.filled(64,0u64)
+    for j in 0..CHUNK_CELLS {
+        let x=cx*16+j%16;let y=cy*16+j/16%16;let z=cz*16+j/256
+        let cell=chunk.cells[j]
+        if cell.material!=0 && cell.id==(z*w.depth+y)*w.width+x+1 {out[j/64]=out[j/64]|(1u64<<(j%64))}
+    }
+    move out
+}
+priv fn cold_optical_eviction(w:World,p:PreparedEviction,authored:bool)->Option<ColdOpticalSeed> {
     let .Some(chunk)=w.chunks.get_view(p.key) else {return .None}
     if chunk.cells.len()!=CHUNK_CELLS || chunk.occupied!=p.meta.occupied {return .None}
     let bytes:Vec<u8>=Vec.with_capacity(CHUNK_CELLS)
@@ -166,7 +293,8 @@ priv fn cold_optical_eviction(w:World,p:PreparedEviction)->Option<ColdOpticalSee
         bytes.push(m)
         if m!=0 {let k=(j%16)/4+4*((j/16)%16/4)+16*(j/256/4);empty=empty&(~(1u64<<k))}
     }
-    .Some(ColdOpticalSeed{key:p.key,page:ColdOpticalPage{digest:p.meta.sha256.clone(),packet:p.packet.clone(),material:move bytes,empty_bricks:empty}})
+    let natural:Vec<u64>=if authored {cold_natural_mask(w,p.key,chunk)}else{[]}
+    .Some(ColdOpticalSeed{key:p.key,page:ColdOpticalPage{digest:p.meta.sha256.clone(),packet:p.packet.clone(),material:move bytes,empty_bricks:empty,natural:move natural}})
 }
 priv fn seeded_cold_optical_install(mut s:SeededSession,key:u64,move page:ColdOpticalPage) {
     if std.bytes.of_str(page.packet).len()>524288 {return}
@@ -179,7 +307,7 @@ priv fn seeded_cold_optical_install(mut s:SeededSession,key:u64,move page:ColdOp
 pub fn seeded_preview_attach_pages(mut s:SeededSession,mut p:SeededPreviewIndex,pages:[RegionPage])->bool {
     let slots:Vec<u64>=Vec.filled(p.virgin.len(),0u64)
     let materials:Vec<u8>=[]
-    let masks:Vec<u64>=[]
+    let masks:Vec<u64>=[];let natural:Vec<u64>=[]
     // Visited, nonresident chunks without a page or occupied storage
     // were empty on eviction: never regenerate their original terrain.
     for z in 0..p.chunk_height {for y in 0..p.chunk_depth {for x in 0..p.chunk_width {
@@ -199,6 +327,7 @@ pub fn seeded_preview_attach_pages(mut s:SeededSession,mut p:SeededPreviewIndex,
             if cached.digest==meta.sha256 && cached.packet==page.packet {
                 for m in cached.material {materials.push(m)}
                 masks.push(cached.empty_bricks)
+                for word in cached.natural {natural.push(word)}
                 continue
             }
         }
@@ -213,18 +342,42 @@ pub fn seeded_preview_attach_pages(mut s:SeededSession,mut p:SeededPreviewIndex,
             if m!=0 {let k=(j%16)/4+4*((j/16)%16/4)+16*(j/256/4);empty=empty&(~(1u64<<k))}
         }
         masks.push(empty)
-        let entry=ColdOpticalPage{digest:meta.sha256.clone(),packet:page.packet.clone(),material:move bytes,empty_bricks:empty}
+        let identity:Vec<u64>=if p.finish_slots.len()>0 {cold_natural_mask(s.world,key,decoded.chunk)}else{[]}
+        for word in identity {natural.push(word)}
+        let entry=ColdOpticalPage{digest:meta.sha256.clone(),packet:page.packet.clone(),material:move bytes,empty_bricks:empty,natural:move identity}
         seeded_cold_optical_install(mut s,key,move entry)
     }
-    p.cold_slots=move slots;p.cold_material=move materials;p.cold_empty_bricks=move masks
+    p.cold_slots=move slots;p.cold_material=move materials;p.cold_empty_bricks=move masks;p.cold_natural=move natural
     true
+}
+// Authored optics are allowed only on an exact ray hit whose natural cell
+// provenance is known. For cold pages use the authenticated identity bit;
+// for unvisited chunks the immutable genesis is authoritative.
+pub fn seeded_preview_finish(p:SeededPreviewIndex,x:u64,y:u64,z:u64,kind:u8,id:u64,natural_id:u64,material:u8)->Option<u8> {
+    if p.finish_slots.len()==0 || x<p.x0 || x>=p.x0+p.width || y<p.y0 || y>=p.y0+p.depth || z<p.z0 || z>=p.z0+p.height {return .None}
+    let i=((z/16-p.cz0)*p.chunk_depth+y/16-p.cy0)*p.chunk_width+x/16-p.cx0
+    let slot=p.finish_slots[i];if slot==0 {return .None}
+    let j=local_index(x,y,z)
+    if kind==1 {if id!=natural_id {return .None}}
+    else if kind==3 {
+        if p.virgin[i]!=2 {
+            if p.cold_slots.len()==0 {return .None}
+            let cold=p.cold_slots[i]
+            if cold<2 || p.cold_natural[(cold-2)*64+j/64]&(1u64<<(j%64))==0 {return .None}
+        }
+    }else{return .None}
+    let code=p.finish_codes[(slot-1)*CHUNK_CELLS+j]
+    if code==0 || showcase_optic(code).material!=material {return .None}
+    .Some(code)
 }
 pub fn seeded_preview_cell(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Option<u8> {
     if x<p.x0 || x>=p.x0+p.width || y<p.y0 || y>=p.y0+p.depth || z<p.z0 || z>=p.z0+p.height {return .None}
     let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
     if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height {return .None}
     let i=(cz*p.chunk_depth+cy)*p.chunk_width+cx
+    if p.virgin[i]==3 {return .None}
     if p.virgin[i]==0 {return preview_cold_cell(p,i,x,y,z)}
+    if p.virgin[i]==2 {return .Some(preview_authored_cell(p,i,x,y,z).material)}
     .Some(terrain_column_material(p.heights[(y-p.y0)*p.width+x-p.x0],z))
 }
 
@@ -233,7 +386,7 @@ pub fn seeded_preview_empty_brick(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->bool 
     // Full brick inside index and one never-visited native 16^3 chunk.
     if bx<p.x0 || bx+4>p.x0+p.width || by<p.y0 || by+4>p.y0+p.depth || bz<p.z0 || bz+4>p.z0+p.height {return false}
     let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
-    if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height || p.virgin[(cz*p.chunk_depth+cy)*p.chunk_width+cx]==0 {return false}
+    if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height || p.virgin[(cz*p.chunk_depth+cy)*p.chunk_width+cx]!=1 {return false}
     let ix=x/4-p.brick_x0;let iy=y/4-p.brick_y0
     ix<p.brick_width && iy<p.brick_depth && bz>=p.brick_top[iy*p.brick_width+ix]
 }
@@ -242,7 +395,7 @@ pub fn seeded_preview_empty_chunk(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->bool 
     let bx=x/16*16;let by=y/16*16;let bz=z/16*16
     if bx<p.x0 || bx+16>p.x0+p.width || by<p.y0 || by+16>p.y0+p.depth || bz<p.z0 || bz+16>p.z0+p.height {return false}
     let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
-    if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height || p.virgin[(cz*p.chunk_depth+cy)*p.chunk_width+cx]==0 {return false}
+    if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height || p.virgin[(cz*p.chunk_depth+cy)*p.chunk_width+cx]!=1 {return false}
     bz>=p.chunk_top[cy*p.chunk_width+cx]
 }
 
@@ -258,10 +411,12 @@ pub fn seeded_preview_cell_with_edge(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Op
     let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
     if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height {return .None}
     let i=(cz*p.chunk_depth+cy)*p.chunk_width+cx
+    if p.virgin[i]==3 {return .None}
     if p.virgin[i]==0 {
         let .Some(m)=preview_cold_cell(p,i,x,y,z) else {return .None}
         return .Some(SeededPreviewCell{material:m,empty_edge:0})
     }
+    if p.virgin[i]==2 {return .Some(preview_authored_cell(p,i,x,y,z))}
     let m=terrain_column_material(p.heights[(y-p.y0)*p.width+x-p.x0],z)
     let edge=0u8
     if m==0 {
@@ -282,6 +437,7 @@ pub fn seeded_preview_cell_with_edge_trial(p:SeededPreviewIndex,x:u64,y:u64,z:u6
     let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
     if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height {return .None}
     let i=(cz*p.chunk_depth+cy)*p.chunk_width+cx
+    if p.virgin[i]==3 {return .None}
     if p.virgin[i]==0 {
         let .Some(m)=preview_cold_cell(p,i,x,y,z) else {return .None}
         let edge=0u8
@@ -314,7 +470,7 @@ priv struct SeededPreviewCache {
 priv fn copy_preview(p:SeededPreviewIndex)->SeededPreviewIndex {
     SeededPreviewIndex{x0:p.x0,y0:p.y0,z0:p.z0,width:p.width,depth:p.depth,height:p.height,
         cx0:p.cx0,cy0:p.cy0,cz0:p.cz0,chunk_width:p.chunk_width,chunk_depth:p.chunk_depth,chunk_height:p.chunk_height,
-        heights:p.heights.clone(),virgin:p.virgin.clone(),brick_x0:p.brick_x0,brick_y0:p.brick_y0,brick_width:p.brick_width,brick_depth:p.brick_depth,brick_top:p.brick_top.clone(),chunk_top:p.chunk_top.clone(),largest_empty:p.largest_empty.clone(),cold_slots:p.cold_slots.clone(),cold_material:p.cold_material.clone(),cold_empty_bricks:p.cold_empty_bricks.clone()}
+        heights:p.heights.clone(),virgin:p.virgin.clone(),brick_x0:p.brick_x0,brick_y0:p.brick_y0,brick_width:p.brick_width,brick_depth:p.brick_depth,brick_top:p.brick_top.clone(),chunk_top:p.chunk_top.clone(),largest_empty:p.largest_empty.clone(),cold_slots:p.cold_slots.clone(),cold_material:p.cold_material.clone(),cold_empty_bricks:p.cold_empty_bricks.clone(),cold_natural:p.cold_natural.clone(),authored_slots:p.authored_slots.clone(),authored_material:p.authored_material.clone(),authored_empty:p.authored_empty.clone(),finish_slots:p.finish_slots.clone(),finish_codes:p.finish_codes.clone()}
 }
 priv fn preview_tile_center(x:i64)->i64 {
     (x.to_f64()/16.0).floor().to_i64()*16+8
@@ -907,4 +1063,52 @@ test "native live switch optical cache stays bounded over many authenticated evi
     assert s.cold_optical.len()==COLD_OPTICAL_PAGES
     let .Some(first)=coord_key(s.world,ChunkCoord{x:0,y:0,z:1}) else {assert false;return}
     assert !s.cold_optical.contains(first) && s.world.paged.contains(first)
+}
+
+test "Earth tall district optical finishes follow natural identity and authenticated cold pages" {
+    let g=earth_tall_fixture()
+    let .Some(q)=earth_district_plan(g,-8000,7) else {assert false;return}
+    let x=q.cell_x+4;let y=q.cell_y+169;let z=q.street_z-1
+    let a=RegionBounds{x0:x/16,y0:y/16,z0:z/16,x1:x/16,y1:y/16,z1:z/16}
+    let b=RegionBounds{x0:x/16+1,y0:y/16,z0:z/16,x1:x/16+1,y1:y/16,z1:z/16}
+    let .Some(s)=earth_world_district(g,-8000,a,q) else {assert false;return}
+    let .Some(cell)=get(s.world,x,y,z) else {assert false;return}
+    let .Some(neighbor)=get(s.world,x+1,y,z) else {assert false;return}
+    let .Some(p)=seeded_preview_index(s,x.to_i64(),y.to_i64(),z.to_i64(),32) else {assert false;return}
+    assert seeded_preview_finish(p,x,y,z,1,cell.id,cell.id,cell.material).is_some()
+    assert seeded_preview_finish(p,x,y,z,3,0,cell.id,cell.material).is_none()
+    assert seeded_session_erase(mut s,x,y,z)
+    assert seeded_session_put(mut s,x,y,z,cell.material)
+    let .Some(edit)=get(s.world,x,y,z) else {assert false;return}
+    assert edit.id!=cell.id
+    assert seeded_preview_finish(p,x,y,z,1,edit.id,cell.id,edit.material).is_none()
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    let .Some(out)=seeded_session_switch(mut s,b,plan.world_version,plan.tick,plan.token,[]) else {assert false;return}
+    let .Some(cold)=seeded_preview_index(s,x.to_i64(),y.to_i64(),z.to_i64(),32) else {assert false;return}
+    assert seeded_preview_attach_pages(mut s,mut cold,out.outgoing)
+    assert seeded_preview_finish(cold,x,y,z,3,0,cell.id,cell.material).is_none()
+    assert seeded_preview_finish(cold,x+1,y,z,3,0,neighbor.id,neighbor.material).is_some()
+}
+
+test "native genesis ordinary cold preview keeps no district identity arrays" {
+    let r=TerrainRecipe{version:1,seed:7,width:32,depth:16,height:32}
+    let a=RegionBounds{x0:0,y0:0,z0:1,x1:0,y1:0,z1:1}
+    let b=RegionBounds{x0:1,y0:0,z0:1,x1:1,y1:0,z1:1}
+    let .Some(s)=seeded_session_new(r,a,2) else {assert false;return}
+    let .Some(c)=get(s.world,4,4,20) else {assert false;return}
+    if c.material!=0 {assert seeded_session_erase(mut s,4,4,20)}
+    assert seeded_session_put(mut s,4,4,20,1)
+    let .Some(plan)=seeded_session_prepare(s,b) else {assert false;return}
+    let .Some(result)=seeded_session_switch_live_optical_trial(mut s,b,plan.world_version,plan.tick,plan.token,[],true) else {assert false;return}
+    assert s.cold_optical.len()==1
+    for k in s.cold_optical.keys() {let .Some(c)=s.cold_optical.get_view(k) else {assert false;return};assert c.natural.len()==0}
+    let .Some(p)=seeded_preview_index(s,16,8,24,32) else {assert false;return}
+    assert seeded_preview_attach_pages(mut s,mut p,result.outgoing)
+    assert p.finish_slots.len()==0 && p.finish_codes.len()==0 && p.cold_natural.len()==0
+    assert seeded_preview_cell(p,4,4,20)==.Some(1u8)
+    let .Some(cp)=seeded_session_save(s) else {assert false;return}
+    let .Some(loaded)=seeded_session_load(cp) else {assert false;return}
+    let .Some(fresh)=seeded_preview_index(loaded,16,8,24,32) else {assert false;return}
+    assert seeded_preview_attach_pages(mut loaded,mut fresh,result.outgoing)
+    assert fresh.cold_natural.len()==0 && seeded_preview_cell(fresh,4,4,20)==.Some(1u8)
 }

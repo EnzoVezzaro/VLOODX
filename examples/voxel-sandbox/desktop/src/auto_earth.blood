@@ -1,0 +1,206 @@
+namespace isles
+// Desktop coordinate-triggered direct qualification. All network I/O and
+// durable snapshot writes run on a worker, never inside the render loop.
+// Public WAN transport remains fail closed: the only accepted endpoints
+// here are the known local QA loopback bootstrap/listeners.
+priv struct AutoEarthConfig {bootstrap:str,listen:str,slot:u64}
+priv struct AutoEarthState {config:Option<AutoEarthConfig>=.None,generation:u64=0,next:u64=0,inflight:bool=false,started:bool=false,online:bool=false,status:str="INTERNET NOT QUALIFIED"}
+priv struct AutoEarthRequest {generation:u64,seed:[u8;32],body:ConstructionContactBody,config:AutoEarthConfig,save_path:str,snapshot:Game}
+priv enum AutoEarthCommand { Snapshot {request:AutoEarthRequest}, Stop }
+priv struct AutoEarthResult {generation:u64,contact:Option<ConstructionContact>=.None,sender:str="",nonce:str="",round:u64=0,durable:bool=false,error:str=""}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AutoEarthHello {key:str,nonce:str}
+priv fn auto_earth_config()->Option<AutoEarthConfig> needs {std.sys.Env} {
+    if (std.sys.Env.var("TIDEFALL_WAN_QUALIFY") ?? "0")!="1" {return .None}
+    let bootstrap=std.sys.Env.var("TIDEFALL_WAN_BOOTSTRAP") ?? "";let listen=std.sys.Env.var("TIDEFALL_WAN_LISTEN") ?? ""
+    auto_earth_config_values(bootstrap,listen)
+}
+priv fn auto_earth_config_values(bootstrap:str,listen:str)->Option<AutoEarthConfig> {
+    if bootstrap!="127.0.0.1:39231" {return .None}
+    if listen=="127.0.0.1:39232" {.Some(AutoEarthConfig{bootstrap:bootstrap.clone(),listen:listen.clone(),slot:0})}
+    else if listen=="127.0.0.1:39233" {.Some(AutoEarthConfig{bootstrap:bootstrap.clone(),listen:listen.clone(),slot:1})}
+    else{.None}
+}
+priv fn auto_earth_allowed(endpoint:str)->bool {endpoint=="127.0.0.1:39232" || endpoint=="127.0.0.1:39233"}
+priv fn auto_earth_snapshot(g:Game)->Option<Game> {
+    let .Some(c)=g.construction else {return .None}
+    if c.pending.is_some() || c.handoff.is_some() || g.companion.is_some() || g.peer_local.is_some() {return .None}
+    let .Some(s)=vloodx.chunks.seeded_earth_checkpoint_copy(g.wild.session) else {return .None}
+    let pages:Vec<vloodx.chunks.RegionPage>=[];for p in g.wild.pages {pages.push(vloodx.chunks.RegionPage{coord:p.coord,packet:p.packet.clone()})}
+    let f=Frontier{session:move s,bounds:g.wild.bounds,body:g.wild.body,pages:move pages,stamp:[0;8],pixels:[]}
+    .Some(Game{life:g.life.clone(),construction:.Some(c.clone()),wild:move f,yaw:g.yaw,pitch:g.pitch,tick:g.tick,stock:g.stock,slot:g.slot,target:0,progress:0,cost:0,harvested:false,notice:"",notice_until:0})
+}
+priv fn auto_earth_send(fd:std.os.Fd,text:str)->bool needs {std.sys.Net} {
+    try {peer_send(fd,std.bytes.of_str(text))?} catch {std.sys.IoError{..}=>false}
+}
+priv fn auto_earth_recv_exact(fd:std.os.Fd,n:u64)->Option<Vec<u8>> needs {std.sys.Net,std.tasks.Tasks} {
+    let b=std.bytes.Bytes.with_capacity(n);let deadline=std.perf.now_ns()+2000000000
+    while b.len()<n && std.perf.now_ns()<deadline {
+        let got=try {Option<u64>.Some(std.sys.Net.recv_upto(fd,mut b,n-b.len())?)} catch {std.sys.IoError{kind,..}=>{if kind!=.WouldBlock {return .None};.None}}
+        if got==.Some(0) {return .None}
+        if got.is_none() {try {std.tasks.sleep(std.time.millis(2))?} catch {std.tasks.Cancelled{..}=>return .None}}
+    }
+    if b.len()!=n {return .None};.Some(std.bytes.Bytes.into_vec(move b))
+}
+priv fn auto_earth_recv(fd:std.os.Fd)->Option<str> needs {std.sys.Net,std.tasks.Tasks} {
+    let .Some(h)=auto_earth_recv_exact(fd,8) else {return .None};let n=0u64
+    for i in 0..8 {n|=h[i].to_u64()<<(8*i)}
+    if n<65 || n>65536 {return .None}
+    let .Some(b)=auto_earth_recv_exact(fd,n) else {return .None}
+    let .Ok(text)=try std.bytes.to_str_ascii(b) else {return .None};.Some(move text)
+}
+priv fn auto_earth_route(r:AutoEarthRequest)->Option<Vec<vloodx.chunks.EarthInterest>> needs {std.sys.Net,std.tasks.Tasks} {
+    if auto_earth_config_values(r.config.bootstrap,r.config.listen).is_none() {return .None}
+    let addr=try {std.sys.SocketAddr.parse(r.config.bootstrap)?} catch {std.Malformed{..}=>return .None}
+    try {
+        let fd=std.sys.Net.connect(addr,.Some(std.os.Timespec{sec:0,nsec:300000000}))?;defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd,true)?
+        let .Some(raw)=auto_earth_recv(fd) else {return .None}
+        let .Ok(h)=try std.json.decode<AutoEarthHello>(raw) else {return .None}
+        if vloodx.chunks.actor_key(h.key).is_none() || vloodx.chunks.actor_key(h.nonce).is_none() {return .None}
+        let b=r.body;let .Some(q)=vloodx.chunks.earth_route_query(r.seed,b.world,b.pack,b.address,h.nonce) else {return .None}
+        let epoch=0u64;let seq=0u64
+        for e in b.leases {let n=vloodx.chunks.construction_lease_epoch(e);if n>epoch {epoch=n;seq=0};if n==epoch {seq=std.num.max(seq,vloodx.chunks.construction_lease_seq(e))}}
+        if epoch==0 || seq==0 {return .None}
+        let ad=vloodx.chunks.earth_interest_sign(r.seed,b.world,b.pack,b.address,epoch,seq,r.config.listen)
+        let .Some(reg)=vloodx.chunks.earth_route_registration(r.seed,ad,q) else {return .None}
+        if !auto_earth_send(fd,std.json.encode(reg)) {return .None}
+        let .Some(reply)=auto_earth_recv(fd) else {return .None}
+        let .Ok(response)=try std.json.decode<vloodx.chunks.EarthRouteReply>(reply) else {return .None}
+        vloodx.chunks.earth_route_accept(response,q,h.key)
+    } catch {std.sys.IoError{..}=>.None}
+}
+priv fn auto_earth_socket(r:AutoEarthRequest)->Option<(std.os.Fd,str)> needs {std.sys.Net,std.tasks.Tasks} {
+    if auto_earth_config_values(r.config.bootstrap,r.config.listen).is_none() {return .None}
+    let addr=try {std.sys.SocketAddr.parse(r.config.listen)?} catch {std.Malformed{..}=>return .None}
+    try {
+        let listener=std.sys.Net.listen(addr,std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener,true)?
+        let .Some(ads)=auto_earth_route(r) else {return .None}
+        for ad in ads {
+            if !auto_earth_allowed(ad.body.endpoint) || ad.body.endpoint==r.config.listen {continue}
+            let target=try {std.sys.SocketAddr.parse(ad.body.endpoint)?} catch {std.Malformed{..}=>continue}
+            let candidate=try {Option<std.os.Fd>.Some(std.sys.Net.connect(target,.Some(std.os.Timespec{sec:0,nsec:300000000}))?)} catch {std.sys.IoError{..}=>.None}
+            match move candidate {.Some(fd)=>return .Some((move fd,ad.body.actor.clone())),.None=>()}
+        }
+        let deadline=std.perf.now_ns()+10000000000
+        while std.perf.now_ns()<deadline {
+            let candidate=try {Option<std.os.Fd>.Some(std.sys.Net.accept_nonblocking(listener)?)} catch {std.sys.IoError{kind,..}=>{if kind!=.WouldBlock {return .None};.None}}
+            match move candidate {.Some(fd)=>return .Some((move fd,"")),.None=>()}
+            try {std.tasks.sleep(std.time.millis(5))?} catch {std.tasks.Cancelled{..}=>return .None}
+        }
+        .None
+    } catch {std.sys.IoError{..}=>.None}
+}
+priv fn auto_earth_fail(output:std.sync.Channel<AutoEarthResult>,generation:u64,error:str) {
+    let _=output.try_send(AutoEarthResult{generation,error:error.clone()})
+}
+priv fn auto_earth_session(move first:AutoEarthRequest,input:std.sync.Channel<AutoEarthCommand>,output:std.sync.Channel<AutoEarthResult>)->Option<AutoEarthRequest> needs {std.sys.Net,std.sys.Random,std.sys.Fs,std.tasks.Tasks} {
+    let generation=first.generation
+    let .Some((fd,expected))=auto_earth_socket(first) else {auto_earth_fail(output,generation,"NO DIRECT ROUTE / QUALIFICATION");return .None}
+    defer std.sys.Net.close_quiet(move fd)
+    if !try {std.sys.Net.set_nonblocking(fd,true)?;true} catch {std.sys.IoError{..}=>false} {auto_earth_fail(output,generation,"SOCKET FAILED");return .None}
+    let .Some(random)=peer_random_key() else {auto_earth_fail(output,generation,"RANDOM FAILED");return .None}
+    let me=AutoEarthHello{key:first.body.sender.clone(),nonce:std.enc.hex_32(random)}
+    if !auto_earth_send(fd,std.json.encode(me)) {auto_earth_fail(output,generation,"HELLO SEND FAILED");return .None}
+    let .Some(raw)=auto_earth_recv(fd) else {auto_earth_fail(output,generation,"HELLO RECEIVE FAILED");return .None}
+    let .Ok(other)=try std.json.decode<AutoEarthHello>(raw) else {auto_earth_fail(output,generation,"HELLO INVALID");return .None}
+    if other.key==me.key || (expected!="" && expected!=other.key) || vloodx.chunks.actor_key(other.key).is_none() || vloodx.chunks.actor_key(other.nonce).is_none() {auto_earth_fail(output,generation,"IDENTITY FAILED");return .None}
+    let less=std.bytes.cmp(std.bytes.of_str(me.key),std.bytes.of_str(other.key))==.Less
+    let combined=if less {"${me.nonce}|${other.nonce}"}else{"${other.nonce}|${me.nonce}"}
+    let nonce=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(combined)))
+    let req=move first;let round=1u64
+    loop {
+        if req.generation!=generation {return .Some(move req)}
+        let b=req.body.clone();b.recipient=other.key.clone();b.nonce=nonce.clone();b.round=round
+        let packet=ConstructionContact{body:b.clone(),signature:vloodx.chunks.actor_signature(req.seed,std.json.encode(b))}
+        // Durable local snapshot precedes transmission of its cumulative
+        // edits; later received edits are included in the next checkpoint.
+        if !construction_store(mut req.snapshot,req.save_path) {auto_earth_fail(output,generation,"LOCAL DATABASE SAVE FAILED");return .None}
+        if !auto_earth_send(fd,std.json.encode(packet)) {auto_earth_fail(output,generation,"DIRECT SEND FAILED");return .None}
+        let .Some(text)=auto_earth_recv(fd) else {auto_earth_fail(output,generation,"DIRECT RECEIVE FAILED");return .None}
+        let .Ok(remote)=try std.json.decode<ConstructionContact>(text) else {auto_earth_fail(output,generation,"DIRECT FRAME INVALID");return .None}
+        let rb=remote.body
+        if rb.sender!=other.key || rb.recipient!=me.key || rb.nonce!=nonce || rb.round!=round || rb.world!=b.world || rb.pack!=b.pack || rb.address!=b.address ||
+           !vloodx.chunks.actor_verify_signature(other.key,std.json.encode(rb),remote.signature) {auto_earth_fail(output,generation,"DIRECT AUTH FAILED");return .None}
+        let result=AutoEarthResult{generation,contact:.Some(remote.clone()),sender:other.key.clone(),nonce:nonce.clone(),round,durable:true}
+        match output.try_send(move result) {.Ok(())=>(),.Err(_)=>return .None}
+        if round==std.u64.MAX {return .None};round+=1
+        let command=try {input.recv()?} catch {std.sync.ChannelClosed{..}=>return .None}
+        match move command {.Stop=>return .None,.Snapshot{request}=>req=move request}
+    }
+}
+priv fn auto_earth_worker(input:std.sync.Channel<AutoEarthCommand>,output:std.sync.Channel<AutoEarthResult>) needs {std.sys.Net,std.sys.Random,std.sys.Fs,std.tasks.Tasks} {
+    let pending:Option<AutoEarthRequest>=.None
+    loop {
+        if pending.is_none() {
+            let command=try {input.recv()?} catch {std.sync.ChannelClosed{..}=>return}
+            match move command {.Stop=>continue,.Snapshot{request}=>pending=.Some(move request)}
+        }
+        let .Some(req)=move pending else {return};pending=.None
+        pending=auto_earth_session(move req,input,output)
+    }
+}
+priv fn auto_earth_poll(mut state:AutoEarthState,mut g:Game,home:str,enabled:bool,input:std.sync.Channel<AutoEarthCommand>,output:std.sync.Channel<AutoEarthResult>)->bool needs {std.sys.Fs,std.sys.Random} {
+    let .Some(config)=state.config else {return false}
+    let now=std.perf.now_ns();let changed=false
+    match output.try_recv() {
+        .Ok(r)=>if r.generation==state.generation {
+            state.inflight=false;changed=true
+            if r.error!="" {state.status=r.error.clone();state.online=false;state.next=now+5000000000;state.generation+=1}
+            else if r.contact is .Some(c) {
+                if construction_receive(mut g,c,r.sender,r.nonce,r.round,now) {state.online=true;state.status="AUTO DIRECT / LOCAL QUALIFICATION"}
+                else{state.online=false;state.status="WAITING FOR SAFE NATIVE ADMISSION"}
+                state.next=now+250000000
+            }
+        },.Err(.Empty)=>(),.Err(.Closed)=>{state.status="QUALIFICATION WORKER CLOSED";return true}
+    }
+    if !enabled || !vloodx.chunks.seeded_earth_world(g.wild.session) || home=="" {
+        state.online=false;state.status="QUALIFICATION WAITING FOR EARTH"
+        if state.started {
+            match input.try_send(.Stop) {.Ok(())=>{state.started=false;state.inflight=false;state.generation+=1},.Err(_)=>()}
+            return true
+        }
+        return changed
+    }
+    if g.construction.is_none() {
+        // Never take over a running or populated normal game. Qualification
+        // uses a distinct local DB and only the known QA spawn of a fresh game.
+        if g.tick!=0 {state.status="QUALIFICATION NEEDS FRESH EARTH";return true}
+        let .Some(address)=vloodx.chunks.seeded_earth_region_at(g.wild.session,g.wild.body.x,g.wild.body.y) else {state.status="REGION NOT AVAILABLE";return true}
+        let .Some(seed)=construction_identity("$home/.tidefall-auto-qualify.identity") else {state.status="IDENTITY FAILED";return true}
+        let path="$home/.tidefall-auto-qualify.db"
+        if std.sys.Fs.exists(path) ?? true {
+            let .Some(saved)=construction_load(path,seed,now) else {state.status="QUALIFICATION DB INVALID / PRESERVED";return true}
+            let .Some(s)=saved.construction else {return false}
+            if s.address!=address || vloodx.chunks.seeded_earth_grid_hash(g.wild.session)!=.Some(s.pack.clone()) {state.status="QUALIFICATION DB OTHER REGION / PRESERVED";return true}
+            g=move saved
+            let .Some(local)=move g.construction else {g.construction=.None;return false};local.clock_live=true;local.last_local_beat=now;g.construction=.Some(move local)
+        }else{
+            let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
+            let .Some(patch)=vloodx.chunks.earth_region_new(grid,address) else {return false}
+            let .Some((ox,oy))=vloodx.chunks.seeded_earth_region_offset(g.wild.session,address) else {return false}
+            if !stream(mut g.wild,window(ox/16,oy/16,0)) {return false}
+            let .Some(p)=vloodx.chunks.earth_presence_new(patch,0,10,10+config.slot*4) else {return false}
+            g.wild.body=p.position;g.wild.body.x+=ox.to_f64()*0.5;g.wild.body.y+=oy.to_f64()*0.5
+            if !construction_begin_live(mut g,seed,address) {state.status="QUALIFICATION ADMISSION REFUSED";return true}
+        }
+        state.generation+=1;state.started=true;state.next=now;state.inflight=false;changed=true
+    }
+    if !state.started {state.generation+=1;state.started=true;state.inflight=false;state.next=now}
+    if state.inflight || now<state.next {return changed}
+    let .Some(s)=g.construction else {return changed}
+    let .Some(c)=construction_contact(g,s.key,std.enc.hex_32([0u8;32]),1,"") else {return changed}
+    let .Some(snapshot)=auto_earth_snapshot(g) else {return changed}
+    let req=AutoEarthRequest{generation:state.generation,seed:s.seed,body:c.body.clone(),config:config.clone(),save_path:"$home/.tidefall-auto-qualify.db",snapshot:move snapshot}
+    match input.try_send(.Snapshot{request:move req}) {.Ok(())=>{state.inflight=true;if !state.online {state.status="AUTO CONNECT / LOCAL QUALIFICATION"};true},.Err(.Full{item:_})=>changed,.Err(.Closed{item:_})=>{state.status="QUALIFICATION WORKER CLOSED";true}}
+}
+
+test "Desktop automatic Earth qualification refuses all non-loopback or unconfigured endpoints" {
+    assert auto_earth_config_values("","127.0.0.1:39232").is_none()
+    assert auto_earth_config_values("8.8.8.8:39231","127.0.0.1:39232").is_none()
+    assert auto_earth_config_values("127.0.0.1:39231","0.0.0.0:39232").is_none()
+    assert auto_earth_config_values("127.0.0.1:39231","127.0.0.1:39232").is_some()
+    assert !auto_earth_allowed("127.0.0.1:22") && !auto_earth_allowed("203.0.113.1:39232")
+}
