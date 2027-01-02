@@ -310,6 +310,63 @@ pub fn seeded_session_footfall(mut s:SeededSession,x:u64,y:u64,z:u64)->bool {
     s.ecology=move e
     ok
 }
+// Area-integrated contact on the authoritative 0.5 m soil lattice.
+// This is a coarse, compressible sole footprint, not a fine heightfield:
+// each intersected soil cell retains its mass, and its physical top lowers
+// by the local pressure-weighted amount. Existing render, ray, fluid and
+// rigid contact paths already read this same depression. No second terrain.
+@derive(Copy)
+priv struct EcologyStampEdit {index:Option<u64>,record:EcologySurface}
+
+pub fn seeded_session_surface_stamp(mut s:SeededSession,x_m:f64,y_m:f64,feet_m:f64,pressure_per_mille:u64)->bool {
+    if !std.f64.is_finite(x_m) || !std.f64.is_finite(y_m) || !std.f64.is_finite(feet_m) ||
+        x_m<0.28 || y_m<0.28 || feet_m<0.03 || x_m+0.28>s.world.width.to_f64()*0.5 ||
+        y_m+0.28>s.world.depth.to_f64()*0.5 || feet_m>s.world.height.to_f64()*0.5 ||
+        pressure_per_mille==0 || pressure_per_mille>1500 ||
+        s.ecology.revision>=THERMAL_LEDGER_LIMIT.to_u64() || s.world.dirty_version>=9223372036854775807 {return false}
+    // Quantize once to whole millimetres so area/depth arithmetic and
+    // cross-chunk order are stable. A 560 mm contact spans at most 3x3 cells.
+    let cx=(x_m*1000.0+0.5).floor().to_u64()
+    let cy=(y_m*1000.0+0.5).floor().to_u64()
+    let lo_x=cx-280;let hi_x=cx+280;let lo_y=cy-280;let hi_y=cy+280
+    let z=((feet_m-0.025)*2.0).floor().to_u64()
+    let changes:Vec<EcologyStampEdit>=[]
+    let additions=0u64
+    let eligible=false
+    for y in lo_y/500..(hi_y+499)/500 {for x in lo_x/500..(hi_x+499)/500 {
+        // A paged-out neighbour may not accept a partial contact transaction.
+        let .Some(cell)=get(s.world,x,y,z) else {return false}
+        let .Some(above)=get(s.world,x,y,z+1) else {return false}
+        if cell.material!=8 || (above.material!=0 && above.material!=3) {continue}
+        let i=ecology_record(s.ecology,cell.id)
+        let row=if i is .Some(j) {s.ecology.records[j]}else{ecology_default(cell,x,y,z)}
+        if row.detached || row.x!=x || row.y!=y || row.z!=z {return false}
+        let top=(z+1).to_f64()*0.5-row.depression_um.to_f64()/1000000.0
+        // The bounded compliant contact may reach down 2 cm, but not
+        // through a higher solid or across arbitrary terrain elevation.
+        if top>feet_m+0.000002 || feet_m-top>0.020002 {continue}
+        eligible=true
+        let wx=std.num.min(hi_x,(x+1)*500)-std.num.max(lo_x,x*500)
+        let wy=std.num.min(hi_y,(y+1)*500)-std.num.max(lo_y,y*500)
+        let increment=if cell.moisture_mg>0 || seeded_metric_water_count(s,cell.id)>0 {4000u64}else{1500u64}
+        let delta=(increment*wx*wy*pressure_per_mille+125000000)/250000000
+        let depth=std.num.min(ECOLOGY_MAX_DEPRESSION_UM,row.depression_um+delta)
+        if depth==row.depression_um {continue}
+        row.depression_um=depth
+        if i.is_none() {additions+=1}
+        changes.push(EcologyStampEdit{index:i,record:row})
+    }}
+    if !eligible || additions>ECOLOGY_MAX_RECORDS-s.ecology.records.len() {return false}
+    if changes.len()==0 {return true}
+    for change in changes {
+        if change.index is .Some(i) {s.ecology.records[i]=change.record}
+        else {s.ecology.records.push(change.record)}
+    }
+    s.ecology.revision+=1
+    s.world.dirty_version+=1;s.rgb_hint=.None;s.rgb_cache=.None
+    true
+}
+
 pub fn seeded_session_ignite(mut s:SeededSession,x:u64,y:u64,z:u64)->bool {
     if s.world.dirty_version>=9223372036854775807 {return false}
     let e=move s.ecology;s.ecology=ecology_new()
@@ -352,4 +409,57 @@ test "actual retained metric liquid changes the footprint depth without losing w
     let .Some(save)=seeded_session_save(s) else {assert false;return}
     let .Some(copy)=seeded_session_load(save.clone()) else {assert false;return}
     assert seeded_session_save(copy)==.Some(save)
+}
+
+test "reactive area stamp crosses a resident chunk seam, retains matter and persists exactly" {
+    let r=TerrainRecipe{version:1,seed:7,width:32,depth:16,height:16}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,b,2) else {assert false;return}
+    for y in 6..10 {for x in 14..18 {
+        for z in 4..16 {if get(s.world,x,y,z) is .Some(c) {if c.material!=0 {assert erase(mut s.world,x,y,z)}}}
+        assert put(mut s.world,x,y,4,8)
+    }}
+    let .Some(dry)=get(s.world,15,7,4) else {assert false;return}
+    let .Some(wet)=get(s.world,16,7,4) else {assert false;return}
+    assert add_moisture(mut s.world,16,7,4,100)
+    assert seeded_session_surface_stamp(mut s,8.0,4.0,2.5,1000)
+    assert s.ecology.records.len()==4 && s.ecology.revision==1
+    assert seeded_session_depression(s,15,7,4)==0.00047
+    assert seeded_session_depression(s,16,7,4)==0.001254
+    assert seeded_session_depression(s,15,8,4)==0.00047
+    assert seeded_session_depression(s,16,8,4)==0.00047
+    assert seeded_session_depression(s,14,7,4)==0.0
+    assert (get(s.world,15,7,4) ?? wet).id==dry.id
+    let .Some(w)=get(s.world,16,7,4) else {assert false;return}
+    assert w.id==wet.id && w.moisture_mg==100
+    assert ecology_validate(s,s.ecology)
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_session_surface_stamp(mut s,8.0,4.0,2.5,1501)
+    assert seeded_session_save(s)==.Some(saved.clone())
+    let .Some(copy)=seeded_session_load(saved.clone()) else {assert false;return}
+    assert seeded_session_save(copy)==.Some(saved)
+    assert seeded_session_depression(copy,16,7,4)==0.001254
+}
+
+test "reactive area stamp refuses unavailable neighbour atomically and returns after region reload" {
+    let r=TerrainRecipe{version:1,seed:7,width:32,depth:16,height:16}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:0,z1:0}
+    let a=RegionBounds{x0:0,y0:0,z0:0,x1:0,y1:0,z1:0}
+    let .Some(s)=seeded_session_new(r,b,2) else {assert false;return}
+    for x in 14..18 {for y in 6..10 {
+        for z in 4..16 {if get(s.world,x,y,z) is .Some(c) {if c.material!=0 {assert erase(mut s.world,x,y,z)}}}
+        assert put(mut s.world,x,y,4,8)
+    }}
+    assert seeded_session_surface_stamp(mut s,8.0,4.0,2.5,1000)
+    let .Some(plan)=seeded_session_prepare(s,a) else {assert false;return}
+    let .Some(out)=seeded_session_switch(mut s,a,plan.world_version,plan.tick,plan.token,[]) else {assert false;return}
+    assert out.outgoing.len()==1
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    assert !seeded_session_surface_stamp(mut s,8.0,4.0,2.5,1000)
+    assert seeded_session_save(s)==.Some(saved)
+    let .Some(return_plan)=seeded_session_prepare(s,b) else {assert false;return}
+    assert seeded_session_switch(mut s,b,return_plan.world_version,return_plan.tick,return_plan.token,[out.outgoing[0].packet.clone()]).is_some()
+    assert seeded_session_depression(s,15,7,4)==0.00047 && seeded_session_depression(s,16,7,4)==0.00047
+    assert seeded_session_surface_stamp(mut s,8.0,4.0,2.5,1000)
+    assert seeded_session_depression(s,15,7,4)==0.00094 && seeded_session_depression(s,16,7,4)==0.00094
 }
