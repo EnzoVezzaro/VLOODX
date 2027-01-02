@@ -161,6 +161,10 @@ priv struct Assistant {
     open_model:u64=3
     claude_opus:bool=false
     claude_model:str=""
+    codex_model:str=""
+    gemini_model:str=""
+    grok_model:str=""
+    attempted_catalogs:Vec<u64>=[]
     models:Vec<AgentModelCache>=[]
     model_scroll:u64=0
     discovery_requested:bool=false
@@ -182,6 +186,39 @@ priv fn claude_model_args(a:Assistant)->Vec<str> {
     if a.provider==1 && a.claude_model!="" {return ["--model",a.claude_model.clone()]}
     if a.provider==1 && a.claude_opus {return ["--model","claude-opus-5-6"]}
     []
+}
+priv fn explicit_catalog_route(provider:u64)->bool {provider==1 || provider==2 || provider==5 || provider==6}
+priv fn selected_catalog_model(a:Assistant,provider:u64)->str {
+    if provider==1 {return a.claude_model.clone()}
+    if provider==2 {return a.codex_model.clone()}
+    if provider==5 {return a.gemini_model.clone()}
+    if provider==6 {return a.grok_model.clone()}
+    ""
+}
+priv fn set_catalog_model(mut a:Assistant,provider:u64,model:str) {
+    if provider==1 {a.claude_model=model.clone();a.claude_opus=false}
+    if provider==2 {a.codex_model=model.clone()}
+    if provider==5 {a.gemini_model=model.clone()}
+    if provider==6 {a.grok_model=model.clone()}
+}
+priv fn codex_model_args(a:Assistant)->Vec<str> {
+    if a.provider!=1 && explicit_catalog_route(a.provider) {
+        let id=selected_catalog_model(a,a.provider)
+        if id!="" {return ["--model",id]}
+    }
+    []
+}
+priv fn agent_request_catalog(mut a:Assistant) {
+    let group=agent_group(a.provider)
+    a.discovery_requested=false
+    if group==0 {return}
+    for i in a.attempted_catalogs {if i==group {return}}
+    a.discovery_requested=true
+}
+priv fn agent_choose_codex_default(mut a:Assistant)->bool {
+    if a.provider==1 || !explicit_catalog_route(a.provider) || !agent_available(a,a.provider) {return false}
+    if selected_catalog_model(a,a.provider)!="" {disconnect(mut a);set_catalog_model(mut a,a.provider,"")}
+    true
 }
 priv fn agent_choose_claude(mut a:Assistant,opus:bool)->bool {
     if a.provider!=1 || !agent_available(a,1) {return false}
@@ -224,8 +261,8 @@ priv fn agent_replace_cache(mut a:Assistant,move items:Vec<AgentAdapter>)->bool 
 priv fn agent_select(mut a:Assistant,n:u64)->bool {
     if n>=AGENTS || !agent_available(a,n) {return false}
     let provider=if n==3 {a.open_model}else{n}
-    if a.provider==provider {return true}
-    disconnect(mut a);a.provider=provider
+    if a.provider==provider {agent_request_catalog(mut a);return true}
+    disconnect(mut a);a.provider=provider;agent_request_catalog(mut a)
     if provider_driver(provider)==3 {a.open_model=provider}
     true
 }
@@ -328,10 +365,11 @@ priv fn model_cache_set(mut a:Assistant,provider:u64,move models:Vec<OrcaModel>)
     for entry in a.models {if entry.provider!=provider {cache.push(entry.clone())}}
     cache.push(AgentModelCache{provider,items:move models})
     a.models=move cache;a.model_scroll=0
-    if provider==1 && a.claude_model!="" {
+    let selected=selected_catalog_model(a,provider)
+    if selected!="" {
         let found=false
-        for entry in a.models {if entry.provider==1 {for item in entry.items {if item.id==a.claude_model {found=true;break}}}}
-        if !found {if a.provider==1 {disconnect(mut a)};a.claude_model=""}
+        for entry in a.models {if entry.provider==provider {for item in entry.items {if item.id==selected {found=true;break}}}}
+        if !found {if a.provider==provider {disconnect(mut a)};set_catalog_model(mut a,provider,"")}
     }
 }
 // First options are fixed routes already implemented and account scoped.
@@ -351,6 +389,12 @@ priv fn extra_models(a:Assistant)->Vec<OrcaModel> {
     result
 }
 priv fn agent_model_count(a:Assistant)->u64 {fixed_model_count(a)+extra_models(a).len()}
+priv fn short_model_label(label:str)->str {
+    let b=std.bytes.of_str(label)
+    if b.len()<=44 {return label.clone()}
+    let start=try {std.bytes.to_str_ascii(b[0..41])?} catch {std.Malformed{..}=>return "MODEL ID"}
+    "$start..."
+}
 priv fn agent_model_name(a:Assistant,i:u64)->str {
     let fixed=fixed_model_count(a)
     if i>=fixed {
@@ -359,7 +403,7 @@ priv fn agent_model_name(a:Assistant,i:u64)->str {
         let label=models[i-fixed].id.clone()
         // Non-Claude discovery is informational until its isolated adapter can
         // support the exact provider, authentication and pricing route safely.
-        return if a.provider==1 {label}else{"UNSUPPORTED $label"}
+        return short_model_label(if explicit_catalog_route(a.provider) {label}else{"UNSUPPORTED $label"})
     }
     if a.provider==1 {return if i==0 {"CLI DEFAULT"}else{"OPUS 5.6"}}
     if provider_driver(a.provider)==3 {
@@ -377,6 +421,10 @@ priv fn agent_model_row(a:Assistant)->u64 {
         }
         return if a.claude_opus {1u64}else{0u64}
     }
+    if a.provider!=1 && explicit_catalog_route(a.provider) {
+        let selected=selected_catalog_model(a,a.provider)
+        if selected!="" {let models=extra_models(a);for i in 0..models.len() {if models[i].id==selected {return fixed_model_count(a)+i}}}
+    }
     if a.provider==4 {return 1}
     if a.provider==49 {return 2}
     0
@@ -385,17 +433,18 @@ priv fn agent_model_button(a:Assistant,i:u64)->u64 {
     if i>=agent_model_count(a) {return 0}
     if i>=fixed_model_count(a) {return 1000+i}
     if a.provider==1 {return 250+i}
+    if explicit_catalog_route(a.provider) {return 252}
     if provider_driver(a.provider)==3 {return [203u64,204,249][i]}
     0
 }
 priv fn agent_choose_extra(mut a:Assistant,i:u64)->bool {
     let fixed=fixed_model_count(a)
-    if a.provider!=1 || i<fixed || !agent_available(a,1) {return false}
+    if !explicit_catalog_route(a.provider) || i<fixed || !agent_available(a,a.provider) {return false}
     let models=extra_models(a)
     if i-fixed>=models.len() {return false}
     let model=models[i-fixed].id.clone()
     if !valid_model_id(model) {return false}
-    if a.claude_model!=model {disconnect(mut a);a.claude_opus=false;a.claude_model=model}
+    if selected_catalog_model(a,a.provider)!=model {disconnect(mut a);set_catalog_model(mut a,a.provider,model)}
     true
 }
 priv fn model_rows(a:Assistant)->u64 {
@@ -448,11 +497,11 @@ priv fn agent_panel(mut p:[u32],a:Assistant,busy:bool) {
     text(mut p,285,126,agent_row_name(agent_group(a.provider)),2,0xfff3dd)
     text(mut p,548,126,"V",2,0x83dedc)
     plate(mut p,590,114,302,36,a.agent_menu==2)
-    text(mut p,599,126,agent_model_name(a,agent_model_row(a)),2,0xfff3dd)
+    text(mut p,599,126,agent_model_name(a,agent_model_row(a)),1,0xfff3dd)
     text(mut p,862,126,"V",2,0x83dedc)
     if a.agent_menu==0 {
         text(mut p,278,167,if a.discovery_busy {"DISCOVERING MODEL CATALOG"}else{"LEFT / RIGHT: HARNESS  UP / DOWN: MODEL  R: REFRESH CATALOG"},1,0xb0c8d1)
-        text(mut p,278,184,if a.provider==1 {if a.claude_opus || a.claude_model!="" {"EXPLICIT CLAUDE MODEL / REQUESTED"}else{"USES INSTALLED CLI DEFAULT"}}else if provider_driver(a.provider)==3 {"SUPPORTED ISOLATED PROVIDER MODELS"}else{"MODEL ENUMERATION UNAVAILABLE / CLI DEFAULT"},1,0xb0c8d1)
+        text(mut p,278,184,if a.provider==1 {if a.claude_opus || a.claude_model!="" {"EXPLICIT CLAUDE MODEL / REQUESTED"}else{"USES INSTALLED CLI DEFAULT"}}else if explicit_catalog_route(a.provider) {if selected_catalog_model(a,a.provider)!="" {"EXPLICIT MODEL / REQUESTED"}else{"USES INSTALLED CLI DEFAULT"}}else if provider_driver(a.provider)==3 {"SUPPORTED ISOLATED PROVIDER MODELS"}else{"MODEL ENUMERATION UNAVAILABLE / CLI DEFAULT"},1,0xb0c8d1)
         if agent_count(a)==1 {text(mut p,278,204,"NO EXTERNAL CLI INSTALLED / REFRESH",2,0xb0c8d1)}
     }
     text(mut p,278,263,"CLI PATH",1,0xb0c8d1)
@@ -463,7 +512,7 @@ priv fn agent_panel(mut p:[u32],a:Assistant,busy:bool) {
     text(mut p,292,312,if a.permit {"P  ALLOW ACTION PLANS / CONFIRM EACH"}else{"P  READ ONLY / ENABLE BUILD PLANS"},2,0xfff3dd)
     plate(mut p,276,345,616,34,true)
     text(mut p,292,355,if a.pairing!="" {"ENTER  CANCEL PAIRING"}else if busy {"ENTER  CANCEL CHECK"}else if a.connected {"ENTER  DISCONNECT"}else if !agent_available(a,a.provider) {"UNAVAILABLE / REFRESH"}else if a.provider==0 {"ENTER  VERIFY LOCAL MCP"}else{"ENTER  VERIFY SIGNED IN CLI"},2,0xfff3dd)
-    text(mut p,278,390,if a.pairing!="" {"SESSION CODE / KEEP PRIVATE"}else if busy {"VERIFYING MCP RECEIPT"}else if a.connected && a.provider==1 && (a.claude_opus || a.claude_model!="") {"MCP VERIFIED / MODEL REQUESTED"}else if a.connected {"VERIFIED MCP RECEIPT / PRESS SLASH"}else if a.provider==0 {"OFFLINE / INSPECT OR BUILD"}else if a.provider==49 {"NVIDIA / EXISTING OPENCODE KEY"}else if provider_driver(a.provider)==3 {"OPENCODE FREE MODEL / ISOLATED CONFIG"}else{"INSTALLED CLI / ACCOUNT AUTH MAY BE REQUIRED"},2,if a.connected {0x69e5b8}else{0xfec47b})
+    text(mut p,278,390,if a.pairing!="" {"SESSION CODE / KEEP PRIVATE"}else if busy {"VERIFYING MCP RECEIPT"}else if a.connected && ((a.provider==1 && a.claude_opus) || selected_catalog_model(a,a.provider)!="") {"MCP VERIFIED / MODEL REQUESTED"}else if a.connected {"VERIFIED MCP RECEIPT / PRESS SLASH"}else if a.provider==0 {"OFFLINE / INSPECT OR BUILD"}else if a.provider==49 {"NVIDIA / EXISTING OPENCODE KEY"}else if provider_driver(a.provider)==3 {"OPENCODE FREE MODEL / ISOLATED CONFIG"}else{"INSTALLED CLI / ACCOUNT AUTH MAY BE REQUIRED"},2,if a.connected {0x69e5b8}else{0xfec47b})
     if a.pairing!="" {
         for i in [8i64,13,18,23] {ink(mut p,278+i*12,427,10,2,0xffe4b1)}
     }
