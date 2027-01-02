@@ -58,7 +58,7 @@ invalidate them. Surface colour can change without rerunning visibility.
 
 ## Agents (experimental)
 
-Open Controls → Agents, pick a client, and press Enter to verify the connection. Direct launchers verify a receipt from the private Tidefall MCP tool. External pairing verifies the session peer separately. Use the arrow keys to select an available installed CLI; page controls browse the catalog without changing the active connection. During verification, Enter cancels rather than launching another request. In the world, press `/`, enter a request, and press Enter. Escape cancels a request or dismisses the prompt.
+Open Controls → Agents, pick a client, and press Enter to verify the connection. Direct launchers verify a receipt from the private Tidefall MCP tool. External pairing verifies the session peer separately. Use the arrow keys to select an installed supported CLI. R or Refresh rescans fixed executable paths without contacting providers. During verification, Enter cancels rather than launching another request. In the world, press `/`, enter a request, and press Enter. Escape cancels a request or dismisses the prompt.
 
 The local client is offline. Try `INSPECT` (or `INVENTARIO`) to read the selected material, stock and aimed surface. To let a client propose a placement, enable **Allow one block plans** in Agents, collect a block in the normal game, select it, aim at a reachable face, then type `BUILD HERE` (or `CONSTRUIR`). The review displays the actual material and target; press Y to confirm or Escape to reject. The game pauses while a request is open and rechecks the exact aim, revision, stock and collision before placing. A rejected, stale or replayed proposal cannot spend inventory. Placement uses the normal Vloodx transaction and survives a manual Save Game / Load Game.
 
@@ -66,7 +66,9 @@ No client receives a world pointer, save file, coordinates to mutate, arbitrary 
 
 ### Client catalog and verification
 
-The names are mapped from the [Orca TUI registry](https://github.com/stablyai/orca/blob/f1f6358481feaa596adc281260ffdb5827276f8d/src/shared/agent-launch/catalog/tui-agent.ts). The catalog lists the 47 IDs in that snapshot plus local MCP, DeepSeek Free and NVIDIA Nemotron. Only supported adapters with an executable in a known local install path (or local MCP) can be selected. The catalog is not proof of authentication; verification requires an actual receipt. External stdio pairing is an explicit legacy path, never an automatic fallback. A profile is a label. The game checks the local peer and session code and cannot attest to a particular account or model. Some clients may lack MCP stdio support. Orca's MIT-licensed catalog and session documentation informed the design. No Orca code or runtime is bundled.
+Claude Code defaults to the installed CLI's normal model. Select **OPUS 5.6** explicitly to request the exact `claude-opus-5-6` model through Claude Code’s [official model flag](https://code.claude.com/docs/en/cli-reference). Switching the model cancels pending checks and requires a new verification. The MCP receipt verifies tool reach, not the identity of the remote model; the game labels the selection as requested, never model-verified. No provider call is made just by choosing a chip.
+
+The names are mapped from the [Orca TUI registry](https://github.com/stablyai/orca/blob/f1f6358481feaa596adc281260ffdb5827276f8d/src/shared/agent-launch/catalog/tui-agent.ts). Only supported installed CLI executables and local MCP appear. OpenCode appears once and has separate model chips. The cached path is rechecked before launch; a removed or moved executable disconnects. The catalog is not proof of authentication; verification requires an actual receipt. External stdio pairing is an explicit legacy path, never an automatic fallback. A profile is a label. The game checks the local peer and session code and cannot attest to a particular account or model. Some clients may lack MCP stdio support. Orca's MIT-licensed catalog and session documentation informed the design. No Orca code or runtime is bundled.
 
 
 | Client | Tidefall adapter | Verified in this revision |
@@ -206,7 +208,7 @@ frame rate or every input device.
 
 ### Companion controls and NVIDIA development model
 
-In Settings → Agents, select **NVIDIA NEMOTRON 3.5** on the last catalog page,
+In Settings → Agents, select **OpenCode**, then **Nemotron NVIDIA**,
 then enable build plans and verify. This uses the existing NVIDIA credential
 from the OpenCode CLI's local credential store with the pinned NVIDIA
 development endpoint and model `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b`.
