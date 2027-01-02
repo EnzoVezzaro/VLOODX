@@ -1,0 +1,194 @@
+namespace isles
+
+// Opt-in native construction occupancy preview. No normal save or multiplayer
+// pairing enters this mode; persistence/network admission remain gated.
+priv struct GameConstruction {
+    seed:[u8;32],key:str,world:str,pack:str,scope_id:str,address:vloodx.chunks.EarthRegionAddress,ox:u64,oy:u64,
+    events:Vec<vloodx.chunks.ActorSignedEvent>=[],tokens:Vec<vloodx.chunks.ActorHeld>=[],
+    pending:Option<vloodx.chunks.EarthTransfer>=.None,
+    claims:Vec<vloodx.chunks.ConstructionClaim>=[],leases:Vec<vloodx.chunks.ConstructionLease>,
+    overlay:vloodx.chunks.ConstructionOverlay,active:Vec<vloodx.chunks.ConstructionActive>=[],
+    now:u64,claim_seq:u64=0
+}
+priv fn construction_begin(mut g:Game,seed:[u8;32],a:vloodx.chunks.EarthRegionAddress,now:u64)->bool {
+    if g.construction.is_some() || g.peer_local.is_some() || g.companion.is_some() || g.life.weather!=0 ||
+       vloodx.chunks.seeded_liquid_patch_present(g.wild.session) {return false}
+    for n in g.stock {if n!=0 {return false}}
+    let .Some(pack)=vloodx.chunks.seeded_earth_grid_hash(g.wild.session) else {return false}
+    let .Some((ox,oy))=vloodx.chunks.seeded_earth_region_offset(g.wild.session,a) else {return false}
+    let world="tidefall-earth-construction-preview-v1"
+    let scope_id="$world|$pack|${a.east_mm}|${a.north_mm}|${a.base_height_mm}"
+    let key=std.enc.hex_32(std.crypto.ed25519_public(seed))
+    let leases:Vec<vloodx.chunks.ConstructionLease>=[]
+    if !vloodx.chunks.construction_lease_apply(mut leases,vloodx.chunks.construction_lease_sign(seed,scope_id,1,1,1),scope_id,now) {return false}
+    let .Some(o)=vloodx.chunks.construction_replay_overlay([],[],scope_id) else {return false}
+    g.construction=.Some(GameConstruction{seed,key,world,pack,scope_id,address:a,ox,oy,leases:move leases,overlay:move o,now})
+    true
+}
+priv fn construction_refresh(mut s:GameConstruction,now:u64) {
+    s.now=now;s.active=vloodx.chunks.construction_active(s.overlay,s.leases,now)
+}
+priv fn construction_presence(mut g:Game,e:vloodx.chunks.ConstructionLeaseEvent,now:u64)->bool {
+    let .Some(s)=move g.construction else {g.construction=.None;return false}
+    let candidate=s.leases.clone()
+    let changed=vloodx.chunks.construction_lease_apply(mut candidate,e,s.scope_id,now)
+    if changed {
+        let active=vloodx.chunks.construction_active(s.overlay,candidate,now)
+        let clear=true
+        for block in active {
+            if body_cell_overlap(g.wild.body,(s.ox+block.cell.x).to_i64(),(s.oy+block.cell.y).to_i64(),block.cell.z.to_i64()) {clear=false;break}
+        }
+        if !clear {g.construction=.Some(move s);return false}
+        s.leases=move candidate;construction_refresh(mut s,now)
+    }
+    g.construction=.Some(move s);changed
+}
+priv fn construction_cell_overlap(s:GameConstruction,p:vloodx.chunks.SeededPlayerState)->bool {
+    for block in s.active {
+        if body_cell_overlap(p,(s.ox+block.cell.x).to_i64(),(s.oy+block.cell.y).to_i64(),block.cell.z.to_i64()) {return true}
+    }
+    false
+}
+priv fn construction_center_block(s:GameConstruction,v:vloodx.voxel.PerspectiveView,depth:f64)->bool {
+    let ray=[v.forward.x,v.forward.y,v.forward.z];let o=[v.origin_m.x,v.origin_m.y,v.origin_m.z]
+    for block in s.active {
+        let x=(s.ox+block.cell.x).to_f64()*0.5;let y=(s.oy+block.cell.y).to_f64()*0.5;let z=block.cell.z.to_f64()*0.5
+        let d=peer_box(ray,o,[x,y,z],[x+0.5,y+0.5,z+0.5])
+        if d<depth && d<=6.0 {return true}
+    }
+    false
+}
+priv fn construction_mine(mut g:Game,mut s:GameConstruction)->bool {
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
+    if construction_center_block(s,camera(g),h.depth_m) {notify(mut g,"ACTIVE CONSTRUCTION");return false}
+    if h.kind!=1 || h.distance_m>6.0 {return false}
+    if s.pending is .Some(p) {
+        if h.id>=vloodx.chunks.FRAGMENT_BASE && peer_root(g,h.id)==p.id {return physical_edit(mut g,false)}
+        notify(mut g,"COLLECT ROOT FIRST");return false
+    }
+    if h.id>=vloodx.chunks.FRAGMENT_BASE || h.z==0 || h.z>=63 || (h.material!=1 && h.material!=8) ||
+       h.x<s.ox || h.y<s.oy || h.x>=s.ox+32 || h.y>=s.oy+32 {return false}
+    let .Some(cell)=vloodx.chunks.seeded_session_get(g.wild.session,h.x,h.y,h.z) else {return false}
+    let .Some(above)=vloodx.chunks.seeded_session_get(g.wild.session,h.x,h.y,h.z+1) else {return false}
+    if cell.id!=h.id || cell.heat_mj!=0 || cell.moisture_mg!=0 || above.material!=0 ||
+       vloodx.chunks.seeded_session_depression(g.wild.session,h.x,h.y,h.z)!=0.0 ||
+       vloodx.chunks.seeded_metric_water_count(g.wild.session,h.id)>0 {return false}
+    let event=vloodx.chunks.EarthTransfer{actor:0,seq:s.events.len()+1,kind:1,x:h.x-s.ox,y:h.y-s.oy,z:h.z,id:h.id,material:h.material}
+    if !physical_edit(mut g,false) || !g.harvested {return false}
+    s.pending=.Some(event);true
+}
+priv fn construction_collect_inner(mut g:Game,mut s:GameConstruction)->bool {
+    let .Some(e)=s.pending else {return false}
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
+    if construction_center_block(s,camera(g),h.depth_m) || peer_root(g,h.id)!=e.id {return false}
+    let pose=vloodx.chunks.EarthEventPose{x_mm:((g.wild.body.x-s.ox.to_f64()*0.5)*1000.0).to_i64(),
+        y_mm:((g.wild.body.y-s.oy.to_f64()*0.5)*1000.0).to_i64(),feet_mm:(g.wild.body.z*1000.0).to_i64()}
+    let .Some(signed)=vloodx.chunks.actor_event_sign(s.seed,s.world,s.pack,s.address,e,pose) else {return false}
+    let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
+    let events=s.events.clone();events.push(move signed)
+    let .Some(trial)=vloodx.chunks.actor_trial(grid,s.world,s.pack,s.address,[s.key.clone()],events.view_of()) else {return false}
+    if !trial.receipts[trial.receipts.len()-1] {return false}
+    let expected:[u32;14]=[0;14]
+    for token in trial.held {if !vloodx.chunks.construction_spent(s.overlay,token.id) {expected[token.material.to_u64()]+=1}}
+    if expected[e.material.to_u64()]!=g.stock[e.material.to_u64()]+1 {return false}
+    for i in 1..14 {if i!=e.material.to_u64() && expected[i]!=g.stock[i] {return false}}
+    if !physical_collect(mut g) {return false}
+    s.tokens=trial.held.clone();s.events=move events;s.pending=.None
+    notify(mut g,"SIGNED LOCAL ROOT");true
+}
+priv fn construction_collect(mut g:Game)->bool {
+    let .Some(s)=move g.construction else {g.construction=.None;return false}
+    g.construction=.None
+    let ok=construction_collect_inner(mut g,mut s)
+    g.construction=.Some(move s);ok
+}
+priv fn construction_place(mut g:Game,mut s:GameConstruction)->bool {
+    if s.pending.is_some() {return false}
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
+    if construction_center_block(s,camera(g),h.depth_m) || h.kind!=1 || h.nz!=1.0 || h.distance_m>6.0 ||
+       h.x<s.ox || h.y<s.oy || h.x>=s.ox+32 || h.y>=s.oy+32 || h.z>=63 || (h.material!=1 && h.material!=8) {return false}
+    let z=h.z+1
+    let .Some(target)=vloodx.chunks.seeded_session_get(g.wild.session,h.x,h.y,z) else {return false}
+    if target.material!=0 || body_cell_overlap(g.wild.body,h.x.to_i64(),h.y.to_i64(),z.to_i64()) {return false}
+    if g.remote_peer is .Some(p) {if body_cell_overlap(p,h.x.to_i64(),h.y.to_i64(),z.to_i64()) {return false}}
+    let m=material(g.slot).to_u8();let token=0u64
+    for held in s.tokens {
+        if held.owner==s.key && held.material==m && !vloodx.chunks.construction_spent(s.overlay,held.id) {token=held.id;break}
+    }
+    if token==0 {notify(mut g,"MINE THIS MATERIAL FIRST");return false}
+    let cell=vloodx.chunks.ConstructionCell{x:h.x-s.ox,y:h.y-s.oy,z}
+    let .Some(claim)=vloodx.chunks.construction_plan_overlay(s.overlay,s.leases,s.tokens.view_of(),s.seed,s.scope_id,cell,token,s.claim_seq+1,s.now) else {return false}
+    let claims=s.claims.clone();claims.push(move claim)
+    let .Some(o)=vloodx.chunks.construction_replay_overlay(claims.view_of(),s.tokens.view_of(),s.scope_id) else {return false}
+    if vloodx.chunks.construction_overlay_owner(o,s.leases,cell,s.now)!=s.key {return false}
+    let next=g.stock
+    if tidefall.bag(mut next,2,m.to_u32())==0 {return false}
+    g.stock=next;s.claims=move claims;s.overlay=move o;s.claim_seq+=1
+    construction_refresh(mut s,s.now);notify(mut g,"LOCAL CONSTRUCTION OCCUPIED")
+    true
+}
+priv fn construction_edit(mut g:Game,build:bool)->bool {
+    let .Some(s)=move g.construction else {g.construction=.None;return false}
+    g.construction=.None
+    let ok=if build {construction_place(mut g,mut s)}else{construction_mine(mut g,mut s)}
+    g.construction=.Some(move s);ok
+}
+priv fn construction_walk(mut g:Game,dx:f64,dy:f64,jump:bool,sprint:bool,dive:bool)->bool {
+    let .Some(s)=g.construction else {return false}
+    let before=g.wild.body
+    let .Some(next)=vloodx.chunks.seeded_swim_step(g.wild.session,before,dx,dy,jump,sprint,dive) else {return false}
+    if construction_cell_overlap(s,next) {
+        for block in s.active {
+            let x=(s.ox+block.cell.x).to_i64();let y=(s.oy+block.cell.y).to_i64();let z=block.cell.z.to_i64()
+            let top=(z+1).to_f64()*0.5
+            if body_cell_overlap(next,x,y,z) && before.z>=top-0.000001 && next.z<top && next.vz<=0.0 {
+                next.z=top;next.vz=0.0;next.grounded=true
+            }
+        }
+        if construction_cell_overlap(s,next) {
+            g.wild.body.vx=0.0;g.wild.body.vy=0.0;g.wild.body.vz=0.0
+            return true
+        }
+    }
+    g.wild.body=next;true
+}
+// Derive camera-visible occupancy into the same depth/owner/material planes
+// used by native terrain and remote-avatar occlusion; no world cell writes.
+priv const CONSTRUCTION_PICK_BASE:u64=0x7000000000000000
+priv fn construction_project(g:Game,mut words:[u64]) {
+    let .Some(s)=g.construction else {return}
+    if s.active.len()==0 {return}
+    let v=camera(g);let o=[v.origin_m.x,v.origin_m.y,v.origin_m.z]
+    let cy=std.f64.cos(g.yaw);let sy=std.f64.sin(g.yaw);let cp=std.f64.cos(g.pitch);let sp=std.f64.sin(g.pitch)
+    let f=135.0/0.6618855612
+    for block in s.active {
+        let x=(s.ox+block.cell.x).to_f64()*0.5;let y=(s.oy+block.cell.y).to_f64()*0.5;let z=block.cell.z.to_f64()*0.5
+        let xmin=480.0;let ymin=270.0;let xmax=0.0;let ymax=0.0;let near=false
+        for dx in [0.0f64,0.5] {for dy in [0.0f64,0.5] {for dz in [0.0f64,0.5] {
+            let px=x+dx-o[0];let py=y+dy-o[1];let pz=z+dz-o[2]
+            let ahead=(px*cy+py*sy)*cp+pz*sp
+            if ahead<=0.01 {near=true;continue}
+            let sx=240.0+(px*sy-py*cy)*f/ahead
+            let yy=135.0-(-(px*cy+py*sy)*sp+pz*cp)*f/ahead
+            xmin=std.num.min(xmin,sx);xmax=std.num.max(xmax,sx);ymin=std.num.min(ymin,yy);ymax=std.num.max(ymax,yy)
+        }}}
+        if near {xmin=0.0;xmax=480.0;ymin=0.0;ymax=270.0}
+        if xmax<0.0 || xmin>=480.0 || ymax<0.0 || ymin>=270.0 {continue}
+        let left=std.num.max(0.0,xmin.floor()).to_u64();let right=std.num.min(480.0,xmax.ceil()).to_u64()
+        let top=std.num.max(0.0,ymin.floor()).to_u64();let bottom=std.num.min(270.0,ymax.ceil()).to_u64()
+        let art=specimen(block.material.to_u64())
+        for iy in top..bottom {for ix in left..right {
+            let u=(ix.to_f64()+0.5-240.0)/f;let t=(135.0-iy.to_f64()-0.5)/f
+            let ray=[cy*cp+sy*u-cy*sp*t,sy*cp-cy*u-sy*sp*t,sp+cp*t]
+            let depth=peer_box(ray,o,[x,y,z],[x+0.5,y+0.5,z+0.5])
+            let j=(iy*480+ix)*5;let terrain=std.f64.from_bits(words[j+3])
+            if depth>=40.0 || (terrain>0.0 && terrain<=depth) {continue}
+            let hit_z=o[2]+ray[2]*depth
+            let shade=if std.f64.abs(hit_z-(z+0.5))<0.0001 {4}else{3}
+            words[j]=art.colors[shade].to_u64()|0xff000000
+            words[j+1]=CONSTRUCTION_PICK_BASE+block.token
+            words[j+2]=block.material.to_u64();words[j+3]=std.f64.to_bits(depth)
+            words[j+4]=std.f64.to_bits(depth*(ray[0]*ray[0]+ray[1]*ray[1]+ray[2]*ray[2]).sqrt())
+        }}
+    }
+}

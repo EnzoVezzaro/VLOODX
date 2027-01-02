@@ -19,10 +19,13 @@ cp -R "$root/src" "$stage/engine/"
 for source in ../controller/src/*.blood; do
   sed '/^@export("tide_/d' "$source" > "$stage/controller/src/${source##*/}"
 done
-for f in agents earth_discovery companion companion_qa brand frontier hud interface island items light navigation play play_tests peer_avatar peer_transport peer_game peer_live peer_ui peer_save_worker save spring_title viewport wordmark; do
+for f in agents game_construction earth_discovery companion companion_qa brand frontier hud interface island items light navigation play play_tests peer_avatar peer_transport peer_game peer_live peer_ui peer_save_worker save spring_title viewport wordmark; do
   cp "src/$f.blood" "$stage/desktop/src/"
 done
-if [ "${TIDEFALL_EARTH_DISCOVERY:-0}" = 1 ]; then
+if [ "${TIDEFALL_CONSTRUCTION_CAPTURE:-0}" = 1 ]; then
+  cp headless/construction_overlay.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_DISCOVERY:-0}" = 1 ]; then
   export TIDEFALL_EARTH_GRID="$root/data/earth/manhattan/earth-grid.json"
   cp headless/earth_discovery.blood "$stage/desktop/src/main.blood"
   sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"

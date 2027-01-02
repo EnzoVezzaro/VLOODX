@@ -1,0 +1,129 @@
+namespace vloodx.chunks
+
+// Bounded distributed membership cache, no central directory or world data.
+// Signed advertisement is identity/interest only, not current contact proof.
+pub const EARTH_INTEREST_MAX:u64=512
+pub const EARTH_INTEREST_FANOUT:u64=8
+priv const INTEREST_TTL_NS:u64=3000000000
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthInterestBody {
+    pub domain:str,pub world:str,pub pack:str,pub address:EarthRegionAddress,
+    pub actor:str,pub epoch:u64,pub seq:u64,pub endpoint:str
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthInterest {pub body:EarthInterestBody,pub signature:str}
+priv struct InterestSeen {record:EarthInterest,seen:u64}
+pub struct EarthInterestTable {world:str,pack:str,address:EarthRegionAddress,records:Vec<InterestSeen>=[]}
+pub struct EarthNeighbor {pub actor:str,pub endpoint:str}
+pub fn earth_interest_table(world:str,pack:str,a:EarthRegionAddress)->EarthInterestTable {
+    EarthInterestTable{world:world.clone(),pack:pack.clone(),address:a}
+}
+pub fn earth_interest_sign(seed:[u8;32],world:str,pack:str,a:EarthRegionAddress,epoch:u64,seq:u64,endpoint:str)->EarthInterest {
+    let body=EarthInterestBody{domain:"tidefall-earth-interest-v1",world:world.clone(),pack:pack.clone(),address:a,
+        actor:std.enc.hex_32(std.crypto.ed25519_public(seed)),epoch,seq,endpoint:endpoint.clone()}
+    let signature=actor_signature(seed,std.json.encode(body))
+    EarthInterest{body:move body,signature}
+}
+priv fn earth_interest_valid(t:EarthInterestTable,r:EarthInterest)->bool {
+    let b=r.body
+    if b.domain!="tidefall-earth-interest-v1" || b.world!=t.world || b.pack!=t.pack || b.address!=t.address ||
+       b.epoch==0 || b.seq==0 || b.endpoint=="" || std.bytes.of_str(b.endpoint).len()>128 {return false}
+    // Endpoint is an opaque connection capability descriptor. No arbitrary
+    // socket dial or real-world location follows from this advertisement.
+    for c in std.bytes.of_str(b.endpoint) {if c<33 || c>126 {return false}}
+    actor_verify_signature(b.actor,std.json.encode(b),r.signature)
+}
+pub fn earth_interest_admit(mut t:EarthInterestTable,r:EarthInterest,now:u64)->bool {
+    if !earth_interest_valid(t,r) {return false}
+    for i in 0..t.records.len() {
+        let q=t.records[i]
+        if q.record.body.actor==r.body.actor {
+            if now<q.seen || r.body.epoch<q.record.body.epoch ||
+               (r.body.epoch==q.record.body.epoch && r.body.seq<=q.record.body.seq) {return false}
+            t.records[i]=InterestSeen{record:r.clone(),seen:now};return true
+        }
+    }
+    // Fail closed at capacity instead of evicting replay watermarks.
+    // Production needs bounded durable identity tombstones and interest
+    // resets; this fixture never forgets a previously admitted identity.
+    if t.records.len()>=EARTH_INTEREST_MAX {return false}
+    t.records.push(InterestSeen{record:r.clone(),seen:now});true
+}
+pub fn earth_interest_active(t:EarthInterestTable,now:u64)->Vec<EarthNeighbor> {
+    let out:Vec<EarthNeighbor>=[]
+    for q in t.records {
+        if now>=q.seen && now-q.seen<INTEREST_TTL_NS {
+            out.push(EarthNeighbor{actor:q.record.body.actor.clone(),endpoint:q.record.body.endpoint.clone()})
+        }
+    }
+    out.sort_by(|a:EarthNeighbor,b:EarthNeighbor|->std.Ordering {std.bytes.cmp(std.bytes.of_str(a.actor),std.bytes.of_str(b.actor))})
+    out
+}
+pub fn earth_interest_neighbors(active:Vec<EarthNeighbor>,me:str)->Vec<EarthNeighbor> {
+    let n=active.len();let out:Vec<EarthNeighbor>=[]
+    if n<2 || n>EARTH_INTEREST_MAX {return out}
+    let center:Option<u64>=.None
+    for i in 0..n {
+        if i>0 && std.bytes.cmp(std.bytes.of_str(active[i-1].actor),std.bytes.of_str(active[i].actor))!=.Less {return []}
+        if active[i].actor==me {center=.Some(i)}
+    }
+    let .Some(c)=center else {return out}
+    // Symmetric ring skip links; ±1 preserves reachability in a fully
+    // converged view. Wider offsets reduce path length at bounded fanout.
+    for step in [1u64,4,16,64] {
+        for k in [(c+step)%n,(c+n-step%n)%n] {
+            if k==c {continue}
+            let dup=false
+            for q in out {if q.actor==active[k].actor {dup=true;break}}
+            if !dup && out.len()<EARTH_INTEREST_FANOUT {out.push(active[k].clone())}
+        }
+    }
+    out
+}
+test "Earth interest signatures freshness and bounded 500-member direct topology" {
+    let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500}
+    let pack=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("synthetic-unrelated-chart")))
+    let world="tidefall-interest-fixture-v1"
+    let t=earth_interest_table(world,pack,a)
+    for i in 0..500 {
+        let seed=[0u8;32];seed[0]=(i%256).to_u8();seed[1]=(i/256).to_u8()
+        let r=earth_interest_sign(seed,world,pack,a,1,1,"opaque-$i")
+        assert earth_interest_admit(mut t,r,100)
+        assert !earth_interest_admit(mut t,r,101)
+    }
+    let active=earth_interest_active(t,101)
+    assert active.len()==500
+    let links:Vec<Vec<u64>>=[]
+    let ids:Map<str,u64>=Map.new()
+    for i in 0..active.len() {ids.insert(active[i].actor.clone(),i)}
+    for p in active {
+        let neighbors=earth_interest_neighbors(active,p.actor)
+        assert neighbors.len()==8
+        let wires:Vec<u64>=[]
+        for q in neighbors {let .Some(i)=ids.lookup(q.actor) else {assert false;return};wires.push(i)}
+        links.push(move wires)
+    }
+    // All 500 graph vertices reachable from each vertex, no actual sockets
+    // in this routing-math test. No centralized membership authority implied.
+    let max_hops=0u64
+    for root in 0..500 {
+        let distances=Vec.filled(500,501u64);let queue:Vec<u64>=[root];distances[root]=0
+        let cursor=0u64
+        while cursor<queue.len() {
+            let u=queue[cursor];cursor+=1
+            for v in links[u] {
+                if distances[v]==501 {
+                    distances[v]=distances[u]+1;queue.push(v)
+                    max_hops=std.num.max(max_hops,distances[v])
+                }
+            }
+        }
+        assert queue.len()==500
+    }
+    assert max_hops<=15
+    assert earth_interest_active(t,100+INTEREST_TTL_NS).len()==0
+    let seed=[7u8;32];let bad=earth_interest_sign(seed,world,"wrong",a,1,1,"opaque")
+    assert !earth_interest_admit(mut t,bad,102)
+}
