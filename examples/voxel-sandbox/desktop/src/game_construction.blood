@@ -396,19 +396,91 @@ priv fn construction_store(mut g:Game,path:str)->bool needs {std.sys.Fs} {
     let .Some(t)=trail else {return false}
     let .Some(state)=g.construction else {return false}
     if state.pending.is_some() || state.handoff.is_some() || state.events.len()>256 || state.claims.len()>256 || state.lease_events.len()>256 {return false}
-    let b=ConstructionDiskBody{version:1,key:state.key.clone(),world:state.world.clone(),pack:state.pack.clone(),address:state.address,trail:t.clone(),
+    let b=ConstructionDiskBody{version:2,key:state.key.clone(),world:state.world.clone(),pack:state.pack.clone(),address:state.address,trail:t.clone(),
         members:state.members.clone(),events:state.events.clone(),claims:state.claims.clone(),leases:state.lease_events.clone(),contacts:state.contacts.clone(),sessions:state.sessions.clone(),origins:state.origins.clone(),parked:state.parked.clone(),departures:state.departures.clone(),digest:vloodx.chunks.construction_digest(state.overlay)}
     let disk=ConstructionDisk{body:b.clone(),signature:vloodx.chunks.actor_signature(state.seed,std.json.encode(b))}
     construction_atomic(path,std.json.encode(disk))
 }
-priv fn construction_load(path:str,seed:[u8;32],now:u64)->Option<Game> needs {std.sys.Fs} {
-    let raw=std.sys.Fs.read_text(path) ?? ""
+// Exact signed historical experimental schemas. A new field changes the
+// canonical bytes, so never verify a v1 signature against a v2 encoding.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ConstructionDiskV1A {
+    version:u64,key:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,trail:str,
+    members:Vec<str>,events:Vec<vloodx.chunks.ActorSignedEvent>,claims:Vec<vloodx.chunks.ConstructionClaim>,leases:Vec<vloodx.chunks.ConstructionLeaseEvent>,contacts:Vec<ConstructionContact>,digest:str
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ConstructionDiskV1B {
+    version:u64,key:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,trail:str,
+    members:Vec<str>,events:Vec<vloodx.chunks.ActorSignedEvent>,claims:Vec<vloodx.chunks.ConstructionClaim>,leases:Vec<vloodx.chunks.ConstructionLeaseEvent>,contacts:Vec<ConstructionContact>,sessions:Vec<ConstructionSession>,digest:str
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ConstructionDiskV1C {
+    version:u64,key:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,trail:str,
+    members:Vec<str>,events:Vec<vloodx.chunks.ActorSignedEvent>,claims:Vec<vloodx.chunks.ConstructionClaim>,leases:Vec<vloodx.chunks.ConstructionLeaseEvent>,contacts:Vec<ConstructionContact>,sessions:Vec<ConstructionSession>,origins:Vec<ConstructionContact>,digest:str
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ConstructionSealV1A {body:ConstructionDiskV1A,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ConstructionSealV1B {body:ConstructionDiskV1B,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ConstructionSealV1C {body:ConstructionDiskV1C,signature:str}
+priv fn construction_legacy_sessions(contacts:[ConstructionContact])->Option<Vec<ConstructionSession>> {
+    let out:Vec<ConstructionSession>=[]
+    for c in contacts {
+        let b=c.body
+        if vloodx.chunks.actor_key(b.nonce).is_none() || b.round==0 {return .None}
+        let found=false
+        for i in 0..out.len() {if out[i].key==b.sender {
+            found=true;let p=out[i].clone()
+            if p.nonce==b.nonce {if b.round<=p.high {return .None};out[i].high=b.round}
+            else {
+                for old in p.old {if old==b.nonce {return .None}}
+                let old:Vec<str>=[];let start=if p.old.len()>=64 {1u64}else{0u64}
+                for j in start..p.old.len() {old.push(p.old[j].clone())};old.push(p.nonce.clone())
+                out[i]=ConstructionSession{key:b.sender.clone(),nonce:b.nonce.clone(),high:b.round,old:move old,closed:true}
+            }
+            break
+        }}
+        if !found {if out.len()>=CONSTRUCTION_MEMBERS-1 {return .None};out.push(ConstructionSession{key:b.sender.clone(),nonce:b.nonce.clone(),high:b.round,closed:true})}
+    }
+    .Some(move out)
+}
+priv fn construction_decode_disk(raw:str,key:str)->Option<ConstructionDiskBody> {
     if std.bytes.of_str(raw).len()>134217728 {return .None}
-    let .Ok(d)=try std.json.decode<ConstructionDisk>(raw) else {return .None}
-    let b=d.body;let key=std.enc.hex_32(std.crypto.ed25519_public(seed))
-    if b.version!=1 || b.key!=key || b.world!="tidefall-earth-construction-preview-v1" || b.members.len()==0 || b.members.len()>CONSTRUCTION_MEMBERS ||
-       b.events.len()>256 || b.claims.len()>256 || b.leases.len()>256 || b.contacts.len()>256 || b.sessions.len()>=CONSTRUCTION_MEMBERS || b.origins.len()>CONSTRUCTION_MEMBERS || b.parked.len()>16 || b.departures.len()>64 || now<3000000001 ||
-       !vloodx.chunks.actor_verify_signature(key,std.json.encode(b),d.signature) {return .None}
+    if (try std.json.decode<ConstructionDisk>(raw)) is .Ok(d) {
+        let b=d.body
+        if (b.version!=1 && b.version!=2) || b.key!=key || !vloodx.chunks.actor_verify_signature(key,std.json.encode(b),d.signature) {return .None}
+        let upgraded=b.clone();upgraded.version=2
+        return .Some(move upgraded)
+    }
+    if (try std.json.decode<ConstructionSealV1C>(raw)) is .Ok(d) {
+        let b=d.body
+        if b.version!=1 || b.key!=key || !vloodx.chunks.actor_verify_signature(key,std.json.encode(b),d.signature) {return .None}
+        return .Some(ConstructionDiskBody{version:2,key:b.key.clone(),world:b.world.clone(),pack:b.pack.clone(),address:b.address,trail:b.trail.clone(),members:b.members.clone(),events:b.events.clone(),claims:b.claims.clone(),leases:b.leases.clone(),contacts:b.contacts.clone(),sessions:b.sessions.clone(),origins:b.origins.clone(),parked:[],departures:[],digest:b.digest.clone()})
+    }
+    if (try std.json.decode<ConstructionSealV1B>(raw)) is .Ok(d) {
+        let b=d.body
+        if b.version!=1 || b.key!=key || !vloodx.chunks.actor_verify_signature(key,std.json.encode(b),d.signature) {return .None}
+        return .Some(ConstructionDiskBody{version:2,key:b.key.clone(),world:b.world.clone(),pack:b.pack.clone(),address:b.address,trail:b.trail.clone(),members:b.members.clone(),events:b.events.clone(),claims:b.claims.clone(),leases:b.leases.clone(),contacts:b.contacts.clone(),sessions:b.sessions.clone(),origins:[],parked:[],departures:[],digest:b.digest.clone()})
+    }
+    let .Ok(d)=try std.json.decode<ConstructionSealV1A>(raw) else {return .None}
+    let b=d.body
+    if b.version!=1 || b.key!=key || !vloodx.chunks.actor_verify_signature(key,std.json.encode(b),d.signature) {return .None}
+    let .Some(sessions)=construction_legacy_sessions(b.contacts.view_of()) else {return .None}
+    .Some(ConstructionDiskBody{version:2,key:b.key.clone(),world:b.world.clone(),pack:b.pack.clone(),address:b.address,trail:b.trail.clone(),members:b.members.clone(),events:b.events.clone(),claims:b.claims.clone(),leases:b.leases.clone(),contacts:b.contacts.clone(),sessions:move sessions,origins:[],parked:[],departures:[],digest:b.digest.clone()})
+}
+priv fn construction_load(path:str,seed:[u8;32],now:u64)->Option<Game> needs {std.sys.Fs} {
+    let raw=std.sys.Fs.read_text(path) ?? "";let key=std.enc.hex_32(std.crypto.ed25519_public(seed))
+    let .Some(b)=construction_decode_disk(raw,key) else {return .None}
+    if b.world!="tidefall-earth-construction-preview-v1" || b.members.len()==0 || b.members.len()>CONSTRUCTION_MEMBERS ||
+       b.events.len()>256 || b.claims.len()>256 || b.leases.len()>256 || b.contacts.len()>256 || b.sessions.len()>=CONSTRUCTION_MEMBERS || b.origins.len()>CONSTRUCTION_MEMBERS || b.parked.len()>16 || b.departures.len()>64 || now<3000000001 {return .None}
+    // Preserve the cursor validation after decoding/migrating the signature.
     for i in 0..b.sessions.len() {
         let q=b.sessions[i];let member=false
         for k in b.members {if k==q.key {member=true;break}}
@@ -641,4 +713,20 @@ priv fn construction_parked_heartbeat(mut g:Game,a:vloodx.chunks.EarthRegionAddr
         let p=s.parked[i].clone();if p.seq!=std.u64.MAX {s.parked[i].seq+=1;out=.Some(vloodx.chunks.construction_lease_sign(s.seed,p.scope_id,p.epoch,p.seq+1,2))};break
     }}
     g.construction=.Some(move s);out
+}
+
+test "Construction signed v1 local DB schemas migrate without rewriting historic bytes" {
+    let seed=[77u8;32];let key=std.enc.hex_32(std.crypto.ed25519_public(seed))
+    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500}
+    let b=ConstructionDiskV1A{version:1,key:key.clone(),world:"tidefall-earth-construction-preview-v1",pack:"fixture",address:a,trail:"local-old-checkpoint",members:[key.clone()],events:[],claims:[],leases:[],contacts:[],digest:"old-digest"}
+    let raw=std.json.encode(ConstructionSealV1A{body:b.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(b))})
+    let .Some(v2)=construction_decode_disk(raw,key) else {assert false;return}
+    assert v2.version==2 && v2.trail==b.trail && v2.digest==b.digest && v2.parked.len()==0 && v2.sessions.len()==0
+    assert construction_decode_disk(raw,std.enc.hex_32([2u8;32])).is_none()
+    let m=ConstructionDiskV1C{version:1,key:key.clone(),world:b.world.clone(),pack:b.pack.clone(),address:a,trail:b.trail.clone(),members:b.members.clone(),events:[],claims:[],leases:[],contacts:[],sessions:[],origins:[],digest:b.digest.clone()}
+    let signed=std.json.encode(ConstructionSealV1C{body:m.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(m))})
+    let .Some(upgraded)=construction_decode_disk(signed,key) else {assert false;return}
+    assert upgraded.version==2 && upgraded.trail==b.trail && upgraded.digest==b.digest
+    let changed=m.clone();changed.trail="tampered"
+    assert construction_decode_disk(std.json.encode(ConstructionSealV1C{body:changed,signature:vloodx.chunks.actor_signature(seed,std.json.encode(m))}),key).is_none()
 }
