@@ -108,4 +108,10 @@ fi
 "$blood" test isles tidefall --engine native --timeout 120
 "$blood" build isles.main --release --opt 3 -o "$out/tidefall-replay"
 cd "$out"
-if [ "${TIDEFALL_AUTO_EARTH:-0}" != 1 ] && [ "${TIDEFALL_CONSTRUCTION_MESH:-0}" != 1 ] && [ "${TIDEFALL_CONSTRUCTION_DIRECT:-0}" != 1 ] && [ "${TIDEFALL_EARTH_COOP:-0}" != 1 ] && [ "${TIDEFALL_EARTH_LIVE:-0}" != 1 ] && [ "${TIDEFALL_EARTH_DISCOVERY:-0}" != 1 ]; then ./tidefall-replay | tee replay.log; fi
+if [ "${TIDEFALL_AUTO_EARTH:-0}" != 1 ] && [ "${TIDEFALL_CONSTRUCTION_MESH:-0}" != 1 ] && [ "${TIDEFALL_CONSTRUCTION_DIRECT:-0}" != 1 ] && [ "${TIDEFALL_EARTH_COOP:-0}" != 1 ] && [ "${TIDEFALL_EARTH_LIVE:-0}" != 1 ] && [ "${TIDEFALL_EARTH_DISCOVERY:-0}" != 1 ]; then
+  if [ "${TIDEFALL_EARTH_IMPORT:-0}" = 1 ] && [ "$(uname -s)" = Linux ] && [ -x /usr/bin/time ]; then
+    /usr/bin/time -f 'IMPORT max_rss_kib=%M' ./tidefall-replay 2>&1 | tee replay.log
+  else
+    ./tidefall-replay | tee replay.log
+  fi
+fi

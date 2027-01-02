@@ -96,6 +96,56 @@ priv fn preview_authored_cell(p:SeededPreviewIndex,i:u64,x:u64,y:u64,z:u64)->See
 pub fn seeded_preview_index(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64)->Option<SeededPreviewIndex> {
     seeded_preview_index_batch_trial(s,cx,cy,cz,radius,true)
 }
+// Derived optical bounds only. All ray hits still use the ordinary native
+// traversal. The camera-basis frustum clips candidate authored chunks using
+// conservative AABB plane support; excluded chunks are unresolved, not air.
+@derive(Copy)
+pub struct EarthOpticalFrustum {
+    pub origin:vloodx.contact3d.Vec3
+    pub forward:vloodx.contact3d.Vec3
+    pub right:vloodx.contact3d.Vec3
+    pub up:vloodx.contact3d.Vec3
+    pub half_x:f64
+    pub half_y:f64
+    pub far_m:f64
+}
+priv fn preview_plane_support(n:vloodx.contact3d.Vec3)->f64 {4.0*(std.f64.abs(n.x)+std.f64.abs(n.y)+std.f64.abs(n.z))}
+priv fn preview_frustum_holds(f:EarthOpticalFrustum,k:ChunkCoord)->bool {
+    let c=vloodx.contact3d.sub(vloodx.contact3d.v(k.x.to_f64()*8.0+4.0,k.y.to_f64()*8.0+4.0,k.z.to_f64()*8.0+4.0),f.origin)
+    let depth=vloodx.contact3d.dot(f.forward,c);let extent=preview_plane_support(f.forward)
+    if depth+extent< -0.000001 || depth-extent>f.far_m+0.000001 {return false}
+    for n in [vloodx.contact3d.add(vloodx.contact3d.mul(f.forward,f.half_x),f.right),
+        vloodx.contact3d.sub(vloodx.contact3d.mul(f.forward,f.half_x),f.right),
+        vloodx.contact3d.add(vloodx.contact3d.mul(f.forward,f.half_y),f.up),
+        vloodx.contact3d.sub(vloodx.contact3d.mul(f.forward,f.half_y),f.up)] {
+        if vloodx.contact3d.dot(n,c)+preview_plane_support(n)< -0.000001 {return false}
+    }
+    true
+}
+pub fn seeded_preview_frustum_index(s:SeededSession,f:EarthOpticalFrustum)->Option<SeededPreviewIndex> {
+    if seeded_earth_district(s).is_none() || !(f.far_m>0.0 && f.far_m<=128.0 && f.half_x>0.0 && f.half_x<=1.5 && f.half_y>0.0 && f.half_y<=1.0) {return .None}
+    for v in [f.origin,f.forward,f.right,f.up] {if !std.f64.is_finite(v.x) || !std.f64.is_finite(v.y) || !std.f64.is_finite(v.z) || std.f64.abs(v.x)>1000000.0 || std.f64.abs(v.y)>1000000.0 || std.f64.abs(v.z)>1000000.0 {return .None}}
+    for v in [f.forward,f.right,f.up] {if std.f64.abs(vloodx.contact3d.norm(v)-1.0)>0.000001 {return .None}}
+    if std.f64.abs(vloodx.contact3d.dot(f.forward,f.right))>0.000001 || std.f64.abs(vloodx.contact3d.dot(f.forward,f.up))>0.000001 || std.f64.abs(vloodx.contact3d.dot(f.right,f.up))>0.000001 {return .None}
+    let lo=f.origin;let hi=f.origin
+    for a in [-f.half_x,f.half_x] {for b in [-f.half_y,f.half_y] {
+        let q=vloodx.contact3d.add(f.forward,vloodx.contact3d.add(vloodx.contact3d.mul(f.right,a),vloodx.contact3d.mul(f.up,b)))
+        let p=vloodx.contact3d.add(f.origin,vloodx.contact3d.mul(q,f.far_m))
+        lo.x=std.num.min(lo.x,p.x);lo.y=std.num.min(lo.y,p.y);lo.z=std.num.min(lo.z,p.z)
+        hi.x=std.num.max(hi.x,p.x);hi.y=std.num.max(hi.y,p.y);hi.z=std.num.max(hi.z,p.z)
+    }}
+    // Cover the complete continuous frustum (including exact boundary
+    // ownership) plus two native cells, clipped to the physical world.
+    if hi.x*2.0+2.0<0.0 || hi.y*2.0+2.0<0.0 || hi.z*2.0+2.0<0.0 ||
+        lo.x*2.0-2.0>(s.recipe.width-1).to_f64() || lo.y*2.0-2.0>(s.recipe.depth-1).to_f64() || lo.z*2.0-2.0>(s.recipe.height-1).to_f64() {return .None}
+    let x0=std.num.max(0.0,lo.x*2.0-2.0).floor().to_u64();let y0=std.num.max(0.0,lo.y*2.0-2.0).floor().to_u64();let z0=std.num.max(0.0,lo.z*2.0-2.0).floor().to_u64()
+    let x1=std.num.min((s.recipe.width-1).to_f64(),hi.x*2.0+2.0).ceil().to_u64();let y1=std.num.min((s.recipe.depth-1).to_f64(),hi.y*2.0+2.0).ceil().to_u64();let z1=std.num.min((s.recipe.height-1).to_f64(),hi.z*2.0+2.0).ceil().to_u64()
+    if x0>x1 || y0>y1 || z0>z1 {return .None}
+    let width=x1-x0+1;let depth=y1-y0+1
+    // Limit actual column memory independent of the world extent.
+    if width*depth>1000000 {return .None}
+    seeded_preview_index_box(s,x0,y0,z0,x1,y1,z1,true,.Some(f))
+}
 pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64,batch:bool)->Option<SeededPreviewIndex> {
     if radius<1 || radius>192 {return .None}
     let r=radius.to_i64()
@@ -106,6 +156,9 @@ pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,rad
     let x1=std.num.min(s.recipe.width.to_i64()-1,cx+r).to_u64()
     let y1=std.num.min(s.recipe.depth.to_i64()-1,cy+r).to_u64()
     let z1=std.num.min(s.recipe.height.to_i64()-1,cz+r).to_u64()
+    seeded_preview_index_box(s,x0,y0,z0,x1,y1,z1,batch,.None)
+}
+priv fn seeded_preview_index_box(s:SeededSession,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64,batch:bool,frustum:Option<EarthOpticalFrustum>)->Option<SeededPreviewIndex> {
     let width=x1-x0+1;let depth=y1-y0+1;let height=z1-z0+1
     let heights:Vec<u64>=if s.earth is .Some(chart) {
         let result:Vec<u64>=Vec.with_capacity(width*depth)
@@ -132,6 +185,13 @@ pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,rad
             let i=((z-cz0)*cd+y-cy0)*cw+x-cx0
             let at=ChunkCoord{x,y,z}
             if !earth_district_holds(q,at) {continue}
+            if frustum is .Some(f) {if !preview_frustum_holds(f,at) {
+                // Leave actual visited/cold data unresolved as before.
+                // Unvisited excluded authored chunks must never synthesize
+                // a terrain-column hit or a coarse empty certificate.
+                if virgin[i]!=0 {virgin[i]=3}
+                continue
+            }}
             let .Some(codes)=earth_district_codes(q,at) else {return .None}
             let has_finish=false
             for code in codes {if code!=0 {has_finish=true;break}}
@@ -315,6 +375,7 @@ pub fn seeded_preview_cell(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Option<u8> {
     let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
     if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height {return .None}
     let i=(cz*p.chunk_depth+cy)*p.chunk_width+cx
+    if p.virgin[i]==3 {return .None}
     if p.virgin[i]==0 {return preview_cold_cell(p,i,x,y,z)}
     if p.virgin[i]==2 {return .Some(preview_authored_cell(p,i,x,y,z).material)}
     .Some(terrain_column_material(p.heights[(y-p.y0)*p.width+x-p.x0],z))
@@ -350,6 +411,7 @@ pub fn seeded_preview_cell_with_edge(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Op
     let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
     if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height {return .None}
     let i=(cz*p.chunk_depth+cy)*p.chunk_width+cx
+    if p.virgin[i]==3 {return .None}
     if p.virgin[i]==0 {
         let .Some(m)=preview_cold_cell(p,i,x,y,z) else {return .None}
         return .Some(SeededPreviewCell{material:m,empty_edge:0})
@@ -375,6 +437,7 @@ pub fn seeded_preview_cell_with_edge_trial(p:SeededPreviewIndex,x:u64,y:u64,z:u6
     let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
     if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height {return .None}
     let i=(cz*p.chunk_depth+cy)*p.chunk_width+cx
+    if p.virgin[i]==3 {return .None}
     if p.virgin[i]==0 {
         let .Some(m)=preview_cold_cell(p,i,x,y,z) else {return .None}
         let edge=0u8
