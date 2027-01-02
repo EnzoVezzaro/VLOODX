@@ -9,7 +9,7 @@ priv struct ConstructionAckBody {domain:str,nonce:str,sender:str,recipient:str,d
 @std.Json(deny_unknown_fields)
 priv struct ConstructionAck {body:ConstructionAckBody,signature:str}
 @derive(std.Json)
-priv struct DirectGameReceipt {index:u64,events:u64,claims:u64,active:u64,remote_visible:bool,remote_avatar_pixels:u64,chat_received:bool,local_stock:u32,retired:u64,digest:str,durable:bool,restart_local_active:u64,restart_remote_dormant:bool,replay_denied:bool,remote_durable_ack:bool,bytes:u64}
+priv struct DirectGameReceipt {index:u64,events:u64,claims:u64,active:u64,remote_visible:bool,remote_avatar_pixels:u64,chat_received:bool,local_stock:u32,retired:u64,digest:str,durable:bool,restart_local_active:u64,restart_remote_dormant:bool,replay_denied:bool,remote_durable_ack:bool,bytes:u64,automatic_discovery:bool,bootstrap_bytes:u64,bootstrap_closed_before_direct:bool}
 priv fn construction_text_exchange(fd:std.os.Fd,index:u64,s:str)->Option<str> needs {std.sys.Net} {
     let .Some(raw)=peer_exchange(fd,index,std.bytes.of_str(s)) else {return .None}
     let .Ok(text)=try std.bytes.to_str_ascii(raw) else {return .None}
@@ -30,13 +30,13 @@ priv fn construction_net_play(mut g:Game,patch:vloodx.chunks.EarthRegion,ox:u64,
     g.yaw=std.f64.atan2(ty,tx);g.pitch=std.f64.atan2(tz,(tx*tx+ty*ty).sqrt())
     edit(mut g,true) && g.stock[e.material.to_u64()]==0
 }
-priv fn construction_exchange_run(mut g:Game,fd:std.os.Fd,index:u64,key:[u8;32],save:str)->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.tasks.Tasks} {
+priv fn construction_exchange_run(mut g:Game,fd:std.os.Fd,index:u64,key:[u8;32],save:str,expected:str,route:bool,bootstrap_bytes:u64,closed:bool)->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.tasks.Tasks} {
     let .Some(rand)=peer_random_key() else {return 14}
     let me=std.enc.hex_32(std.crypto.ed25519_public(key));let nonce=std.enc.hex_32(rand)
     let hello=std.json.encode(ConstructionHello{key:me.clone(),rand:nonce.clone()})
     let .Some(h)=construction_text_exchange(fd,index,hello) else {return 15}
     let .Ok(other)=try std.json.decode<ConstructionHello>(h) else {return 16}
-    if other.key==me || vloodx.chunks.actor_key(other.key).is_none() || vloodx.chunks.actor_key(other.rand).is_none() {return 17}
+    if other.key==me || (expected!="" && other.key!=expected) || vloodx.chunks.actor_key(other.key).is_none() || vloodx.chunks.actor_key(other.rand).is_none() {return 17}
     let challenge=if index==0 {"$nonce|${other.rand}"}else{"${other.rand}|$nonce"}
     let n=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(challenge)))
     let .Some(contact)=construction_contact(g,other.key,n,1,"HELLO PLAYER $index") else {return 18}
@@ -72,8 +72,40 @@ priv fn construction_exchange_run(mut g:Game,fd:std.os.Fd,index:u64,key:[u8;32],
     let .Ok(receipt)=try std.json.decode<ConstructionAck>(other_ack) else {return 34}
     if receipt.body.domain!=ack.domain || receipt.body.nonce!=n || receipt.body.sender!=other.key || receipt.body.recipient!=me || receipt.body.digest!=digest ||
        !vloodx.chunks.actor_verify_signature(other.key,std.json.encode(receipt.body),receipt.signature) {return 35}
-    std.sys.Stdio.write_out("${std.json.encode(DirectGameReceipt{index,events:2,claims:2,active:2,remote_visible:true,remote_avatar_pixels:avatar_pixels,chat_received:true,local_stock:0,retired,digest,durable:true,restart_local_active:1,restart_remote_dormant:true,replay_denied,remote_durable_ack:true,bytes:std.bytes.of_str(outgoing).len()+std.bytes.of_str(incoming).len()+16})}\n") ?? ()
+    std.sys.Stdio.write_out("${std.json.encode(DirectGameReceipt{index,events:2,claims:2,active:2,remote_visible:true,remote_avatar_pixels:avatar_pixels,chat_received:true,local_stock:0,retired,digest,durable:true,restart_local_active:1,restart_remote_dormant:true,replay_denied,remote_durable_ack:true,automatic_discovery:route,bootstrap_bytes,bootstrap_closed_before_direct:closed,bytes:std.bytes.of_str(outgoing).len()+std.bytes.of_str(incoming).len()+16})}\n") ?? ()
     0
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ConstructionRouteHello {key:str,nonce:str}
+priv fn construction_route_register(g:Game,seed:[u8;32],endpoint:str)->Option<(Vec<vloodx.chunks.EarthInterest>,u64)> needs {std.sys.Net} {
+    let .Some(s)=g.construction else {return .None}
+    try {
+        let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(39231),.Some(std.os.Timespec{sec:1,nsec:0}))?;defer std.sys.Net.close_quiet(move fd)
+        let .Some(raw)=peer_recv(fd)? else {return .None}
+        let .Ok(text)=try std.bytes.to_str_ascii(raw) else {return .None}
+        let .Ok(h)=try std.json.decode<ConstructionRouteHello>(text) else {return .None}
+        if vloodx.chunks.actor_key(h.key).is_none() || vloodx.chunks.actor_key(h.nonce).is_none() {return .None}
+        let .Some(q)=vloodx.chunks.earth_route_query(seed,s.world,s.pack,s.address,h.nonce) else {return .None}
+        let ad=vloodx.chunks.earth_interest_sign(seed,s.world,s.pack,s.address,1,1,endpoint)
+        let .Some(reg)=vloodx.chunks.earth_route_registration(seed,ad,q) else {return .None}
+        let request=std.json.encode(reg)
+        if !peer_send(fd,std.bytes.of_str(request))? {return .None}
+        let .Some(response)=peer_recv(fd)? else {return .None}
+        let .Ok(reply_text)=try std.bytes.to_str_ascii(response) else {return .None}
+        let .Ok(reply)=try std.json.decode<vloodx.chunks.EarthRouteReply>(reply_text) else {return .None}
+        let .Some(ads)=vloodx.chunks.earth_route_accept(reply,q,h.key) else {return .None}
+        .Some((move ads,raw.len()+response.len()+std.bytes.of_str(request).len()+24))
+    } catch {std.sys.IoError{..}=>.None}
+}
+priv fn construction_bootstrap_closed()->bool needs {std.sys.Net,std.tasks.Tasks} {
+    let until=std.perf.now_ns()+1000000000
+    while std.perf.now_ns()<until {
+        let fd=try {Option<std.os.Fd>.Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(39231),.Some(std.os.Timespec{sec:0,nsec:100000000}))?)} catch {std.sys.IoError{..}=>.None}
+        match move fd {.None=>return true,.Some(socket)=>std.sys.Net.close_quiet(move socket)}
+        try {std.tasks.sleep(std.time.millis(10))?} catch {std.tasks.Cancelled{..}=>return false}
+    }
+    false
 }
 priv fn construction_net_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env,std.tasks.Tasks} {
     let i=std.sys.Env.var("TIDEFALL_DIRECT_INDEX") ?? "";if i!="0" && i!="1" {return 1}
@@ -90,15 +122,29 @@ priv fn construction_net_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random
     if !stream(mut g.wild,window(ox/16,oy/16,0)) {return 9}
     g.wild.body=p.position;g.wild.body.x+=ox.to_f64()*0.5;g.wild.body.y+=oy.to_f64()*0.5
     if !construction_begin(mut g,seed,a,100) || !construction_net_play(mut g,patch,ox,oy,y) {return 10}
+    let route=(std.sys.Env.var("TIDEFALL_DIRECT_BOOTSTRAP") ?? "0")=="1"
     try {
-        let addr=std.sys.SocketAddr.localhost(39181)
+        let addr=std.sys.SocketAddr.localhost(if route {39232u16}else{39181u16})
         if index==0 {
             let listener=std.sys.Net.listen(addr,std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move listener)
+            let bytes=0u64
+            if route {
+                let .Some((ads,n))=construction_route_register(g,seed,"127.0.0.1:39232") else {return 36}
+                if ads.len()!=0 {return 37};bytes=n
+                std.sys.Stdio.write_out("registered\n") ?? ()
+            }
             let fd=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move fd)
-            construction_exchange_run(mut g,fd,index,seed,"$dir/local.db")
+            construction_exchange_run(mut g,fd,index,seed,"$dir/local.db","",route,bytes,false)
         }else{
-            let fd=std.sys.Net.connect(addr,.Some(std.os.Timespec{sec:1,nsec:0}))?;defer std.sys.Net.close_quiet(move fd)
-            construction_exchange_run(mut g,fd,index,seed,"$dir/local.db")
+            let expected="";let direct_addr=addr;let bytes=0u64;let closed=false
+            if route {
+                let .Some((ads,n))=construction_route_register(g,seed,"dial-only") else {return 38}
+                if ads.len()!=1 || ads[0].body.endpoint!="127.0.0.1:39232" {return 39}
+                if !construction_bootstrap_closed() {return 40};closed=true;bytes=n;expected=ads[0].body.actor.clone()
+                direct_addr=try {std.sys.SocketAddr.parse(ads[0].body.endpoint)?} catch {std.Malformed{..}=>return 41}
+            }
+            let fd=std.sys.Net.connect(direct_addr,.Some(std.os.Timespec{sec:1,nsec:0}))?;defer std.sys.Net.close_quiet(move fd)
+            construction_exchange_run(mut g,fd,index,seed,"$dir/local.db",expected,route,bytes,closed)
         }
     } catch {std.sys.IoError{..}=>11}
 }
