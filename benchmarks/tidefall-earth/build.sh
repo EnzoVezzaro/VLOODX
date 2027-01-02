@@ -13,6 +13,10 @@ sed '/toolchain:/d' "$root/package.blood" > "$stage/engine/package.blood"
 cp -R "$root/src" "$stage/engine/"
 sed 's/toolchain:"0.0.30",//' package.blood > "$stage/peer/package.blood"
 mkdir "$stage/peer/src"
-cp main.blood "$stage/peer/src/"
+case "${2:-moves}" in
+  moves) cp main.blood "$stage/peer/src/main.blood";;
+  inventory) cp inventory.blood "$stage/peer/src/main.blood";;
+  *) echo "Unknown benchmark mode" >&2; exit 1;;
+esac
 cd "$stage"
 blood build tidefall_earth.main --release --opt 3 -o "$out"

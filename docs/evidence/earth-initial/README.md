@@ -12,7 +12,7 @@ A second actual two-process run adds native player body positions to signed requ
 
 The next signed two-process run uses chart-coordinate-derived natural identities and the native LZ4 checkpoint codec. [Compressed restart receipts](peer-compressed-restart-receipts.json). The phase-one durable file shrinks from about 19.24 MB to 592,612 bytes (about 32.5×); decoded checkpoints are validated against exact replay. The no-change path uses the already validated local state rather than rebuilding it after the encounter: 2.0–2.3 μs measured **only for merge selection**, not for startup, signature validation, file verification or TCP. Changed merges took 120–136 ms; the same 36,677 occupied cells remained conserved. No WAN or frame-rate claim.
 
-Actual Tidefall native replay, ordinary controller and HUD, on the surveyed Manhattan chart: 360 ticks, 11.683 m displacement, six paged chunks, window x49→50, exact save/reload. The first capture used the pre-coordinate-ID build with the physical contact correction. A fresh capture is required on the final commit.
+Actual Tidefall native replay, ordinary controller and HUD, on the surveyed Manhattan chart: 360 ticks, 11.683 m displacement, six paged chunks, window x49→50, exact save/reload. A second native run with coordinate-derived IDs again passed all 77 game tests and produced byte-identical before/after PPM frames and the same walk/save receipt. The final shared-game build is still under validation.
 
 ![Native starting view](earth-game-before.png)
 ![Native view after walking](earth-game-after.png)
@@ -20,3 +20,28 @@ Actual Tidefall native replay, ordinary controller and HUD, on the surveyed Manh
 Coarse whole-planet relief from the separate [NOAA ETOPO5 overview pack](../../../data/earth/global/README.md). This is a data visualization, not a game screenshot or playable globe.
 
 ![NOAA elevation and bathymetry overview](global-overview.png)
+
+A separate [signed inventory restart experiment](peer-inventory-restart-receipts.json) now tests two independent durable files across four phases: both actors attempt to collect the same exposed cell, then restart without changes; the winner places its token while the other actor collects a different token; the other actor places that token. Each phase converges, only one of the original claims wins, and the physical-cell plus held-cell total remains exactly 36,677. At the end both hold zero tokens and all 36,677 cells are physical again. This tests a static dry-cell ledger and real signed TCP packets, not the native fragment controls or an actual remote avatar.
+
+## Actual gameplay integration, two independent native processes
+
+First, two game instances using the ordinary Tidefall edit and collect controls reproduced the same real terrain root (90896814, dry soil). The second game admitted the signed-ledger-compatible edit into its streamed chart, kept its inventory empty and restored the exact save. Before/after actual receiver view:
+
+![Receiver before actual physical extraction](earth-peer-before.png)
+![Receiver after actual physical extraction](earth-peer-after.png)
+
+Next, two distinct native Tidefall executables on the same machine ran the physical controls independently, each with a freshly generated Ed25519 identity and an explicitly pinned remote public key, paired by the test harness. Both attempted to mine and collect the very same soil root. They directly exchanged signed frames carrying their real poses and completed extraction event over TCP; each executed the conservative ledger admission against its own physical session and verified the exact save. The actor with priority retained one real cell, the other retained zero; world 36,676 + held 1 = 36,677. Shared digest c465b511a913d8e8ffb6fef47301ffaae82fe2235237ad3ec5827817de5b4ad6, outgoing 914/916 bytes; each camera rendered 3,820 pixels of the other actor's depth-tested voxel silhouette. [Receipts](game-peer-receipts.json). The simple avatar is a geometry/visibility proof, not final character art. The following captures come directly from the two native processes.
+
+![Player A sees player B](game-peer-a.png)
+![Player B sees player A](game-peer-b.png)
+
+This is a **headless two-game-process loopback experiment**, not a desktop multiplayer menu, production discovery or an Internet/LAN test. The actual gameplay placement and repeat encounter extensions are under validation. Actor position is signed but not proof against a dishonest client; durable event signatures bind the source pack, region, actor and bounded reach. The fixture only handles completed dry roots; moving fragments and coupled liquids are not synchronized. The full native engine suite passed 821/821 before the placement-binding addition; the latter separately passed its focused regression. 78 native game tests passed in the two-process build.
+
+The append-only inventory fast-path matched reference outcomes across six A/B runs per variant, with identical digests and counts. [Raw runs](inventory-append-ab.json). Phase-three median on actor A was **112.4 ms reference vs 150.0 ms candidate** under concurrently running builds, despite an earlier single trial of 144.9 vs 48.3 ms. This is not evidence of a reliable performance gain. Keep the conservative reference as the baseline and repeat in a quiet isolated window.
+
+## Second measured region
+
+The [Cordillera Central chart](../../../data/earth/cordillera/README.md) uses Copernicus GLO-30 at 19.117° N, 70.643° W, with source elevations 520.933–531.123 m. The native 360-tick game replay moved 11.683 m, paged four chunks and verified exact save/reload in the separate Dominican region. The same build passed 78 native game tests and the Manhattan walk/shared extraction/avatar proof. 32 m source sampling and native 0.5 m interpolation are clearly distinct; this is not a measured 0.5 m historical surface.
+
+![Actual Cordillera starting view](earth-cordillera-before.png)
+![Actual Cordillera after walking](earth-cordillera-after.png)

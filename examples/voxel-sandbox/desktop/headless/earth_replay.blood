@@ -23,8 +23,93 @@ priv fn earth_replay()->u8 needs {std.tasks.Tasks,std.sys.Stdio,std.sys.Fs,std.s
     let .Some(copy)=unpack_trail(save.clone()) else {return 7}
     if encode_game(copy)!=.Some(save) {return 8}
     let .Some(geo)=vloodx.chunks.seeded_earth_geo(g.wild.session,g.wild.body.x,g.wild.body.y) else {return 9}
+    if !earth_shared_mine(raw) {return 12}
+    let dr_path=std.sys.Env.var("TIDEFALL_EARTH_CORDILLERA") ?? ""
+    if dr_path!="" && !earth_cordillera_replay(dr_path) {return 13}
     std.sys.Stdio.write_out("earth walked_m=${g.wild.body.x-p.x} longitude=${geo.lon_deg} latitude=${geo.lat_deg} pages=${g.wild.pages.len()} prior_window=$old current_window=${g.wild.bounds.x0} exact_save=1 globe_nodes=65160\n") ?? ()
     0
+}
+// Two independent actual game states demonstrate the admitted completed
+// physical collection. Transport and live remote rendering are separately
+// gated; this is not a multiplayer session or a replacement mining tool.
+priv fn earth_shared_mine(raw:str)->bool needs {std.tasks.Tasks,std.sys.Stdio,std.sys.Fs} {
+    let .Some(grid)=vloodx.chunks.earth_grid_load(raw) else {return false}
+    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let .Some(patch0)=vloodx.chunks.earth_region_new(grid,a) else {return false}
+    let .Some(p)=vloodx.chunks.earth_presence_new(patch0,0,10,10) else {return false}
+    let .Some(q)=vloodx.chunks.earth_presence_new(patch0,1,20,10) else {return false}
+    if !vloodx.chunks.earth_presence_contact(patch0,p,q,16.0) {return false}
+    let .Some(g)=begin_earth(raw) else {return false}
+    let .Some(other)=begin_earth(raw) else {return false}
+    if !stream(mut g.wild,window(50,50,0)) || !stream(mut other.wild,window(50,50,0)) {return false}
+    g.wild.body=p.position;g.wild.body.x+=400.0;g.wild.body.y+=400.0
+    other.wild.body=q.position;other.wild.body.x+=400.0;other.wild.body.y+=400.0
+    g.yaw=0.0;g.pitch= -0.9
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
+    if h.kind!=1 || h.x<800 || h.x>=832 || h.y<800 || h.y>=832 || h.distance_m>6.0 {return false}
+    let .Some(event)=vloodx.chunks.earth_collect_plan(patch0,0,1,h.x-800,h.y-800) else {return false}
+    if event.id!=h.id || event.z!=h.z || event.material!=h.material {return false}
+    let players=[g.wild.body,other.wild.body]
+    let .Some(pack)=vloodx.chunks.earth_grid_hash(grid) else {return false}
+    let pose=vloodx.chunks.EarthEventPose{x_mm:(p.position.x*1000.0).to_i64(),y_mm:(p.position.y*1000.0).to_i64(),feet_mm:(p.position.z*1000.0).to_i64()}
+    let seed=[31u8;32]
+    let .Some(proof)=vloodx.chunks.earth_event_sign(seed,pack,a,event,pose) else {return false}
+    if !vloodx.chunks.earth_event_verify(proof,std.crypto.ed25519_public(seed),0,pack,a) {return false}
+    let before=vloodx.chunks.seeded_session_stats(g.wild.session).occupied
+    // Use the same edit and collect functions as the physical player's
+    // controls; the journal records a completed real root, not a grant.
+    for _ in 0..tidefall.work(h.material.to_u32(),g.stock[0]).to_u64() {let _=edit(mut g,false)}
+    if !g.harvested || vloodx.chunks.seeded_fragment_stats(g.wild.session).volume_units!=512 ||
+       g.stock[h.material.to_u64()]!=0 || !collect_fragments(mut g) || g.stock[h.material.to_u64()]!=1 {return false}
+    let .Some(ledger)=vloodx.chunks.earth_inventory_reconcile(grid,a,[event],[]) else {return false}
+    if ledger.held.len()!=1 || ledger.held[0].id!=h.id {return false}
+    // Use the receiver's normal view, aimed from the opposite side.
+    let dx=(h.x.to_f64()+0.5)*0.5-other.wild.body.x
+    let dy=(h.y.to_f64()+0.5)*0.5-other.wild.body.y
+    let dz=(h.z+1).to_f64()*0.5-(other.wild.body.z+1.6)
+    other.yaw=std.f64.atan2(dy,dx);other.pitch=std.f64.atan2(dz,(dx*dx+dy*dy).sqrt())
+    let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+    if !draw(mut other,mut words,mut pixels) || !save_frame(pixels,"earth-peer-before.ppm") {return false}
+    if !vloodx.chunks.earth_inventory_chart_admit(mut g.wild.session,a,[event],[],players) ||
+       !vloodx.chunks.earth_inventory_chart_admit(mut other.wild.session,a,[],[event],players) {return false}
+    if (vloodx.chunks.seeded_session_get(other.wild.session,h.x,h.y,h.z) ?? vloodx.chunks.Cell{id:0,material:255,moved_tick:0}).material!=0 ||
+       vloodx.chunks.seeded_session_stats(g.wild.session).occupied+1!=before ||
+       vloodx.chunks.seeded_session_stats(other.wild.session).occupied+1!=before ||
+       other.stock[h.material.to_u64()]!=0 {return false}
+    if !draw(mut other,mut words,mut pixels) || !save_frame(pixels,"earth-peer-after.ppm") {return false}
+    if !admit_remote_peer(mut other,g.wild.body) || !admit_remote_peer(mut g,other.wild.body) {return false}
+    let px=g.wild.body.x-other.wild.body.x;let py=g.wild.body.y-other.wild.body.y
+    let pz=g.wild.body.z+1.0-(other.wild.body.z+1.6)
+    other.yaw=std.f64.atan2(py,px);other.pitch=std.f64.atan2(pz,(px*px+py*py).sqrt())
+    if !draw(mut other,mut words,mut pixels) || !save_frame(pixels,"earth-peer-avatar.ppm") {return false}
+    let seen=0u64
+    for c in pixels {if c==0xff306f99 || c==0xffd8ac80 {seen+=1}}
+    if seen<20 {return false}
+    let .Some(saved)=encode_game(other) else {return false}
+    let .Some(restored)=unpack_trail(saved.clone()) else {return false}
+    if encode_game(restored)!=.Some(saved) {return false}
+    std.sys.Stdio.write_out("earth shared_capture native_mine_root=${h.id} material=${h.material} actor_stock=1 peer_stock=0 both_hole=1 signed_event=1 remote_avatar_pixels=$seen exact_peer_save=1\n") ?? ()
+    true
+}
+priv fn earth_cordillera_replay(path:str)->bool needs {std.tasks.Tasks,std.sys.Stdio,std.sys.Fs} {
+    let raw=std.sys.Fs.read_text(path) ?? ""
+    let .Some(g)=begin_earth_at(raw,518500) else {return false}
+    if earth_save_slot(g.wild.session)!=2 {return false}
+    let .Some(geo)=vloodx.chunks.seeded_earth_geo(g.wild.session,g.wild.body.x,g.wild.body.y) else {return false}
+    if std.f64.abs(geo.lat_deg-19.117)>0.000001 || std.f64.abs(geo.lon_deg+70.643)>0.000001 {return false}
+    let start=g.wild.body.x;let bounds=g.wild.bounds.x0
+    g.yaw=0.0;g.pitch= -0.17
+    let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+    if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"earth-cordillera-before.ppm") {return false}
+    let keys:[bool;128]=[false;128];keys[13]=true;keys[49]=true
+    for _ in 0..360 {if !tick(mut g,keys,false) {return false}}
+    if g.wild.body.x<=start+6.0 || g.wild.bounds.x0<=bounds {return false}
+    if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"earth-cordillera-after.ppm") {return false}
+    let .Some(s)=encode_game(g) else {return false}
+    let .Some(copy)=unpack_trail(s.clone()) else {return false}
+    if encode_game(copy)!=.Some(s) || earth_save_slot(copy.wild.session)!=2 {return false}
+    std.sys.Stdio.write_out("earth DR walked_m=${g.wild.body.x-start} pages=${g.wild.pages.len()} exact_save=1 geographic_anchor=19.117/-70.643\n") ?? ()
+    true
 }
 pub fn main()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env} {
     provide {std.tasks.PoolTasks} {earth_replay()}

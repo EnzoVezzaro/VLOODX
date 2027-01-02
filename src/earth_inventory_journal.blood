@@ -87,10 +87,38 @@ pub fn earth_inventory_reconcile(g:EarthGrid,a:EarthRegionAddress,left:[EarthTra
     let before=p.session.world.occupied
     for t in events {receipts.push(earth_transfer_apply(mut p,mut held,t))}
     if p.session.world.occupied+held.len()!=before {return .None}
+    earth_inventory_finish(move p,move events,move receipts,move held)
+}
+priv fn earth_inventory_finish(move p:EarthRegion,move events:Vec<EarthTransfer>,move receipts:Vec<bool>,move held:Vec<EarthHeld>)->Option<EarthInventoryState> {
     let .Some(cp)=seeded_session_save(p.session) else {return .None}
     let world_hash=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(cp)))
     let digest=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$world_hash|${std.json.encode(held)}|${std.json.encode(receipts)}")))
     .Some(EarthInventoryState{patch:move p,events:move events,receipts:move receipts,held:move held,digest})
+}
+// Fast append only when the new suffix follows the canonical total order.
+// A concurrent earlier claim must still reconstruct from genesis. The
+// caller supplies a previously validated, exclusively owned local state.
+pub fn earth_inventory_merge_owned(g:EarthGrid,a:EarthRegionAddress,move local:EarthInventoryState,remote:[EarthTransfer])->Option<EarthInventoryState> {
+    if remote.len()==0 {return .Some(move local)}
+    let next:[u64;2]=[1,1]
+    let last=0u64
+    for e in local.events {
+        if !transfer_valid(e) || e.seq!=next[e.actor] {return .None}
+        next[e.actor]+=1;last=e.seq*2+e.actor
+    }
+    for e in remote {
+        if !transfer_valid(e) || e.seq!=next[e.actor] || e.seq*2+e.actor<=last {
+            return earth_inventory_reconcile(g,a,local.events,remote)
+        }
+        next[e.actor]+=1;last=e.seq*2+e.actor
+    }
+    let before=local.patch.session.world.occupied+local.held.len()
+    for e in remote {
+        local.receipts.push(earth_transfer_apply(mut local.patch,mut local.held,e))
+        local.events.push(e)
+    }
+    if local.patch.session.world.occupied+local.held.len()!=before {return .None}
+    earth_inventory_finish(move local.patch,move local.events,move local.receipts,move local.held)
 }
 test "Earth player inventory cannot double mine or spend a losing claim and preserves cell id" {
     let g=earth_grid_fixture();let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
@@ -182,4 +210,74 @@ test "Earth ledger admits reconciled inventory into real streamed chart without 
     let .Some(cp)=seeded_session_save(local) else {assert false;return}
     assert !earth_inventory_chart_admit(mut local,a,[m0,m1,place],[],players)
     assert seeded_session_save(local)==.Some(cp)
+}
+
+test "Earth inventory suffix fast path is exact and earlier competing events rebuild" {
+    let g=earth_grid_fixture();let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let .Some(patch0)=earth_region_new(g,a) else {assert false;return}
+    let .Some(m0)=earth_collect_plan(patch0,0,1,2,2) else {assert false;return}
+    let .Some(m1)=earth_collect_plan(patch0,1,1,2,2) else {assert false;return}
+    let .Some(l)=earth_inventory_reconcile(g,a,[m0],[]) else {assert false;return}
+    let .Some(r)=earth_inventory_reconcile(g,a,[m1],[]) else {assert false;return}
+    let .Some(exact)=earth_inventory_reconcile(g,a,[m0],[m1]) else {assert false;return}
+    let .Some(fast)=earth_inventory_merge_owned(g,a,move l,[m1]) else {assert false;return}
+    let .Some(fallback)=earth_inventory_merge_owned(g,a,move r,[m0]) else {assert false;return}
+    assert fast.digest==exact.digest && fallback.digest==exact.digest
+    assert fast.receipts==exact.receipts && fallback.receipts==exact.receipts
+    let .Some(place)=earth_place_plan(fast,0,2,m0.id,3,2) else {assert false;return}
+    let .Some(fast2)=earth_inventory_merge_owned(g,a,move fast,[place]) else {assert false;return}
+    let .Some(exact2)=earth_inventory_reconcile(g,a,[m0,m1],[place]) else {assert false;return}
+    assert fast2.digest==exact2.digest && fast2.held.len()==0
+}
+
+// Bind a normal, already-authorized game placement to its real held
+// material identity. A whole-overlap comparison proves this is precisely
+// the expected single new cell, not a rewrite of an unrelated game edit.
+// A caller must hold the prior game checkpoint until this succeeds.
+pub fn earth_inventory_bind_placement(mut s:SeededSession,a:EarthRegionAddress,prior:[EarthTransfer],event:EarthTransfer)->bool {
+    let .Some(chart)=s.earth else {return false}
+    if event.kind!=2 || a.base_height_mm!=chart.base_height_mm {return false}
+    let g=earth_grid_copy(chart.grid)
+    let .Some(before)=earth_inventory_reconcile(g,a,prior,[]) else {return false}
+    let .Some(after)=earth_inventory_reconcile(g,a,prior,[event]) else {return false}
+    if after.events.len()!=before.events.len()+1 || after.events[after.events.len()-1]!=event || !after.receipts[after.receipts.len()-1] {return false}
+    let ox=((a.east_mm-g.origin_east_mm)/500).to_u64();let oy=((a.north_mm-g.origin_north_mm)/500).to_u64()
+    let gx=ox+event.x;let gy=oy+event.y;let gz=event.z
+    let .Some(live)=get(s.world,gx,gy,gz) else {return false}
+    if live.id<=s.recipe.width*s.recipe.depth*s.recipe.height || live.id+1!=s.world.next_id ||
+        live.material!=event.material || live.heat_mj!=0 || live.moisture_mg!=0 || seeded_angular_guard(s,gx,gy,gz) ||
+        fragment_cell_overlap(s,gx,gy,gz) || seeded_liquid_overlap_cell(s,gx,gy,gz) || vapor_marker_in_cell(s,gx,gy,gz) {return false}
+    for z in 0..64 {for y in 0..32 {for x in 0..32 {
+        let .Some(c)=get(s.world,ox+x,oy+y,z) else {return false}
+        let .Some(expected)=get(after.patch.session.world,x,y,z) else {return false}
+        if c.material!=expected.material || c.heat_mj!=expected.heat_mj || c.moisture_mg!=expected.moisture_mg {return false}
+        if c.id!=expected.id && (x!=event.x || y!=event.y || z!=event.z || expected.id!=event.id) {return false}
+    }}}
+    let .Some(staged)=seeded_stage_copy(s.world) else {return false}
+    if !write_cell(mut staged,gx,gy,gz,Cell{id:event.id,material:event.material,moved_tick:live.moved_tick}) || save_checkpoint(staged).is_none() {return false}
+    s.world=move staged;s.surface_cache=Map.new();s.rgb_cache=.None;s.rgb_hint=.None;s.preview_cache=.None;s.rock_idle=.None
+    true
+}
+test "Earth identity binding keeps ordinary native placement and refuses an unrelated alteration" {
+    let g=earth_grid_fixture();let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:1,z1:3}
+    let .Some(patch0)=earth_region_new(g,a) else {assert false;return}
+    let .Some(event)=earth_collect_plan(patch0,0,1,2,2) else {assert false;return}
+    let .Some(ledger)=earth_inventory_reconcile(g,a,[event],[]) else {assert false;return}
+    let .Some(place)=earth_place_plan(ledger,0,2,event.id,3,2) else {assert false;return}
+    let .Some(s)=earth_world_new(g,-8000,b) else {assert false;return}
+    assert earth_inventory_chart_admit(mut s,a,[],[event],[])
+    assert seeded_session_put(mut s,place.x,place.y,place.z,place.material)
+    assert (get(s.world,place.x,place.y,place.z) ?? empty_cell()).id!=event.id
+    assert earth_inventory_bind_placement(mut s,a,[event],place)
+    assert (get(s.world,place.x,place.y,place.z) ?? empty_cell()).id==event.id
+    assert earth_inventory_chart_admit(mut s,a,[event,place],[],[])
+    assert s.world.occupied==patch0.session.world.occupied
+    let .Some(bad)=earth_world_new(g,-8000,b) else {assert false;return}
+    assert earth_inventory_chart_admit(mut bad,a,[],[event],[])
+    assert seeded_session_put(mut bad,place.x,place.y,place.z,place.material)
+    assert seeded_session_put(mut bad,15,15,63,1)
+    let .Some(cp)=seeded_session_save(bad) else {assert false;return}
+    assert !earth_inventory_bind_placement(mut bad,a,[event],place)
+    assert seeded_session_save(bad)==.Some(cp)
 }
