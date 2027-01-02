@@ -1,0 +1,248 @@
+namespace isles
+
+// Scoped resident-region game ledger. Normal controls call this only
+// after explicit pairing/admission. It records completed dry whole roots
+// while retaining the engine's actual fracture, collection and placement.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PeerStamp {event:vloodx.chunks.EarthTransfer,pose:vloodx.chunks.EarthEventPose}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PeerLocal {
+    actor:u64
+    address:vloodx.chunks.EarthRegionAddress
+    events:Vec<vloodx.chunks.EarthTransfer>
+    pending:Option<vloodx.chunks.EarthTransfer>
+    stamps:Vec<PeerStamp>=[]
+    remote_signatures:Vec<str>=[]
+    pinned_remote:Option<str>=.None
+}
+priv fn peer_begin(mut g:Game,actor:u64,a:vloodx.chunks.EarthRegionAddress)->bool {
+    if actor>1 || g.peer_local.is_some() || g.companion.is_some() {return false}
+    for n in g.stock {if n!=0 {return false}}
+    if !vloodx.chunks.earth_inventory_chart_admit(mut g.wild.session,a,[],[],[g.wild.body]) {return false}
+    g.peer_local=.Some(PeerLocal{actor,address:a,events:[],pending:.None,stamps:[],remote_signatures:[],pinned_remote:.None})
+    true
+}
+priv fn peer_seq(s:PeerLocal)->u64 {
+    let seq=1u64;for e in s.events {if e.actor==s.actor {seq+=1}}
+    seq
+}
+priv fn peer_origin(g:Game,s:PeerLocal)->Option<(u64,u64)> {
+    let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return .None}
+    if s.address.east_mm<grid.origin_east_mm || s.address.north_mm<grid.origin_north_mm {return .None}
+    .Some((((s.address.east_mm-grid.origin_east_mm)/500).to_u64(),((s.address.north_mm-grid.origin_north_mm)/500).to_u64()))
+}
+priv fn peer_stamp(g:Game,s:PeerLocal,event:vloodx.chunks.EarthTransfer)->Option<PeerStamp> {
+    let .Some((ox,oy))=peer_origin(g,s) else {return .None}
+    let p=g.wild.body
+    let pose=vloodx.chunks.EarthEventPose{x_mm:((p.x-ox.to_f64()*0.5)*1000.0).to_i64(),y_mm:((p.y-oy.to_f64()*0.5)*1000.0).to_i64(),feet_mm:(p.z*1000.0).to_i64()}
+    let dx=pose.x_mm-(event.x.to_i64()*500+250);let dy=pose.y_mm-(event.y.to_i64()*500+250);let dz=pose.feet_mm+1600-(event.z.to_i64()*500+250)
+    if dx*dx+dy*dy+dz*dz>36000000 {return .None}
+    .Some(PeerStamp{event,pose})
+}
+priv fn peer_root(g:Game,id:u64)->u64 {
+    for i in 0..vloodx.chunks.seeded_fragment_count(g.wild.session) {
+        if vloodx.chunks.seeded_fragment(g.wild.session,i) is .Some(f) {if f.id==id {return f.root}}
+    }
+    0
+}
+priv fn peer_edit(mut g:Game,build:bool)->bool {
+    let .Some(s)=move g.peer_local else {g.peer_local=.None;return false}
+    g.peer_local=.None
+    let ok=if build {peer_place_inner(mut g,mut s)}else{peer_mine_inner(mut g,mut s)}
+    g.peer_local=.Some(move s)
+    ok
+}
+priv fn peer_mine_inner(mut g:Game,mut s:PeerLocal)->bool {
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
+    if h.kind!=1 || h.distance_m>6.0 {return false}
+    if s.pending is .Some(prior) {
+        // Subdivision of the same physical root remains the same token.
+        if h.id>=vloodx.chunks.FRAGMENT_BASE && peer_root(g,h.id)==prior.id {return physical_edit(mut g,false)}
+        notify(mut g,"COLLECT SHARED ROOT FIRST");return false
+    }
+    if h.id>=vloodx.chunks.FRAGMENT_BASE || h.z==0 || h.z>=63 || (h.material!=1 && h.material!=8) {return false}
+    let .Some((ox,oy))=peer_origin(g,s) else {return false}
+    if h.x<ox || h.y<oy || h.x>=ox+32 || h.y>=oy+32 {return false}
+    let .Some(cell)=vloodx.chunks.seeded_session_get(g.wild.session,h.x,h.y,h.z) else {return false}
+    let .Some(above)=vloodx.chunks.seeded_session_get(g.wild.session,h.x,h.y,h.z+1) else {return false}
+    if cell.id!=h.id || cell.heat_mj!=0 || cell.moisture_mg!=0 || above.material!=0 ||
+       vloodx.chunks.seeded_session_depression(g.wild.session,h.x,h.y,h.z)!=0.0 ||
+       vloodx.chunks.seeded_metric_water_count(g.wild.session,h.id)>0 {return false}
+    if g.remote_peer is .Some(p) {
+        let x=h.x.to_f64()*0.5;let y=h.y.to_f64()*0.5;let top=(h.z+1).to_f64()*0.5
+        if p.x-0.28<x+0.5 && p.x+0.28>x && p.y-0.28<y+0.5 && p.y+0.28>y &&
+           p.z>=top-0.02 && p.z<=top+0.02 {return false}
+    }
+    let seq=peer_seq(s)
+    if seq>vloodx.chunks.EARTH_PEER_LIMIT {return false}
+    let event=vloodx.chunks.EarthTransfer{actor:s.actor,seq,kind:1,x:h.x-ox,y:h.y-oy,z:h.z,id:h.id,material:h.material}
+    if !physical_edit(mut g,false) {return false}
+    if !g.harvested {return false}
+    s.pending=.Some(event)
+    true
+}
+priv fn peer_collect(mut g:Game)->bool {
+    let .Some(s)=move g.peer_local else {g.peer_local=.None;return false}
+    g.peer_local=.None
+    let ok=peer_collect_inner(mut g,mut s)
+    g.peer_local=.Some(move s)
+    ok
+}
+priv fn peer_collect_inner(mut g:Game,mut s:PeerLocal)->bool {
+    let .Some(event)=s.pending else {return false}
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
+    if peer_root(g,h.id)!=event.id {return false}
+    let .Some(cp)=encode_game(g) else {return false}
+    let .Some(candidate)=unpack_trail(cp) else {return false}
+    candidate.remote_peer=g.remote_peer
+    if !physical_collect(mut candidate) {return false}
+    let .Some(stamp)=peer_stamp(g,s,event) else {return false}
+    let events=s.events.clone();events.push(event)
+    if !vloodx.chunks.earth_inventory_chart_admit(mut candidate.wild.session,s.address,events,[],[candidate.wild.body]) {return false}
+    g.wild=move candidate.wild;g.stock=candidate.stock;g.slot=candidate.slot
+    s.events=move events;s.pending=.None;s.stamps.push(stamp)
+    notify(mut g,"SHARED ROOT COLLECTED")
+    true
+}
+priv fn peer_place_inner(mut g:Game,mut s:PeerLocal)->bool {
+    if s.pending.is_some() {return false}
+    let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
+    let .Some(ledger)=vloodx.chunks.earth_inventory_reconcile(grid,s.address,s.events,[]) else {return false}
+    let wanted=material(g.slot).to_u8();let id=0u64
+    for held in ledger.held {if held.actor==s.actor && held.material==wanted {id=held.id;break}}
+    if id==0 {return false}
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
+    let .Some((ox,oy))=peer_origin(g,s) else {return false}
+    if h.kind!=1 || h.nz!=1.0 || h.distance_m>6.0 || h.x<ox || h.y<oy || h.x>=ox+32 || h.y>=oy+32 {return false}
+    let .Some(event)=vloodx.chunks.earth_place_plan(ledger,s.actor,peer_seq(s),id,h.x-ox,h.y-oy) else {return false}
+    if event.z!=h.z+1 {return false}
+    let .Some(stamp)=peer_stamp(g,s,event) else {return false}
+    let .Some(cp)=encode_game(g) else {return false}
+    let .Some(candidate)=unpack_trail(cp) else {return false}
+    candidate.remote_peer=g.remote_peer
+    if !physical_edit(mut candidate,true) || !vloodx.chunks.earth_inventory_bind_placement(mut candidate.wild.session,s.address,s.events,event) {return false}
+    g.wild=move candidate.wild;g.stock=candidate.stock;g.slot=candidate.slot
+    s.events.push(event);s.stamps.push(stamp);notify(mut g,"SHARED TOKEN PLACED")
+    true
+}
+priv fn peer_game_merge(mut g:Game,incoming:[vloodx.chunks.EarthTransfer],remote:vloodx.chunks.SeededPlayerState)->bool {
+    let .Some(s)=move g.peer_local else {g.peer_local=.None;return false}
+    g.peer_local=.None
+    let ok=peer_game_merge_inner(mut g,mut s,incoming,remote)
+    g.peer_local=.Some(move s)
+    ok
+}
+priv fn peer_game_merge_inner(mut g:Game,mut s:PeerLocal,incoming:[vloodx.chunks.EarthTransfer],remote:vloodx.chunks.SeededPlayerState)->bool {
+    if s.pending.is_some() {return false}
+    for e in incoming {if e.actor!=1-s.actor {return false}}
+    let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
+    let .Some(before)=vloodx.chunks.earth_inventory_reconcile(grid,s.address,s.events,[]) else {return false}
+    let .Some(after)=vloodx.chunks.earth_inventory_reconcile(grid,s.address,s.events,incoming) else {return false}
+    let old:[u32;14]=[0;14];let next:[u32;14]=[0;14]
+    for h in before.held {if h.actor==s.actor {old[h.material.to_u64()]+=1}}
+    for h in after.held {if h.actor==s.actor {next[h.material.to_u64()]+=1}}
+    if old!=g.stock {return false}
+    let .Some(cp)=encode_game(g) else {return false}
+    let .Some(candidate)=unpack_trail(cp) else {return false}
+    if !vloodx.chunks.earth_inventory_chart_admit(mut candidate.wild.session,s.address,s.events,incoming,[g.wild.body,remote]) ||
+       !admit_remote_peer(mut candidate,remote) {return false}
+    g.wild=move candidate.wild;g.stock=next;g.remote_peer=.Some(remote);s.events=after.events.clone()
+    if next!=old {notify(mut g,"SHARED INVENTORY RECONCILED")}
+    true
+}
+
+priv fn peer_record(g:Game)->Option<PeerLocal> {
+    let .Some(s)=g.peer_local else {return .None}
+    .Some(PeerLocal{actor:s.actor,address:s.address,events:s.events.clone(),pending:s.pending,stamps:s.stamps.clone(),remote_signatures:s.remote_signatures.clone(),pinned_remote:s.pinned_remote.clone()})
+}
+priv fn peer_restore(mut g:Game,move s:PeerLocal)->bool {
+    if s.actor>1 || g.companion.is_some() || !vloodx.chunks.seeded_earth_world(g.wild.session) {return false}
+    let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
+    let .Some(ledger)=vloodx.chunks.earth_inventory_reconcile(grid,s.address,s.events,[]) else {return false}
+    let stamped=0u64
+    for e in s.events {if e.actor==s.actor {
+        if stamped>=s.stamps.len() || s.stamps[stamped].event!=e {return false}
+        stamped+=1
+    }}
+    if stamped!=s.stamps.len() {return false}
+    let expected:[u32;14]=[0;14]
+    for h in ledger.held {if h.actor==s.actor {expected[h.material.to_u64()]+=1}}
+    if expected!=g.stock {return false}
+    let events=s.events.clone()
+    if s.pending is .Some(e) {
+        if e.actor!=s.actor || e.seq!=peer_seq(s) || e.kind!=1 {return false}
+        let total=0u64
+        for i in 0..vloodx.chunks.seeded_fragment_count(g.wild.session) {
+            let .Some(f)=vloodx.chunks.seeded_fragment(g.wild.session,i) else {return false}
+            if f.root!=e.id || f.material!=e.material {return false}
+            total+=f.units*f.units*f.units
+        }
+        if total!=512 {return false}
+        events.push(e)
+    }else if vloodx.chunks.seeded_fragment_count(g.wild.session)!=0 {return false}
+    // Restore only after matching the physical overlap and inventory.
+    if !vloodx.chunks.earth_inventory_chart_admit(mut g.wild.session,s.address,events,[],[g.wild.body]) {return false}
+    g.peer_local=.Some(move s)
+    true
+}
+
+priv fn peer_signed_local(g:Game,seed:[u8;32],cursor:u64)->Option<Vec<str>> {
+    let .Some(s)=g.peer_local else {return .None}
+    if cursor>s.stamps.len() {return .None}
+    if cursor==s.stamps.len() {return .Some([])}
+    let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return .None}
+    let .Some(pack)=vloodx.chunks.earth_grid_hash(grid) else {return .None}
+    let out:Vec<str>=[]
+    for i in cursor..s.stamps.len() {
+        let stamp=s.stamps[i]
+        let .Some(proof)=vloodx.chunks.earth_event_sign(seed,pack,s.address,stamp.event,stamp.pose) else {return .None}
+        out.push(std.json.encode(proof))
+    }
+    .Some(move out)
+}
+priv fn peer_remote_key(g:Game,key:[u8;32])->bool {
+    let .Some(s)=g.peer_local else {return false}
+    let fp=std.enc.hex_32(key)
+    if s.pinned_remote is .Some(old) {if old!=fp {return false}}
+    let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
+    let .Some(pack)=vloodx.chunks.earth_grid_hash(grid) else {return false}
+    let n=0u64
+    for e in s.events {if e.actor!=s.actor {
+        if n>=s.remote_signatures.len() {return false}
+        let .Ok(proof)=try std.json.decode<vloodx.chunks.EarthSignedEvent>(s.remote_signatures[n]) else {return false}
+        if proof.body.event!=e || !vloodx.chunks.earth_event_verify(proof,key,1-s.actor,pack,s.address) {return false}
+        n+=1
+    }}
+    n==s.remote_signatures.len()
+}
+// Trusted transport supplies the exact pinned key. All new durable event
+// signatures are checked before the actual native game state or bag changes.
+priv fn peer_merge_verified(mut g:Game,key:[u8;32],proofs:[str],remote:vloodx.chunks.SeededPlayerState)->bool {
+    if proofs.len()>vloodx.chunks.EARTH_PEER_LIMIT || !peer_remote_key(g,key) {return false}
+    let .Some(s)=g.peer_local else {return false}
+    let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
+    let .Some(pack)=vloodx.chunks.earth_grid_hash(grid) else {return false}
+    let signatures=s.remote_signatures.clone()
+    let incoming:Vec<vloodx.chunks.EarthTransfer>=[]
+    for raw in proofs {
+        if std.bytes.of_str(raw).len()>4096 {return false}
+        let .Ok(proof)=try std.json.decode<vloodx.chunks.EarthSignedEvent>(raw) else {return false}
+        let e=proof.body.event
+        if !vloodx.chunks.earth_event_verify(proof,key,1-s.actor,pack,s.address) || e.seq==0 {return false}
+        let canonical=std.json.encode(proof)
+        if e.seq<=signatures.len() {
+            if signatures[e.seq-1]!=canonical {return false}
+        }else{
+            if e.seq!=signatures.len()+1 {return false}
+            signatures.push(canonical)
+        }
+        incoming.push(e)
+    }
+    if !peer_game_merge(mut g,incoming,remote) {return false}
+    let .Some(state)=move g.peer_local else {g.peer_local=.None;return false}
+    state.remote_signatures=move signatures;state.pinned_remote=.Some(std.enc.hex_32(key))
+    g.peer_local=.Some(move state)
+    true
+}

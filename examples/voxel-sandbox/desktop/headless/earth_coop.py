@@ -24,26 +24,34 @@ def main():
             TIDEFALL_PEER_NONCE=nonce,TIDEFALL_EARTH_GRID=str(a.grid.resolve()),
             TIDEFALL_PEER_OUTPUT=str(out/f"peer-{actor}")))
     binary=str(a.binary.resolve())
-    server=subprocess.Popen([binary],env=envs[0],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-    try:
-        assert select.select([server.stdout],[],[],120)[0],"server never ready"
-        line=server.stdout.readline().strip()
-        assert line=="ready",(line,server.poll(),server.stderr.read() if server.poll() is not None else "")
-        client=subprocess.run([binary],env=envs[1],capture_output=True,text=True,timeout=180)
-        so,se=server.communicate(timeout=180)
-        assert server.returncode==client.returncode==0,(server.returncode,client.returncode,so,se,client.stdout,client.stderr)
-        l,r=map(json.loads,[so.strip(),client.stdout.strip()])
-        assert l['actor']==0 and r['actor']==1
-        assert l['digest']==r['digest'] and l['source']==r['source'] and l['material']==r['material']
-        assert l['stock']==r['stock']==l['held']==r['held']==0
-        assert l['placed']==r['placed']==l['source']
-        assert l['occupied']==r['occupied']==36677
-        assert l['sent']==r['received'] and r['sent']==l['received']
-        assert l['avatar_pixels']>20 and r['avatar_pixels']>20
-        for n in range(2):
-            assert all((out/f"peer-{n}.{suffix}").stat().st_size>0 for suffix in ["save","peer","ppm","final.save","final.peer"])
-        (out/"receipts.json").write_text(json.dumps([l,r],indent=2)+"\n")
-        print(json.dumps([l,r]),flush=True)
-    finally:
-        if server.poll() is None:server.kill();server.wait()
+    def launch(envs):
+        server=subprocess.Popen([binary],env=envs[0],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            assert select.select([server.stdout],[],[],120)[0],"server never ready"
+            line=server.stdout.readline().strip()
+            assert line=="ready",(line,server.poll(),server.stderr.read() if server.poll() is not None else "")
+            client=subprocess.run([binary],env=envs[1],capture_output=True,text=True,timeout=180)
+            if client.returncode!=0 and server.poll() is None: server.kill()
+            so,se=server.communicate(timeout=180)
+            assert server.returncode==client.returncode==0,(server.returncode,client.returncode,so,se,client.stdout,client.stderr)
+            return list(map(json.loads,[so.strip(),client.stdout.strip()]))
+        finally:
+            if server.poll() is None:server.kill();server.wait()
+    l,r=launch(envs)
+    assert l['actor']==0 and r['actor']==1
+    assert l['digest']==r['digest'] and l['source']==r['source'] and l['material']==r['material']
+    assert l['stock']==r['stock']==l['held']==r['held']==0
+    assert l['placed']==r['placed']==l['source']
+    assert l['occupied']==r['occupied']==36677
+    assert l['sent']==r['received'] and r['sent']==l['received']
+    assert l['avatar_pixels']>20 and r['avatar_pixels']>20
+    for n in range(2):
+        assert all((out/f"peer-{n}.{suffix}").stat().st_size>0 for suffix in ["save","peer","ppm","final.save","final.peer"])
+    (out/"receipts.json").write_text(json.dumps([l,r],indent=2)+"\n")
+    next_nonce=secrets.token_hex(32)
+    resumed=launch([dict(e,TIDEFALL_PEER_RESUME="1",TIDEFALL_PEER_PRIOR_NONCE=nonce,TIDEFALL_PEER_NONCE=next_nonce) for e in envs])
+    assert all(x['same_save'] and x['events']==3 and x['digest']==l['digest'] for x in resumed)
+    assert resumed[0]['sent']==resumed[1]['received'] and resumed[1]['sent']==resumed[0]['received']
+    (out/"resume-receipts.json").write_text(json.dumps(resumed,indent=2)+"\n")
+    print(json.dumps([l,r,resumed]),flush=True)
 if __name__=="__main__":main()

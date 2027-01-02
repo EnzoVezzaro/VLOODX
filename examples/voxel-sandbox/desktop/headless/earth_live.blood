@@ -1,0 +1,89 @@
+namespace isles
+
+@derive(std.Json)
+priv struct LiveReceipt {actor:u64,phase:u64,events:u64,digest:str,stock:u32,held:u64,occupied:u64,ack:u64,avatar_pixels:u64,same_save:bool,session_nonce:str}
+priv fn live_test()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net,std.sys.Random,std.tasks.Tasks} {
+    let actor=if (std.sys.Env.var("TIDEFALL_PEER_ACTOR") ?? "")=="0" {0u64}else{1u64}
+    let seed_b64=std.sys.Env.var("TIDEFALL_PEER_SEED") ?? ""
+    let pub_b64=std.sys.Env.var("TIDEFALL_PEER_PUBLIC") ?? ""
+    let nonce=std.sys.Env.var("TIDEFALL_PEER_NONCE") ?? ""
+    let output=std.sys.Env.var("TIDEFALL_PEER_OUTPUT") ?? ""
+    let resume=(std.sys.Env.var("TIDEFALL_PEER_RESUME") ?? "")=="1"
+    let pair=PeerPair{version:1,actor,address:if resume {"127.0.0.1:43194"}else{"127.0.0.1:43193"},seed_b64:seed_b64.clone(),public_b64:pub_b64.clone(),nonce:nonce.clone()}
+    if !peer_pair_valid(pair) || output=="" {return 1}
+    let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
+    let .Some(grid)=vloodx.chunks.earth_grid_load(raw) else {return 2}
+    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let .Some(patch0)=vloodx.chunks.earth_region_new(grid,a) else {return 3}
+    let .Some(p)=vloodx.chunks.earth_presence_new(patch0,actor,if actor==0 {10}else{20},10) else {return 4}
+    let old=if resume {std.sys.Fs.read_text("$output.save") ?? ""}else{""}
+    let .Some(g)=if resume {peer_disk_decode(old.clone())}else{begin_earth(raw)} else {return 5}
+    let .Some(event)=vloodx.chunks.earth_collect_plan(patch0,actor,1,13,10) else {return 6}
+    if !resume {
+        if !stream(mut g.wild,window(50,50,0)) {return 7}
+        g.wild.body=p.position;g.wild.body.x+=400.0;g.wild.body.y+=400.0
+        if !peer_begin(mut g,actor,a) {return 8}
+        let dx=(event.x.to_f64()+800.5)*0.5-g.wild.body.x;let dy=(event.y.to_f64()+800.5)*0.5-g.wild.body.y
+        let dz=(event.z+1).to_f64()*0.5-0.001-(g.wild.body.z+1.6)
+        g.yaw=std.f64.atan2(dy,dx);g.pitch=std.f64.atan2(dz,(dx*dx+dy*dy).sqrt())
+        for _ in 0..tidefall.work(event.material.to_u32(),g.stock[0]).to_u64() {let _=edit(mut g,false)}
+        if !g.harvested || !collect_fragments(mut g) || g.stock[event.material.to_u64()]!=1 {return 9}
+    }
+    let .Some(live)=peer_live_begin(mut g,move pair,"$output.save") else {return 10}
+    defer peer_live_close(mut g,move live)
+    if actor==0 {std.sys.Stdio.write_out("ready\n") ?? ()}
+    let placed=false;let done=false;let avatar=0u64
+    let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+    let deadline=std.perf.now_ns()+20000000000
+    while std.perf.now_ns()<deadline {
+        let online=peer_live_tick(mut g,mut live)
+        let .Some(s)=peer_record(g) else {return 11}
+        if live.nearby && s.events.len()>=2 && avatar==0 {
+            let .Some(q)=g.remote_peer else {return 12}
+            let px=q.x-g.wild.body.x;let py=q.y-g.wild.body.y;let pz=q.z+1.0-(g.wild.body.z+1.6)
+            g.yaw=std.f64.atan2(py,px);g.pitch=std.f64.atan2(pz,(px*px+py*py).sqrt())
+            if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"$output.ppm") {return 13}
+            for c in pixels {if c==0xff306f99 || c==0xffd8ac80 {avatar+=1}}
+            if avatar<20 {return 14}
+        }
+        if !resume && actor==0 && s.events.len()==2 && !placed && avatar>0 {
+            let .Some(ledger)=vloodx.chunks.earth_inventory_reconcile(grid,a,s.events,[]) else {return 15}
+            let .Some(plan)=vloodx.chunks.earth_place_plan(ledger,0,2,event.id,14,10) else {return 16}
+            let dx=(plan.x.to_f64()+800.5)*0.5-g.wild.body.x;let dy=(plan.y.to_f64()+800.5)*0.5-g.wild.body.y
+            let dz=plan.z.to_f64()*0.5-0.001-(g.wild.body.z+1.6)
+            g.yaw=std.f64.atan2(dy,dx);g.pitch=std.f64.atan2(dz,(dx*dx+dy*dy).sqrt())
+            if !edit(mut g,true) {return 17}
+            placed=true
+            // Issuer writes its durable state before the receiver's ACK.
+            if !peer_disk_store(g,"$output.save") {return 19}
+        }
+        if !resume && actor==1 && s.events.len()==3 && avatar>0 {
+            // Commit, then intentionally close before the next cursor ACK.
+            if live.saved_remote!=s.remote_signatures.len() {return 21}
+            done=true;break
+        }
+        if !resume && actor==0 && placed && !online {done=true;break}
+        if resume && live.nearby && s.events.len()==3 && live.remote_cursor==s.stamps.len() && avatar>0 {
+            // Hold for several real signed rounds after mutual cursor proof.
+            if live.round>=5 {done=true;break}
+        }
+        if !online {return 22}
+        try {std.tasks.sleep(std.time.millis(5))?}catch {std.tasks.Cancelled{..}=>return 23}
+    }
+    if !done {return 24}
+    let .Some(s)=peer_record(g) else {return 25}
+    let .Some(final)=vloodx.chunks.earth_inventory_reconcile(grid,a,s.events,[]) else {return 26}
+    let saved=std.sys.Fs.read_text("$output.save") ?? ""
+    // Re-rendering re-aims the camera. Restore the persisted orientation
+    // for the no-change reconnect byte comparison, not any world cells.
+    if resume {
+        let .Some(prior)=peer_disk_decode(saved.clone()) else {return 27}
+        g.yaw=prior.yaw;g.pitch=prior.pitch
+        if peer_disk_encode(g)!=.Some(saved.clone()) {return 28}
+    }
+    if final.held.len()!=0 || g.stock[event.material.to_u64()]!=0 || s.events.len()!=3 {return 29}
+    let receipt=LiveReceipt{actor,phase:if resume {1}else{0},events:s.events.len(),digest:final.digest.clone(),stock:g.stock[event.material.to_u64()],held:final.held.len(),occupied:vloodx.chunks.seeded_session_stats(final.patch.session).occupied,ack:live.remote_cursor,avatar_pixels:avatar,same_save:resume,session_nonce:live.nonce.clone()}
+    std.sys.Stdio.write_out("${std.json.encode(receipt)}\n") ?? ()
+    0
+}
+pub fn main()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net,std.sys.Random} {provide {std.tasks.PoolTasks} {live_test()}}

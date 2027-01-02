@@ -9,6 +9,7 @@ priv fn earth_coop()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net
     let nonce=std.sys.Env.var("TIDEFALL_PEER_NONCE") ?? ""
     let output=std.sys.Env.var("TIDEFALL_PEER_OUTPUT") ?? ""
     if nonce=="" || output=="" || peer_public==std.crypto.ed25519_public(seed) {return 3}
+    if (std.sys.Env.var("TIDEFALL_PEER_RESUME") ?? "")=="1" {return earth_coop_resume(actor,seed,peer_public,nonce,output)}
     let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
     let .Some(grid)=vloodx.chunks.earth_grid_load(raw) else {return 4}
     let .Some(pack)=vloodx.chunks.earth_grid_hash(grid) else {return 5}
@@ -18,6 +19,7 @@ priv fn earth_coop()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net
     let .Some(g)=begin_earth(raw) else {return 8}
     if !stream(mut g.wild,window(50,50,0)) {return 9}
     g.wild.body=p.position;g.wild.body.x+=400.0;g.wild.body.y+=400.0
+    if !peer_begin(mut g,actor,a) {return 51}
     // Both real game clients aim at the same natural surface cell.
     let .Some(event)=vloodx.chunks.earth_collect_plan(patch0,actor,1,13,10) else {return 10}
     let dx=(event.x.to_f64()+800.5)*0.5-g.wild.body.x
@@ -28,6 +30,7 @@ priv fn earth_coop()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net
     if hit.id!=event.id {return 12}
     for _ in 0..tidefall.work(hit.material.to_u32(),g.stock[0]).to_u64() {let _=edit(mut g,false)}
     if !g.harvested || vloodx.chunks.seeded_fragment_stats(g.wild.session).volume_units!=512 || !collect_fragments(mut g) || g.stock[hit.material.to_u64()]!=1 {return 13}
+    if g.peer_local is .Some(state) {if state.events!=[event] || state.pending.is_some() {return 52}}else{return 52}
     let pose=vloodx.chunks.EarthEventPose{x_mm:(p.position.x*1000.0).to_i64(),y_mm:(p.position.y*1000.0).to_i64(),feet_mm:(p.position.z*1000.0).to_i64()}
     let .Some(proof)=vloodx.chunks.earth_event_sign(seed,pack,a,event,pose) else {return 14}
     let outgoing=peer_frame_encode(PeerFrame{domain:"tidefall-earth-live-contact-v1",nonce:nonce.clone(),pack:pack.clone(),address:a,sender:actor,recipient:1-actor,presence:p,proof:move proof},seed)
@@ -45,12 +48,12 @@ priv fn earth_coop()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net
     let remote=peer.proof.body.event
     let .Some(ledger)=vloodx.chunks.earth_inventory_reconcile(grid,a,[event],[remote]) else {return 22}
     let q=peer.presence.position;q.x+=400.0;q.y+=400.0
-    if !vloodx.chunks.earth_inventory_chart_admit(mut g.wild.session,a,[event],[remote],[g.wild.body,q]) {return 23}
+    if !peer_merge_verified(mut g,peer_public,[std.json.encode(peer.proof)],q) {return 23}
     // Only the verified accepted token may remain in this scoped bag.
     // Other game modes and inventories are never modified by this trial.
     let owned=0u32
     for h in ledger.held {if h.actor==actor && h.material==event.material {owned+=1}}
-    g.stock[event.material.to_u64()]=owned
+    if g.stock[event.material.to_u64()]!=owned {return 53}
     notify(mut g,if owned==1 {"SHARED PICKUP CONFIRMED"}else{"RESOURCE CLAIMED BY PEER"})
     if owned!=(if actor==0 {1u32}else{0u32}) || ledger.held.len()!=1 || !admit_remote_peer(mut g,q) {return 24}
     let .Some(saved)=encode_game(g) else {return 25}
@@ -78,7 +81,7 @@ priv fn earth_coop()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net
         let .Some(target)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return 32}
         if target.x!=plan.x+800 || target.y!=plan.y+800 || target.z+1!=plan.z || target.nz!=1.0 {return 33}
         if !edit(mut g,true) || g.stock[event.material.to_u64()]!=0 {return 34}
-        if !vloodx.chunks.earth_inventory_bind_placement(mut g.wild.session,a,[event,remote],plan) {return 35}
+        if g.peer_local is .Some(state) {if state.events[state.events.len()-1]!=plan {return 35}}else{return 35}
         placed_event=plan
     }
     let .Some(place_proof)=vloodx.chunks.earth_event_sign(seed,pack,a,placed_event,pose) else {return 36}
@@ -90,9 +93,7 @@ priv fn earth_coop()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net
     if (actor==0 && peer2.proof.body.event!=remote) || place.actor!=0 || place.seq!=2 || place.kind!=2 || place.id!=event.id {return 40}
     let .Some(final)=vloodx.chunks.earth_inventory_reconcile(grid,a,[event,remote],[place]) else {return 41}
     if final.held.len()!=0 || final.receipts!=[true,false,true] {return 42}
-    if actor==1 {
-        if !vloodx.chunks.earth_inventory_chart_admit(mut g.wild.session,a,[event,remote],[place],[g.wild.body,q]) {return 43}
-    }else if !vloodx.chunks.earth_inventory_chart_admit(mut g.wild.session,a,[event,remote,place],[],[g.wild.body,q]) {return 44}
+    if !peer_merge_verified(mut g,peer_public,[std.json.encode(peer2.proof)],q) {return 43}
     let .Some(cell)=vloodx.chunks.seeded_session_get(g.wild.session,place.x+800,place.y+800,place.z) else {return 45}
     if cell.id!=event.id || g.stock[event.material.to_u64()]!=0 {return 46}
     let .Some(final_save)=encode_game(g) else {return 47}
@@ -100,6 +101,52 @@ priv fn earth_coop()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net
     if encode_game(final_copy)!=.Some(final_save.clone()) {return 49}
     try {std.sys.Fs.write("$output.final.save",std.bytes.of_str(final_save))?;std.sys.Fs.write("$output.final.peer",in2)?} catch {std.sys.IoError{..}=>return 50}
     let receipt=GamePeerReceipt{actor,digest:final.digest.clone(),source:event.id,material:event.material,stock:0,occupied:vloodx.chunks.seeded_session_stats(final.patch.session).occupied,held:final.held.len(),placed:cell.id,sent:outgoing.len()+out2.len()+16,received:incoming.len()+in2.len()+16,avatar_pixels:avatar}
+    std.sys.Stdio.write_out("${std.json.encode(receipt)}\n") ?? ()
+    0
+}
+@derive(std.Json)
+priv struct ResumeReceipt {actor:u64,digest:str,events:u64,same_save:bool,sent:u64,received:u64}
+priv fn earth_coop_resume(actor:u64,seed:[u8;32],peer_public:[u8;32],nonce:str,output:str)->u8 needs {std.sys.Stdio,std.sys.Env,std.sys.Net,std.sys.Fs,std.tasks.Tasks} {
+    let prior_nonce=std.sys.Env.var("TIDEFALL_PEER_PRIOR_NONCE") ?? ""
+    if prior_nonce=="" || nonce==prior_nonce {return 60}
+    let save=std.sys.Fs.read_text("$output.final.save") ?? ""
+    let .Some(g)=unpack_trail(save.clone()) else {return 61}
+    let .Some(local)=peer_record(g) else {return 62}
+    if local.actor!=actor || local.pending.is_some() || local.events.len()!=3 {return 63}
+    let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return 64}
+    let .Some(pack)=vloodx.chunks.earth_grid_hash(grid) else {return 65}
+    let a=local.address
+    let .Some(patch0)=vloodx.chunks.earth_region_new(grid,a) else {return 66}
+    if !peer_remote_key(g,peer_public) {return 82}
+    let .Some(prior)=vloodx.chunks.earth_inventory_reconcile(grid,a,local.events,[]) else {return 67}
+    let old=std.sys.Fs.read("$output.final.peer") ?? {return 68}
+    let .Some(previous)=peer_frame_decode(old.view_of(),peer_public,1-actor,"$prior_nonce/placement",pack,a) else {return 69}
+    if peer_frame_decode(old.view_of(),peer_public,1-actor,nonce,pack,a).is_some() {return 70}
+    let found=false;for e in local.events {if e==previous.proof.body.event {found=true}}
+    if !found {return 71}
+    let local_body=g.wild.body;local_body.x-=400.0;local_body.y-=400.0
+    let p=vloodx.chunks.EarthPresence{actor,position:local_body}
+    let .Some(signed)=peer_signed_local(g,seed,0) else {return 72}
+    if signed.len()==0 {return 72}
+    let .Ok(proof)=try std.json.decode<vloodx.chunks.EarthSignedEvent>(signed[signed.len()-1]) else {return 72}
+    let out=peer_frame_encode(PeerFrame{domain:"tidefall-earth-live-contact-v1",nonce:nonce.clone(),pack:pack.clone(),address:a,sender:actor,recipient:1-actor,presence:p,proof:move proof},seed)
+    let fd=try {
+        if actor==0 {
+            let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(43192),std.sys.ListenOptions{})?;defer std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.write_out("ready\n")?;std.sys.Net.accept(listener)?
+        }else{std.sys.Net.connect(std.sys.SocketAddr.localhost(43192),.None)?}
+    } catch {std.sys.IoError{..}=>return 73}
+    defer std.sys.Net.close_quiet(move fd)
+    let .Some(incoming)=peer_exchange(fd,actor,out.view_of()) else {return 74}
+    let .Some(remote)=peer_frame_decode(incoming.view_of(),peer_public,1-actor,nonce,pack,a) else {return 75}
+    if !vloodx.chunks.earth_presence_contact(patch0,p,remote.presence,16.0) {return 76}
+    let q=remote.presence.position;q.x+=400.0;q.y+=400.0
+    if !peer_merge_verified(mut g,peer_public,[std.json.encode(remote.proof)],q) {return 77}
+    let .Some(rejoined)=peer_record(g) else {return 78}
+    let .Some(final)=vloodx.chunks.earth_inventory_reconcile(grid,a,rejoined.events,[]) else {return 79}
+    let .Some(after_save)=encode_game(g) else {return 80}
+    if after_save!=save || final.digest!=prior.digest || final.held.len()!=0 {return 81}
+    let receipt=ResumeReceipt{actor,digest:final.digest.clone(),events:rejoined.events.len(),same_save:true,sent:out.len()+8,received:incoming.len()+8}
     std.sys.Stdio.write_out("${std.json.encode(receipt)}\n") ?? ()
     0
 }

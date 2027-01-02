@@ -45,3 +45,11 @@ The [Cordillera Central chart](../../../data/earth/cordillera/README.md) uses Co
 
 ![Actual Cordillera starting view](earth-cordillera-before.png)
 ![Actual Cordillera after walking](earth-cordillera-after.png)
+
+## Placement and reconnect
+
+The signed native two-process gameplay test now extends the same contact through the ordinary right-click placement on a real supported surface. Same physical identity 90896814 is placed in both worlds, total 36,677 native cells, both inventories zero. [Placement receipts](game-peer-placement-receipts.json).
+
+The actual game controls now drive the optional shared ledger (rather than the test driving it directly). Each game persists its own actor, completed event list, local action pose stamps, verified remote signatures and pinned remote key. Fresh paired reconnect succeeds and excludes an old-nonce replay. [Exact-reload/reconnect receipts](game-peer-resume-receipts.json) show three events, unchanged canonical saves and identical shared digest.
+
+The nonblocking desktop-runtime transport was exercised by two actual native game processes. Both mined offline, authenticated each other with fresh native random challenges and exchanged signed contact deltas. The winning player then placed their token with normal controls. The receiver committed its save and intentionally closed before sending the next acknowledgement; the issuer's cursor was still 1, before the second event was acknowledged. Both processes restarted with their independent saved state, fresh session nonce, and converged with the same 3 events, 36,677 physical cells and both inventories empty. [Controlled disconnect/reconnect receipts](game-peer-live-disconnect-receipts.json). This proves a local TCP loopback failure/recovery case; not Internet discovery. Automatic compressed, stable-flushed saves before acknowledgements are undergoing exact-revision verification. Desktop Peers menu and private pairing instructions are in [Earth Peers](../../TIDEFALL-EARTH-PEERS.md).

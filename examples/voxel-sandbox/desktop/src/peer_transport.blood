@@ -69,3 +69,194 @@ priv fn peer_exchange(fd:std.os.Fd,actor:u64,packet:[u8])->Option<Vec<u8>> needs
         }
     } catch {std.sys.IoError{..}=>.None}
 }
+
+// Explicit private pairing configuration. The caller keeps the seed in
+// its own local profile and exchanges only public key + invite nonce. No
+// remote endpoint or listener starts until a user opts in.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PeerPair {
+    version:u64,actor:u64,address:str,seed_b64:str,public_b64:str,nonce:str
+}
+priv fn peer_random_key()->Option<[u8;32]> needs {std.sys.Random} {
+    let raw=try {std.sys.Random.bytes(32)?} catch {std.os.Errno{..}=>return .None}
+    if raw.len()!=32 {return .None}
+    let key=[0u8;32];for i in 0..32 {key[i]=raw[i]}
+    .Some(key)
+}
+priv fn peer_public_b64(key:[u8;32])->str {
+    let data=std.bytes.Bytes.with_capacity(32)
+    for v in std.crypto.ed25519_public(key) {data.push_byte(v)}
+    let bytes=std.bytes.Bytes.into_vec(move data)
+    std.enc.base64_str(bytes.view_of(),std.enc.Base64.Standard)
+}
+priv fn peer_pair_valid(pair:PeerPair)->bool {
+    if pair.version!=1 || pair.actor>1 || std.bytes.of_str(pair.nonce).len()!=64 {return false}
+    for c in std.bytes.of_str(pair.nonce) {if !(c>=48 && c<=57) && !(c>=97 && c<=102) {return false}}
+    let .Some(seed)=peer_key(pair.seed_b64) else {return false}
+    let .Some(peer)=peer_key(pair.public_b64) else {return false}
+    if peer==std.crypto.ed25519_public(seed) {return false}
+    let addr=try {std.sys.SocketAddr.parse(pair.address)?} catch {std.Malformed{..}=>return false}
+    // First desktop peer pilot is explicit private IPv4 / loopback only.
+    // A WAN relay or public host is a separate consent and validation gate.
+    if addr is .V4{ip:_,port:p} {
+        if p<1024 {return false}
+        let parts:Vec<str>=[]
+        for v in pair.address.split(".") {parts.push(v.clone())}
+        if parts.len()!=4 {return false}
+        if parts[0]=="127" || parts[0]=="10" || (parts[0]=="192" && parts[1]=="168") {return true}
+        if parts[0]=="172" {
+            for v in 16..32 {if parts[1]=="$v" {return true}}
+        }
+    }
+    false
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PeerDelta {
+    domain:str,nonce:str,pack:str,address:vloodx.chunks.EarthRegionAddress,
+    sender:u64,recipient:u64,round:u64,cursor:u64,
+    presence:vloodx.chunks.EarthPresence,proofs:Vec<str>
+}
+priv fn peer_delta_encode(f:PeerDelta,key:[u8;32])->Vec<u8> {
+    let msg=std.bytes.of_str(std.json.encode(f))
+    let sig=std.crypto.ed25519_sign_bytes(key,msg)
+    let b=std.bytes.Bytes.with_capacity(msg.len()+64);b.push_bytes(msg)
+    for c in sig {b.push_byte(c)}
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn peer_delta_decode(packet:[u8],key:[u8;32],sender:u64,nonce:str,pack:str,a:vloodx.chunks.EarthRegionAddress,round:u64)->Option<PeerDelta> {
+    if packet.len()<65 || packet.len()>65536 || sender>1 || round==0 {return .None}
+    let msg=std.bytes.Bytes.with_capacity(packet.len()-64);let sig=std.bytes.Bytes.with_capacity(64)
+    for i in 0..packet.len()-64 {msg.push_byte(packet[i])}
+    for i in packet.len()-64..packet.len() {sig.push_byte(packet[i])}
+    let m=std.bytes.Bytes.into_vec(move msg);let s=std.bytes.Bytes.into_vec(move sig)
+    if std.crypto.ed25519_verify_bytes(key,m.view_of(),s.view_of())!=.Valid {return .None}
+    let .Ok(raw)=try std.bytes.to_str_ascii(m) else {return .None}
+    let .Ok(f)=try std.json.decode<PeerDelta>(raw) else {return .None}
+    if f.domain!="tidefall-earth-delta-v1" || f.nonce!=nonce || f.pack!=pack || f.address!=a || f.round!=round ||
+       f.sender!=sender || f.recipient!=1-sender || f.presence.actor!=sender || f.cursor>vloodx.chunks.EARTH_PEER_LIMIT ||
+       f.proofs.len()>8 {return .None}
+    for proof in f.proofs {
+        if std.bytes.of_str(proof).len()>4096 {return .None}
+        let .Ok(p)=try std.json.decode<vloodx.chunks.EarthSignedEvent>(proof) else {return .None}
+        if !vloodx.chunks.earth_event_verify(p,key,sender,pack,a) {return .None}
+    }
+    .Some(move f)
+}
+
+test "Earth pairing only accepts explicit private addresses distinct keys and a full invite nonce" {
+    let data=std.bytes.Bytes.with_capacity(32)
+    for _ in 0..32 {data.push_byte(31)}
+    let raw=std.bytes.Bytes.into_vec(move data)
+    let seed=std.enc.base64_str(raw.view_of(),std.enc.Base64.Standard)
+    let public_key=peer_public_b64([33u8;32])
+    let nonce="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let p=PeerPair{version:1,actor:0,address:"127.0.0.1:43191",seed_b64:seed,public_b64:public_key,nonce}
+    assert peer_pair_valid(p)
+    p.address="192.168.1.50:43191";assert peer_pair_valid(p)
+    p.address="8.8.8.8:43191";assert !peer_pair_valid(p)
+    p.address="127.0.0.1:43191";p.public_b64=peer_public_b64([31u8;32]);assert !peer_pair_valid(p)
+}
+
+// Nonblocking, one-frame-at-a-time transport for the desktop update loop.
+// Queue size and every receive are capped; partial writes and split TCP
+// headers are normal. A disconnected pair never blocks the render loop.
+priv struct PeerWire {
+    listener:Option<std.os.Fd>=.None
+    socket:Option<std.os.Fd>=.None
+    tx:std.bytes.Bytes
+    tx_offset:u64
+    rx:std.bytes.Bytes
+    expected:u64
+    failed:bool
+}
+priv fn peer_wire_open(pair:PeerPair)->Option<PeerWire> needs {std.sys.Net} {
+    if !peer_pair_valid(pair) {return .None}
+    let addr=try {std.sys.SocketAddr.parse(pair.address)?} catch {std.Malformed{..}=>return .None}
+    try {
+        if pair.actor==0 {
+            let fd=std.sys.Net.listen(addr,std.sys.ListenOptions{backlog:1})?
+            if try {std.sys.Net.set_nonblocking(fd,true)?;false} catch {std.sys.IoError{..}=>true} {std.sys.Net.close_quiet(move fd);return .None}
+            .Some(PeerWire{listener:.Some(move fd),socket:.None,tx:std.bytes.Bytes.with_capacity(0),tx_offset:0,rx:std.bytes.Bytes.with_capacity(8),expected:0,failed:false})
+        }else{
+            let fd=std.sys.Net.connect(addr,.Some(std.os.Timespec{sec:0,nsec:300000000}))?
+            if try {std.sys.Net.set_nonblocking(fd,true)?;false} catch {std.sys.IoError{..}=>true} {std.sys.Net.close_quiet(move fd);return .None}
+            .Some(PeerWire{listener:.None,socket:.Some(move fd),tx:std.bytes.Bytes.with_capacity(0),tx_offset:0,rx:std.bytes.Bytes.with_capacity(8),expected:0,failed:false})
+        }
+    } catch {std.sys.IoError{..}=>.None}
+}
+priv fn peer_wire_close(move wire:PeerWire) needs {std.sys.Net} {
+    match move wire.listener {.Some(fd)=>std.sys.Net.close_quiet(move fd),.None=>()}
+    match move wire.socket {.Some(fd)=>std.sys.Net.close_quiet(move fd),.None=>()}
+}
+priv fn peer_wire_queue(mut wire:PeerWire,packet:[u8])->bool {
+    if wire.failed || wire.tx_offset!=wire.tx.len() || packet.len()<65 || packet.len()>65536 {return false}
+    let b=std.bytes.Bytes.with_capacity(packet.len()+8)
+    b.push_u64_le(packet.len());b.push_bytes(packet)
+    wire.tx=move b;wire.tx_offset=0
+    true
+}
+priv fn peer_wire_tick(mut wire:PeerWire)->Option<Vec<u8>> needs {std.sys.Net} {
+    if wire.failed {return .None}
+    if wire.socket.is_none() {
+        let .Some(listener)=wire.listener else {wire.failed=true;return .None}
+        let accepted=try {Option<std.os.Fd>.Some(std.sys.Net.accept_nonblocking(listener)?)} catch {std.sys.IoError{kind,..}=>{if kind!=.WouldBlock {wire.failed=true};.None}}
+        let .Some(fd)=move accepted else {return .None}
+        if try {std.sys.Net.set_nonblocking(fd,true)?;false} catch {std.sys.IoError{..}=>true} {std.sys.Net.close_quiet(move fd);wire.failed=true;return .None}
+        let old=move wire.socket
+        match move old {.Some(existing)=>std.sys.Net.close_quiet(move existing),.None=>()}
+        wire.socket=.Some(move fd)
+    }
+    let .Some(fd)=wire.socket else {return .None}
+    if wire.tx_offset<wire.tx.len() {
+        try {wire.tx_offset+=std.sys.Net.send_from(fd,wire.tx,wire.tx_offset)?} catch {std.sys.IoError{kind,..}=>if kind!=.WouldBlock {wire.failed=true}}
+        if wire.failed {return .None}
+    }
+    let cap=if wire.expected==0 {8u64}else{wire.expected}
+    if wire.rx.len()<cap {
+        let got=try {std.sys.Net.recv_upto(fd,mut wire.rx,cap-wire.rx.len())?} catch {std.sys.IoError{kind,..}=>{if kind!=.WouldBlock {wire.failed=true};return .None}}
+        if got==0 {wire.failed=true;return .None}
+    }
+    if wire.rx.len()!=cap {return .None}
+    if wire.expected==0 {
+        let data=std.bytes.Bytes.into_vec(move wire.rx)
+        let n=0u64
+        for i in 0..8 {n|=data[i].to_u64()<<(8*i)}
+        wire.rx=std.bytes.Bytes.with_capacity(0)
+        if n<65 || n>65536 {wire.failed=true;return .None}
+        wire.expected=n;wire.rx=std.bytes.Bytes.with_capacity(n)
+        return .None
+    }
+    let packet=std.bytes.Bytes.into_vec(move wire.rx)
+    wire.expected=0;wire.rx=std.bytes.Bytes.with_capacity(8)
+    .Some(move packet)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PeerHello {domain:str,invite:str,challenge:str,sender:u64,recipient:u64}
+priv fn peer_hello_encode(h:PeerHello,key:[u8;32])->Vec<u8> {
+    let msg=std.bytes.of_str(std.json.encode(h))
+    let sig=std.crypto.ed25519_sign_bytes(key,msg)
+    let b=std.bytes.Bytes.with_capacity(msg.len()+64);b.push_bytes(msg)
+    for c in sig {b.push_byte(c)}
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn peer_hello_decode(packet:[u8],key:[u8;32],sender:u64,invite:str)->Option<PeerHello> {
+    if packet.len()<65 || packet.len()>4096 || sender>1 {return .None}
+    let msg=std.bytes.Bytes.with_capacity(packet.len()-64);let sig=std.bytes.Bytes.with_capacity(64)
+    for i in 0..packet.len()-64 {msg.push_byte(packet[i])}
+    for i in packet.len()-64..packet.len() {sig.push_byte(packet[i])}
+    let m=std.bytes.Bytes.into_vec(move msg);let s=std.bytes.Bytes.into_vec(move sig)
+    if std.crypto.ed25519_verify_bytes(key,m.view_of(),s.view_of())!=.Valid {return .None}
+    let .Ok(raw)=try std.bytes.to_str_ascii(m) else {return .None}
+    let .Ok(h)=try std.json.decode<PeerHello>(raw) else {return .None}
+    if h.domain!="tidefall-earth-hello-v1" || h.invite!=invite || h.sender!=sender || h.recipient!=1-sender ||
+       std.bytes.of_str(h.challenge).len()!=64 {return .None}
+    for c in std.bytes.of_str(h.challenge) {if !(c>=48 && c<=57) && !(c>=97 && c<=102) {return .None}}
+    .Some(move h)
+}
+priv fn peer_session_nonce(invite:str,host:str,guest:str)->str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("tidefall-earth-session-v1|$invite|$host|$guest")))
+}
