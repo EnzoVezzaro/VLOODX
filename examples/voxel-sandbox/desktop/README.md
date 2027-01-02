@@ -58,7 +58,7 @@ invalidate them. Surface colour can change without rerunning visibility.
 
 ## Agents (experimental)
 
-Open Controls → Agents, pick a client, and press Enter to verify the connection. Direct launchers verify a receipt from the private Tidefall MCP tool. External pairing verifies the session peer separately. Use the arrow keys or the page controls to browse the provider catalog. In the world, press `/`, enter a request, and press Enter. Escape cancels a request or dismisses the prompt.
+Open Controls → Agents, pick a client, and press Enter to verify the connection. Direct launchers verify a receipt from the private Tidefall MCP tool. External pairing verifies the session peer separately. Use the arrow keys to select an available installed CLI; page controls browse the catalog without changing the active connection. During verification, Enter cancels rather than launching another request. In the world, press `/`, enter a request, and press Enter. Escape cancels a request or dismisses the prompt.
 
 The local client is offline. Try `INSPECT` (or `INVENTARIO`) to read the selected material, stock and aimed surface. To let a client propose a placement, enable **Allow one block plans** in Agents, collect a block in the normal game, select it, aim at a reachable face, then type `BUILD HERE` (or `CONSTRUIR`). The review displays the actual material and target; press Y to confirm or Escape to reject. The game pauses while a request is open and rechecks the exact aim, revision, stock and collision before placing. A rejected, stale or replayed proposal cannot spend inventory. Placement uses the normal Vloodx transaction and survives a manual Save Game / Load Game.
 
@@ -66,7 +66,7 @@ No client receives a world pointer, save file, coordinates to mutate, arbitrary 
 
 ### Client catalog and verification
 
-The names are mapped from the [Orca TUI registry](https://github.com/stablyai/orca/blob/f1f6358481feaa596adc281260ffdb5827276f8d/src/shared/agent-launch/catalog/tui-agent.ts). All 47 IDs in that snapshot are selectable. Three extra choices are local MCP, DeepSeek Free and NVIDIA Nemotron. Only fixed adapters may launch executables. Any nonlocal profile can pair with an independently started MCP stdio client on macOS. A profile is a label. The game checks the local peer and session code and cannot attest to a particular account or model. Some clients may lack MCP stdio support. Orca's MIT-licensed catalog and session documentation informed the design. No Orca code or runtime is bundled.
+The names are mapped from the [Orca TUI registry](https://github.com/stablyai/orca/blob/f1f6358481feaa596adc281260ffdb5827276f8d/src/shared/agent-launch/catalog/tui-agent.ts). The catalog lists the 47 IDs in that snapshot plus local MCP, DeepSeek Free and NVIDIA Nemotron. Only supported adapters with an executable in a known local install path (or local MCP) can be selected. The catalog is not proof of authentication; verification requires an actual receipt. External stdio pairing is an explicit legacy path, never an automatic fallback. A profile is a label. The game checks the local peer and session code and cannot attest to a particular account or model. Some clients may lack MCP stdio support. Orca's MIT-licensed catalog and session documentation informed the design. No Orca code or runtime is bundled.
 
 
 | Client | Tidefall adapter | Verified in this revision |
@@ -83,7 +83,7 @@ The names are mapped from the [Orca TUI registry](https://github.com/stablyai/or
 
 ### Pair an external MCP client on macOS
 
-1. Open Controls → Agents. Choose a nonlocal profile and press **M**. Enter also starts pairing on profiles without a direct launcher. Keep the tab open. A private code appears for two minutes.
+1. Open Controls → Agents. Choose an available nonlocal profile and press **M** for the legacy external connection. Enter only verifies a supported installed launcher. Keep the tab open. A private code appears for two minutes.
 2. In a trusted client, configure a temporary stdio server named `tidefall`. Use the absolute path to `Tidefall.app/Contents/MacOS/Tidefall` as the command with no arguments. Set **only for this process** the environment variable `TIDEFALL_LINK` to the exact displayed code, including hyphens. Start the server. Avoid saved configuration files, chat, logs and screenshots for this code. Use a client with ephemeral config and disable unrelated tools. Tidefall cannot sandbox an independently launched application.
 3. Check for **External peer / Model unverified**. The client should list the `tidefall` tool. Ask it to call `{"op":"wait"}` before switching back to play. This waits up to about 25 seconds. Use `{"op":"next"}` to check immediately. Keep the stdio session alive. A client that starts a new server per call cannot continue the session.
 4. Press **/** in the world, type a request and press Enter. Only an active request exposes the prompt, selected material, count, surface and placement permission. The client echoes the returned `turn` in `{"op":"inspect","turn":"…"}` or `{"op":"place","turn":"…"}`. Placement requires **P**, stock and a reachable face. **Y** confirms the preview. Escape cancels. External links do not control the companion.
@@ -91,7 +91,7 @@ The names are mapped from the [Orca TUI registry](https://github.com/stablyai/or
 
 The native bridge accepts one same-user Unix socket peer, with a random session code, 37-byte input frames, bounded replies and 512 MCP calls per process. It has no network listener. An external client may forward a submitted prompt and its limited snapshot to its own provider. The game stores no pairing codes in the world or save. See [external link evidence](../../../docs/evidence/tidefall-agents/link.md).
 
-A remote verify/turn sends the typed request and the small selection/inventory snapshot to the selected CLI and may consume that account's allowance. Tidefall does not purchase credits, scrape tokens, install CLI programs or change global config. Only the explicitly named free OpenCode models are selected automatically; if a free model disappears or a CLI fails, the turn fails rather than falling back to another provider or silently spending money. The native game never uses Claude/Codex/Gemini/Grok to calculate physics.
+A remote verify/turn sends the typed request and the small selection/inventory snapshot to the selected CLI and may consume that account's allowance. Game saves may use `TIDEFALL_PROFILE_HOME` for an isolated test profile; local CLI discovery always uses the actual `HOME`. Tidefall does not purchase credits, scrape tokens, install CLI programs or change global config. Only the explicitly named free OpenCode models are selected automatically; if a free model disappears or a CLI fails, the turn fails rather than falling back to another provider or silently spending money. The native game never uses Claude/Codex/Gemini/Grok to calculate physics.
 
 Verify the compiled native server without a model, network call or real save:
 
