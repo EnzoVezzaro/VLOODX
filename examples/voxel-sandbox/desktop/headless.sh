@@ -27,6 +27,7 @@ if [ "${TIDEFALL_AUTO_EARTH:-0}" = 1 ]; then
   sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
 elif [ "${TIDEFALL_CONSTRUCTION_MESH:-0}" = 1 ]; then
   cp headless/construction_mesh.blood "$stage/desktop/src/main.blood"
+  cat headless/parked_game.blood >> "$stage/desktop/src/main.blood"
   sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
 elif [ "${TIDEFALL_CONSTRUCTION_DIRECT:-0}" = 1 ]; then
   cp headless/construction_network.blood "$stage/desktop/src/main.blood"

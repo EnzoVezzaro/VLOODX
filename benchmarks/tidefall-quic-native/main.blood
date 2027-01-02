@@ -1,0 +1,237 @@
+namespace tidefall_quic_native
+// Official Blood pkg/quic: native ngtcp2/OpenSSL FFI, not custom TLS.
+// Direct peer-owned loopback endpoint only. Durable game records are Blood.
+priv const PORT:u16=43294
+priv const WORLD:str="tidefall-quic-native-fixture-v1"
+priv const ALPN:str="tidefall-p2p-qualify"
+priv const ROUNDS:u64=5
+priv fn region_address()->vloodx.chunks.EarthRegionAddress {vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500}}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NativeRecord {event:vloodx.chunks.ActorSignedEvent,claim:vloodx.chunks.ConstructionClaim,lease:vloodx.chunks.ConstructionLeaseEvent}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AuthBody {domain:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,sender:str,recipient:str,client_nonce:str,server_nonce:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Auth {body:AuthBody,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeltaBody {domain:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,sender:str,recipient:str,session:str,cursor:u64,record:NativeRecord}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Delta {body:DeltaBody,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReplyBody {domain:str,sender:str,recipient:str,session:str,cursor:u64,status:str,record:NativeRecord,digest:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Reply {body:ReplyBody,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PoseBody {domain:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,actor:str,session:str,seq:u64,x_mm:i64,y_mm:i64,z_mm:i64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Pose {body:PoseBody,signature:str}
+@derive(std.Json)
+priv struct NativeResult {digest:str,physical:str,overlay:str,total:u64,held:u64,active:u64,unfunded:u64,events:u64}
+@derive(std.Json)
+priv struct Disk {records:Vec<NativeRecord>,result:NativeResult}
+@derive(std.Json)
+priv struct ServerReceipt {accepted:u64,rejected_replay:u64,rejected_scope:u64,rejected_actor:u64,poses:u64,suppressed:u64,durable:bool,digest:str}
+@derive(std.Json)
+priv struct ClientReceipt {handshake_ns:u64,reliable:u64,poses_sent:u64,poses_received:u64,pose_expected_suppression:u64,replay_rejected:bool,wrong_scope_rejected:bool,wrong_actor_rejected:bool,durable:bool,native:NativeResult,p50_ns:u64,p95_ns:u64,p99_ns:u64}
+priv fn random()->Option<[u8;32]> needs {std.sys.Random} {
+    let raw=try {std.sys.Random.bytes(32)?} catch {std.os.Errno{..}=>return .None};if raw.len()!=32 {return .None}
+    let seed=[0u8;32];for i in 0..32 {seed[i]=raw[i]};.Some(seed)
+}
+priv fn pem(path:str)->std.bytes.Bytes needs {std.sys.Fs} fails {std.sys.IoError} {
+    let raw=std.sys.Fs.read(path)?;let b=std.bytes.Bytes.with_capacity(raw.len());b.push_bytes(raw.view_of());b
+}
+priv fn atomic(path:str,text:str)->bool needs {std.sys.Fs} {
+    let temp="$path.stage";let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp),.CreateNew,384)?} catch {std.sys.IoError{..}=>return false}
+    let ok=try {defer std.sys.Fs.close(move fd) ?? ();std.sys.Fs.write_all(fd,std.bytes.of_str(text))?;std.sys.Fs.sync(fd,.Stable)?;true} catch {std.sys.IoError{..}=>false}
+    if !ok {std.sys.Fs.remove(temp) ?? ();return false}
+    try {std.sys.Fs.rename(temp,path)?;std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?;true} catch {std.sys.IoError{..}=>false}
+}
+priv fn record(grid:vloodx.chunks.EarthGrid,pack:str,seed:[u8;32],role:u64)->Option<NativeRecord> {
+    let a=region_address();let .Some(p)=vloodx.chunks.earth_region_new(grid,a) else {return .None}
+    let .Some(root)=vloodx.chunks.earth_collect_plan(p,0,1,2,2) else {return .None}
+    let pose=vloodx.chunks.EarthEventPose{x_mm:1250,y_mm:1750,feet_mm:(root.z.to_i64()+1)*500}
+    let .Some(e)=vloodx.chunks.actor_event_sign(seed,WORLD,pack,a,root,pose) else {return .None}
+    let actor=e.body.actor.clone();let .Some(trial)=vloodx.chunks.actor_trial(grid,WORLD,pack,a,[actor],[e.clone()]) else {return .None}
+    let scope_id="$WORLD|$pack|0|0|10500";let .Some(o)=vloodx.chunks.construction_replay_actor_overlay([],trial,scope_id) else {return .None}
+    let lease=vloodx.chunks.construction_lease_sign(seed,scope_id,1,1,1);let leases:Vec<vloodx.chunks.ConstructionLease>=[]
+    if !vloodx.chunks.construction_lease_apply(mut leases,lease,scope_id,100) {return .None}
+    let x=3+role;let .Some(top)=vloodx.chunks.earth_region_top(p,x,2) else {return .None}
+    let .Some(c)=vloodx.chunks.construction_plan_overlay(o,leases,trial.held.view_of(),seed,scope_id,vloodx.chunks.ConstructionCell{x,y:2,z:top+1},root.id,1,100) else {return .None}
+    .Some(NativeRecord{event:e,claim:c,lease})
+}
+priv fn canonical(grid:vloodx.chunks.EarthGrid,pack:str,a:NativeRecord,b:NativeRecord)->Option<(NativeResult,Vec<NativeRecord>)> {
+    let x=a.event.body.actor.clone();let y=b.event.body.actor.clone();if x==y || vloodx.chunks.construction_claim_actor(a.claim)!=x || vloodx.chunks.construction_claim_actor(b.claim)!=y || vloodx.chunks.construction_lease_actor(a.lease)!=x || vloodx.chunks.construction_lease_actor(b.lease)!=y {return .None}
+    let .Some(t)=vloodx.chunks.actor_trial(grid,WORLD,pack,region_address(),[x.clone(),y.clone()],[a.event.clone(),b.event.clone()]) else {return .None}
+    let scope_id="$WORLD|$pack|0|0|10500";let .Some(o)=vloodx.chunks.construction_replay_actor_overlay([a.claim.clone(),b.claim.clone()],t,scope_id) else {return .None}
+    let leases:Vec<vloodx.chunks.ConstructionLease>=[]
+    if !vloodx.chunks.construction_lease_apply(mut leases,a.lease,scope_id,100) || !vloodx.chunks.construction_lease_apply(mut leases,b.lease,scope_id,100) {return .None}
+    let active=vloodx.chunks.construction_active(o,leases,100).len();let unfunded=vloodx.chunks.construction_unfunded(o);let held=t.held.len()
+    if active!=1 || unfunded!=1 || held!=1 || vloodx.chunks.construction_account(o)!=(1u64,0u64,1u64) {return .None}
+    let .Some(cert)=vloodx.chunks.actor_certify(move t) else {return .None};let overlay=vloodx.chunks.construction_digest(o)
+    let digest=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${cert.digest}|$overlay")))
+    let records:Vec<NativeRecord>=if std.bytes.cmp(std.bytes.of_str(x),std.bytes.of_str(y))==.Less {[a.clone(),b.clone()]}else{[b.clone(),a.clone()]}
+    .Some((NativeResult{digest,physical:cert.digest.clone(),overlay,total:cert.total,held,active,unfunded,events:2},records))
+}
+priv fn make_auth(seed:[u8;32],pack:str,recipient:str,client_nonce:str,server_nonce:str)->Auth {
+    let b=AuthBody{domain:"tidefall-quic-auth-v1",world:WORLD,pack:pack.clone(),address:region_address(),sender:std.enc.hex_32(std.crypto.ed25519_public(seed)),recipient:recipient.clone(),client_nonce:client_nonce.clone(),server_nonce:server_nonce.clone()}
+    Auth{body:b.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(b))}
+}
+priv fn auth_valid(a:Auth,pack:str,recipient:str)->bool {
+    let b=a.body
+    b.domain=="tidefall-quic-auth-v1" && b.world==WORLD && b.pack==pack && b.address==region_address() && b.recipient==recipient && b.sender!=recipient &&
+    vloodx.chunks.actor_key(b.client_nonce).is_some() && vloodx.chunks.actor_verify_signature(b.sender,std.json.encode(b),a.signature)
+}
+priv fn session(c:str,s:str,client:str,server:str,pack:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("tidefall-quic-session-v1|$WORLD|$pack|$c|$s|$client|$server")))}
+priv fn reply(seed:[u8;32],recipient:str,sess:str,cursor:u64,status:str,r:NativeRecord,digest:str)->str {
+    let b=ReplyBody{domain:"tidefall-quic-reply-v1",sender:std.enc.hex_32(std.crypto.ed25519_public(seed)),recipient:recipient.clone(),session:sess.clone(),cursor,status:status.clone(),record:r.clone(),digest:digest.clone()}
+    std.json.encode(Reply{body:b.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(b))})
+}
+priv fn server(cert:str,key:str,grid:vloodx.chunks.EarthGrid,pack:str,seed:[u8;32],home:str,negative:bool)->u8 needs {quic.Native,std.sys.Net,std.sys.Clock,std.sys.Poll,std.sys.Fs,std.sys.Stdio,std.sys.Random} {
+    let .Some(own)=record(grid,pack,seed,0) else {return 2};let me=own.event.body.actor.clone()
+    let transport=quic.TransportConfig{enable_datagrams:true,max_datagram_frame_size:1200,handshake_timeout_ms:3000}
+    try {
+        let srv=quic.Server.bind(std.sys.SocketAddr.localhost(PORT),quic.ServerConfig{cert_pem:pem(cert)?,key_pem:pem(key)?,alpn:[ALPN],transport,max_connections:1})?;defer srv.close()
+        std.sys.Stdio.write_out("ready $me\n")?
+        let deadline=std.sys.Clock.now()+(if negative {6000000000u64}else{20000000000u64})
+        let bufs:Map<u64,std.bytes.Bytes>=Map.new();let peer="";let sess="";let high=0u64;let pseq=0u64;let accepted=0u64;let rejected_replay=0u64;let rejected_scope=0u64;let rejected_actor=0u64;let poses=0u64;let suppressed=0u64;let digest="";let prior:Option<NativeRecord>=.None;let durable=false;let finish=0u64
+        while std.sys.Clock.now()<deadline && (finish==0 || std.sys.Clock.now()<finish) {
+            srv.drive_once(2)?
+            while srv.next_event() is .Some(ev) {
+                match ev {
+                    .StreamReadable{conn_id,stream_id,..}=>{
+                        if !stream_id.is_bidirectional() || !stream_id.is_client_initiated() {return 3}
+                        let k=stream_id.raw();let buf=match bufs.remove(k) {.Some(b)=>b,.None=>std.bytes.Bytes.new()}
+                        let r=srv.stream_read(conn_id,stream_id,mut buf,32769-buf.len())?
+                        if buf.len()>32768 {return 4}
+                        if !r.fin {bufs.insert(k,move buf);continue}
+                        let .Ok(raw)=try std.bytes.to_str_ascii(buf.view_of()) else {return 5}
+                        if k==0 {
+                            let .Ok(auth)=try std.json.decode<Auth>(raw) else {return 6}
+                            if peer!="" || !auth_valid(auth,pack,me) || auth.body.server_nonce!="" {return 7}
+                            let .Some(n)=random() else {return 8}
+                            peer=auth.body.sender.clone();let sn=std.enc.hex_32(n);sess=session(auth.body.client_nonce,sn,peer,me,pack)
+                            let out=std.json.encode(make_auth(seed,pack,peer,auth.body.client_nonce,sn))
+                            if srv.stream_write(conn_id,stream_id,std.bytes.of_str(out),true)?!=std.bytes.of_str(out).len() {return 21}
+                        }else{
+                            let .Ok(d)=try std.json.decode<Delta>(raw) else {return 9};let b=d.body;let status="ok"
+                            if b.domain!="tidefall-quic-delta-v1" || b.sender!=peer || b.recipient!=me || b.session!=sess || !vloodx.chunks.actor_verify_signature(peer,std.json.encode(b),d.signature) {status="actor";rejected_actor+=1}
+                            else if b.world!=WORLD || b.pack!=pack || b.address!=region_address() {status="scope";rejected_scope+=1}
+                            else if b.cursor!=high+1 {status="replay";rejected_replay+=1}
+                            else {
+                                if b.record.event.body.actor!=peer {return 10}
+                                if prior.is_none() {
+                                    let .Some((state,rs))=canonical(grid,pack,own,b.record) else {return 11}
+                                    digest=state.digest.clone();let text=std.json.encode(Disk{records:move rs,result:state.clone()})
+                                    if !atomic("$home/world.db",text) || (std.sys.Fs.read_text("$home/world.db") ?? "")!=text {return 12}
+                                    durable=true;prior=.Some(b.record.clone())
+                                }else if prior is .Some(old) {if std.json.encode(old)!=std.json.encode(b.record) {return 13}}
+                                high=b.cursor;accepted+=1
+                            }
+                            let out=reply(seed,peer,sess,b.cursor,status,own,digest)
+                            if srv.stream_write(conn_id,stream_id,std.bytes.of_str(out),true)?!=std.bytes.of_str(out).len() {return 21}
+                        }
+                    },
+                    .DatagramReceived{conn_id}=>{
+                        let dg=std.bytes.Bytes.new()
+                        while (try srv.recv_datagram(conn_id,mut dg)) is .Ok(.Some(n)) {
+                            let .Ok(raw)=try std.bytes.to_str_ascii(dg.view_of()[0..n]) else {dg.clear();continue};let .Ok(p)=try std.json.decode<Pose>(raw) else {dg.clear();continue};let b=p.body
+                            if b.domain!="tidefall-quic-pose-v1" || b.world!=WORLD || b.pack!=pack || b.address!=region_address() || b.actor!=peer || b.session!=sess || b.seq<=pseq || !vloodx.chunks.actor_verify_signature(peer,std.json.encode(b),p.signature) {dg.clear();continue}
+                            pseq=b.seq;poses+=1
+                            if b.seq%2==0 {suppressed+=1}else{srv.send_datagram(conn_id,dg.view_of()[0..n])?}
+                            dg.clear()
+                        }
+                    },_=>()
+                }
+            }
+            srv.flush_all()?
+            if accepted==ROUNDS && rejected_replay==1 && rejected_scope==1 && rejected_actor==1 && poses==ROUNDS && finish==0 {finish=std.sys.Clock.now()+300000000}
+        }
+        std.sys.Stdio.write_out("${std.json.encode(ServerReceipt{accepted,rejected_replay,rejected_scope,rejected_actor,poses,suppressed,durable,digest})}\n")?
+        if negative {if accepted==0 && !durable {0}else{17}}else{if accepted==ROUNDS && rejected_replay==1 && rejected_scope==1 && rejected_actor==1 && poses==ROUNDS && suppressed==2 && durable {0}else{18}}
+    } catch {std.sys.IoError{..}=>20,_=>19}
+}
+priv fn exchange(mut cli:quic.Client,text:str)->str needs {quic.Native,std.sys.Net,std.sys.Clock,std.sys.Poll} fails {quic.Error} {
+    let sid=cli.open_bidi_stream()?;cli.stream_write_all(sid,std.bytes.of_str(text),true)?
+    let rx=std.bytes.Bytes.new();let _=cli.stream_read_to_end(sid,mut rx,32768,5000)?
+    let .Ok(out)=try std.bytes.to_str_ascii(rx.view_of()) else {return ""};out
+}
+priv fn make_delta(seed:[u8;32],pack:str,recipient:str,sess:str,cursor:u64,r:NativeRecord,sender_override:str)->Delta {
+    let actor=if sender_override=="" {std.enc.hex_32(std.crypto.ed25519_public(seed))}else{sender_override.clone()}
+    let b=DeltaBody{domain:"tidefall-quic-delta-v1",world:WORLD,pack:pack.clone(),address:region_address(),sender:actor,recipient:recipient.clone(),session:sess.clone(),cursor,record:r.clone()}
+    Delta{body:b.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(b))}
+}
+priv fn valid_reply(r:Reply,peer:str,me:str,sess:str,cursor:u64,status:str)->bool {
+    let b=r.body;b.domain=="tidefall-quic-reply-v1" && b.sender==peer && b.recipient==me && b.session==sess && b.cursor==cursor && b.status==status && vloodx.chunks.actor_verify_signature(peer,std.json.encode(b),r.signature)
+}
+priv fn client(ca:str,hostname:str,expected:str,grid:vloodx.chunks.EarthGrid,pack:str,seed:[u8;32],home:str)->u8 needs {quic.Native,std.sys.Net,std.sys.Clock,std.sys.Poll,std.sys.Fs,std.sys.Stdio,std.sys.Random} {
+    let .Some(own)=record(grid,pack,seed,1) else {return 30};let me=own.event.body.actor.clone()
+    let transport=quic.TransportConfig{enable_datagrams:true,max_datagram_frame_size:1200,handshake_timeout_ms:3000}
+    try {
+        let begin=std.perf.now_ns();let cli=quic.Client.connect(std.sys.SocketAddr.localhost(PORT),quic.ClientConfig{server_name:hostname.clone(),alpn:[ALPN],ca_pem:.Some(pem(ca)?),verify:.VerifyPeer,transport})?;defer cli.close(quic.ERR_NO_ERROR,"done")
+        let handshake=std.perf.now_ns()-begin;if cli.negotiated_alpn()!=.Some(ALPN) {return 31}
+        let .Some(n)=random() else {return 32};let cn=std.enc.hex_32(n)
+        let raw=exchange(mut cli,std.json.encode(make_auth(seed,pack,expected,cn,"")))?
+        let .Ok(auth)=try std.json.decode<Auth>(raw) else {return 33}
+        if !auth_valid(auth,pack,me) || auth.body.sender!=expected || auth.body.client_nonce!=cn || vloodx.chunks.actor_key(auth.body.server_nonce).is_none() {return 34}
+        let sess=session(cn,auth.body.server_nonce,me,expected,pack);let times:Vec<u64>=[];let native:Option<NativeResult>=.None;let got:Vec<bool>=Vec.filled(ROUNDS+1,false);let poses=0u64
+        for cursor in 1..ROUNDS+1 {
+            let pb=PoseBody{domain:"tidefall-quic-pose-v1",world:WORLD,pack:pack.clone(),address:region_address(),actor:me.clone(),session:sess.clone(),seq:cursor,x_mm:1250+cursor.to_i64(),y_mm:1750,z_mm:3000}
+            let pose=Pose{body:pb.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(pb))};cli.send_datagram(std.bytes.of_str(std.json.encode(pose)))?
+            let d=make_delta(seed,pack,expected,sess,cursor,own,"");let start=std.perf.now_ns();let raw=exchange(mut cli,std.json.encode(d))?;times.push(std.perf.now_ns()-start)
+            let .Ok(r)=try std.json.decode<Reply>(raw) else {return 35}
+            if !valid_reply(r,expected,me,sess,cursor,"ok") {return 36}
+            if native.is_none() {
+                let .Some((state,rs))=canonical(grid,pack,own,r.body.record) else {return 37}
+                if state.digest!=r.body.digest {return 38}
+                let disk=std.json.encode(Disk{records:move rs,result:state.clone()})
+                if !atomic("$home/world.db",disk) || (std.sys.Fs.read_text("$home/world.db") ?? "")!=disk {return 39};native=.Some(state.clone())
+            }else if native is .Some(state) {if state.digest!=r.body.digest {return 40}}
+            let dg=std.bytes.Bytes.new()
+            while cli.recv_datagram(mut dg)? is .Some(n) {
+                let .Ok(raw)=try std.bytes.to_str_ascii(dg.view_of()[0..n]) else {return 41};let .Ok(p)=try std.json.decode<Pose>(raw) else {return 42};let b=p.body
+                if b.actor!=me || b.session!=sess || b.seq==0 || b.seq>cursor || b.seq%2==0 || got[b.seq] || !vloodx.chunks.actor_verify_signature(me,std.json.encode(b),p.signature) {return 43}
+                got[b.seq]=true;poses+=1;dg.clear()
+            }
+        }
+        let .Some(state)=native else {return 44}
+        let replay=make_delta(seed,pack,expected,sess,1,own,"")
+        let .Ok(r)=try std.json.decode<Reply>(exchange(mut cli,std.json.encode(replay))?) else {return 45}
+        if !valid_reply(r,expected,me,sess,1,"replay") || r.body.digest!=state.digest {return 46}
+        let wrong_pack=std.enc.hex_32([99u8;32]);let wrong_scope=make_delta(seed,wrong_pack,expected,sess,ROUNDS+1,own,"")
+        let .Ok(q)=try std.json.decode<Reply>(exchange(mut cli,std.json.encode(wrong_scope))?) else {return 47}
+        if !valid_reply(q,expected,me,sess,ROUNDS+1,"scope") || q.body.digest!=state.digest {return 48}
+        let wrong_actor=make_delta(seed,pack,expected,sess,ROUNDS+1,own,std.enc.hex_32([88u8;32]))
+        let .Ok(w)=try std.json.decode<Reply>(exchange(mut cli,std.json.encode(wrong_actor))?) else {return 49}
+        if !valid_reply(w,expected,me,sess,ROUNDS+1,"actor") || w.body.digest!=state.digest {return 50}
+        let end=std.sys.Clock.now()+500000000
+        while poses<3 && std.sys.Clock.now()<end {
+            cli.drive_once(2)?;let dg=std.bytes.Bytes.new()
+            while cli.recv_datagram(mut dg)? is .Some(n) {
+                let .Ok(raw)=try std.bytes.to_str_ascii(dg.view_of()[0..n]) else {return 51};let .Ok(p)=try std.json.decode<Pose>(raw) else {return 52};let b=p.body
+                if b.actor!=me || b.session!=sess || b.seq==0 || b.seq>ROUNDS || b.seq%2==0 || got[b.seq] || !vloodx.chunks.actor_verify_signature(me,std.json.encode(b),p.signature) {return 53}
+                got[b.seq]=true;poses+=1;dg.clear()
+            }
+        }
+        times.sort()
+        std.sys.Stdio.write_out("${std.json.encode(ClientReceipt{handshake_ns:handshake,reliable:times.len(),poses_sent:ROUNDS,poses_received:poses,pose_expected_suppression:2,replay_rejected:true,wrong_scope_rejected:true,wrong_actor_rejected:true,durable:true,native:state.clone(),p50_ns:times[2],p95_ns:times[4],p99_ns:times[4]})}\n")?
+        if poses==3 && times.len()==ROUNDS {0}else{54}
+    } catch {std.sys.IoError{..}=>56,_=>55}
+}
+pub fn main()->u8 needs {std.sys.Net,std.sys.Clock,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Random} {
+    provide {quic.Native} {
+        let args=std.os.args();let home=std.sys.Env.var("TIDEFALL_QUIC_HOME") ?? "";if args.len()!=4 || home=="" {return 1}
+        let .Some(grid)=vloodx.chunks.earth_grid_load(std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? "") else {return 57};let .Some(pack)=vloodx.chunks.earth_grid_hash(grid) else {return 58}
+        let .Some(seed)=random() else {return 59};if !atomic("$home/identity",std.enc.hex_32(seed)) {return 60}
+        if args[0]=="server" {return server(args[1],args[2],grid,pack,seed,home,args[3]=="negative")}
+        if args[0]=="client" {return client(args[1],args[2],args[3],grid,pack,seed,home)}
+        61
+    }
+}

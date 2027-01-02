@@ -120,7 +120,7 @@ priv fn mesh_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Std
     std.sys.Stdio.write_out("${std.json.encode(MeshGameReceipt{index,clients:3,members:3,events:3,claims:3,active:3,contacts:2,chat_lines:2,stock:0,digest,local_durable:true,remote_bodies:2,restart_local_active:1,expired_remote_bodies:0,avatar_pixels:count,direct_links:2,bytes,exchange_ns:move times,tick_count:g.tick,ordinary_movement:true})}\n") ?? ()
     0
 }
-pub fn main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env} {provide {std.tasks.PoolTasks} {if (std.sys.Env.var("TIDEFALL_HANDOFF_ROLE") ?? "")!="" {handoff_main()}else if (std.sys.Env.var("TIDEFALL_GOSSIP_COUNT") ?? "")!="" {ring_main()}else{mesh_main()}}}
+pub fn main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env} {provide {std.tasks.PoolTasks} {if (std.sys.Env.var("TIDEFALL_PARKED_ROLE") ?? "")!="" {parked_game_main()}else if (std.sys.Env.var("TIDEFALL_HANDOFF_ROLE") ?? "")!="" {handoff_main()}else if (std.sys.Env.var("TIDEFALL_GOSSIP_COUNT") ?? "")!="" {ring_main()}else{mesh_main()}}}
 
 // 8/16 actual game batch via bounded directed ring (two direct neighbor
 // links each). The same ordinary controller and native regional transaction
@@ -442,7 +442,7 @@ priv fn handoff_ack_valid(raw:str,actor:str,me:str,nonce:str,phase:str)->bool {
     b.domain=="tidefall-handoff-ack-v1" && b.actor==actor && b.recipient==me && b.nonce==nonce && b.phase==phase && vloodx.chunks.actor_verify_signature(actor,std.json.encode(b),a.signature)
 }
 @derive(std.Json)
-priv struct HandoffReceipt {role:str,actor:str,traveler:str,from_east:i64,to_east:i64,world_x_before:f64,world_x_after:f64,movement_ticks:u64,old_construction_visible:bool,old_avatar_gone:bool,new_construction_visible:bool,new_avatar_visible:bool,old_db_durable:bool,new_db_durable:bool,parked_heartbeat:bool,stock:u32,rendered_pixels:u64}
+priv struct HandoffReceipt {role:str,actor:str,traveler:str,from_east:i64,to_east:i64,world_x_before:f64,world_x_after:f64,movement_ticks:u64,old_construction_visible:bool,old_avatar_gone:bool,new_construction_visible:bool,new_avatar_visible:bool,old_db_durable:bool,new_db_durable:bool,parked_heartbeat:bool,stock:u32,rendered_pixels:u64,portable_mode:bool,carried_token:u64,source_stock_after_reservation:u32,destination_stock_before_build:u32,destination_stock_after_build:u32}
 priv fn handoff_frame(mut g:Game,owner:str,file:str)->Option<u64> needs {std.sys.Fs,std.tasks.Tasks} {
     let .Some(s)=g.construction else {return .None}
     let target:Option<vloodx.chunks.ConstructionActive>=.None
@@ -456,7 +456,39 @@ priv fn handoff_frame(mut g:Game,owner:str,file:str)->Option<u64> needs {std.sys
     let count=0u64;for i in 0..129600 {if words[i*5+1]==CONSTRUCTION_PICK_BASE+block.token {count+=1}}
     if count<10 {return .None};.Some(count)
 }
+priv fn handoff_extra_mine(mut g:Game,patch:vloodx.chunks.EarthRegion,ox:u64,oy:u64)->Option<u64> {
+    let .Some(e)=vloodx.chunks.earth_collect_plan(patch,0,2,25,10) else {return .None}
+    let dx=(e.x+ox).to_f64()*0.5+0.25-g.wild.body.x;let dy=(e.y+oy).to_f64()*0.5+0.25-g.wild.body.y
+    let dz=(e.z+1).to_f64()*0.5-0.001-(g.wild.body.z+1.6)
+    g.yaw=std.f64.atan2(dy,dx);g.pitch=std.f64.atan2(dz,(dx*dx+dy*dy).sqrt())
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return .None}
+    if h.id!=e.id {return .None}
+    for _ in 0..tidefall.work(h.material.to_u32(),g.stock[0]).to_u64() {let _=edit(mut g,false)}
+    if !g.harvested || !collect_fragments(mut g) || g.stock[e.material.to_u64()]!=1 {return .None}
+    .Some(e.id)
+}
+priv fn handoff_place_imported(mut g:Game)->bool {
+    let .Some(s)=g.construction else {return false};let ox=s.ox;let oy=s.oy;let a=s.address
+    let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
+    let .Some(p)=vloodx.chunks.earth_region_new(grid,a) else {return false}
+    let x=((g.wild.body.x-ox.to_f64()*0.5)*2.0).floor().to_u64()+3
+    let y=((g.wild.body.y-oy.to_f64()*0.5)*2.0).floor().to_u64()
+    let .Some(top)=vloodx.chunks.earth_region_top(p,x,y) else {return false}
+    let tx=(x+ox).to_f64()*0.5+0.25-g.wild.body.x;let ty=(y+oy).to_f64()*0.5+0.25-g.wild.body.y
+    let tz=(top+1).to_f64()*0.5-0.001-(g.wild.body.z+1.6)
+    g.yaw=std.f64.atan2(ty,tx);g.pitch=std.f64.atan2(tz,(tx*tx+ty*ty).sqrt())
+    edit(mut g,true) && g.stock[8]==0
+}
+// Fixture only: the OS assigns unused loopback ports while each actual
+// listener owns its socket. Traveler receives the actual ports after both
+// listeners acknowledge readiness. No fixed port or reserve/close race.
+priv fn handoff_port(raw:str)->Option<u16> {
+    let bytes=std.bytes.of_str(raw);if bytes.len()==0 || bytes.len()>5 {return .None}
+    let n=0u64;for c in bytes {if c<48 || c>57 {return .None};n=n*10+(c-48).to_u64()}
+    if n<1024 || n>65535 {return .None};.Some(n.to_u16())
+}
 priv fn handoff_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env,std.tasks.Tasks} {
+    let portable_mode=(std.sys.Env.var("TIDEFALL_HANDOFF_PORTABLE") ?? "0")=="1"
     let role=std.sys.Env.var("TIDEFALL_HANDOFF_ROLE") ?? "";if role!="traveler" && role!="observer" && role!="resident" {return 100}
     let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
     let home=std.sys.Env.var("TIDEFALL_DIRECT_HOME") ?? "";if home=="" {return 101}
@@ -472,14 +504,24 @@ priv fn handoff_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.
     if !stream(mut g.wild,window(ox/16,oy/16,0)) {return 108}
     g.wild.body=p.position;g.wild.body.x+=ox.to_f64()*0.5;g.wild.body.y+=oy.to_f64()*0.5
     if !construction_begin(mut g,seed,place,100) || !mesh_play(mut g,patch,ox,oy,x,y) {return 109}
+    let carried_token=0u64
+    if portable_mode && role=="traveler" {let .Some(id)=handoff_extra_mine(mut g,patch,ox,oy) else {return 159};carried_token=id}
+    let phase="init"
     try {
         if role=="traveler" {
-            let .Some(old)=mesh_dial(40600) else {return 110};defer std.sys.Net.close_quiet(move old)
-            if mesh_contact(mut g,old,1,0,200,seed).is_none() {return 111}
+            let .Some(old_port)=handoff_port(std.sys.Env.var("TIDEFALL_HANDOFF_OBSERVER_PORT") ?? "") else {return 168}
+            let .Some(new_port)=handoff_port(std.sys.Env.var("TIDEFALL_HANDOFF_RESIDENT_PORT") ?? "") else {return 168}
+            if old_port==new_port {return 168}
+            phase="dial-observer";let .Some(old)=mesh_dial(old_port) else {
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str("handoff $role phase=$phase port=$old_port: direct loopback connect deadline\n")) ?? ();return 110
+            };defer std.sys.Net.close_quiet(move old)
+            phase="observer-contact";if mesh_contact(mut g,old,1,0,200,seed).is_none() {return 111}
             let .Some(s)=g.construction else {return 112};if s.active.len()!=2 || s.contacts.len()!=1 {return 113}
             let nonce=s.contacts[0].body.nonce.clone();let old_observer=s.contacts[0].body.sender.clone()
             let before=g.wild.body.x;let old_path="$home/region-A.db"
             let .Some(departure)=construction_prepare_handoff(mut g,b,old_path,nonce,300) else {return 114}
+            if g.stock[8]!=0 || departure.body.exports.len()!=(if portable_mode {1u64}else{0u64}) {return 160}
+            if portable_mode && departure.body.exports[0].transfer.body.token!=carried_token {return 161}
             if !ring_write(old,std.json.encode(departure)) {return 115}
             let .Some(reply)=ring_read(old) else {return 116};if !handoff_ack_valid(reply,old_observer,me,nonce,"departure") {return 117}
             // Ordinary movement: go around the block we placed, then cross
@@ -492,46 +534,60 @@ priv fn handoff_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.
             for _ in 0..600 {if g.wild.body.x>=boundary {break};if !tick(mut g,keys.view_of(),false) {return 121}}
             let after=g.wild.body.x;let ticks=g.tick-start_tick
             if after<boundary || after<=before || ticks==0 || !construction_finish_handoff(mut g,400) {return 122}
-            let .Some(new)=mesh_dial(40601) else {return 123};defer std.sys.Net.close_quiet(move new)
-            if mesh_contact(mut g,new,1,0,500,seed).is_none() {return 124}
+            let imported=g.stock[8]
+            if imported!=(if portable_mode {1u32}else{0u32}) {return 162}
+            if portable_mode && (!handoff_place_imported(mut g) || !construction_store(mut g,"$home/region-B.pending")) {return 163}
+            phase="dial-resident";let .Some(new)=mesh_dial(new_port) else {
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str("handoff $role phase=$phase port=$new_port: direct loopback connect deadline\n")) ?? ();return 123
+            };defer std.sys.Net.close_quiet(move new)
+            phase="resident-contact";if mesh_contact(mut g,new,1,0,500,seed).is_none() {return 124}
             let .Some(ns)=g.construction else {return 125}
-            if ns.key!=me || ns.address!=b || ns.parked.len()!=1 || ns.parked[0].address!=a || ns.events.len()!=1 || ns.active.len()!=1 || g.remote_peer.is_none() || ns.contacts.len()!=1 {return 126}
-            let who=ns.active[0].owner.clone()
+            if ns.key!=me || ns.address!=b || ns.parked.len()!=1 || ns.parked[0].address!=a || ns.events.len()!=1 || ns.active.len()!=(if portable_mode {2u64}else{1u64}) || ns.proofs.len()!=(if portable_mode {1u64}else{0u64}) || g.remote_peer.is_none() || ns.contacts.len()!=1 {return 126}
+            let who="";for c in ns.active {if c.owner!=me {who=c.owner.clone();break}};if who=="" {return 164}
+            let dest_peer=ns.contacts[0].body.sender.clone();let dest_nonce=ns.contacts[0].body.nonce.clone()
+            let .Some(dest_ack)=ring_read(new) else {return 166}
+            if !handoff_ack_valid(dest_ack,dest_peer,me,dest_nonce,"destination-durable") {return 167}
             let .Some(pixels)=handoff_frame(mut g,who,"handoff-traveler-B.ppm") else {return 127}
             let .Some(beat)=construction_parked_heartbeat(mut g,a) else {return 128}
             if !ring_write(old,std.json.encode(beat)) {return 129}
             let .Some(ack)=ring_read(old) else {return 130};if !handoff_ack_valid(ack,old_observer,me,nonce,"lease-active") {return 131}
             let new_path="$home/region-B.db"
             if !construction_store(mut g,new_path) {return 132}
+            if portable_mode {std.sys.Fs.remove("$home/region-B.pending") ?? ()}
             let .Some(old_back)=construction_load(old_path,seed,4000000000) else {return 133}
             let .Some(new_back)=construction_load(new_path,seed,4000000000) else {return 134}
             let .Some(os)=old_back.construction else {return 135};let .Some(bs)=new_back.construction else {return 136}
-            if os.key!=me || bs.key!=me || os.address!=a || bs.address!=b || os.active.len()!=1 || bs.active.len()!=0 || bs.parked.len()!=1 || old_back.stock[8]!=0 || new_back.stock[8]!=0 {return 137}
-            std.sys.Stdio.write_out("${std.json.encode(HandoffReceipt{role:role.clone(),actor:me.clone(),traveler:me.clone(),from_east:0,to_east:16000,world_x_before:before,world_x_after:after,movement_ticks:ticks,old_construction_visible:true,old_avatar_gone:true,new_construction_visible:true,new_avatar_visible:true,old_db_durable:true,new_db_durable:true,parked_heartbeat:true,stock:0,rendered_pixels:pixels})}\n")?
+            if os.key!=me || bs.key!=me || os.address!=a || bs.address!=b || os.active.len()!=1 || bs.active.len()!=(if portable_mode {1u64}else{0u64}) || bs.parked.len()!=1 || os.proofs.len()!=(if portable_mode {1u64}else{0u64}) || bs.proofs.len()!=(if portable_mode {1u64}else{0u64}) || old_back.stock[8]!=0 || new_back.stock[8]!=0 {return 137}
+            phase="receipt";std.sys.Stdio.write_out("${std.json.encode(HandoffReceipt{role:role.clone(),actor:me.clone(),traveler:me.clone(),from_east:0,to_east:16000,world_x_before:before,world_x_after:after,movement_ticks:ticks,old_construction_visible:true,old_avatar_gone:true,new_construction_visible:true,new_avatar_visible:true,old_db_durable:true,new_db_durable:true,parked_heartbeat:true,stock:0,rendered_pixels:pixels,portable_mode,carried_token,source_stock_after_reservation:0,destination_stock_before_build:imported,destination_stock_after_build:0})}\n")?
             return 0
         }
-        let port=if role=="observer" {40600u16}else{40601u16}
-        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(port),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move listener)
-        let fd=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move fd)
+        phase="bind-listen";let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move listener)
+        phase="local-port";let port=std.sys.Net.local_port(listener)?;if port<1024 {return 169}
+        phase="announce-listener";std.sys.Stdio.write_out("handoff-listening $port\n")?
+        phase="accept";let fd=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move fd)
+        phase="direct-contact"
         if mesh_contact(mut g,fd,0,if role=="observer" {1u64}else{2u64},if role=="observer" {200u64}else{500u64},seed).is_none() {return 138}
         let .Some(s)=g.construction else {return 139};if s.contacts.len()!=1 || g.remote_peer.is_none() {return 140}
         let traveler=s.contacts[0].body.sender.clone();let nonce=s.contacts[0].body.nonce.clone()
         if role=="observer" {
             let .Some(raw)=ring_read(fd) else {return 141}
             let .Ok(d)=try std.json.decode<ConstructionDeparture>(raw) else {return 142}
+            if d.body.exports.len()!=(if portable_mode {1u64}else{0u64}) {return 165}
+            if portable_mode {carried_token=d.body.exports[0].transfer.body.token}
             if !construction_observe_departure(mut g,d,traveler,nonce,300) || g.remote_peer.is_some() || g.discovered_peers.len()!=0 {return 143}
-            if !ring_write(fd,handoff_ack(seed,traveler,nonce,"departure")) {return 144}
+            if !construction_store(mut g,"$home/region-A.db") || !ring_write(fd,handoff_ack(seed,traveler,nonce,"departure")) {return 144}
             let .Some(text)=ring_read(fd) else {return 145}
             let .Ok(beat)=try std.json.decode<vloodx.chunks.ConstructionLeaseEvent>(text) else {return 146}
             if vloodx.chunks.construction_lease_actor(beat)!=traveler || !construction_presence(mut g,beat,600) {return 147}
             let .Some(o)=g.construction else {return 148}
-            if o.active.len()!=2 || o.departures.len()!=1 || g.remote_peer.is_some() {return 149}
+            if o.active.len()!=2 || o.departures.len()!=1 || o.proofs.len()!=(if portable_mode {1u64}else{0u64}) || g.remote_peer.is_some() {return 149}
             let .Some(pixels)=handoff_frame(mut g,traveler,"handoff-observer-A.ppm") else {return 150}
             if !construction_store(mut g,"$home/region-A.db") || !ring_write(fd,handoff_ack(seed,traveler,nonce,"lease-active")) {return 151}
-            std.sys.Stdio.write_out("${std.json.encode(HandoffReceipt{role:role.clone(),actor:me.clone(),traveler,from_east:0,to_east:16000,world_x_before:g.wild.body.x,world_x_after:g.wild.body.x,movement_ticks:0,old_construction_visible:true,old_avatar_gone:true,new_construction_visible:false,new_avatar_visible:false,old_db_durable:true,new_db_durable:false,parked_heartbeat:true,stock:0,rendered_pixels:pixels})}\n")?
+            phase="receipt";std.sys.Stdio.write_out("${std.json.encode(HandoffReceipt{role:role.clone(),actor:me.clone(),traveler,from_east:0,to_east:16000,world_x_before:g.wild.body.x,world_x_after:g.wild.body.x,movement_ticks:0,old_construction_visible:true,old_avatar_gone:true,new_construction_visible:false,new_avatar_visible:false,old_db_durable:true,new_db_durable:false,parked_heartbeat:true,stock:0,rendered_pixels:pixels,portable_mode,carried_token,source_stock_after_reservation:0,destination_stock_before_build:0,destination_stock_after_build:0})}\n")?
             return 0
         }
-        if s.members.len()!=2 || s.active.len()!=1 || s.events.len()!=1 || g.remote_peer.is_none() {return 152}
+        if s.members.len()!=2 || s.active.len()!=(if portable_mode {2u64}else{1u64}) || s.events.len()!=1 || s.proofs.len()!=(if portable_mode {1u64}else{0u64}) || g.remote_peer.is_none() {return 152}
+        if portable_mode {carried_token=s.proofs[0].transfer.body.token}
         let .Some(remote)=g.remote_peer else {return 153}
         g.yaw=std.f64.atan2(remote.y-g.wild.body.y,remote.x-g.wild.body.x);g.pitch=-0.12
         let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
@@ -540,8 +596,11 @@ priv fn handoff_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.
         if !draw(mut g,mut words,mut pixels) {return 155}
         let n=0u64;for i in 0..pixels.len() {if pixels[i]!=with[i] {n+=1}}
         if n<20 {return 156};g.remote_peer=.Some(remote)
-        if !construction_store(mut g,"$home/region-B.db") {return 157}
-        std.sys.Stdio.write_out("${std.json.encode(HandoffReceipt{role:role.clone(),actor:me.clone(),traveler,from_east:0,to_east:16000,world_x_before:g.wild.body.x,world_x_after:g.wild.body.x,movement_ticks:0,old_construction_visible:false,old_avatar_gone:false,new_construction_visible:true,new_avatar_visible:true,old_db_durable:false,new_db_durable:true,parked_heartbeat:false,stock:0,rendered_pixels:n})}\n")?
+        if !construction_store(mut g,"$home/region-B.db") || !ring_write(fd,handoff_ack(seed,traveler,nonce,"destination-durable")) {return 157}
+        phase="receipt";std.sys.Stdio.write_out("${std.json.encode(HandoffReceipt{role:role.clone(),actor:me.clone(),traveler,from_east:0,to_east:16000,world_x_before:g.wild.body.x,world_x_after:g.wild.body.x,movement_ticks:0,old_construction_visible:false,old_avatar_gone:false,new_construction_visible:true,new_avatar_visible:true,old_db_durable:false,new_db_durable:true,parked_heartbeat:false,stock:0,rendered_pixels:n,portable_mode,carried_token,source_stock_after_reservation:0,destination_stock_before_build:if portable_mode {1u32}else{0u32},destination_stock_after_build:0})}\n")?
         0
-    } catch {std.sys.IoError{..}=>158}
+    } catch {std.sys.IoError{kind,path}=>{
+        let errno=if kind is .Other{code} {code}else{0i32}
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("handoff $role I/O phase=$phase errno=$errno kind=${kind.message()} path=$path\n")) ?? ();158
+    }}
 }

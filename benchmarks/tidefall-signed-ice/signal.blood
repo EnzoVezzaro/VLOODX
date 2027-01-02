@@ -1,0 +1,83 @@
+namespace tidefall_quic_native
+pub shareable extern service SignalNative {
+ priv fn init()->Option<std.ffi.MutPtr<u8>> = "tf_signal_new"
+ priv fn free(p:std.ffi.MutPtr<u8>) = "tf_signal_free"
+ priv fn public_key(p:std.ffi.MutPtr<u8>,mut out:[u8])->i32 = "tf_signal_public"
+ priv fn sign(p:std.ffi.MutPtr<u8>,seed:[u8],msg:[u8],mut out:[u8])->i32 = "tf_signal_sign"
+ priv fn verify(p:std.ffi.MutPtr<u8>,key:[u8],msg:[u8],sig:[u8])->i32 = "tf_signal_verify"
+ priv fn seal(p:std.ffi.MutPtr<u8>,key:[u8],msg:[u8],mut out:[u8])->i32 = "tf_signal_seal"
+ priv fn open_box(p:std.ffi.MutPtr<u8>,cipher:[u8],mut out:[u8])->i32 = "tf_signal_open"
+ priv fn cert_digest(pem:[u8],mut out:[u8])->i32 = "tf_signal_cert_digest"
+}
+priv linear struct SignalBox {ptr:std.ffi.MutPtr<u8>}
+priv fn SignalBox.close(move x:SignalBox) needs {SignalNative} {let SignalBox{ptr}=move x;SignalNative.free(ptr)}
+priv fn SignalBox.new()->Option<SignalBox> needs {SignalNative} {let .Some(ptr)=SignalNative.init() else {return .None};.Some(SignalBox{ptr})}
+priv fn SignalBox.pubkey(x:SignalBox)->Option<str> needs {SignalNative} {let b=std.bytes.Bytes.zeroed(32);if SignalNative.public_key(x.ptr,mut b.slice_mut(0,32))!=0{return .None};.Some(std.enc.hex_str(b.view_of()))}
+priv fn SignalBox.signature(x:SignalBox,seed:[u8;32],msg:str)->Option<str> needs {SignalNative} {
+ let out=std.bytes.Bytes.zeroed(64);if SignalNative.sign(x.ptr,seed,std.bytes.of_str(msg),mut out.slice_mut(0,64))!=0 {return .None}
+ let sig=std.enc.base64_str(out.view_of(),std.enc.Base64.Standard)
+ // Identical actor wire key/signature parity with the existing Blood ledger.
+ if sig!=vloodx.chunks.actor_signature(seed,msg) {return .None};.Some(sig)
+}
+priv fn SignalBox.verify(x:SignalBox,key:str,msg:str,sig:str)->bool needs {SignalNative} {
+ let .Some(k)=vloodx.chunks.actor_key(key) else {return false};let .Ok(raw)=try std.enc.base64_decode_vec(std.bytes.of_str(sig),std.enc.Base64.Standard) else {return false}
+ raw.len()==64 && SignalNative.verify(x.ptr,k,std.bytes.of_str(msg),raw.view_of())==0 && vloodx.chunks.actor_verify_signature(key,msg,sig)
+}
+priv fn SignalBox.seal(x:SignalBox,recipient:str,msg:str)->Option<str> needs {SignalNative} {
+ let .Some(k)=vloodx.chunks.actor_key(recipient) else {return .None};if msg.len()==0 || msg.len()>12288 {return .None}
+ let n=msg.len()+48;let out=std.bytes.Bytes.zeroed(n);if SignalNative.seal(x.ptr,k,std.bytes.of_str(msg),mut out.slice_mut(0,n))!=0{return .None};.Some(std.enc.hex_str(out.view_of()))
+}
+priv fn SignalBox.open(x:SignalBox,text:str)->Option<str> needs {SignalNative} {
+ if text.len()<98 || text.len()>24672 {return .None};let .Ok(raw)=try std.enc.hex_decode_vec(text) else {return .None};if raw.len()<=48 || raw.len()>12336{return .None}
+ let n=raw.len()-48;let out=std.bytes.Bytes.zeroed(n);if SignalNative.open_box(x.ptr,raw.view_of(),mut out.slice_mut(0,n))!=0{return .None};let .Ok(msg)=try std.bytes.to_str_ascii(out.view_of()) else {return .None};.Some(msg)
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SignalHelloBody {domain:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,current:vloodx.chunks.EarthRegionAddress,actor:str,role:str,nonce:str,box_key:str,leaf:str,anchor:str,hostname:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SignalHello {body:SignalHelloBody,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SignalOfferBody {domain:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,generation:u64,sender:str,recipient:str,sender_nonce:str,recipient_nonce:str,sender_box:str,recipient_box:str,hello_digest:str,server_leaf:str,anchor:str,hostname:str,sdp:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SignalOffer {body:SignalOfferBody,signature:str}
+pub struct SignalResult {pub digest:str,pub leaf:str,pub peer:str,pub sdp:str}
+pub fn signal_cert_digest(pem:[u8])->Option<str> needs {SignalNative} {let out=std.bytes.Bytes.zeroed(32);if SignalNative.cert_digest(pem,mut out.slice_mut(0,32))!=0{return .None};.Some(std.enc.hex_str(out.view_of()))}
+priv fn signal_wait(path:str,max:u64)->Option<str> needs {std.sys.Fs,std.sys.Clock} {
+ let end=std.sys.Clock.now()+5000000000u64
+ while std.sys.Clock.now()<end {let raw=std.sys.Fs.read_text(path) ?? "";if raw!=""{if raw.len()>max{return .None};return .Some(raw)};std.time.sleep(std.time.millis(2))};.None
+}
+priv fn signal_hash(text:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))}
+priv fn signal_atomic(path:str,text:str)->bool needs {std.sys.Fs} {
+ let temp="$path.stage";let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp),.CreateNew,384)?} catch {std.sys.IoError{..}=>return false}
+ let ok=try {defer std.sys.Fs.close(move fd) ?? ();std.sys.Fs.write_all(fd,std.bytes.of_str(text))?;std.sys.Fs.sync(fd,.Stable)?;true} catch {std.sys.IoError{..}=>false}
+ if !ok{return false};try {std.sys.Fs.rename(temp,path)?;std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?;true} catch {std.sys.IoError{..}=>false}
+}
+pub fn signal_pair(seed:[u8;32],world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,current:vloodx.chunks.EarthRegionAddress,server:bool,leaf:str,anchor:str,host:str,sdp:str,home:str,expected:str)->Option<SignalResult> needs {SignalNative,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Env,std.sys.Stdio} {
+ let .Some(box)=SignalBox.new() else{return .None};defer box.close()
+ let .Some(pk)=box.pubkey() else{return .None};let random=try {std.sys.Random.bytes(32)?} catch {std.os.Errno{..}=>return .None};if random.len()!=32{return .None}
+ let actor=std.enc.hex_32(std.crypto.ed25519_public(seed));let nonce=std.enc.hex_str(random.view_of());let role=if server{"server"}else{"client"}
+ if vloodx.chunks.actor_key(anchor).is_none() || (server && vloodx.chunks.actor_key(leaf).is_none()) || host=="" || host.len()>128 || sdp.len()>4096 {return .None}
+ let body=SignalHelloBody{domain:"tidefall-signal-hello-v1",world:world.clone(),pack:pack.clone(),address,current,actor:actor.clone(),role:role.clone(),nonce:nonce.clone(),box_key:pk.clone(),leaf:leaf.clone(),anchor:anchor.clone(),hostname:host.clone()}
+ let .Some(sig)=box.signature(seed,std.json.encode(body)) else{return .None};let own=SignalHello{body:body.clone(),signature:sig};let own_text=std.json.encode(own)
+ if !signal_atomic("$home/local.hello",own_text) {return .None};std.sys.Stdio.write_out("ready $actor\n") ?? ()
+ let peer_key=if expected=="" {signal_wait("$home/expected.peer",64) ?? ""}else{expected.clone()}
+ let .Some(other_text)=signal_wait("$home/remote.hello",4096) else{return .None};let .Ok(other)=try std.json.decode<SignalHello>(other_text) else{return .None};let b=other.body
+ if b.domain!="tidefall-signal-hello-v1" || b.actor!=peer_key || b.actor==actor || b.role==(role) || (b.role!="server" && b.role!="client") || b.world!=world || b.pack!=pack || b.address!=address || b.anchor!=anchor || b.hostname!=host || vloodx.chunks.actor_key(b.nonce).is_none() || b.nonce==nonce || vloodx.chunks.actor_key(b.box_key).is_none() || b.box_key==pk || !box.verify(b.actor,std.json.encode(b),other.signature) {return .None}
+ // Private cross-region fixture: server is online in next chart region and
+ // serves requested parked region; client is physically in requested region.
+ let parked=vloodx.chunks.EarthRegionAddress{east_mm:address.east_mm+16000,north_mm:address.north_mm,base_height_mm:address.base_height_mm}
+ if (server && (b.current!=address || current!=parked || b.leaf!="")) || (!server && (b.current!=parked || current!=address || vloodx.chunks.actor_key(b.leaf).is_none())) {return .None}
+ let server_leaf=if server{leaf.clone()}else{b.leaf.clone()};let server_hello=if server{own_text.clone()}else{std.json.encode(other)};let client_hello=if server{std.json.encode(other)}else{own_text.clone()}
+ let hello_digest=signal_hash("tidefall-signal-hellos-v1|${signal_hash(server_hello)}|${signal_hash(client_hello)}")
+ let fault=std.sys.Env.var("TIDEFALL_SIGNAL_FAULT") ?? ""
+ let o=SignalOfferBody{domain:"tidefall-pair-ice-v1",world:world.clone(),pack:pack.clone(),address:if fault=="scope"{parked}else{address},generation:if fault=="generation"{2u64}else{1u64},sender:actor.clone(),recipient:if fault=="recipient"{actor.clone()}else{b.actor.clone()},sender_nonce:nonce.clone(),recipient_nonce:b.nonce.clone(),sender_box:pk.clone(),recipient_box:b.box_key.clone(),hello_digest:hello_digest.clone(),server_leaf:server_leaf.clone(),anchor:anchor.clone(),hostname:host.clone(),sdp:sdp.clone()}
+ let .Some(os)=box.signature(seed,std.json.encode(o)) else{return .None};let signed=SignalOffer{body:o.clone(),signature:os};let offer_text=std.json.encode(signed)
+ let .Some(cipher)=box.seal(b.box_key,offer_text) else{return .None};if !signal_atomic("$home/local.box",cipher){return .None}
+ let .Some(remote_cipher)=signal_wait("$home/remote.box",24672) else{return .None};let .Some(remote_text)=box.open(remote_cipher) else{return .None};let .Ok(remote)=try std.json.decode<SignalOffer>(remote_text) else{return .None};let r=remote.body
+ if r.domain!="tidefall-pair-ice-v1" || r.world!=world || r.pack!=pack || r.address!=address || r.generation!=1 || r.sender!=b.actor || r.recipient!=actor || r.sender_nonce!=b.nonce || r.recipient_nonce!=nonce || r.sender_box!=b.box_key || r.recipient_box!=pk || r.hello_digest!=hello_digest || r.server_leaf!=server_leaf || r.anchor!=anchor || r.hostname!=host || r.sdp.len()==0 || r.sdp.len()>4096 || !box.verify(r.sender,std.json.encode(r),remote.signature) {return .None}
+ let sh=if server{signal_hash(offer_text)}else{signal_hash(std.json.encode(remote))};let ch=if server{signal_hash(std.json.encode(remote))}else{signal_hash(offer_text)}
+ .Some(SignalResult{digest:signal_hash("tidefall-signal-session-v1|$hello_digest|$sh|$ch"),leaf:server_leaf,peer:b.actor.clone(),sdp:r.sdp.clone()})
+}

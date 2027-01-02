@@ -1,0 +1,148 @@
+namespace tidefall_portable
+priv const WORLD:str="tidefall-portable-connected-v1"
+priv fn source_region()->vloodx.chunks.EarthRegionAddress {vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500}}
+priv fn dest_region()->vloodx.chunks.EarthRegionAddress {vloodx.chunks.EarthRegionAddress{east_mm:16000,north_mm:0,base_height_mm:10500}}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Hello {actor:str,nonce:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ExportBody {domain:str,sender:str,recipient:str,nonce:str,proof:vloodx.chunks.PortableProof}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ExportPacket {body:ExportBody,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AckBody {domain:str,sender:str,recipient:str,nonce:str,token:u64,phase:str,digest:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Ack {body:AckBody,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BuildBody {domain:str,sender:str,recipient:str,nonce:str,claim:vloodx.chunks.ConstructionClaim,lease:vloodx.chunks.ConstructionLeaseEvent}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BuildPacket {body:BuildBody,signature:str}
+@derive(std.Json)
+priv struct PortableDisk {proof:vloodx.chunks.PortableProof,build:Option<BuildPacket>=.None,digest:str}
+@derive(std.Json)
+priv struct Receipt {role:str,token:u64,material:u8,source_reserved:u64,destination_before:u64,destination_after:u64,active:u64,digest:str,replay_rejected:bool,durable:bool,own_seed_private:bool}
+priv fn atomic(path:str,text:str)->bool needs {std.sys.Fs} {
+    let temp="$path.stage";let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp),.CreateNew,384)?} catch {std.sys.IoError{..}=>return false}
+    let ok=try {defer std.sys.Fs.close(move fd) ?? ();std.sys.Fs.write_all(fd,std.bytes.of_str(text))?;std.sys.Fs.sync(fd,.Stable)?;true} catch {std.sys.IoError{..}=>false}
+    if !ok {std.sys.Fs.remove(temp) ?? ();return false}
+    try {std.sys.Fs.rename(temp,path)?;std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?;true} catch {std.sys.IoError{..}=>false}
+}
+priv fn send_text(fd:std.os.Fd,text:str)->bool needs {std.sys.Net} {
+    let p=std.bytes.of_str(text);if p.len()==0 || p.len()>32768 {return false}
+    let h=std.bytes.Bytes.with_capacity(8);h.push_u64_le(p.len());let raw=std.bytes.Bytes.into_vec(move h);write(fd,raw.view_of()) && write(fd,p)
+}
+priv fn recv_text(fd:std.os.Fd)->Option<str> needs {std.sys.Net,std.tasks.Tasks} {
+    let .Some(h)=recv_exact_for(fd,8,5000000000) else {return .None};let n=scalar(h.view_of(),0)
+    if n==0 || n>32768 {return .None};let .Some(raw)=recv_exact_for(fd,n,5000000000) else {return .None}
+    let .Ok(t)=try std.bytes.to_str_ascii(raw) else {return .None};.Some(move t)
+}
+priv fn handshake(fd:std.os.Fd,seed:[u8;32],source:bool)->Option<(str,str)> needs {std.sys.Net,std.sys.Random,std.tasks.Tasks} {
+    let .Some(n)=random() else {return .None};let me=Hello{actor:std.enc.hex_32(std.crypto.ed25519_public(seed)),nonce:std.enc.hex_32(n)}
+    if !send_text(fd,std.json.encode(me)) {return .None};let .Some(raw)=recv_text(fd) else {return .None};let .Ok(other)=try std.json.decode<Hello>(raw) else {return .None}
+    if other.actor==me.actor || vloodx.chunks.actor_key(other.actor).is_none() || vloodx.chunks.actor_key(other.nonce).is_none() {return .None}
+    let combined=if source {"${me.nonce}|${other.nonce}"}else{"${other.nonce}|${me.nonce}"}
+    .Some((other.actor.clone(),std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(combined)))))
+}
+priv fn sign_ack(seed:[u8;32],other:str,nonce:str,token:u64,phase:str,digest:str)->str {
+    let b=AckBody{domain:"tidefall-portable-ack-v1",sender:std.enc.hex_32(std.crypto.ed25519_public(seed)),recipient:other.clone(),nonce:nonce.clone(),token,phase:phase.clone(),digest:digest.clone()}
+    std.json.encode(Ack{body:b.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(b))})
+}
+priv fn check_ack(raw:str,peer:str,me:str,nonce:str,token:u64,phase:str,digest:str)->bool {
+    let .Ok(a)=try std.json.decode<Ack>(raw) else {return false};let b=a.body
+    b.domain=="tidefall-portable-ack-v1" && b.sender==peer && b.recipient==me && b.nonce==nonce && b.token==token && b.phase==phase && b.digest==digest && vloodx.chunks.actor_verify_signature(peer,std.json.encode(b),a.signature)
+}
+priv fn source(fd:std.os.Fd,grid:vloodx.chunks.EarthGrid,seed:[u8;32],home:str)->u8 needs {std.sys.Net,std.sys.Random,std.sys.Fs,std.tasks.Tasks,std.sys.Stdio} {
+    let .Some((peer,nonce))=handshake(fd,seed,true) else {return 10}
+    let me=std.enc.hex_32(std.crypto.ed25519_public(seed));let .Some(pack)=vloodx.chunks.earth_grid_hash(grid) else {return 11}
+    let a=source_region();let b=dest_region();let ascope="$WORLD|$pack|0|0|10500";let bscope="$WORLD|$pack|16000|0|10500"
+    let .Some(p)=vloodx.chunks.earth_region_new(grid,a) else {return 12}
+    let .Some(root)=vloodx.chunks.earth_collect_plan(p,0,1,2,2) else {return 13}
+    let pose=vloodx.chunks.EarthEventPose{x_mm:1250,y_mm:1750,feet_mm:(root.z.to_i64()+1)*500}
+    let .Some(event)=vloodx.chunks.actor_event_sign(seed,WORLD,pack,a,root,pose) else {return 14}
+    let .Some(trial)=vloodx.chunks.actor_trial(grid,WORLD,pack,a,[me.clone()],[event.clone()]) else {return 15}
+    let .Some(ao)=vloodx.chunks.construction_replay_actor_overlay([],trial,ascope) else {return 16}
+    let .Some(proof)=vloodx.chunks.portable_export_sign(grid,seed,WORLD,pack,a,b,[me.clone()],[event],[],root.id) else {return 17}
+    let ledger=vloodx.chunks.portable_ledger_new()
+    if vloodx.chunks.portable_admit(mut ledger,grid,WORLD,pack,proof)!=.New {return 18}
+    let .Some(remaining)=vloodx.chunks.portable_available(ledger,a,trial,ao,me) else {return 19}
+    if remaining.len()!=0 {return 20}
+    let disk=std.json.encode(PortableDisk{proof:proof.clone(),digest:proof.transfer.body.source_digest.clone()})
+    // Source reservation is durable before any packet leaves the peer.
+    if !atomic("$home/reserved.db",disk) || (std.sys.Fs.read_text("$home/reserved.db") ?? "")!=disk {return 21}
+    let eb=ExportBody{domain:"tidefall-portable-export-v1",sender:me.clone(),recipient:peer.clone(),nonce:nonce.clone(),proof:proof.clone()}
+    let packet=ExportPacket{body:eb.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(eb))}
+    if !send_text(fd,std.json.encode(packet)) {return 22}
+    let .Some(ack)=recv_text(fd) else {return 23}
+    if !check_ack(ack,peer,me,nonce,root.id,"imported",proof.transfer.body.source_digest) {return 24}
+    let .Some(dst)=vloodx.chunks.actor_trial(grid,WORLD,pack,b,[me.clone()],[]) else {return 25}
+    let .Some(bo)=vloodx.chunks.construction_replay_actor_overlay([],dst,bscope) else {return 26}
+    let .Some(imported)=vloodx.chunks.portable_available(ledger,b,dst,bo,me) else {return 27}
+    if imported.len()!=1 || imported[0].id!=root.id {return 28}
+    let .Some(dest)=vloodx.chunks.earth_region_new(grid,b) else {return 29};let .Some(top)=vloodx.chunks.earth_region_top(dest,3,3) else {return 30}
+    let lease=vloodx.chunks.construction_lease_sign(seed,bscope,1,1,1);let leases:Vec<vloodx.chunks.ConstructionLease>=[]
+    if !vloodx.chunks.construction_lease_apply(mut leases,lease,bscope,100) {return 31}
+    let .Some(claim)=vloodx.chunks.construction_plan_overlay(bo,leases,imported.view_of(),seed,bscope,vloodx.chunks.ConstructionCell{x:3,y:3,z:top+1},root.id,1,100) else {return 32}
+    let .Some(o)=vloodx.chunks.portable_overlay(ledger,b,dst,[claim.clone()],bscope) else {return 33};let digest=vloodx.chunks.construction_digest(o)
+    let .Some(after)=vloodx.chunks.portable_available(ledger,b,dst,o,me) else {return 34}
+    if after.len()!=0 || vloodx.chunks.construction_account(o)!=(1u64,0u64,1u64) {return 35}
+    let bb=BuildBody{domain:"tidefall-portable-build-v1",sender:me.clone(),recipient:peer.clone(),nonce:nonce.clone(),claim,lease}
+    let build=BuildPacket{body:bb.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(bb))}
+    let final=std.json.encode(PortableDisk{proof:proof.clone(),build:.Some(build.clone()),digest:digest.clone()})
+    if !atomic("$home/destination.pending",final) || !send_text(fd,std.json.encode(build)) {return 36}
+    let .Some(done)=recv_text(fd) else {return 37};if !check_ack(done,peer,me,nonce,root.id,"spent",digest) {return 38}
+    if !try {std.sys.Fs.rename("$home/destination.pending","$home/destination.db")?;std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(home))?;true} catch {std.sys.IoError{..}=>false} {return 39}
+    if vloodx.chunks.portable_admit(mut ledger,grid,WORLD,pack,proof)!=.Already {return 39}
+    std.sys.Stdio.write_out("${std.json.encode(Receipt{role:"source",token:root.id,material:root.material,source_reserved:0,destination_before:1,destination_after:0,active:1,digest,replay_rejected:true,durable:true,own_seed_private:true})}\n") ?? ();0
+}
+priv fn destination(fd:std.os.Fd,grid:vloodx.chunks.EarthGrid,seed:[u8;32],home:str)->u8 needs {std.sys.Net,std.sys.Random,std.sys.Fs,std.tasks.Tasks,std.sys.Stdio} {
+    let .Some((peer,nonce))=handshake(fd,seed,false) else {return 40};let me=std.enc.hex_32(std.crypto.ed25519_public(seed));let .Some(pack)=vloodx.chunks.earth_grid_hash(grid) else {return 41}
+    let .Some(text)=recv_text(fd) else {return 42};let .Ok(packet)=try std.json.decode<ExportPacket>(text) else {return 43};let e=packet.body;let t=e.proof.transfer.body
+    if e.domain!="tidefall-portable-export-v1" || e.sender!=peer || e.recipient!=me || e.nonce!=nonce || t.owner!=peer || t.source!=source_region() || t.destination!=dest_region() || !vloodx.chunks.actor_verify_signature(peer,std.json.encode(e),packet.signature) {return 44}
+    let ledger=vloodx.chunks.portable_ledger_new()
+    if vloodx.chunks.portable_admit(mut ledger,grid,WORLD,pack,e.proof)!=.New || vloodx.chunks.portable_admit(mut ledger,grid,WORLD,pack,e.proof)!=.Already {return 45}
+    let b=dest_region();let bscope="$WORLD|$pack|16000|0|10500"
+    let .Some(dst)=vloodx.chunks.actor_trial(grid,WORLD,pack,b,[me.clone(),peer.clone()],[]) else {return 46}
+    let .Some(bo)=vloodx.chunks.construction_replay_actor_overlay([],dst,bscope) else {return 47}
+    let .Some(imported)=vloodx.chunks.portable_available(ledger,b,dst,bo,peer) else {return 48};let .Some(not_mine)=vloodx.chunks.portable_available(ledger,b,dst,bo,me) else {return 49}
+    if imported.len()!=1 || not_mine.len()!=0 || imported[0].id!=t.token {return 50}
+    let disk=std.json.encode(PortableDisk{proof:e.proof.clone(),digest:t.source_digest.clone()})
+    if !atomic("$home/imported.db",disk) || !send_text(fd,sign_ack(seed,peer,nonce,t.token,"imported",t.source_digest)) {return 51}
+    let .Some(raw)=recv_text(fd) else {return 52};let .Ok(build)=try std.json.decode<BuildPacket>(raw) else {return 53};let q=build.body
+    if q.domain!="tidefall-portable-build-v1" || q.sender!=peer || q.recipient!=me || q.nonce!=nonce || !vloodx.chunks.actor_verify_signature(peer,std.json.encode(q),build.signature) ||
+       vloodx.chunks.construction_claim_actor(q.claim)!=peer || vloodx.chunks.construction_claim_token(q.claim)!=t.token {return 54}
+    let .Some(dest)=vloodx.chunks.earth_region_new(grid,b) else {return 55};let .Some(top)=vloodx.chunks.earth_region_top(dest,3,3) else {return 56}
+    if vloodx.chunks.construction_claim_cell(q.claim)!=(vloodx.chunks.ConstructionCell{x:3,y:3,z:top+1}) {return 57}
+    let leases:Vec<vloodx.chunks.ConstructionLease>=[];if !vloodx.chunks.construction_lease_apply(mut leases,q.lease,bscope,100) {return 58}
+    let .Some(o)=vloodx.chunks.portable_overlay(ledger,b,dst,[q.claim.clone()],bscope) else {return 59}
+    let .Some(replay)=vloodx.chunks.portable_overlay(ledger,b,dst,[q.claim.clone(),q.claim.clone()],bscope) else {return 60};let digest=vloodx.chunks.construction_digest(o)
+    let .Some(after)=vloodx.chunks.portable_available(ledger,b,dst,o,peer) else {return 61}
+    if after.len()!=0 || digest!=vloodx.chunks.construction_digest(replay) || vloodx.chunks.construction_active(o,leases,100).len()!=1 || vloodx.chunks.construction_account(o)!=(1u64,0u64,1u64) {return 62}
+    let final=std.json.encode(PortableDisk{proof:e.proof.clone(),build:.Some(build.clone()),digest:digest.clone()})
+    if !atomic("$home/destination.db",final) || !send_text(fd,sign_ack(seed,peer,nonce,t.token,"spent",digest)) {return 63}
+    std.sys.Stdio.write_out("${std.json.encode(Receipt{role:"destination",token:t.token,material:t.material,source_reserved:0,destination_before:1,destination_after:0,active:1,digest,replay_rejected:true,durable:true,own_seed_private:true})}\n") ?? ();0
+}
+priv fn run()->u8 needs {std.sys.Net,std.sys.Random,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.tasks.Tasks} {
+    let role=std.sys.Env.var("TIDEFALL_PORTABLE_ROLE") ?? "";let home=std.sys.Env.var("TIDEFALL_PORTABLE_HOME") ?? ""
+    if home=="" || (role!="source" && role!="destination") {return 1}
+    let .Some(seed)=random() else {return 2};if !atomic("$home/identity",std.enc.hex_32(seed)) {return 3}
+    let .Some(grid)=vloodx.chunks.earth_grid_load(std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? "") else {return 4}
+    try {
+        let addr=std.sys.SocketAddr.localhost(40710)
+        if role=="destination" {
+            let l=std.sys.Net.listen(addr,std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move l);std.sys.Net.set_nonblocking(l,true)?
+            std.sys.Stdio.write_out("ready\n")?
+            let .Some(fd)=accept_until(l,std.perf.now_ns()+10000000000) else {return 5};defer std.sys.Net.close_quiet(move fd);std.sys.Net.set_nonblocking(fd,true)?
+            destination(fd,grid,seed,home)
+        }else{
+            let fd=std.sys.Net.connect(addr,.Some(std.os.Timespec{sec:1,nsec:0}))?;defer std.sys.Net.close_quiet(move fd);std.sys.Net.set_nonblocking(fd,true)?
+            source(fd,grid,seed,home)
+        }
+    } catch {std.sys.IoError{..}=>6}
+}
+pub fn main()->u8 needs {std.sys.Net,std.sys.Random,std.sys.Fs,std.sys.Env,std.sys.Stdio} {provide {std.tasks.PoolTasks} {run()}}

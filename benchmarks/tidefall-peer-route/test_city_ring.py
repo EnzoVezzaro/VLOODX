@@ -23,6 +23,14 @@ def pctl(a,p):return sorted(a)[min(len(a)-1,int((len(a)-1)*p+.999999))]
 rss_budget=int(os.environ.get('TIDEFALL_CITY_RSS_BUDGET_KIB',48*1024))
 for count in counts:
     res=resources();reserve=max(512*1024,int(res['available_kib']*.1));need=count*rss_budget+reserve
+    # A recently exited stage can leave memory reclaim in flight. Recheck
+    # an almost-sufficient host for at most 30 seconds; never lower the
+    # measured 25% per-client margin or the independent reserve.
+    checks=0
+    while 0<need-res['available_kib']<=128*1024 and checks<15:
+        time.sleep(2);checks+=1
+        res=resources();reserve=max(512*1024,int(res['available_kib']*.1));need=count*rss_budget+reserve
+    res['near_gate_rechecks']=checks
     if res['available_kib']<need or 0<=res['fd_soft']<count+64 or (res['cgroup_pid_available'] is not None and res['cgroup_pid_available']<count*3+32):
         print(json.dumps({'count':count,'resource_gate':'refused','rss_budget_kib_per_client':rss_budget,'needed_kib':need,'resources':res}),flush=True);sys.exit(2)
     groups=(count+15)//16;size=[count//groups+(i<count%groups) for i in range(groups)];assert min(size)>=3 and max(size)<=16

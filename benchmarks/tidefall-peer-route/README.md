@@ -79,3 +79,31 @@ uses ngtcp2/OpenSSL through a C shim. Neither should be described as a
 qualified all-Blood public gameplay transport merely because a loopback test
 passes. Retain engine/game/ledger code in Blood, review the secure transport
 boundary explicitly, and use no bespoke cryptography.
+
+### 500-client measured milestone
+
+The subsequent exact native run
+[c0c8d4e, job 165141094541](https://github.com/EnzoVezzaro/vloodx/actions/runs/53324644956/job/165141094541)
+completed **all seven required stages**, including 384, 448, and 500.
+The final stage held 500 independent processes alive across 32 contiguous
+region charts. Each received the same certified construction and physical
+history as the other members of its region, with independent persistent
+identity and DB. No disconnections; 31 adjacent-region edges (62 directed
+link observations), 969 neighbor-event observations, 4,246,990 neighboring
+bytes. Final wall time 32.90 s; sampled aggregate RSS 12,782,264 KiB,
+PSS 10,591,617 KiB (10.10 GiB), private 10,587,576 KiB.
+P50 0.231 ms, p95 245.425 ms, p99 606.679 ms of the native local exchange
+rounds on a four-logical-CPU runner; this is not gameplay latency measured
+across the Internet. Three selected clients rendered real frames; all 500
+executed native game simulation. The resource guard retained its 25% measured
+margin and 10%/512 MiB reserve; no forced override.
+
+A separate same-build actual two-client qualification exercised the
+desktop automatic region worker, native gameplay and renderer under loopback
+with independent identities and local durable saves. Both clients discovered
+the shared chart automatically, had three direct contacts, two accepted
+construction events/claims, matching physical and overlay digests, and
+29,403 changed remote-avatar pixels. Bootstrap traffic was 3,880 address-only
+bytes (no world data); neither the AppKit UI nor public Internet/NAT has been
+qualified by this headless test. These are meaningful component milestones,
+not evidence of a complete city or production Internet multiplayer release.

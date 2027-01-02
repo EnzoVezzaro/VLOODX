@@ -1,0 +1,58 @@
+namespace tidefall_quic_native
+pub shareable extern service IceNative {
+ priv fn init(controlling:u32)->Option<std.ffi.MutPtr<u8>> = "tf_ice_new"
+ priv fn free(p:std.ffi.MutPtr<u8>) = "tf_ice_free"
+ priv fn offer(p:std.ffi.MutPtr<u8>,mut out:[u8])->i32 = "tf_ice_offer"
+ priv fn accept(p:std.ffi.MutPtr<u8>,data:[u8])->i32 = "tf_ice_accept"
+ priv fn pump(p:std.ffi.MutPtr<u8>)->i32 = "tf_ice_pump"
+ priv fn local(p:std.ffi.MutPtr<u8>)->u32 = "tf_ice_local"
+ priv fn remote(p:std.ffi.MutPtr<u8>)->u32 = "tf_ice_remote"
+ priv fn send(p:std.ffi.MutPtr<u8>,data:[u8])->i32 = "tf_ice_send"
+ priv fn recv(p:std.ffi.MutPtr<u8>,mut out:[u8])->i32 = "tf_ice_recv"
+}
+pub linear struct IcePort {ptr:std.ffi.MutPtr<u8>}
+pub fn IcePort.close(move p:IcePort) needs {IceNative} {let IcePort{ptr}=move p;IceNative.free(ptr)}
+pub fn ice_error()->quic.Error {quic.Error.IoError{detail:"ICE port failed or nominated socket changed"}}
+pub fn IcePort.open(controlling:bool)->IcePort needs {IceNative} fails {quic.Error} {
+ let .Some(ptr)=IceNative.init(if controlling{1u32}else{0u32}) else {fail ice_error()};IcePort{ptr}
+}
+pub fn IcePort.local_offer(p:IcePort)->str needs {IceNative} fails {quic.Error} {
+ let buf=std.bytes.Bytes.zeroed(4096);let n=IceNative.offer(p.ptr,mut buf.slice_mut(0,4096));if n<=0 {fail ice_error()}
+ let .Ok(s)=try std.bytes.to_str_ascii(buf.view_of()[0..n.to_u64()]) else {fail ice_error()};s
+}
+pub fn IcePort.ready(p:IcePort,home:str)->bool needs {IceNative,std.sys.Clock,std.sys.Fs} fails {quic.Error} {
+ let until=std.sys.Clock.now()+5000000000u64
+ while std.sys.Clock.now()<until {
+  let raw=std.sys.Fs.read_text("$home/remote.offer") ?? ""
+  if raw!="" {
+   if IceNative.accept(p.ptr,std.bytes.of_str(raw))!=0 {fail ice_error()};break
+  }
+  std.time.sleep(std.time.millis(2))
+ }
+ while std.sys.Clock.now()<until {
+  let status=IceNative.pump(p.ptr);if status<0 {fail ice_error()};if status==1 {return true}
+  std.time.sleep(std.time.millis(2))
+ }
+ false
+}
+pub fn IcePort.local_addr(p:IcePort)->std.sys.SocketAddr needs {IceNative} {std.sys.SocketAddr.localhost(IceNative.local(p.ptr).to_u16())}
+pub fn IcePort.remote_addr(p:IcePort)->std.sys.SocketAddr needs {IceNative} {std.sys.SocketAddr.localhost(IceNative.remote(p.ptr).to_u16())}
+pub fn IcePort.receive(p:IcePort,mut buf:std.bytes.Bytes)->u64 needs {IceNative} fails {quic.Error} {
+ if IceNative.pump(p.ptr)!=1 {fail ice_error()};let n=IceNative.recv(p.ptr,mut buf.slice_mut(0,2048));if n<0 {fail ice_error()};n.to_u64()
+}
+pub fn IcePort.flush(p:IcePort,mut c:quic.Connection) needs {IceNative,quic.Native,std.sys.Clock} fails {quic.Error} {
+ if IceNative.pump(p.ptr)!=1 {fail ice_error()}
+ let out=std.bytes.Bytes.new();for _ in 0..32 {out.clear();let n=c.write_packet(mut out,std.sys.Clock.now())?;if n==0 {break};if IceNative.send(p.ptr,out.view_of())!=n.to_i32(){fail ice_error()}}
+}
+pub fn IcePort.drive(p:IcePort,mut c:quic.Connection) needs {IceNative,quic.Native,std.sys.Clock} fails {quic.Error} {
+ let b=std.bytes.Bytes.zeroed(2048);for _ in 0..32 {let n=p.receive(mut b)?;if n==0{break};c.read_packet(b.view_of()[0..n],p.local_addr(),p.remote_addr(),std.sys.Clock.now())?}
+ let now=std.sys.Clock.now();if c.next_expiry_ns() is .Some(e) {if e<=now {c.handle_expiry(now)?}}
+ p.flush(mut c)?;std.time.sleep(std.time.millis(1))
+}
+pub fn IcePort.handshake(p:IcePort,mut c:quic.Connection) needs {IceNative,quic.Native,std.sys.Clock} fails {quic.Error} {
+ let deadline=std.sys.Clock.now()+3000000000u64
+ while !c.is_handshake_completed() && std.sys.Clock.now()<deadline {p.drive(mut c)?}
+ if !c.is_handshake_completed() {fail quic.Error.Timeout}
+}
+pub fn IcePort.local_port(p:IcePort)->u16 needs {IceNative} {IceNative.local(p.ptr).to_u16()}
+pub fn IcePort.remote_port(p:IcePort)->u16 needs {IceNative} {IceNative.remote(p.ptr).to_u16()}
