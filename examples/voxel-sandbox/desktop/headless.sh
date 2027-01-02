@@ -93,6 +93,7 @@ sed -n '/^priv fn shortcut(/,$p' src/main.blood >> "$stage/desktop/src/main.bloo
 cd "$stage"
 export BLOOD_JOBS=${BLOOD_JOBS:-2}
 "$blood" check isles
+if [ "${TIDEFALL_EARTH_DISTRICT:-0}" = 1 ]; then "$blood" test vloodx --engine native -k "Showcase" --timeout 120; fi
 "$blood" test isles tidefall --engine native --timeout 120
 "$blood" build isles.main --release --opt 3 -o "$out/tidefall-replay"
 cd "$out"
