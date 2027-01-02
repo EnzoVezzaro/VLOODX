@@ -22,7 +22,10 @@ done
 for f in agents auto_earth game_construction earth_discovery companion companion_qa brand frontier hud interface island items light navigation play play_tests peer_avatar peer_transport peer_game peer_live peer_ui peer_save_worker save spring_title viewport wordmark; do
   cp "src/$f.blood" "$stage/desktop/src/"
 done
-if [ "${TIDEFALL_AUTO_EARTH:-0}" = 1 ]; then
+if [ "${TIDEFALL_TALL_SIGNED_SLAB:-0}" = 1 ]; then
+  cp headless/tall_signed_region.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_AUTO_EARTH:-0}" = 1 ]; then
   cp headless/auto_earth_qualification.blood "$stage/desktop/src/main.blood"
   sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
 elif [ "${TIDEFALL_CONSTRUCTION_MESH:-0}" = 1 ]; then
@@ -109,7 +112,7 @@ fi
 "$blood" test isles tidefall --engine native --timeout 120
 "$blood" build isles.main --release --opt 3 -o "$out/tidefall-replay"
 cd "$out"
-if [ "${TIDEFALL_AUTO_EARTH:-0}" != 1 ] && [ "${TIDEFALL_CONSTRUCTION_MESH:-0}" != 1 ] && [ "${TIDEFALL_CONSTRUCTION_DIRECT:-0}" != 1 ] && [ "${TIDEFALL_EARTH_COOP:-0}" != 1 ] && [ "${TIDEFALL_EARTH_LIVE:-0}" != 1 ] && [ "${TIDEFALL_EARTH_DISCOVERY:-0}" != 1 ]; then
+if [ "${TIDEFALL_TALL_SIGNED_SLAB:-0}" != 1 ] && [ "${TIDEFALL_AUTO_EARTH:-0}" != 1 ] && [ "${TIDEFALL_CONSTRUCTION_MESH:-0}" != 1 ] && [ "${TIDEFALL_CONSTRUCTION_DIRECT:-0}" != 1 ] && [ "${TIDEFALL_EARTH_COOP:-0}" != 1 ] && [ "${TIDEFALL_EARTH_LIVE:-0}" != 1 ] && [ "${TIDEFALL_EARTH_DISCOVERY:-0}" != 1 ]; then
   if [ "${TIDEFALL_EARTH_IMPORT:-0}" = 1 ] && [ "$(uname -s)" = Linux ] && [ -x /usr/bin/time ]; then
     /usr/bin/time -f 'IMPORT max_rss_kib=%M' ./tidefall-replay 2>&1 | tee replay.log
   else

@@ -19,6 +19,7 @@ priv struct ConstructionDeparture {body:ConstructionDepartureBody,signature:str}
 priv struct ConstructionSession {key:str,nonce:str,high:u64,old:Vec<str>=[],closed:bool=false }
 priv struct GameConstruction {
     seed:[u8;32],key:str,world:str,pack:str,scope_id:str,address:vloodx.chunks.EarthRegionAddress,ox:u64,oy:u64,
+    district:Option<vloodx.chunks.EarthDistrictVerified>=.None,
     members:Vec<str>,lease_events:Vec<vloodx.chunks.ConstructionLeaseEvent>,
     events:Vec<vloodx.chunks.ActorSignedEvent>=[],tokens:Vec<vloodx.chunks.ActorHeld>=[],
     pending:Option<vloodx.chunks.EarthTransfer>=.None,
@@ -27,19 +28,27 @@ priv struct GameConstruction {
     now:u64,claim_seq:u64=0,contacts:Vec<ConstructionContact>=[],remote_bodies:Vec<ConstructionPeerPose>=[],sessions:Vec<ConstructionSession>=[],origins:Vec<ConstructionContact>=[],clock_live:bool=false,last_local_beat:u64=0,handoff:Option<vloodx.chunks.EarthRegionAddress>=.None,parked:Vec<ConstructionParked>=[],departures:Vec<ConstructionDeparture>=[],portable:vloodx.chunks.PortableLedger,proofs:Vec<vloodx.chunks.PortableProof>=[]
 }
 priv fn construction_begin(mut g:Game,seed:[u8;32],a:vloodx.chunks.EarthRegionAddress,now:u64)->bool {
+    construction_begin_scoped(mut g,seed,a,now,.None)
+}
+priv fn construction_begin_district(mut g:Game,seed:[u8;32],a:vloodx.chunks.EarthRegionAddress,now:u64,move v:vloodx.chunks.EarthDistrictVerified)->bool {
+    construction_begin_scoped(mut g,seed,a,now,.Some(move v))
+}
+priv fn construction_begin_scoped(mut g:Game,seed:[u8;32],a:vloodx.chunks.EarthRegionAddress,now:u64,move district:Option<vloodx.chunks.EarthDistrictVerified>)->bool {
     if g.construction.is_some() || g.peer_local.is_some() || g.companion.is_some() || g.life.weather!=0 ||
        vloodx.chunks.seeded_liquid_patch_present(g.wild.session) {return false}
     for n in g.stock {if n!=0 {return false}}
     let .Some(pack)=vloodx.chunks.seeded_earth_grid_hash(g.wild.session) else {return false}
-    let .Some((ox,oy))=vloodx.chunks.seeded_earth_region_offset(g.wild.session,a) else {return false}
-    let world="tidefall-earth-construction-preview-v1"
+    let offset=if district is .Some(v) {vloodx.chunks.earth_district_slab_offset(v,g.wild.session,a)}else{vloodx.chunks.seeded_earth_region_offset(g.wild.session,a)}
+    let .Some((ox,oy))=offset else {return false}
+    let world=if district is .Some(v) {vloodx.chunks.earth_district_slab_scope(v)}else{"tidefall-earth-construction-preview-v1"}
+    if district is .Some(v) {if !vloodx.chunks.earth_district_slab_commit(v,mut g.wild.session,a,[std.enc.hex_32(std.crypto.ed25519_public(seed))],[],[],[g.wild.body]) {return false}}
     let scope_id="$world|$pack|${a.east_mm}|${a.north_mm}|${a.base_height_mm}"
     let key=std.enc.hex_32(std.crypto.ed25519_public(seed))
     let leases:Vec<vloodx.chunks.ConstructionLease>=[]
     let join=vloodx.chunks.construction_lease_sign(seed,scope_id,1,1,1)
     if !vloodx.chunks.construction_lease_apply(mut leases,join,scope_id,now) {return false}
     let .Some(o)=vloodx.chunks.construction_replay_overlay([],[],scope_id) else {return false}
-    g.construction=.Some(GameConstruction{seed,key:key.clone(),world,pack,scope_id,address:a,ox,oy,members:[key.clone()],lease_events:[join],leases:move leases,overlay:move o,now,portable:vloodx.chunks.portable_ledger_new()})
+    g.construction=.Some(GameConstruction{seed,key:key.clone(),world,pack,scope_id,address:a,ox,oy,district:move district,members:[key.clone()],lease_events:[join],leases:move leases,overlay:move o,now,portable:vloodx.chunks.portable_ledger_new()})
     true
 }
 priv fn construction_refresh(mut s:GameConstruction,now:u64) {
@@ -88,6 +97,9 @@ priv fn construction_center_block(s:GameConstruction,v:vloodx.voxel.PerspectiveV
     }
     false
 }
+priv fn construction_material(s:GameConstruction,m:u8)->bool {
+    if s.district.is_some() {vloodx.chunks.earth_district_slab_material(m)}else{m==1 || m==8}
+}
 priv fn construction_mine(mut g:Game,mut s:GameConstruction)->bool {
     let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
     if construction_center_block(s,camera(g),h.depth_m) {notify(mut g,"ACTIVE CONSTRUCTION");return false}
@@ -96,7 +108,7 @@ priv fn construction_mine(mut g:Game,mut s:GameConstruction)->bool {
         if h.id>=vloodx.chunks.FRAGMENT_BASE && peer_root(g,h.id)==p.id {return physical_edit(mut g,false)}
         notify(mut g,"COLLECT ROOT FIRST");return false
     }
-    if h.id>=vloodx.chunks.FRAGMENT_BASE || h.z==0 || h.z>=63 || (h.material!=1 && h.material!=8) ||
+    if h.id>=vloodx.chunks.FRAGMENT_BASE || h.z==0 || h.z>=63 || !construction_material(s,h.material) ||
        h.x<s.ox || h.y<s.oy || h.x>=s.ox+32 || h.y>=s.oy+32 {return false}
     let .Some(cell)=vloodx.chunks.seeded_session_get(g.wild.session,h.x,h.y,h.z) else {return false}
     let .Some(above)=vloodx.chunks.seeded_session_get(g.wild.session,h.x,h.y,h.z+1) else {return false}
@@ -131,6 +143,9 @@ priv fn construction_stock(ledger:vloodx.chunks.PortableLedger,address:vloodx.ch
     let out:[u32;14]=[0;14];for t in tokens {out[t.material.to_u64()]+=1}
     if !valid_stock(out,MERGED_BAG_LIMIT) {return .None};.Some(out)
 }
+priv fn construction_trial_scoped(s:GameConstruction,grid:vloodx.chunks.EarthGrid,members:[str],events:[vloodx.chunks.ActorSignedEvent])->Option<vloodx.chunks.ActorTrial> {
+    if s.district is .Some(v) {vloodx.chunks.earth_district_slab_trial(v,s.address,members,events)}else{vloodx.chunks.actor_trial(grid,s.world,s.pack,s.address,members,events)}
+}
 priv fn construction_collect_inner(mut g:Game,mut s:GameConstruction)->bool {
     let .Some(e)=s.pending else {return false}
     let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
@@ -140,7 +155,7 @@ priv fn construction_collect_inner(mut g:Game,mut s:GameConstruction)->bool {
     let .Some(signed)=vloodx.chunks.actor_event_sign(s.seed,s.world,s.pack,s.address,e,pose) else {return false}
     let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
     let events=s.events.clone();events.push(move signed)
-    let .Some(trial)=vloodx.chunks.actor_trial(grid,s.world,s.pack,s.address,s.members.view_of(),events.view_of()) else {return false}
+    let .Some(trial)=construction_trial_scoped(s,grid,s.members.view_of(),events.view_of()) else {return false}
     let accepted=false
     for i in 0..trial.events.len() {
         if trial.events[i].body.actor==s.key && trial.events[i].body.seq==e.seq {accepted=trial.receipts[i];break}
@@ -163,7 +178,7 @@ priv fn construction_place(mut g:Game,mut s:GameConstruction)->bool {
     if s.pending.is_some() {return false}
     let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
     if construction_center_block(s,camera(g),h.depth_m) || h.kind!=1 || h.nz!=1.0 || h.distance_m>6.0 ||
-       h.x<s.ox || h.y<s.oy || h.x>=s.ox+32 || h.y>=s.oy+32 || h.z>=63 || (h.material!=1 && h.material!=8) {return false}
+       h.x<s.ox || h.y<s.oy || h.x>=s.ox+32 || h.y>=s.oy+32 || h.z>=63 || !construction_material(s,h.material) {return false}
     let z=h.z+1
     let .Some(target)=vloodx.chunks.seeded_session_get(g.wild.session,h.x,h.y,z) else {return false}
     if target.material!=0 || body_cell_overlap(g.wild.body,h.x.to_i64(),h.y.to_i64(),z.to_i64()) {return false}
@@ -171,7 +186,7 @@ priv fn construction_place(mut g:Game,mut s:GameConstruction)->bool {
         if vloodx.chunks.construction_actor_active(s.leases,peer.key,s.now) && body_cell_overlap(peer.body,h.x.to_i64(),h.y.to_i64(),z.to_i64()) {return false}
     }
     let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
-    let .Some(trial)=vloodx.chunks.actor_trial(grid,s.world,s.pack,s.address,s.members.view_of(),s.events.view_of()) else {return false}
+    let .Some(trial)=construction_trial_scoped(s,grid,s.members.view_of(),s.events.view_of()) else {return false}
     let .Some(tokens)=vloodx.chunks.portable_tokens(s.portable,s.address,trial) else {return false}
     let m=material(g.slot).to_u8();let token=0u64
     for held in tokens {
@@ -181,6 +196,7 @@ priv fn construction_place(mut g:Game,mut s:GameConstruction)->bool {
     let cell=vloodx.chunks.ConstructionCell{x:h.x-s.ox,y:h.y-s.oy,z}
     let .Some(claim)=vloodx.chunks.construction_plan_overlay(s.overlay,s.leases,tokens.view_of(),s.seed,s.scope_id,cell,token,s.claim_seq+1,s.now) else {return false}
     let claims=s.claims.clone();claims.push(move claim)
+    if s.district.is_some() && !vloodx.chunks.earth_district_slab_claims_clear(trial,claims.view_of()) {return false}
     let .Some(o)=construction_portable_overlay(s.portable,s.proofs.view_of(),s.address,trial,claims.view_of(),s.scope_id) else {return false}
     if vloodx.chunks.construction_overlay_owner(o,s.leases,cell,s.now)!=s.key {return false}
     let next=g.stock
@@ -317,6 +333,7 @@ priv fn construction_receive_parked(mut g:Game,c:ConstructionContact,sender:str,
 }
 priv fn construction_receive_inner(mut g:Game,mut s:GameConstruction,c:ConstructionContact,sender:str,nonce:str,round:u64,now:u64,parked:bool)->bool {
     let b=c.body
+    if s.district.is_some() && (parked || b.portable.len()!=0) {return false}
     if s.pending.is_some() || round==0 || vloodx.chunks.actor_key(nonce).is_none() || b.domain!=(if parked {"tidefall-construction-parked-v1"}else{"tidefall-construction-direct-v1"}) || b.world!=s.world || b.pack!=s.pack ||
        b.address!=s.address || b.sender!=sender || b.sender==s.key || b.recipient!=s.key || b.nonce!=nonce || b.round!=round ||
        b.events.len()>64 || b.claims.len()>64 || b.leases.len()>64 || b.portable.len()>64 || std.bytes.of_str(b.chat).len()>160 ||
@@ -346,7 +363,7 @@ priv fn construction_receive_inner(mut g:Game,mut s:GameConstruction,c:Construct
     let events=s.events.clone()
     for e in b.events {if e.body.actor!=sender {return false};events.push(e.clone())}
     let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
-    let .Some(trial)=vloodx.chunks.actor_trial(grid,s.world,s.pack,s.address,members.view_of(),events.view_of()) else {return false}
+    let .Some(trial)=construction_trial_scoped(s,grid,members.view_of(),events.view_of()) else {return false}
     let claims=s.claims.clone()
     for q in b.claims {
         if vloodx.chunks.construction_claim_actor(q)!=sender {return false}
@@ -355,6 +372,7 @@ priv fn construction_receive_inner(mut g:Game,mut s:GameConstruction,c:Construct
     }
     let portable=s.portable.clone();let proofs=s.proofs.clone()
     if !construction_portable_admit(mut portable,mut proofs,grid,s.world,s.pack,s.address,b.portable.view_of(),sender) {return false}
+    if s.district.is_some() && !vloodx.chunks.earth_district_slab_claims_clear(trial,claims.view_of()) {return false}
     let .Some(overlay)=construction_portable_overlay(portable,proofs.view_of(),s.address,trial,claims.view_of(),s.scope_id) else {return false}
     let leases=s.leases.clone();let journal=s.lease_events.clone()
     for e in b.leases {
@@ -387,7 +405,8 @@ priv fn construction_receive_inner(mut g:Game,mut s:GameConstruction,c:Construct
         }
     }
     let .Some(next)=construction_stock(portable,s.address,trial,overlay,s.key) else {return false}
-    if !vloodx.chunks.actor_trial_commit(mut g.wild.session,s.address,s.world,s.pack,members.view_of(),s.events.view_of(),trial.events.view_of(),players.view_of()) {return false}
+    let committed=if s.district is .Some(v) {vloodx.chunks.earth_district_slab_commit(v,mut g.wild.session,s.address,members.view_of(),s.events.view_of(),trial.events.view_of(),players.view_of())}else{vloodx.chunks.actor_trial_commit(mut g.wild.session,s.address,s.world,s.pack,members.view_of(),s.events.view_of(),trial.events.view_of(),players.view_of())}
+    if !committed {return false}
     s.members=move members;s.events=trial.events.clone();s.tokens=trial.held.clone();s.claims=move claims;s.overlay=move overlay;s.leases=move leases;s.lease_events=move journal;s.active=move active;s.now=now;s.sessions=move sessions;s.remote_bodies=move peers;s.portable=move portable;s.proofs=move proofs
     let archive:Vec<ConstructionContact>=[];let start=if s.contacts.len()>=256 {1u64}else{0u64}
     for i in start..s.contacts.len() {archive.push(s.contacts[i].clone())};archive.push(c.clone());s.contacts=move archive
@@ -430,7 +449,7 @@ priv fn construction_identity(path:str)->Option<[u8;32]> needs {std.sys.Random,s
 priv fn construction_store(mut g:Game,path:str)->bool needs {std.sys.Fs} {
     let .Some(s)=move g.construction else {g.construction=.None;return false}
     g.construction=.None
-    let trail=encode_game(g)
+    let trail=if s.district.is_some() {Option<str>.None}else{encode_game(g)}
     g.construction=.Some(move s)
     let .Some(t)=trail else {return false}
     let .Some(state)=g.construction else {return false}
@@ -649,7 +668,7 @@ priv fn construction_admit_origins(mut g:Game,records:[ConstructionContact],run:
     g.construction=.Some(move s);ok
 }
 priv fn construction_admit_origins_inner(mut g:Game,mut s:GameConstruction,records:[ConstructionContact],now:u64)->bool {
-    if s.pending.is_some() || s.origins.len()!=0 || s.proofs.len()!=0 || now<s.now {return false}
+    if s.district.is_some() || s.pending.is_some() || s.origins.len()!=0 || s.proofs.len()!=0 || now<s.now {return false}
     let members:Vec<str>=[];let events:Vec<vloodx.chunks.ActorSignedEvent>=[];let claims:Vec<vloodx.chunks.ConstructionClaim>=[]
     let leases=s.leases.clone();let journal=s.lease_events.clone();let peers:Vec<ConstructionPeerPose>=[];let own=false
     for r in records {
@@ -698,7 +717,7 @@ priv fn construction_adjacent(a:vloodx.chunks.EarthRegionAddress,b:vloodx.chunks
 }
 priv fn construction_prepare_handoff(mut g:Game,dest:vloodx.chunks.EarthRegionAddress,path:str,nonce:str,now:u64)->Option<ConstructionDeparture> needs {std.sys.Fs} {
     let .Some(s)=g.construction else {return .None}
-    if s.pending.is_some() || s.handoff.is_some() || !construction_adjacent(s.address,dest) || s.parked.len()>=16 || vloodx.chunks.actor_key(nonce).is_none() {return .None}
+    if s.district.is_some() || s.pending.is_some() || s.handoff.is_some() || !construction_adjacent(s.address,dest) || s.parked.len()>=16 || vloodx.chunks.actor_key(nonce).is_none() {return .None}
     for p in s.parked {if p.address==dest {return .None}}
     let key=s.key.clone();let seed=s.seed;let scope_id=s.scope_id.clone();let world=s.world.clone();let pack=s.pack.clone();let from=s.address
     let epoch=0u64;let seq=0u64
