@@ -19,4 +19,8 @@ cp main.blood ice.blood signal.blood ice_port.c signal_port.c wan_policy.c wan_p
 printf 'Workspace { toolchain:"0.0.30", members:["quic-game","engine","upstream/pkg/quic","upstream/pkg/tls","upstream/pkg/verify"] }\n' > "$stage/workspace.blood"
 cp "$root/package.lock" "$stage/"
 cd "$stage"
+# Fresh CI workspace: populate the exact official lock without changing it.
+lock_sha=$(sha256sum package.lock | cut -d' ' -f1)
+"${BLOOD:-blood}" pkg fetch
+[ "$(sha256sum package.lock | cut -d' ' -f1)" = "$lock_sha" ]
 "${BLOOD:-blood}" check tidefall_quic_native --offline
