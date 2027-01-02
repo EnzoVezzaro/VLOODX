@@ -1,0 +1,62 @@
+namespace isles
+
+@derive(std.Json)
+priv struct DiscoveryReceipt {nearby:u64,avatar_pixels:u64,pack:str,x_mm:i64,y_mm:i64,remote_x_mm:i64,remote_y_mm:i64,poll_max_ns:u64,poll_p95_ns:u64,save_unchanged:bool,pair_file_present:bool,expired:bool}
+priv fn discovery_replay()->u8 needs {std.sys.Stdio,std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Random,std.tasks.Tasks} {
+    let home=std.sys.Env.var("TIDEFALL_DISCOVERY_HOME") ?? ""
+    let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
+    let output=std.sys.Env.var("TIDEFALL_DISCOVERY_OUTPUT") ?? ""
+    let moving=std.sys.Env.var("TIDEFALL_DISCOVERY_MOVE")==.Some("1")
+    let observe=std.sys.Env.var("TIDEFALL_DISCOVERY_OBSERVE")==.Some("1")
+    let .Some(g)=begin_earth(raw) else {return 1}
+    let network:Option<EarthDiscovery>=.None
+    defer {match move network {.Some(d)=>discovery_close(move d),.None=>()}}
+    let retry=0u64
+    if moving {
+        let keys=[false;128];keys[13]=true
+        for _ in 0..100 {if !tick(mut g,keys,false) {return 2}}
+    }
+    let .Some(before)=encode_game(g) else {return 3}
+    let polls:Vec<u64>=[];let avatar=0u64
+    let .Some(pack)=vloodx.chunks.seeded_earth_grid_hash(g.wild.session) else {return 4}
+    let q=g.wild.body
+    let count=0u64;let rx=0i64;let ry=0i64;let expired=false
+    let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+    let deadline=std.perf.now_ns()+20000000000
+    let found_at=0u64
+    while std.perf.now_ns()<deadline {
+        let start=std.perf.now_ns()
+        let _=discovery_poll(mut network,mut g,home,discovery_setting(home),mut retry)
+        polls.push(std.perf.now_ns()-start)
+        if count==0 && g.discovered_peers.len()>0 {
+            count=g.discovered_peers.len();let p=g.discovered_peers[0]
+            rx=(p.x*1000.0).to_i64();ry=(p.y*1000.0).to_i64()
+            // Re-aim only the camera, not the world or the player.
+            let yaw=g.yaw;let pitch=g.pitch
+            let dx=p.x-q.x;let dy=p.y-q.y;let dz=p.z+1.0-(q.z+1.6)
+            g.yaw=std.f64.atan2(dy,dx);g.pitch=std.f64.atan2(dz,(dx*dx+dy*dy).sqrt())
+            if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"$output.ppm") {return 5}
+            for c in pixels {if c==0xff306f99 || c==0xffd8ac80 {avatar+=1}}
+            panel(mut pixels,4,g.stock,g.slot,focus_slot(g.slot,false,0),256)
+            peer_panel(mut pixels,"OPTIONAL LEGACY EDIT PAIR",false)
+            discovery_panel(mut pixels,true,network.is_some(),count)
+            if !save_frame(pixels,"$output.settings.ppm") {return 10}
+            g.yaw=yaw;g.pitch=pitch
+            if avatar<20 {return 6}
+            found_at=std.perf.now_ns()
+        }
+        if found_at!=0 {
+            if !observe && start>=found_at && start-found_at>2000000000 {break}
+            if observe && g.discovered_peers.len()==0 {expired=true;break}
+        }
+        try {std.tasks.sleep(std.time.millis(20))?} catch {std.tasks.Cancelled{..}=>return 7}
+    }
+    if count!=1 || avatar<20 || (observe && !expired) {return 8}
+    if encode_game(g)!=.Some(before) || g.peer_local.is_some() {return 9}
+    polls.sort()
+    let receipt=DiscoveryReceipt{nearby:count,avatar_pixels:avatar,pack,x_mm:(q.x*1000.0).to_i64(),y_mm:(q.y*1000.0).to_i64(),remote_x_mm:rx,remote_y_mm:ry,poll_max_ns:polls[polls.len()-1],poll_p95_ns:polls[(polls.len()-1)*95/100],save_unchanged:true,pair_file_present:std.sys.Fs.exists("$home/.tidefall-peer-pair.json") ?? true,expired}
+    std.sys.Stdio.write_out("${std.json.encode(receipt)}\n") ?? ();0
+}
+pub fn main()->u8 needs {std.sys.Stdio,std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Random} {
+    provide {std.tasks.PoolTasks} {discovery_replay()}
+}

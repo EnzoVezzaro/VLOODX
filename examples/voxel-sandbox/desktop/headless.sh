@@ -19,10 +19,14 @@ cp -R "$root/src" "$stage/engine/"
 for source in ../controller/src/*.blood; do
   sed '/^@export("tide_/d' "$source" > "$stage/controller/src/${source##*/}"
 done
-for f in agents companion companion_qa brand frontier hud interface island items light navigation play play_tests peer_avatar peer_transport peer_game peer_live peer_ui peer_save_worker save spring_title viewport wordmark; do
+for f in agents earth_discovery companion companion_qa brand frontier hud interface island items light navigation play play_tests peer_avatar peer_transport peer_game peer_live peer_ui peer_save_worker save spring_title viewport wordmark; do
   cp "src/$f.blood" "$stage/desktop/src/"
 done
-if [ "${TIDEFALL_EARTH_LIVE:-0}" = 1 ]; then
+if [ "${TIDEFALL_EARTH_DISCOVERY:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/manhattan/earth-grid.json"
+  cp headless/earth_discovery.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_LIVE:-0}" = 1 ]; then
   export TIDEFALL_EARTH_GRID="$root/data/earth/manhattan/earth-grid.json"
   cp headless/earth_live.blood "$stage/desktop/src/main.blood"
   sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
@@ -62,4 +66,4 @@ export BLOOD_JOBS=${BLOOD_JOBS:-2}
 "$blood" test isles tidefall --engine native --timeout 120
 "$blood" build isles.main --release --opt 3 -o "$out/tidefall-replay"
 cd "$out"
-if [ "${TIDEFALL_EARTH_COOP:-0}" != 1 ] && [ "${TIDEFALL_EARTH_LIVE:-0}" != 1 ]; then ./tidefall-replay | tee replay.log; fi
+if [ "${TIDEFALL_EARTH_COOP:-0}" != 1 ] && [ "${TIDEFALL_EARTH_LIVE:-0}" != 1 ] && [ "${TIDEFALL_EARTH_DISCOVERY:-0}" != 1 ]; then ./tidefall-replay | tee replay.log; fi
