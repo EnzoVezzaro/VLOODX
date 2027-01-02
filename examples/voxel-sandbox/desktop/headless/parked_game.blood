@@ -7,33 +7,47 @@ priv struct ParkedDirectoryHello {key:str,nonce:str}
 priv struct ParkedDirectoryReq {ad:Option<vloodx.chunks.ParkedRouteAd>=.None,query:Option<vloodx.chunks.EarthRouteQuery>=.None}
 @derive(std.Json)
 priv struct ParkedFixtureReceipt {role:str,actor:str,owner:str,route_bytes:u64,scope_east:i64,actual_ticks:u64,active:u64,avatar_absent:bool,durable:bool,rendered:u64,contest_blocked:bool,expired:bool,reconnect_overlap_lost:bool,stock:u32,digest:str}
-priv const PARKED_OWNER_PORT:u16=40820
-priv const PARKED_WITNESS_PORT:u16=40821
-priv const PARKED_DIRECTORY_PORT:u16=40822
-priv const PARKED_REJOIN_PORT:u16=40823
-priv fn parked_directory_request(seed:[u8;32],world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,parked:Vec<vloodx.chunks.EarthRegionAddress>,port:u16,seq:u64,leave:bool,query:bool)->Option<(Vec<vloodx.chunks.ParkedRouteAd>,u64)> needs {std.sys.Net,std.sys.Random,std.tasks.Tasks} {
-    let .Some(fd)=mesh_dial(PARKED_DIRECTORY_PORT) else {return .None};defer std.sys.Net.close_quiet(move fd)
-    let .Some(hello)=ring_read(fd) else {return .None};let .Ok(h)=try std.json.decode<ParkedDirectoryHello>(hello) else {return .None}
+// OS-selected loopback ports are kept bound through accept. Only fixture
+// launcher readiness supplies directory, witness and rejoin endpoints.
+priv fn parked_port(raw:str)->Option<u16> {
+    let bytes=std.bytes.of_str(raw);if bytes.len()==0 || bytes.len()>5 {return .None}
+    let n=0u64;for c in bytes {if c<48 || c>57 {return .None};n=n*10+(c-48).to_u64()}
+    if n<1024 || n>65535 {return .None};.Some(n.to_u16())
+}
+priv fn parked_diag(phase:str,code:i32) needs {std.sys.Stdio} {
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str("parked phase=$phase errno=$code\n")) ?? ()
+}
+priv fn parked_dial(port:u16,phase:str)->Option<std.os.Fd> needs {std.sys.Net,std.sys.Stdio} {
+    try {Option<std.os.Fd>.Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.Some(std.os.Timespec{sec:2,nsec:0}))?)} catch {std.sys.IoError{kind,..}=>{
+        let errno=if kind is .Other{code} {code}else{0i32};parked_diag(phase,errno);.None
+    }}
+}
+priv fn parked_directory_request(seed:[u8;32],world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,parked:Vec<vloodx.chunks.EarthRegionAddress>,directory_port:u16,port:u16,seq:u64,leave:bool,query:bool)->Option<(Vec<vloodx.chunks.ParkedRouteAd>,u64)> needs {std.sys.Net,std.sys.Random,std.tasks.Tasks,std.sys.Stdio} {
+    let .Some(fd)=parked_dial(directory_port,"directory-connect") else {return .None};defer std.sys.Net.close_quiet(move fd)
+    let .Some(hello)=ring_read(fd) else {parked_diag("directory-hello-read",0);return .None};let .Ok(h)=try std.json.decode<ParkedDirectoryHello>(hello) else {parked_diag("directory-hello-decode",0);return .None}
     if vloodx.chunks.actor_key(h.key).is_none() || vloodx.chunks.actor_key(h.nonce).is_none() {return .None}
     let me=std.enc.hex_32(std.crypto.ed25519_public(seed));let rq=if query {
       let .Some(q)=vloodx.chunks.earth_route_query(seed,world,pack,address,h.nonce) else {return .None};ParkedDirectoryReq{query:.Some(q)}
     }else{
       let .Some(ad)=vloodx.chunks.parked_route_sign(seed,world,pack,h.nonce,1,seq,address,parked,port,leave) else {return .None};ParkedDirectoryReq{ad:.Some(ad)}
     }
-    let text=std.json.encode(rq);if !ring_write(fd,text) {return .None};let .Some(reply)=ring_read(fd) else {return .None}
+    let text=std.json.encode(rq);if !ring_write(fd,text) {parked_diag("directory-request-write",0);return .None};let .Some(reply)=ring_read(fd) else {parked_diag("directory-reply-read",0);return .None}
     let bytes=hello.len()+text.len()+reply.len()+24
     if rq.query is .Some(q) {
         let .Ok(r)=try std.json.decode<vloodx.chunks.ParkedRouteReply>(reply) else {return .None}
         let .Some(ads)=vloodx.chunks.parked_route_accept(r,q,h.key) else {return .None};.Some((move ads,bytes))
-    }else{if !handoff_ack_valid(reply,h.key,me,h.nonce,"route-admitted") {return .None};.Some(([],bytes))}
+    }else{if !handoff_ack_valid(reply,h.key,me,h.nonce,"route-admitted") {parked_diag("directory-ack-auth",0);return .None};.Some(([],bytes))}
 }
 priv fn parked_directory_run(mut g:Game,seed:[u8;32],home:str)->u8 needs {std.sys.Net,std.sys.Random,std.sys.Fs,std.sys.Stdio} {
     let .Some(s)=g.construction else {return 200};let table=vloodx.chunks.parked_route_new(s.world,s.pack);let me=s.key.clone();let owner="";let bytes=0u64;let queried=0u64
     if !construction_store(mut g,"$home/local.db") {return 201}
+    let phase="directory-bind"
     try {
-        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(PARKED_DIRECTORY_PORT),std.sys.ListenOptions{backlog:4})?;defer std.sys.Net.close_quiet(move listener)
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:4})?;defer std.sys.Net.close_quiet(move listener)
+        phase="directory-local-port";let port=std.sys.Net.local_port(listener)?;if port<1024 {return 212}
+        phase="directory-listening";std.sys.Stdio.write_out("directory-listening $port\n")?
         for i in 0..5 {
-            let fd=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move fd)
+            phase="directory-accept";let fd=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move fd)
             let .Some(n)=peer_random_key() else {return 202};let nonce=std.enc.hex_32(n);let h=std.json.encode(ParkedDirectoryHello{key:me.clone(),nonce:nonce.clone()});if !ring_write(fd,h) {return 203}
             let .Some(raw)=ring_read(fd) else {return 204};let .Ok(req)=try std.json.decode<ParkedDirectoryReq>(raw) else {return 205}
             let out=""
@@ -50,14 +64,17 @@ priv fn parked_directory_run(mut g:Game,seed:[u8;32],home:str)->u8 needs {std.sy
         }
         if queried!=1 || owner=="" {return 211}
         std.sys.Stdio.write_out("${std.json.encode(ParkedFixtureReceipt{role:"directory",actor:me.clone(),owner,route_bytes:bytes,scope_east:32000,actual_ticks:0,active:0,avatar_absent:true,durable:true,rendered:0,contest_blocked:false,expired:false,reconnect_overlap_lost:false,stock:0,digest:""})}\n")?;0
-    } catch {std.sys.IoError{..}=>212}
+    } catch {std.sys.IoError{kind,..}=>{
+        let errno=if kind is .Other{code} {code}else{0i32};parked_diag(phase,errno);212
+    }}
 }
 priv fn parked_game_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env,std.tasks.Tasks} {
     let role=std.sys.Env.var("TIDEFALL_PARKED_ROLE") ?? "";let home=std.sys.Env.var("TIDEFALL_DIRECT_HOME") ?? "";let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
     if home=="" {return 213};let .Some(seed)=construction_identity("$home/identity") else {return 214};let me=std.enc.hex_32(std.crypto.ed25519_public(seed))
     if role=="reconnect" {
         let .Some(rejoined)=construction_load("$home/region-A.db",seed,4000000000) else {return 31}
-        let .Some(fd)=mesh_dial(PARKED_REJOIN_PORT) else {return 32};defer std.sys.Net.close_quiet(move fd)
+        let .Some(rejoin_port)=parked_port(std.sys.Env.var("TIDEFALL_PARKED_REJOIN_PORT") ?? "") else {return 32}
+        let .Some(fd)=parked_dial(rejoin_port,"rejoin-connect") else {return 32};defer std.sys.Net.close_quiet(move fd)
         if mesh_contact(mut rejoined,fd,1,4,4000000001,seed).is_none() {return 33}
         let .Some(rs)=rejoined.construction else {return 34};if rs.active.len()!=1 || rs.active[0].owner==me || rejoined.stock[8]!=0 {return 35}
         let rejoined_digest=vloodx.chunks.construction_digest(rs.overlay);if !construction_store(mut rejoined,"$home/rejoined.db") {return 36}
@@ -73,12 +90,18 @@ priv fn parked_game_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.
     if !construction_begin(mut g,seed,addr,100) {return 221}
     let .Some(s)=g.construction else {return 222};let world=s.world.clone();let pack=s.pack.clone()
     if role=="directory" {return parked_directory_run(mut g,seed,home)}
+    let .Some(directory_port)=parked_port(std.sys.Env.var("TIDEFALL_PARKED_DIRECTORY_PORT") ?? "") else {return 222}
+    let phase="parked-start"
     try {
       if role=="owner" {
-        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(PARKED_OWNER_PORT),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move listener)
+        phase="owner-bind";let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move listener)
+        phase="owner-local-port";let owner_port=std.sys.Net.local_port(listener)?;if owner_port<1024 || owner_port==directory_port {return 223}
+        phase="owner-listening";std.sys.Stdio.write_out("owner-listening $owner_port\n")?
         if !mesh_play(mut g,patch,ox,oy,x,y) {return 223}
-        let .Some((_,n1))=parked_directory_request(seed,world,pack,a,[],PARKED_OWNER_PORT,1,false,false) else {return 224}
-        let .Some(old)=mesh_dial(PARKED_WITNESS_PORT) else {return 225};defer std.sys.Net.close_quiet(move old)
+        let .Some((_,n1))=parked_directory_request(seed,world,pack,a,[],directory_port,owner_port,1,false,false) else {return 224}
+        let .Some(witness_port)=parked_port(std.sys.Env.var("TIDEFALL_PARKED_WITNESS_PORT") ?? "") else {return 225}
+        if witness_port==directory_port || witness_port==owner_port {return 225}
+        let .Some(old)=parked_dial(witness_port,"owner-witness-connect") else {return 225};defer std.sys.Net.close_quiet(move old)
         if mesh_contact(mut g,old,1,0,200,seed).is_none() {return 226};let .Some(s)=g.construction else {return 227}
         let nonce=s.contacts[0].body.nonce.clone();let witness=s.contacts[0].body.sender.clone()
         let .Some(departure)=construction_prepare_handoff(mut g,b,"$home/region-A.db",nonce,300) else {return 228}
@@ -93,9 +116,9 @@ priv fn parked_game_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.
         if g.wild.body.x<=before || g.wild.body.x<boundary || !construction_finish_handoff(mut g,400) {return 237}
         let .Some(beat)=construction_parked_heartbeat(mut g,a) else {return 238};leases.push(beat)
         if !construction_store(mut g,"$home/region-B.db") {return 239}
-        let .Some((_,n2))=parked_directory_request(seed,world,pack,b,[a],PARKED_OWNER_PORT,2,false,false) else {return 240}
-        std.sys.Stdio.write_out("parked-ready\n")?
-        let fd=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move fd)
+        let .Some((_,n2))=parked_directory_request(seed,world,pack,b,[a],directory_port,owner_port,2,false,false) else {return 240}
+        phase="parked-ready";std.sys.Stdio.write_out("parked-ready $owner_port\n")?
+        phase="owner-newcomer-accept";let fd=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move fd)
         let .Some(n)=peer_random_key() else {return 241};let h=MeshHello{key:me.clone(),nonce:std.enc.hex_32(n)};let .Some(incoming)=mesh_text(fd,0,std.json.encode(h)) else {return 242};let .Ok(other)=try std.json.decode<MeshHello>(incoming) else {return 243}
         if other.key==me || vloodx.chunks.actor_key(other.key).is_none() || vloodx.chunks.actor_key(other.nonce).is_none() {return 244};let session=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${h.nonce}|${other.nonce}")))
         let body=ConstructionContactBody{domain:"tidefall-construction-parked-v1",world:world.clone(),pack:pack.clone(),address:a,sender:me.clone(),recipient:other.key.clone(),nonce:session.clone(),round:1,events:move events,claims:move claims,leases:move leases,pose,chat:""}
@@ -104,20 +127,22 @@ priv fn parked_game_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.
         std.sys.Stdio.write_out("${std.json.encode(ParkedFixtureReceipt{role:role.clone(),actor:me.clone(),owner:me.clone(),route_bytes:n1+n2,scope_east:16000,actual_ticks:g.tick-start,active:1,avatar_absent:true,durable:true,rendered:0,contest_blocked:false,expired:false,reconnect_overlap_lost:false,stock:g.stock[8],digest})}\n")?;return 0
       }
       if role=="witness" {
-        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(PARKED_WITNESS_PORT),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move listener)
-        let .Some((_,n1))=parked_directory_request(seed,world,pack,a,[],PARKED_WITNESS_PORT,1,false,false) else {return 248}
-        let fd=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move fd)
+        phase="witness-bind";let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move listener)
+        phase="witness-local-port";let witness_port=std.sys.Net.local_port(listener)?;if witness_port<1024 || witness_port==directory_port {return 248}
+        let .Some((_,n1))=parked_directory_request(seed,world,pack,a,[],directory_port,witness_port,1,false,false) else {return 248}
+        phase="witness-listening";std.sys.Stdio.write_out("witness-listening $witness_port\n")?
+        phase="witness-owner-accept";let fd=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move fd)
         if mesh_contact(mut g,fd,0,1,200,seed).is_none() {return 249};let .Some(s)=g.construction else {return 250};let owner=s.contacts[0].body.sender.clone();let nonce=s.contacts[0].body.nonce.clone()
         let .Some(text)=ring_read(fd) else {return 251};let .Ok(dep)=try std.json.decode<ConstructionDeparture>(text) else {return 252}
         if !construction_observe_departure(mut g,dep,owner,nonce,300) || g.remote_peer.is_some() || !construction_store(mut g,"$home/region-A.db") {return 253}
-        let .Some((_,n2))=parked_directory_request(seed,world,pack,a,[],PARKED_WITNESS_PORT,2,true,false) else {return 254}
+        let .Some((_,n2))=parked_directory_request(seed,world,pack,a,[],directory_port,witness_port,2,true,false) else {return 254}
         if !ring_write(fd,handoff_ack(seed,owner,nonce,"departure")) {return 255}
         let .Some(s)=g.construction else {return 1};std.sys.Stdio.write_out("${std.json.encode(ParkedFixtureReceipt{role:role.clone(),actor:me.clone(),owner,route_bytes:n1+n2,scope_east:0,actual_ticks:0,active:s.active.len(),avatar_absent:true,durable:true,rendered:0,contest_blocked:false,expired:false,reconnect_overlap_lost:false,stock:g.stock[8],digest:vloodx.chunks.construction_digest(s.overlay)})}\n")?;return 0
       }
       if role!="newcomer" {return 2}
-      let .Some((ads,nb))=parked_directory_request(seed,world,pack,a,[],PARKED_OWNER_PORT,1,false,true) else {return 3}
+      let .Some((ads,nb))=parked_directory_request(seed,world,pack,a,[],directory_port,0,1,false,true) else {return 3}
       if ads.len()!=1 || ads[0].body.current!=b || ads[0].body.parked!=[a] {return 4};let owner=ads[0].body.actor.clone()
-      let .Some(fd)=mesh_dial(ads[0].body.loopback_port) else {return 5};defer std.sys.Net.close_quiet(move fd)
+      let .Some(fd)=parked_dial(ads[0].body.loopback_port,"newcomer-owner-connect") else {return 5};defer std.sys.Net.close_quiet(move fd)
       let .Some(n)=peer_random_key() else {return 6};let h=MeshHello{key:me.clone(),nonce:std.enc.hex_32(n)};let .Some(incoming)=mesh_text(fd,1,std.json.encode(h)) else {return 7};let .Ok(other)=try std.json.decode<MeshHello>(incoming) else {return 8}
       if other.key!=owner || vloodx.chunks.actor_key(other.nonce).is_none() {return 9};let nonce=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${other.nonce}|${h.nonce}")))
       let .Some(text)=ring_read(fd) else {return 10};let .Ok(contact)=try std.json.decode<ConstructionContact>(text) else {return 11}
@@ -143,13 +168,16 @@ priv fn parked_game_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.
       g.yaw=std.f64.atan2(ty,tx);g.pitch=std.f64.atan2(tz,(tx*tx+ty*ty).sqrt());if !edit(mut g,true) || g.stock[e.material.to_u64()]!=0 {return 26}
       let .Some(s)=g.construction else {return 27};if s.active.len()!=1 || s.active[0].owner!=me || s.active[0].cell!=block.cell {return 28}
       if !construction_store(mut g,"$home/contested.db") {return 29}
-      let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(PARKED_REJOIN_PORT),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move listener)
-      std.sys.Stdio.write_out("contest-ready\n")?
-      let rejoin=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move rejoin)
+      phase="rejoin-bind";let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move listener)
+      phase="rejoin-local-port";let rejoin_port=std.sys.Net.local_port(listener)?;if rejoin_port<1024 {return 30}
+      phase="contest-ready";std.sys.Stdio.write_out("contest-ready $rejoin_port\n")?
+      phase="rejoin-accept";let rejoin=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move rejoin)
       if mesh_contact(mut g,rejoin,0,3,4000000001,seed).is_none() {return 37}
       let .Some(final_state)=g.construction else {return 38};if final_state.active.len()!=1 || final_state.active[0].owner!=me || final_state.active[0].cell!=block.cell || !vloodx.chunks.construction_actor_active(final_state.leases,owner,4000000001) || g.stock[e.material.to_u64()]!=0 {return 39}
       let after_digest=vloodx.chunks.construction_digest(final_state.overlay)
       if !construction_store(mut g,"$home/reconciled.db") {return 40}
       std.sys.Stdio.write_out("${std.json.encode(ParkedFixtureReceipt{role:role.clone(),actor:me.clone(),owner,route_bytes:nb,scope_east:0,actual_ticks:0,active:1,avatar_absent:true,durable:true,rendered,contest_blocked:true,expired:true,reconnect_overlap_lost:true,stock:g.stock[e.material.to_u64()],digest:after_digest})}\n")?;0
-    } catch {std.sys.IoError{..}=>30}
+    } catch {std.sys.IoError{kind,..}=>{
+        let errno=if kind is .Other{code} {code}else{0i32};parked_diag(phase,errno);30
+    }}
 }
