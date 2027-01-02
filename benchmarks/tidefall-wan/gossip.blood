@@ -1,0 +1,260 @@
+namespace tidefall_wan
+
+// Direct directed ring: each peer dials one neighboring bootstrap port and
+// accepts one predecessor. No service receives world data; each is a player.
+priv const GOSSIP_BASE:u64=43300
+priv const GOSSIP_MAX:u64=16
+priv fn gossip_u64(s:str)->u64 {try {std.num.parse_u64(s)?} catch {std.Malformed{..}=>0,std.Overflow{..}=>0}}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MemberBody {domain:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,key:str,port:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Member {body:MemberBody,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatBody {domain:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,actor:str,seq:u64,text:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatLine {body:ChatBody,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ActorRecord {member:Member,events:Vec<vloodx.chunks.ActorSignedEvent>,chat:ChatLine}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProofBody {domain:str,nonce:str,recipient:str,member:Member}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Proof {body:ProofBody,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GossipBody {domain:str,nonce:str,round:u64,sender:str,recipient:str,record:ActorRecord}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GossipPacket {body:GossipBody,signature:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ActorDisk {
+    version:u64,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,members:Vec<Member>,events:Vec<vloodx.chunks.ActorSignedEvent>,
+    receipts:Vec<bool>,held:Vec<vloodx.chunks.ActorHeld>,chat:Vec<ChatLine>,checkpoint_b64:str,digest:str,chat_digest:str
+}
+priv struct ActorJob {trial:vloodx.chunks.ActorTrial,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,
+    members:Vec<Member>,chat:Vec<ChatLine>,save:str,generation:u64}
+@derive(std.Json)
+priv struct ActorAck {generation:u64,total:u64,events:u64,accepted:u64,held:u64,digest:str,chat_digest:str}
+@derive(std.Json)
+priv struct GossipReceipt {index:u64,actors:u64,events:u64,accepted:u64,held:u64,total:u64,chat_lines:u64,
+    digest:str,chat_digest:str,direct_links:u64,rounds:u64,bytes_sent:u64,bytes_received:u64,
+    gossip_ns:u64,trial_ns:u64,worker_wait_ns:u64,pending_ticks:u64,local_durable:bool}
+priv fn durable_file(path:str,text:str)->bool needs {std.sys.Fs} {
+    let temp="$path.stage"
+    let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp),.CreateNew,384)?} catch {std.sys.IoError{..}=>return false}
+    let good=try {
+        defer {std.sys.Fs.close(move fd) ?? ()}
+        std.sys.Fs.write_all(fd,std.bytes.of_str(text))?
+        std.sys.Fs.sync(fd,.Stable)?
+        true
+    } catch {std.sys.IoError{..}=>false}
+    if !good {std.sys.Fs.remove(temp) ?? ();return false}
+    try {std.sys.Fs.rename(temp,path)?;std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?;true}
+    catch {std.sys.IoError{..}=>{std.sys.Fs.remove(temp) ?? ();false}}
+}
+priv fn local_seed(path:str)->Option<[u8;32]> needs {std.sys.Random,std.sys.Fs} {
+    if std.sys.Fs.exists(path) ?? true {
+        let raw=std.sys.Fs.read_text(path) ?? "";return vloodx.chunks.actor_key(raw)
+    }
+    let .Some(seed)=random() else {return .None}
+    if !durable_file(path,std.enc.hex_32(seed)) {return .None}
+    .Some(seed)
+}
+priv fn sign_member(seed:[u8;32],world:str,pack:str,a:vloodx.chunks.EarthRegionAddress,port:u64)->Member {
+    let body=MemberBody{domain:"tidefall-actor-membership-v1",world:world.clone(),pack:pack.clone(),address:a,key:std.enc.hex_32(std.crypto.ed25519_public(seed)),port}
+    let signature=vloodx.chunks.actor_signature(seed,std.json.encode(body))
+    Member{body:move body,signature}
+}
+priv fn member_valid(m:Member,world:str,pack:str,a:vloodx.chunks.EarthRegionAddress,count:u64)->bool {
+    m.body.domain=="tidefall-actor-membership-v1" && m.body.world==world && m.body.pack==pack && m.body.address==a &&
+    m.body.port>=GOSSIP_BASE && m.body.port<GOSSIP_BASE+count &&
+    vloodx.chunks.actor_verify_signature(m.body.key,std.json.encode(m.body),m.signature)
+}
+priv fn make_proof(seed:[u8;32],member:Member,challenge:str,recipient:str)->Proof {
+    let body=ProofBody{domain:"tidefall-direct-peer-proof-v1",nonce:challenge.clone(),recipient:recipient.clone(),member:member.clone()}
+    let signature=vloodx.chunks.actor_signature(seed,std.json.encode(body))
+    Proof{body:move body,signature}
+}
+priv fn proof_valid(p:Proof,world:str,pack:str,a:vloodx.chunks.EarthRegionAddress,count:u64,nonce:str,recipient:str,port:u64)->bool {
+    p.body.domain=="tidefall-direct-peer-proof-v1" && p.body.nonce==nonce && p.body.recipient==recipient && p.body.member.body.port==port &&
+    member_valid(p.body.member,world,pack,a,count) && vloodx.chunks.actor_verify_signature(p.body.member.body.key,std.json.encode(p.body),p.signature)
+}
+priv fn gossip_record_valid(r:ActorRecord,world:str,pack:str,a:vloodx.chunks.EarthRegionAddress,count:u64)->bool {
+    if !member_valid(r.member,world,pack,a,count) || r.events.len()!=2 || r.chat.body.domain!="tidefall-region-chat-v1" ||
+       r.chat.body.world!=world || r.chat.body.pack!=pack || r.chat.body.address!=a || r.chat.body.actor!=r.member.body.key ||
+       r.chat.body.seq!=1 || std.bytes.of_str(r.chat.body.text).len()>80 || r.chat.body.text=="" ||
+       !vloodx.chunks.actor_verify_signature(r.chat.body.actor,std.json.encode(r.chat.body),r.chat.signature) {return false}
+    for i in 0..2 {
+        if r.events[i].body.actor!=r.member.body.key || r.events[i].body.seq!=i+1 || !vloodx.chunks.actor_event_verify(r.events[i],world,pack,a) {return false}
+    }
+    true
+}
+priv fn write_text(fd:std.os.Fd,text:str)->bool needs {std.sys.Net} {relay_write(fd,std.bytes.of_str(text))}
+priv fn read_text(fd:std.os.Fd)->Option<str> needs {std.sys.Net,std.tasks.Tasks} {
+    let .Some(raw)=relay_frame(fd) else {return .None}
+    let .Ok(text)=try std.bytes.to_str_ascii(raw) else {return .None}
+    .Some(move text)
+}
+priv fn connect_neighbor(port:u16)->Option<std.os.Fd> needs {std.sys.Net,std.tasks.Tasks} {
+    let deadline=std.perf.now_ns()+10000000000
+    while std.perf.now_ns()<deadline {
+        let conn=try {Option<std.os.Fd>.Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.Some(std.os.Timespec{sec:0,nsec:100000000}))?)} catch {std.sys.IoError{..}=>.None}
+        match move conn {.Some(fd)=>return .Some(move fd),.None=>()}
+        try {std.tasks.sleep(std.time.millis(10))?} catch {std.tasks.Cancelled{..}=>return .None}
+    }
+    .None
+}
+priv fn actor_event(g:vloodx.chunks.EarthRegion,seed:[u8;32],world:str,pack:str,a:vloodx.chunks.EarthRegionAddress,seq:u64,x:u64,y:u64)->Option<vloodx.chunks.ActorSignedEvent> {
+    let .Some(t)=vloodx.chunks.earth_collect_plan(g,0,seq,x,y) else {return .None}
+    let pose=vloodx.chunks.EarthEventPose{x_mm:x.to_i64()*500+250,y_mm:y.to_i64()*500+750,feet_mm:(t.z.to_i64()+1)*500}
+    vloodx.chunks.actor_event_sign(seed,world,pack,a,move t,pose)
+}
+priv fn worker_certify(move job:ActorJob)->Option<ActorAck> needs {std.sys.Fs} {
+    let .Some(state)=vloodx.chunks.actor_certify(move job.trial) else {return .None}
+    let .Some(comp)=vloodx.checkpoint_codec.encode(std.bytes.of_str(state.checkpoint)) else {return .None}
+    let chat_digest=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(job.chat))))
+    let record=ActorDisk{version:1,world:job.world.clone(),pack:job.pack.clone(),address:job.address,members:job.members.clone(),
+        events:state.events.clone(),receipts:state.receipts.clone(),held:state.held.clone(),chat:job.chat.clone(),
+        checkpoint_b64:std.enc.base64_str(comp.view_of(),std.enc.Base64.Standard),digest:state.digest.clone(),chat_digest:chat_digest.clone()}
+    if !durable_file(job.save,std.json.encode(record)) {return .None}
+    let .Ok(back)=try std.json.decode<ActorDisk>(std.sys.Fs.read_text(job.save) ?? "") else {return .None}
+    let .Ok(compressed)=try std.enc.base64_decode_vec(std.bytes.of_str(back.checkpoint_b64),std.enc.Base64.Standard) else {return .None}
+    let .Some(raw)=vloodx.checkpoint_codec.decode(compressed.view_of()) else {return .None}
+    let .Ok(cp)=try std.bytes.to_str_ascii(raw) else {return .None}
+    if cp!=state.checkpoint || back.digest!=state.digest || back.chat_digest!=chat_digest ||
+       std.json.encode(back.events)!=std.json.encode(state.events) || back.held!=state.held || back.receipts!=state.receipts {return .None}
+    let accepted=0u64;for ok in state.receipts {if ok {accepted+=1}}
+    .Some(ActorAck{generation:job.generation,total:state.total,events:state.events.len(),accepted,held:state.held.len(),digest:state.digest.clone(),chat_digest})
+}
+priv fn worker_once(input:std.sync.Channel<ActorJob>,output:std.sync.Channel<str>) needs {std.sys.Fs,std.tasks.Tasks} {
+    let job=try {input.recv()?} catch {std.sync.ChannelClosed{..}=>return}
+    let result=worker_certify(move job)
+    let _=output.send(if result is .Some(r) {std.json.encode(r)}else{""})
+}
+priv fn persist_async(move job:ActorJob)->Option<(ActorAck,u64,u64)> needs {std.sys.Fs,std.tasks.Tasks} {
+    scope(max_concurrency=2) {
+        let input=std.sync.Channel<ActorJob>.new(1)
+        let output=std.sync.Channel<str>.new(1)
+        let generation=job.generation
+        let worker=fork {worker_once(input,output)}
+        let start=std.perf.now_ns()
+        let sent=match input.try_send(move job) {.Ok(())=>true,.Err(_)=>false}
+        input.close()
+        let ticks=0u64;let ack_text=""
+        if sent {
+            let deadline=start+20000000000
+            while std.perf.now_ns()<deadline {
+                match output.try_recv() {
+                    .Ok(r)=>{ack_text=r.clone();break}
+                    .Err(.Closed)=>break,
+                    .Err(.Empty)=>()
+                }
+                ticks+=1
+                try {std.tasks.sleep(std.time.millis(8))?} catch {std.tasks.Cancelled{..}=>break}
+            }
+        }
+        output.close()
+        std.tasks.Task.join_ok(move worker)
+        std.sync.Channel.release(move input);std.sync.Channel.release(move output)
+        let .Ok(r)=try std.json.decode<ActorAck>(ack_text) else {return .None}
+        if r.generation!=generation {return .None}
+        .Some((move r,ticks,std.perf.now_ns()-start))
+    }
+}
+priv fn gossip_peer(index:u64,count:u64,save:str)->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Random,std.sys.Net,std.tasks.Tasks} {
+    if count<3 || count>GOSSIP_MAX || index>=count || save=="" {return 90}
+    let g=vloodx.chunks.actor_square_grid()
+    let .Some(pack)=vloodx.chunks.earth_grid_hash(g) else {return 91}
+    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let world="tidefall-synthetic-square-v1"
+    let .Some(base)=vloodx.chunks.earth_region_new(g,a) else {return 92}
+    let total=vloodx.chunks.seeded_session_stats(base.session).occupied
+    let .Some(seed)=local_seed("$save.identity") else {return 93}
+    let member=sign_member(seed,world,pack,a,GOSSIP_BASE+index);let me=member.body.key.clone()
+    let .Some(first)=actor_event(base,seed,world,pack,a,1,2,2) else {return 94}
+    let .Some(second)=actor_event(base,seed,world,pack,a,2,3+index,3) else {return 95}
+    let chat=ChatBody{domain:"tidefall-region-chat-v1",world:world.clone(),pack:pack.clone(),address:a,actor:me.clone(),seq:1,text:"Hello from synthetic companion $index"}
+    let chat_sig=vloodx.chunks.actor_signature(seed,std.json.encode(chat))
+    let forward=ActorRecord{member:member.clone(),events:[first,second],chat:ChatLine{body:move chat,signature:chat_sig}}
+    let records:Vec<ActorRecord>=[forward.clone()]
+    let next_port=GOSSIP_BASE+(index+1)%count;let prev_port=GOSSIP_BASE+(index+count-1)%count
+    try {
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost((GOSSIP_BASE+index).to_u16()),std.sys.ListenOptions{backlog:1})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener,true)?
+        let .Some(out)=connect_neighbor(next_port.to_u16()) else {return 96}
+        defer std.sys.Net.close_quiet(move out)
+        std.sys.Net.set_nonblocking(out,true)?
+        let .Some(incoming)=accept_until(listener,std.perf.now_ns()+10000000000) else {return 97}
+        defer std.sys.Net.close_quiet(move incoming)
+        let .Some(in_nonce)=random() else {return 98}
+        if !write(incoming,key_bytes(in_nonce).view_of()) {return 99}
+        let .Some(out_nonce_bytes)=recv_exact_for(out,32,10000000000) else {return 100}
+        let out_nonce=std.enc.hex_32(array(out_nonce_bytes.view_of(),0));let in_hex=std.enc.hex_32(in_nonce)
+        let proof=make_proof(seed,member,out_nonce,"")
+        if !write_text(out,std.json.encode(proof)) {return 101}
+        let .Some(raw)=read_text(incoming) else {return 102}
+        let .Ok(prev)=try std.json.decode<Proof>(raw) else {return 103}
+        if !proof_valid(prev,world,pack,a,count,in_hex,"",prev_port) || prev.body.member.body.key==me || proof_valid(prev,world,pack,a,count,"replayed","",prev_port) {return 104}
+        let prev_key=prev.body.member.body.key.clone()
+        if !write_text(incoming,std.json.encode(make_proof(seed,member,in_hex,prev_key))) {return 105}
+        let .Some(next_raw)=read_text(out) else {return 106}
+        let .Ok(next)=try std.json.decode<Proof>(next_raw) else {return 107}
+        if !proof_valid(next,world,pack,a,count,out_nonce,me,next_port) || next.body.member.body.key==me {return 108}
+        let next_key=next.body.member.body.key.clone()
+        let start=std.perf.now_ns();let sent=0u64;let received=0u64
+        for round in 0..count-1 {
+            let body=GossipBody{domain:"tidefall-direct-region-gossip-v1",nonce:out_nonce.clone(),round,sender:me.clone(),recipient:next_key.clone(),record:forward.clone()}
+            let sig=vloodx.chunks.actor_signature(seed,std.json.encode(body))
+            let encoded=std.json.encode(GossipPacket{body:move body,signature:sig})
+            if !write_text(out,encoded) {return 109}
+            sent+=std.bytes.of_str(encoded).len()+8
+            let .Some(in_raw)=read_text(incoming) else {return 110}
+            received+=std.bytes.of_str(in_raw).len()+8
+            let .Ok(packet)=try std.json.decode<GossipPacket>(in_raw) else {return 111}
+            let p=packet.body
+            if p.domain!="tidefall-direct-region-gossip-v1" || p.nonce!=in_hex || p.round!=round || p.sender!=prev_key || p.recipient!=me ||
+               !vloodx.chunks.actor_verify_signature(prev_key,std.json.encode(p),packet.signature) || !gossip_record_valid(p.record,world,pack,a,count) {return 112}
+            for prior in records {if prior.member.body.key==p.record.member.body.key || prior.member.body.port==p.record.member.body.port {return 113}}
+            forward=p.record.clone();records.push(forward.clone())
+        }
+        let gossip_ns=std.perf.now_ns()-start
+        if records.len()!=count {return 114}
+        records.sort_by(|x:ActorRecord,y:ActorRecord|->std.Ordering {std.bytes.cmp(std.bytes.of_str(x.member.body.key),std.bytes.of_str(y.member.body.key))})
+        let keys:Vec<str>=[];let member_list:Vec<Member>=[];let events:Vec<vloodx.chunks.ActorSignedEvent>=[];let lines:Vec<ChatLine>=[]
+        for r in records {
+            keys.push(r.member.body.key.clone());member_list.push(r.member.clone());lines.push(r.chat.clone())
+            for e in r.events {events.push(e.clone())}
+        }
+        let begin_trial=std.perf.now_ns()
+        let .Some(trial)=vloodx.chunks.actor_trial(g,world,pack,a,keys.view_of(),events.view_of()) else {return 115}
+        let trial_ns=std.perf.now_ns()-begin_trial
+        // Fail closed on unknown member and duplicate fork: no state write.
+        if vloodx.chunks.actor_trial(g,world,pack,a,keys.view_of()[0..keys.len()-1],events.view_of()).is_some() {return 116}
+        let .Some(forked)=actor_event(base,seed,world,pack,a,1,20,20) else {return 121}
+        let fork_events=events.clone();fork_events.push(move forked)
+        if vloodx.chunks.actor_trial(g,world,pack,a,keys.view_of(),fork_events.view_of()).is_some() {return 122}
+        let gap:Vec<vloodx.chunks.ActorSignedEvent>=[]
+        for e in events {if e.body.actor!=me || e.body.seq!=1 {gap.push(e.clone())}}
+        if vloodx.chunks.actor_trial(g,world,pack,a,keys.view_of(),gap.view_of()).is_some() {return 123}
+        let replay=events.clone();replay.push(events[0].clone())
+        let .Some(idempotent)=vloodx.chunks.actor_trial(g,world,pack,a,keys.view_of(),replay.view_of()) else {return 124}
+        if idempotent.receipts!=trial.receipts || idempotent.held!=trial.held {return 125}
+        let accepted_count=0u64;for b in trial.receipts {if b {accepted_count+=1}}
+        if accepted_count!=count+1 || trial.held.len()!=count+1 {return 117}
+        let .Some((ack,ticks,worker_ns))=persist_async(ActorJob{trial:move trial,world:world.clone(),pack:pack.clone(),address:a,
+            members:move member_list,chat:move lines,save:save.clone(),generation:1}) else {return 118}
+        if ack.total!=total || ack.events!=2*count || ack.accepted!=count+1 || ack.held!=count+1 {return 119}
+        std.sys.Stdio.write_out("${std.json.encode(GossipReceipt{index,actors:count,events:ack.events,accepted:ack.accepted,held:ack.held,total:ack.total,
+            chat_lines:count,digest:ack.digest.clone(),chat_digest:ack.chat_digest.clone(),direct_links:2,rounds:count-1,bytes_sent:sent,bytes_received:received,
+            gossip_ns,trial_ns,worker_wait_ns:worker_ns,pending_ticks:ticks,local_durable:true})}\n")?
+        0
+    } catch {std.sys.IoError{..}=>120}
+}
