@@ -62,3 +62,13 @@ walkability, not the model's ability to plan and complete all 451 placements
 autonomously. The companion currently executes a bounded reviewed sequence
 per prompt, one movement/work step per normal game tick; long-horizon planning, richer visual perception, pathfinding and
 a rendered humanoid remain separate milestones.
+
+## Shared inventory correction
+
+The v0.8.6 model receipts above are historical evidence from the released
+two-bag implementation. The current companion has no independent inventory or
+tool unlock: both actors now use the player's single authoritative bag and
+quarry pick. The castle fixture now stocks that shared bag, still 495 blocks,
+and consumes the same 451 native placements. Old 0.8.6 saves migrate the
+material counts once, preserving over-cap inventory without raising the
+normal harvesting limit. See the desktop README for migration details.

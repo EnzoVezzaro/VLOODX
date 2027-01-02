@@ -14,7 +14,8 @@ priv struct AgentView {
     companion_receipt:str=""
     companion_surface:str="NONE"
     companion_selected:str="NONE"
-    companion_stock:Vec<u32>=[]
+    companion_available:bool=false
+    shared_stock:Vec<u32>=[]
     companion_view:Vec<str>=[]
     companion_pose:str=""
 }
@@ -23,26 +24,34 @@ priv struct AgentView {
 priv struct Request {op:str,actions:Vec<str>=[]}
 @derive(std.Json)
 priv struct Answer {selected:str,count:u32,surface:str,receipt:str,stock:Vec<u32>=[],view:Vec<str>=[],pose:str=""}
+priv fn shared_count(stock:[u32],selected:str)->u32 {
+    if stock.len()!=14 {return 0}
+    for i in 1..13 {if block_name(i)==selected {return stock[i]}}
+    0
+}
 priv fn companion_tool_reply(v:AgentView,op:str,actions:[str])->Option<Answer> {
-    if v.companion_receipt=="" || v.companion_stock.len()!=14 {return .None}
-    if op=="companion_inspect" && actions.len()==0 {return .Some(Answer{selected:v.companion_selected.clone(),count:0,surface:v.companion_surface.clone(),receipt:v.read_receipt.clone(),stock:v.companion_stock.clone(),view:v.companion_view.clone(),pose:v.companion_pose.clone()})}
+    if !v.companion_available || v.companion_receipt=="" || v.shared_stock.len()!=14 {return .None}
+    if op=="companion_inspect" && actions.len()==0 {return .Some(Answer{selected:v.companion_selected.clone(),count:shared_count(v.shared_stock,v.companion_selected),surface:v.companion_surface.clone(),receipt:v.read_receipt.clone(),stock:v.shared_stock.clone(),view:v.companion_view.clone(),pose:v.companion_pose.clone()})}
     if op!="companion" || !v.allow_place {return .None}
     let receipt=companion_encode(v.companion_receipt,actions)
     if receipt=="" {return .None}
-    .Some(Answer{selected:v.companion_selected.clone(),count:0,surface:v.companion_surface.clone(),receipt,stock:v.companion_stock.clone(),view:v.companion_view.clone(),pose:v.companion_pose.clone()})
+    .Some(Answer{selected:v.companion_selected.clone(),count:shared_count(v.shared_stock,v.companion_selected),surface:v.companion_surface.clone(),receipt,stock:v.shared_stock.clone(),view:v.companion_view.clone(),pose:v.companion_pose.clone()})
 }
 priv fn tool_reply(v:AgentView,op:str)->Option<Answer> {
     if op!="inspect" && op!="place" {return .None}
-    if op=="place" && (!v.allow_place || v.count==0 || v.surface=="NONE") {return .None}
-    .Some(Answer{selected:v.selected.clone(),count:v.count,surface:v.surface.clone(),
-        receipt:if op=="place" {v.plan_receipt.clone()}else{v.read_receipt.clone()}})
+    let count=if v.shared_stock.len()==14 {shared_count(v.shared_stock,v.selected)}else{v.count}
+    if op=="place" && (!v.allow_place || count==0 || v.surface=="NONE") {return .None}
+    .Some(Answer{selected:v.selected.clone(),count,surface:v.surface.clone(),
+        receipt:if op=="place" {v.plan_receipt.clone()}else{v.read_receipt.clone()},stock:v.shared_stock.clone()})
 }
 priv fn agent_server(raw:str)->u8 needs {std.sys.Stdio} {
     if std.bytes.of_str(raw).len()>2048 {return 2}
     let v=try {std.json.decode<AgentView>(raw)?} catch {std.json.Bad{..}=>return 2}
+    if v.shared_stock.len()!=0 && !valid_stock(v.shared_stock,MERGED_BAG_LIMIT) {return 2}
+    if v.companion_available && v.shared_stock.len()!=14 {return 2}
     try {
         let schema=mcp.Schema.parse(r#"{"type":"object","additionalProperties":false,"required":["op"],"properties":{"op":{"type":"string","enum":["inspect","place","companion_inspect","companion"]},"actions":{"type":"array","maxItems":16,"items":{"type":"string"}}}}"#)?
-        let catalog=mcp.Catalog.new(tools:[mcp.Tool.new("tidefall","Inspect the selected material, inventory count and aimed surface or propose placing one selected block. Companion stock indices: 0 pick, 1 stone, 2 sand, 3 water, 4 brick, 5 stucco, 6 glass, 7 road, 8 soil, 9 tile, 10 concrete, 11 leaves, 12 wood, 13 quartz. The view is a near 5x5 screen sample, row-major. Pose is the companion own HUD position in metres and orientation in degrees. For a separate companion use companion_inspect or companion with actions (max 16): forward, back, left, right, jump, dive, turn_left, turn_right, look_up, look_down, mine, collect, craft, place, select_stone, select_wood, select_sand, select_brick, select_tile, select_glass, select_soil, select_leaves, select_stucco, select_road, select_concrete. Return receipt only. No direct writes.",move schema)])?
+        let catalog=mcp.Catalog.new(tools:[mcp.Tool.new("tidefall","Inspect the selected material, inventory count and aimed surface or propose placing one selected block. Shared player inventory indices (the companion uses this same bag): 0 pick, 1 stone, 2 sand, 3 water, 4 brick, 5 stucco, 6 glass, 7 road, 8 soil, 9 tile, 10 concrete, 11 leaves, 12 wood, 13 quartz. The view is a near 5x5 screen sample, row-major. Pose is the companion own HUD position in metres and orientation in degrees. For companion controls use companion_inspect or companion with actions (max 16): forward, back, left, right, jump, dive, turn_left, turn_right, look_up, look_down, mine, collect, craft, place, select_stone, select_wood, select_sand, select_brick, select_tile, select_glass, select_soil, select_leaves, select_stucco, select_road, select_concrete. Return receipt only. No direct writes.",move schema)])?
         let session=mcp.Session.new(mcp.Session.Config.new("tidefall","1.0.0"),move catalog)?
         let runner=mcp.stdio.Runner.new()
         let calls=0u64
@@ -238,7 +247,7 @@ priv fn agent_bar(mut p:[u32],a:Assistant,busy:bool) {
     if a.actions.len()>0 {
         ink(mut p,96,240,768,200,0x0b1926)
         ink(mut p,96,240,4,200,0x44cdc5)
-        text(mut p,116,254,"COMPANION / REVIEW ${a.actions.len()} ACTIONS",2,0x83dedc)
+        text(mut p,116,254,"COMPANION / SHARED BAG / ${a.actions.len()} ACTIONS",2,0x83dedc)
         for i in 0..a.actions.len() {
             let x=116+(i%3).to_i64()*236;let y=282+(i/3).to_i64()*19
             text(mut p,x,y,"${i+1} ${companion_label(a.actions[i])}",1,0xfff3dd)
