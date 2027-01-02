@@ -1,4 +1,5 @@
 """Two outbound native clients with independently owned dry Earth state."""
+import base64
 import json
 import subprocess
 import sys
@@ -40,6 +41,21 @@ with tempfile.TemporaryDirectory() as tmp:
     assert results[0]["total"] == results[1]["total"]
     assert all(r["event_count"] == 2 and r["accepted"] == 1 and r["held"] == 1 for r in results)
     assert (success / "client0.save").read_bytes() == (success / "client1.save").read_bytes()
+    # Independent OpenSSL RFC8410 Ed25519 verification of the exact durable
+    # Blood-generated event body. Public keys only; no user or fixture seed.
+    saved = json.loads((success / "client0.save").read_text())
+    for index, event in enumerate(saved["events"]):
+        public_der = bytes.fromhex("302a300506032b6570032100" + saved[f"key{index}"])
+        message = json.dumps(event["body"], separators=(",", ":"), ensure_ascii=False).encode()
+        signature = base64.b64decode(event["signature_b64"], validate=True)
+        key_file = base / "ed25519-public.der"; key_file.write_bytes(public_der)
+        msg_file = base / "event.json"; msg_file.write_bytes(message)
+        sig_file = base / "event.sig"; sig_file.write_bytes(signature)
+        command = ["openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", str(key_file),
+                   "-rawin", "-in", str(msg_file), "-sigfile", str(sig_file)]
+        assert subprocess.run(command, capture_output=True).returncode == 0
+        sig_file.write_bytes(bytes([signature[0] ^ 1]) + signature[1:])
+        assert subprocess.run(command, capture_output=True).returncode != 0
     far = base / "far"; far.mkdir()
     assert round_trip(["encounter", "unrelated"], [grid, grid], far) == ["NO ENCOUNTER"] * 2
     assert not list(far.iterdir())
@@ -48,4 +64,5 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not list(different.iterdir())
     print(json.dumps({"clients": results, "different_region_rejected": True,
                       "different_chart_rejected": True, "local_checkpoint_equal": True,
+                      "openssl_durable_event_parity": True,
                       "scope": "loopback relay only"}))

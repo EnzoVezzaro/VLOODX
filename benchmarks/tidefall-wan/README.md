@@ -113,3 +113,7 @@ one denied, one held token; identical saved state and digest
 The two signed relay payloads including length prefix were 1,058 and 1,059
 bytes. Both unrelated-region and incompatible real chart tests rejected the
 encounter without writing local saves. This receipt includes only loopback.
+
+[Native load and actual regional delta timing](LOAD.md)
+
+[Native incremental ledger and durability measurements](LEDGER.md)

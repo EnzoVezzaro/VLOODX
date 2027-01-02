@@ -22,7 +22,8 @@ priv struct EncounterDisk {
 @derive(std.Json)
 priv struct EncounterReceipt {
     actor:u64,pack:str,digest:str,event_count:u64,accepted:u64,total:u64,held:u64,
-    remote_bytes:u64,local_bytes:u64,local_state_saved:bool
+    remote_bytes:u64,local_bytes:u64,local_state_saved:bool,connect_ns:u64,admission_ns:u64,
+    signed_delta_ns:u64,merge_ns:u64,persist_replay_ns:u64
 }
 priv fn same_region(a:Presence,b:Presence)->bool {
     a.key!=b.key && a.world==b.world && a.pack==b.pack && a.rx==b.rx && a.ry==b.ry
@@ -117,9 +118,12 @@ priv fn encounter_run(far:bool,path:str,save:str)->u8 needs {std.sys.Stdio,std.s
     let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
     let .Some(k)=random() else {return 33}
     let me=std.crypto.ed25519_public(k)
+    let dial_started=std.perf.now_ns()
     try {
         let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(RELAY_PORT),.Some(std.os.Timespec{sec:0,nsec:500000000}))?
         defer std.sys.Net.close_quiet(move fd)
+        let connect_ns=std.perf.now_ns()-dial_started
+        let admission_started=std.perf.now_ns()
         std.sys.Net.set_nonblocking(fd,true)?
         let .Some(n)=recv_exact(fd,32) else {return 34}
         let request=frame(k,array(n.view_of(),0),digest("tidefall-natural-earth-v1"),digest(pack),if far {1}else{0},0)
@@ -132,6 +136,7 @@ priv fn encounter_run(far:bool,path:str,save:str)->u8 needs {std.sys.Stdio,std.s
         let .Some(match_data)=recv_exact_for(fd,65,WAIT_NS) else {return 38}
         let actor=match_data[0].to_u64();let peer=array(match_data.view_of(),1);let nonce=std.enc.hex_32(array(match_data.view_of(),33))
         if actor>1 || peer==me || (actor==0)!=actor_before(me,peer) {return 39}
+        let admission_ns=std.perf.now_ns()-admission_started
         let .Some(base)=vloodx.chunks.earth_region_new(g,a) else {return 32}
         let original=vloodx.chunks.seeded_session_stats(base.session).occupied
         // The actual native Earth inventory ledger creates two independent
@@ -142,10 +147,12 @@ priv fn encounter_run(far:bool,path:str,save:str)->u8 needs {std.sys.Stdio,std.s
         let .Some(local_presence)=vloodx.chunks.earth_presence_new(base,actor,if actor==0 {10}else{20},10) else {return 42}
         let frame=EncounterDelta{domain:"tidefall-earth-auto-encounter-v1",sender:std.enc.hex_32(me),recipient:std.enc.hex_32(peer),nonce:nonce.clone(),pack:pack.clone(),address:a,cursor:0,presence:local_presence,events:[local_event.clone()]}
         let packet=encode_delta(k,frame)
+        let delta_started=std.perf.now_ns()
         if !relay_write(fd,packet.view_of()) {return 43}
         let .Some(remote)=relay_frame(fd) else {return 44}
         let .Some(delta)=decode_delta(remote.view_of(),peer,me,nonce,pack,a,1-actor,0) else {return 45}
         if !vloodx.chunks.earth_presence_contact(base,local_presence,delta.presence,16.0) || delta.events.len()!=1 {return 46}
+        let signed_delta_ns=std.perf.now_ns()-delta_started
         // Negative probes verify no other nonce, recipient, chart, cursor,
         // signature or arbitrary identity can reuse this signed response.
         if decode_delta(remote.view_of(),peer,me,"wrong",pack,a,1-actor,0).is_some() ||
@@ -155,7 +162,10 @@ priv fn encounter_run(far:bool,path:str,save:str)->u8 needs {std.sys.Stdio,std.s
            decode_delta(remote.view_of(),me,me,nonce,pack,a,1-actor,0).is_some() {return 47}
         let changed=remote.clone();changed[changed.len()-1]^=1
         if decode_delta(changed.view_of(),peer,me,nonce,pack,a,1-actor,0).is_some() {return 48}
+        let merge_started=std.perf.now_ns()
         let .Some(final)=vloodx.chunks.earth_inventory_reconcile(g,a,[local_move],[delta.events[0].body.event]) else {return 49}
+        let merge_ns=std.perf.now_ns()-merge_started
+        let persist_started=std.perf.now_ns()
         let held=final.held.len();let total=vloodx.chunks.seeded_session_stats(final.patch.session).occupied+held
         if final.receipts!=[true,false] || total!=original || held!=1 {return 50}
         let .Some(cp)=vloodx.chunks.seeded_session_save(final.patch.session) else {return 51}
@@ -180,7 +190,7 @@ priv fn encounter_run(far:bool,path:str,save:str)->u8 needs {std.sys.Stdio,std.s
         if checkpoint!=cp {return 62}
         let .Some(rebuilt)=vloodx.chunks.earth_inventory_reconcile(g,a,[restored.events[0].body.event],[restored.events[1].body.event]) else {return 63}
         if rebuilt.digest!=restored.digest || rebuilt.receipts!=final.receipts || rebuilt.held!=final.held {return 64}
-        std.sys.Stdio.write_out("${std.json.encode(EncounterReceipt{actor,pack:pack.clone(),digest:final.digest.clone(),event_count:final.events.len(),accepted:1,total,held,remote_bytes:remote.len()+8,local_bytes:packet.len()+8,local_state_saved:true})}\n")?
+        std.sys.Stdio.write_out("${std.json.encode(EncounterReceipt{actor,pack:pack.clone(),digest:final.digest.clone(),event_count:final.events.len(),accepted:1,total,held,remote_bytes:remote.len()+8,local_bytes:packet.len()+8,local_state_saved:true,connect_ns,admission_ns,signed_delta_ns,merge_ns,persist_replay_ns:std.perf.now_ns()-persist_started})}\n")?
         0
     } catch {std.sys.IoError{..}=>54,std.Malformed{..}=>55}
 }

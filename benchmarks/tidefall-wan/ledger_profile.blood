@@ -1,0 +1,96 @@
+namespace tidefall_wan
+
+// Measures exact current native engine APIs. No alternate physical model.
+@derive(std.Json)
+priv struct LedgerSample {
+    case_name:str,events:u64,accepted:u64,held:u64,total:u64,digest:str,
+    incremental_ns:u64,canonical_ns:u64,canonical_unhashed_ns:u64
+}
+@derive(std.Json)
+priv struct CadenceSample {
+    case_name:str,events:u64,checkpoints:u64,serialize_ns:u64,compress_ns:u64,
+    wire_bytes:u64,last_checkpoint_digest:str,total:u64
+}
+priv fn accepted(s:vloodx.chunks.EarthInventoryState)->u64 {
+    let n=0u64;for b in s.receipts {if b {n+=1}};n
+}
+priv fn total(s:vloodx.chunks.EarthInventoryState)->u64 {
+    vloodx.chunks.seeded_session_stats(s.patch.session).occupied+s.held.len()
+}
+priv fn sample_ledger(g:vloodx.chunks.EarthGrid,a:vloodx.chunks.EarthRegionAddress,left:[vloodx.chunks.EarthTransfer],right:[vloodx.chunks.EarthTransfer],name:str,want:u64,want_held:u64,original:u64)->Option<LedgerSample> {
+    let .Some(local)=vloodx.chunks.earth_inventory_reconcile(g,a,left,[]) else {return .None}
+    let start=std.perf.now_ns()
+    let .Some(merged)=vloodx.chunks.earth_inventory_merge_owned(g,a,move local,right) else {return .None}
+    let inc=std.perf.now_ns()-start
+    let start2=std.perf.now_ns()
+    let .Some(full)=vloodx.chunks.earth_inventory_reconcile(g,a,left,right) else {return .None}
+    let canonical=std.perf.now_ns()-start2
+    let start3=std.perf.now_ns()
+    let .Some(raw)=vloodx.chunks.earth_inventory_reconcile_unhashed(g,a,left,right) else {return .None}
+    let unhashed=std.perf.now_ns()-start3
+    if merged.digest!=full.digest || merged.events!=full.events || merged.receipts!=full.receipts || merged.held!=full.held ||
+       raw.events!=full.events || raw.receipts!=full.receipts || raw.held!=full.held ||
+       vloodx.chunks.seeded_session_save(raw.patch.session)!=vloodx.chunks.seeded_session_save(full.patch.session) ||
+       total(merged)!=original || total(raw)!=original || total(full)!=original || accepted(full)!=want || full.held.len()!=want_held {return .None}
+    .Some(LedgerSample{case_name:name.clone(),events:full.events.len(),accepted:want,held:want_held,total:original,
+        digest:full.digest.clone(),incremental_ns:inc,canonical_ns:canonical,canonical_unhashed_ns:unhashed})
+}
+priv fn cadence(g:vloodx.chunks.EarthGrid,a:vloodx.chunks.EarthRegionAddress,events:[vloodx.chunks.EarthTransfer],each:bool,original:u64)->Option<CadenceSample> {
+    let encoded=0u64;let serialized=0u64;let bytes=0u64;let snapshots=0u64;let digest=""
+    for i in 1..events.len()+1 {
+        if !each && i!=events.len() {continue}
+        // Prep identical exact canonical state outside the measured snapshot
+        // phase; this compares checkpoint cadence, not simulation cost.
+        let .Some(s)=vloodx.chunks.earth_inventory_reconcile_unhashed(g,a,events[0..i],[]) else {return .None}
+        if total(s)!=original || accepted(s)!=i {return .None}
+        let start=std.perf.now_ns()
+        let .Some(cp)=vloodx.chunks.seeded_session_save(s.patch.session) else {return .None}
+        serialized+=std.perf.now_ns()-start
+        let start2=std.perf.now_ns()
+        let .Some(compressed)=vloodx.checkpoint_codec.encode(std.bytes.of_str(cp)) else {return .None}
+        encoded+=std.perf.now_ns()-start2
+        bytes+=compressed.len();snapshots+=1
+        if i==events.len() {
+            let .Some(restored)=vloodx.checkpoint_codec.decode(compressed.view_of()) else {return .None}
+            let .Ok(raw)=try std.bytes.to_str_ascii(restored) else {return .None}
+            if raw!=cp {return .None}
+            digest=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(cp)))
+        }
+    }
+    .Some(CadenceSample{case_name:if each {"every-event"}else{"final-only"},events:events.len(),checkpoints:snapshots,
+        serialize_ns:serialized,compress_ns:encoded,wire_bytes:bytes,last_checkpoint_digest:digest,total:original})
+}
+priv fn ledger_profile(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} {
+    let raw=std.sys.Fs.read_text(path) ?? ""
+    let .Some(g)=vloodx.chunks.earth_grid_load(raw) else {return 70}
+    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let .Some(base)=vloodx.chunks.earth_region_new(g,a) else {return 71}
+    let original=vloodx.chunks.seeded_session_stats(base.session).occupied
+    let .Some(first)=vloodx.chunks.earth_collect_plan(base,0,1,2,2) else {return 72}
+    let .Some(other)=vloodx.chunks.earth_collect_plan(base,1,1,6,6) else {return 73}
+    let .Some(conflict)=vloodx.chunks.earth_collect_plan(base,1,1,2,2) else {return 74}
+    let events:Vec<vloodx.chunks.EarthTransfer>=[first]
+    for i in 1..8 {
+        let .Some(e)=vloodx.chunks.earth_collect_plan(base,0,i+1,2+i,2) else {return 75}
+        events.push(e)
+    }
+    for _ in 0..3 {
+        let .Some(x)=sample_ledger(g,a,[first],[other],"nonconflicting-append",2,2,original) else {return 76}
+        std.sys.Stdio.write_out("${std.json.encode(x)}\n") ?? ()
+        let .Some(y)=sample_ledger(g,a,[first],[conflict],"later-conflict-denied",1,1,original) else {return 77}
+        std.sys.Stdio.write_out("${std.json.encode(y)}\n") ?? ()
+        let .Some(z)=sample_ledger(g,a,[conflict],[first],"older-conflict-rebuild",1,1,original) else {return 78}
+        std.sys.Stdio.write_out("${std.json.encode(z)}\n") ?? ()
+        let .Some(replay)=sample_ledger(g,a,[first],[first],"duplicate-replay",1,1,original) else {return 79}
+        std.sys.Stdio.write_out("${std.json.encode(replay)}\n") ?? ()
+        let .Some(empty)=sample_ledger(g,a,[first],[],"empty-suffix",1,1,original) else {return 80}
+        std.sys.Stdio.write_out("${std.json.encode(empty)}\n") ?? ()
+        let .Some(batch)=sample_ledger(g,a,[first],events[1..events.len()],"seven-event-batch-append",8,8,original) else {return 81}
+        std.sys.Stdio.write_out("${std.json.encode(batch)}\n") ?? ()
+    }
+    let .Some(every)=cadence(g,a,events.view_of(),true,original) else {return 82}
+    let .Some(final_only)=cadence(g,a,events.view_of(),false,original) else {return 83}
+    if every.last_checkpoint_digest!=final_only.last_checkpoint_digest || every.events!=final_only.events || every.total!=final_only.total {return 84}
+    std.sys.Stdio.write_out("${std.json.encode(every)}\n${std.json.encode(final_only)}\n") ?? ()
+    0
+}
