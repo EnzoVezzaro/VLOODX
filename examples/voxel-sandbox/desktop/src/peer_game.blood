@@ -18,7 +18,7 @@ priv struct PeerLocal {
     pinned_remote:Option<str>=.None
 }
 priv fn peer_begin(mut g:Game,actor:u64,a:vloodx.chunks.EarthRegionAddress)->bool {
-    if actor>1 || g.peer_local.is_some() || g.companion.is_some() {return false}
+    if actor>1 || g.peer_local.is_some() || g.companion.is_some() || g.life.weather!=0 || vloodx.chunks.seeded_liquid_patch_present(g.wild.session) {return false}
     for n in g.stock {if n!=0 {return false}}
     if !vloodx.chunks.earth_inventory_chart_admit(mut g.wild.session,a,[],[],[g.wild.body]) {return false}
     g.peer_local=.Some(PeerLocal{actor,address:a,events:[],pending:.None,stamps:[],remote_signatures:[],pinned_remote:.None})
@@ -109,7 +109,7 @@ priv fn peer_collect_inner(mut g:Game,mut s:PeerLocal)->bool {
 priv fn peer_place_inner(mut g:Game,mut s:PeerLocal)->bool {
     if s.pending.is_some() {return false}
     let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
-    let .Some(ledger)=vloodx.chunks.earth_inventory_reconcile(grid,s.address,s.events,[]) else {return false}
+    let .Some(ledger)=vloodx.chunks.earth_inventory_reconcile_unhashed(grid,s.address,s.events,[]) else {return false}
     let wanted=material(g.slot).to_u8();let id=0u64
     for held in ledger.held {if held.actor==s.actor && held.material==wanted {id=held.id;break}}
     if id==0 {return false}
@@ -137,18 +137,17 @@ priv fn peer_game_merge(mut g:Game,incoming:[vloodx.chunks.EarthTransfer],remote
 priv fn peer_game_merge_inner(mut g:Game,mut s:PeerLocal,incoming:[vloodx.chunks.EarthTransfer],remote:vloodx.chunks.SeededPlayerState)->bool {
     if s.pending.is_some() {return false}
     for e in incoming {if e.actor!=1-s.actor {return false}}
-    let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
-    let .Some(before)=vloodx.chunks.earth_inventory_reconcile(grid,s.address,s.events,[]) else {return false}
-    let .Some(after)=vloodx.chunks.earth_inventory_reconcile(grid,s.address,s.events,incoming) else {return false}
+    let .Some(plan)=vloodx.chunks.earth_inventory_prepare(g.wild.session,s.address,s.events,incoming) else {return false}
     let old:[u32;14]=[0;14];let next:[u32;14]=[0;14]
-    for h in before.held {if h.actor==s.actor {old[h.material.to_u64()]+=1}}
-    for h in after.held {if h.actor==s.actor {next[h.material.to_u64()]+=1}}
+    for h in vloodx.chunks.earth_inventory_before_held(plan) {if h.actor==s.actor {old[h.material.to_u64()]+=1}}
+    for h in vloodx.chunks.earth_inventory_after_held(plan) {if h.actor==s.actor {next[h.material.to_u64()]+=1}}
     if old!=g.stock {return false}
-    let .Some(cp)=encode_game(g) else {return false}
-    let .Some(candidate)=unpack_trail(cp) else {return false}
-    if !vloodx.chunks.earth_inventory_chart_admit(mut candidate.wild.session,s.address,s.events,incoming,[g.wild.body,remote]) ||
-       !admit_remote_peer(mut candidate,remote) {return false}
-    g.wild=move candidate.wild;g.stock=next;g.remote_peer=.Some(remote);s.events=after.events.clone()
+    let previous=g.remote_peer
+    if !admit_remote_peer(mut g,remote) {return false}
+    if !vloodx.chunks.earth_inventory_commit(mut g.wild.session,plan,[g.wild.body,remote]) {
+        g.remote_peer=previous;return false
+    }
+    g.stock=next;g.remote_peer=.Some(remote);s.events=vloodx.chunks.earth_inventory_after_events(plan)
     if next!=old {notify(mut g,"SHARED INVENTORY RECONCILED")}
     true
 }
@@ -160,7 +159,7 @@ priv fn peer_record(g:Game)->Option<PeerLocal> {
 priv fn peer_restore(mut g:Game,move s:PeerLocal)->bool {
     if s.actor>1 || g.companion.is_some() || !vloodx.chunks.seeded_earth_world(g.wild.session) {return false}
     let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
-    let .Some(ledger)=vloodx.chunks.earth_inventory_reconcile(grid,s.address,s.events,[]) else {return false}
+    let .Some(ledger)=vloodx.chunks.earth_inventory_reconcile_unhashed(grid,s.address,s.events,[]) else {return false}
     let stamped=0u64
     for e in s.events {if e.actor==s.actor {
         if stamped>=s.stamps.len() || s.stamps[stamped].event!=e {return false}
@@ -240,6 +239,7 @@ priv fn peer_merge_verified(mut g:Game,key:[u8;32],proofs:[str],remote:vloodx.ch
         }
         incoming.push(e)
     }
+    if signatures.len()==s.remote_signatures.len() && s.pinned_remote.is_some() {return admit_remote_peer(mut g,remote)}
     if !peer_game_merge(mut g,incoming,remote) {return false}
     let .Some(state)=move g.peer_local else {g.peer_local=.None;return false}
     state.remote_signatures=move signatures;state.pinned_remote=.Some(std.enc.hex_32(key))

@@ -21,6 +21,9 @@ priv struct PeerLive {
     save_path:str
     saved_local:u64
     saved_remote:u64
+    max_merge_ns:u64=0
+    max_save_ns:u64=0
+    save_pending:bool=false
     message:str
 }
 priv fn peer_live_begin(mut g:Game,move pair:PeerPair,path:str)->Option<PeerLive> needs {std.sys.Net,std.sys.Random,std.sys.Fs} {
@@ -61,11 +64,17 @@ priv fn peer_live_begin(mut g:Game,move pair:PeerPair,path:str)->Option<PeerLive
     if !peer_wire_queue(mut wire,hello.view_of()) {peer_wire_close(move wire);if !existing {g.peer_local=.None};return .None}
     .Some(PeerLive{pair:move pair,seed,remote_key,wire:move wire,pack:move pack,address:a,challenge:move challenge,last_received_ns:std.perf.now_ns(),save_path:path.clone(),saved_local:local_count,saved_remote:remote_count,message:"WAITING FOR PAIRED PLAYER"})
 }
-priv fn peer_live_close(mut g:Game,move live:PeerLive) needs {std.sys.Net} {
+priv fn peer_live_close(mut g:Game,move live:PeerLive) needs {std.sys.Net,std.sys.Fs} {
+    if g.peer_local is .Some(s) {
+        if s.stamps.len()!=live.saved_local || s.remote_signatures.len()!=live.saved_remote {
+            if !peer_disk_store(g,live.save_path) {notify(mut g,"SHARED SAVE FAILED / SAVE AGAIN")}
+        }
+    }
     peer_wire_close(move live.wire)
     g.remote_peer=.None
 }
-priv fn peer_live_tick(mut g:Game,mut live:PeerLive)->bool needs {std.sys.Net,std.sys.Fs} {
+priv fn peer_live_tick(mut g:Game,mut live:PeerLive)->bool needs {std.sys.Net,std.sys.Fs} {peer_live_tick_trial(mut g,mut live,false)}
+priv fn peer_live_tick_trial(mut g:Game,mut live:PeerLive,background:bool)->bool needs {std.sys.Net,std.sys.Fs} {
     let now=std.perf.now_ns()
     if live.wire.failed || now-live.last_received_ns>30000000000 {live.message="PEER DISCONNECTED";g.remote_peer=.None;return false}
     if peer_wire_tick(mut live.wire) is .Some(packet) {
@@ -88,7 +97,9 @@ priv fn peer_live_tick(mut g:Game,mut live:PeerLive)->bool needs {std.sys.Net,st
                 if delta.proofs.len()>0 {
                     // A root in flight keeps its local provisional state.
                     // The remote sender retries until its cursor advances.
+                    let begin=std.perf.now_ns()
                     if !peer_merge_verified(mut g,live.remote_key,delta.proofs,q) {live.message="LOCAL ROOT OR CONFLICT / RETRY"}
+                    live.max_merge_ns=std.num.max(live.max_merge_ns,std.perf.now_ns()-begin)
                 }
             }else{live.nearby=false;g.remote_peer=.None;live.message="PAIRED / OUT OF CONTACT"}
             live.received_round=true
@@ -97,7 +108,10 @@ priv fn peer_live_tick(mut g:Game,mut live:PeerLive)->bool needs {std.sys.Net,st
     let .Some(durable)=g.peer_local else {return false}
     let local_count=durable.stamps.len();let remote_count=durable.remote_signatures.len()
     if local_count!=live.saved_local || remote_count!=live.saved_remote {
+        if background {return true}
+        let begin=std.perf.now_ns()
         if !peer_disk_store(g,live.save_path) {live.message="SAVE FAILED / DISCONNECTED";return false}
+        live.max_save_ns=std.num.max(live.max_save_ns,std.perf.now_ns()-begin)
         live.saved_local=local_count;live.saved_remote=remote_count
     }
     if live.sent_round && live.received_round {

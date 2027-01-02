@@ -1,8 +1,8 @@
 namespace isles
 
 @derive(std.Json)
-priv struct LiveReceipt {actor:u64,phase:u64,events:u64,digest:str,stock:u32,held:u64,occupied:u64,ack:u64,avatar_pixels:u64,same_save:bool,session_nonce:str}
-priv fn live_test()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net,std.sys.Random,std.tasks.Tasks} {
+priv struct LiveReceipt {actor:u64,phase:u64,events:u64,digest:str,stock:u32,held:u64,occupied:u64,ack:u64,avatar_pixels:u64,same_save:bool,session_nonce:str,poll_p95_ns:u64,poll_max_ns:u64,merge_max_ns:u64,save_max_ns:u64,sent:u64,received:u64,disk_bytes:u64}
+priv fn live_test(input:std.sync.Channel<PeerSaveRequest>,output_channel:std.sync.Channel<PeerSaveReceipt>)->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net,std.sys.Random,std.tasks.Tasks} {
     let actor=if (std.sys.Env.var("TIDEFALL_PEER_ACTOR") ?? "")=="0" {0u64}else{1u64}
     let seed_b64=std.sys.Env.var("TIDEFALL_PEER_SEED") ?? ""
     let pub_b64=std.sys.Env.var("TIDEFALL_PEER_PUBLIC") ?? ""
@@ -34,9 +34,12 @@ priv fn live_test()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net,
     if actor==0 {std.sys.Stdio.write_out("ready\n") ?? ()}
     let placed=false;let done=false;let avatar=0u64
     let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+    let polls:Vec<u64>=[]
     let deadline=std.perf.now_ns()+20000000000
     while std.perf.now_ns()<deadline {
-        let online=peer_live_tick(mut g,mut live)
+        let started=std.perf.now_ns()
+        let online=peer_live_tick_async(mut g,mut live,input,output_channel)
+        polls.push(std.perf.now_ns()-started)
         let .Some(s)=peer_record(g) else {return 11}
         if live.nearby && s.events.len()>=2 && avatar==0 {
             let .Some(q)=g.remote_peer else {return 12}
@@ -45,6 +48,9 @@ priv fn live_test()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net,
             if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"$output.ppm") {return 13}
             for c in pixels {if c==0xff306f99 || c==0xffd8ac80 {avatar+=1}}
             if avatar<20 {return 14}
+            panel(mut pixels,4,g.stock,g.slot,focus_slot(g.slot,false,0),256)
+            peer_panel(mut pixels,live.message,true)
+            if !save_frame(pixels,"$output.settings.ppm") {return 32}
         }
         if !resume && actor==0 && s.events.len()==2 && !placed && avatar>0 {
             let .Some(ledger)=vloodx.chunks.earth_inventory_reconcile(grid,a,s.events,[]) else {return 15}
@@ -55,9 +61,9 @@ priv fn live_test()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net,
             if !edit(mut g,true) {return 17}
             placed=true
             // Issuer writes its durable state before the receiver's ACK.
-            if !peer_disk_store(g,"$output.save") {return 19}
+            // The native worker stages and flushes before the event is transmitted.
         }
-        if !resume && actor==1 && s.events.len()==3 && avatar>0 {
+        if !resume && actor==1 && s.events.len()==3 && avatar>0 && live.saved_remote==s.remote_signatures.len() {
             // Commit, then intentionally close before the next cursor ACK.
             if live.saved_remote!=s.remote_signatures.len() {return 21}
             done=true;break
@@ -82,8 +88,23 @@ priv fn live_test()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net,
         if peer_disk_encode(g)!=.Some(saved.clone()) {return 28}
     }
     if final.held.len()!=0 || g.stock[event.material.to_u64()]!=0 || s.events.len()!=3 {return 29}
-    let receipt=LiveReceipt{actor,phase:if resume {1}else{0},events:s.events.len(),digest:final.digest.clone(),stock:g.stock[event.material.to_u64()],held:final.held.len(),occupied:vloodx.chunks.seeded_session_stats(final.patch.session).occupied,ack:live.remote_cursor,avatar_pixels:avatar,same_save:resume,session_nonce:live.nonce.clone()}
+    polls.sort();if polls.len()==0 {return 31}
+    let receipt=LiveReceipt{actor,phase:if resume {1}else{0},events:s.events.len(),digest:final.digest.clone(),stock:g.stock[event.material.to_u64()],held:final.held.len(),occupied:vloodx.chunks.seeded_session_stats(final.patch.session).occupied,ack:live.remote_cursor,avatar_pixels:avatar,same_save:resume,session_nonce:live.nonce.clone(),poll_p95_ns:polls[(polls.len()-1)*95/100],poll_max_ns:polls[polls.len()-1],merge_max_ns:live.max_merge_ns,save_max_ns:live.max_save_ns,sent:live.wire.sent_total,received:live.wire.received_total,disk_bytes:std.bytes.of_str(saved).len()}
     std.sys.Stdio.write_out("${std.json.encode(receipt)}\n") ?? ()
     0
 }
-pub fn main()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net,std.sys.Random} {provide {std.tasks.PoolTasks} {live_test()}}
+pub fn main()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env,std.sys.Net,std.sys.Random} {
+    provide {std.tasks.PoolTasks} {
+        scope(max_concurrency=2) {
+            let input=std.sync.Channel<PeerSaveRequest>.new(1)
+            let output=std.sync.Channel<PeerSaveReceipt>.new(1)
+            let task=fork {peer_save_worker(input,output)}
+            let code=live_test(input,output)
+            input.close();output.close()
+            std.tasks.Task.join_ok(move task)
+            peer_drain_stale(output)
+            std.sync.Channel.release(move input);std.sync.Channel.release(move output)
+            code
+        }
+    }
+}
