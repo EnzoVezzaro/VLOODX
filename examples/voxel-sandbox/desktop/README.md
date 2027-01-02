@@ -73,8 +73,8 @@ The names are mapped from the [Orca TUI registry](https://github.com/stablyai/or
 | --- | --- | --- |
 | Local MCP | Native, offline stdio | Actual built executable handshake, permission denial and read/proposal receipts; native placement/persistence test |
 | Claude Code | Existing CLI in restricted print mode, strict per-turn MCP, no built-in tools or saved session | CLI flags and native protocol; live model request blocked by account allowance |
-| Codex | Ephemeral isolated CLI configuration, shell/plugins disabled, read-only sandbox | Launcher arguments and native protocol; no model call while account has no credits |
-| OpenCode Free | Private XDG dirs, only Tidefall MCP, explicitly free MiMo model | Real `mcp list` connected; free model attempt timed out |
+| Codex | Ephemeral isolated CLI configuration, shell/plugins disabled, read-only sandbox | Codex CLI 0.180.0 returned the expected proposal receipt on a synthetic snapshot. Per-tool approval covers only the private snapshot/proposal tool. |
+| OpenCode Free | Private XDG dirs, only Tidefall MCP, explicitly free MiMo model | Real `mcp list` connected; free model retry hit a usage limit |
 | DeepSeek Free | Same OpenCode adapter, explicit `opencode/deepseek-v4.1-flash-free` model | Model ID listed by installed OpenCode; no live generation claim |
 | Grok Build | Private Grok home and config, existing CLI-owned `GROK_AUTH_PATH`, limited tools | Actual isolated config reports zero hooks/plugins and one MCP server; `grok mcp list-tools tidefall` succeeds; no model call |
 | Gemini | Private Gemini CLI home, empty built-in allowlist, only Tidefall MCP | Config recognized; scoped connection probe timed out, so authentication/generation not verified |
