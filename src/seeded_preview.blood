@@ -24,7 +24,7 @@ priv fn preview_macro_level(virgin:[u8],top:[u64],cx0:u64,cy0:u64,cz0:u64,cw:u64
         for j in y-cy0..y-cy0+span {for i in x-cx0..x-cx0+span {
             if top[j*cw+i]>z*16 {certified=false}
             for k in z-cz0..z-cz0+span {
-                if virgin[(k*cd+j)*cw+i]==0 {certified=false}
+                if virgin[(k*cd+j)*cw+i]!=1 {certified=false}
             }
         }}
         if certified {clear[(mz*md+my)*mw+mx]=1}
@@ -54,6 +54,7 @@ pub struct SeededPreviewIndex {
     priv chunk_depth:u64
     priv chunk_height:u64
     priv heights:Vec<u64>
+    // 0 visited, 1 recipe column, 2 never-visited chunk of an import.
     priv virgin:Vec<u8>
     priv brick_x0:u64
     priv brick_y0:u64
@@ -66,6 +67,26 @@ pub struct SeededPreviewIndex {
     priv cold_slots:Vec<u64>
     priv cold_material:Vec<u8>
     priv cold_empty_bricks:Vec<u64>
+    // Exact genesis cells where a column cannot describe authored matter.
+    // Slot 1 is empty; >=2 indexes one 4096-byte snapshot and its 4^3 mask.
+    priv authored_slots:Vec<u64>
+    priv authored_material:Vec<u8>
+    priv authored_empty:Vec<u64>
+}
+pub fn seeded_preview_authored(p:SeededPreviewIndex)->bool {p.authored_slots.len()>0}
+priv fn preview_authored_cell(p:SeededPreviewIndex,i:u64,x:u64,y:u64,z:u64)->SeededPreviewCell {
+    let slot=p.authored_slots[i]
+    let mask=if slot==1 {std.u64.MAX}else{p.authored_empty[slot-2]}
+    let m=if slot==1 {0u8}else{p.authored_material[(slot-2)*CHUNK_CELLS+local_index(x,y,z)]}
+    let edge=0u8
+    if m==0 {
+        if mask==std.u64.MAX && preview_full_block(x,y,z,16,p.x0,p.y0,p.z0,p.x0+p.width,p.y0+p.depth,p.z0+p.height) {edge=16}
+        else if preview_full_block(x,y,z,4,p.x0,p.y0,p.z0,p.x0+p.width,p.y0+p.depth,p.z0+p.height) {
+            let k=(x%16)/4+4*((y%16)/4)+16*((z%16)/4)
+            if mask&(1u64<<k)!=0 {edge=4}
+        }
+    }
+    SeededPreviewCell{material:m,empty_edge:edge}
 }
 pub fn seeded_preview_index(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64)->Option<SeededPreviewIndex> {
     seeded_preview_index_batch_trial(s,cx,cy,cz,radius,true)
@@ -97,6 +118,25 @@ pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,rad
         let key=(z*s.world.chunks_y+y)*s.world.chunks_x+x
         virgin.push(if s.visited.contains(key) {0u8}else{1u8})
     }}}
+    let authored_slots:Vec<u64>=[];let authored_material:Vec<u8>=[];let authored_empty:Vec<u64>=[]
+    if s.earth is .Some(chart) {if chart.district is .Some(q) {
+        authored_slots=Vec.filled(virgin.len(),0u64)
+        for z in cz0..cz0+ch {for y in cy0..cy0+cd {for x in cx0..cx0+cw {
+            let i=((z-cz0)*cd+y-cy0)*cw+x-cx0
+            let at=ChunkCoord{x,y,z}
+            if virgin[i]==0 || !earth_district_holds(q,at) {continue}
+            let .Some(cells)=earth_chart_chunk(chart,s.recipe,at) else {return .None}
+            let empty=std.u64.MAX
+            for j in 0..CHUNK_CELLS {
+                if cells[j]!=0 {let k=(j%16)/4+4*((j/16)%16/4)+16*(j/256/4);empty=empty&(~(1u64<<k))}
+            }
+            virgin[i]=2
+            if empty==std.u64.MAX {authored_slots[i]=1;continue}
+            authored_slots[i]=authored_empty.len()+2
+            for m in cells {authored_material.push(m)}
+            authored_empty.push(empty)
+        }}}
+    }}
     // Conservative top of all ground/vegetation in each globally aligned
     // 4x4 column group, including partial groups (which are not skipped).
     let bx0=x0/4;let by0=y0/4
@@ -124,12 +164,12 @@ pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,rad
         let i=(z*cd+y)*cw+x
         let gx=x+cx0;let gy=y+cy0;let gz=z+cz0
         let px=gx*16;let py=gy*16;let pz=gz*16
-        if virgin[i]==0 || chunk_top[y*cw+x]>pz || !preview_full_block(px,py,pz,16,x0,y0,z0,x1+1,y1+1,z1+1) {continue}
+        if virgin[i]!=1 || chunk_top[y*cw+x]>pz || !preview_full_block(px,py,pz,16,x0,y0,z0,x1+1,y1+1,z1+1) {continue}
         largest_empty[i]=16
         if preview_full_block(px,py,pz,32,x0,y0,z0,x1+1,y1+1,z1+1) && preview_macro_clear(macro32,gx,gy,gz,2) {largest_empty[i]=32}
         if preview_full_block(px,py,pz,64,x0,y0,z0,x1+1,y1+1,z1+1) && preview_macro_clear(macro64,gx,gy,gz,4) {largest_empty[i]=64}
     }}}
-    .Some(SeededPreviewIndex{x0,y0,z0,width,depth,height,cx0,cy0,cz0,chunk_width:cw,chunk_depth:cd,chunk_height:ch,heights:move heights,virgin:move virgin,brick_x0:bx0,brick_y0:by0,brick_width:bw,brick_depth:bd,brick_top:move brick_top,chunk_top:move chunk_top,largest_empty:move largest_empty,cold_slots:[],cold_material:[],cold_empty_bricks:[]})
+    .Some(SeededPreviewIndex{x0,y0,z0,width,depth,height,cx0,cy0,cz0,chunk_width:cw,chunk_depth:cd,chunk_height:ch,heights:move heights,virgin:move virgin,brick_x0:bx0,brick_y0:by0,brick_width:bw,brick_depth:bd,brick_top:move brick_top,chunk_top:move chunk_top,largest_empty:move largest_empty,cold_slots:[],cold_material:[],cold_empty_bricks:[],authored_slots:move authored_slots,authored_material:move authored_material,authored_empty:move authored_empty})
 }
 // Only the opt-in journal path may display a previously visited chunk.
 // Slot 0 is unavailable, slot 1 is known empty, and >=2 indexes a
@@ -225,6 +265,7 @@ pub fn seeded_preview_cell(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Option<u8> {
     if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height {return .None}
     let i=(cz*p.chunk_depth+cy)*p.chunk_width+cx
     if p.virgin[i]==0 {return preview_cold_cell(p,i,x,y,z)}
+    if p.virgin[i]==2 {return .Some(preview_authored_cell(p,i,x,y,z).material)}
     .Some(terrain_column_material(p.heights[(y-p.y0)*p.width+x-p.x0],z))
 }
 
@@ -233,7 +274,7 @@ pub fn seeded_preview_empty_brick(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->bool 
     // Full brick inside index and one never-visited native 16^3 chunk.
     if bx<p.x0 || bx+4>p.x0+p.width || by<p.y0 || by+4>p.y0+p.depth || bz<p.z0 || bz+4>p.z0+p.height {return false}
     let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
-    if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height || p.virgin[(cz*p.chunk_depth+cy)*p.chunk_width+cx]==0 {return false}
+    if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height || p.virgin[(cz*p.chunk_depth+cy)*p.chunk_width+cx]!=1 {return false}
     let ix=x/4-p.brick_x0;let iy=y/4-p.brick_y0
     ix<p.brick_width && iy<p.brick_depth && bz>=p.brick_top[iy*p.brick_width+ix]
 }
@@ -242,7 +283,7 @@ pub fn seeded_preview_empty_chunk(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->bool 
     let bx=x/16*16;let by=y/16*16;let bz=z/16*16
     if bx<p.x0 || bx+16>p.x0+p.width || by<p.y0 || by+16>p.y0+p.depth || bz<p.z0 || bz+16>p.z0+p.height {return false}
     let cx=x/16-p.cx0;let cy=y/16-p.cy0;let cz=z/16-p.cz0
-    if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height || p.virgin[(cz*p.chunk_depth+cy)*p.chunk_width+cx]==0 {return false}
+    if cx>=p.chunk_width || cy>=p.chunk_depth || cz>=p.chunk_height || p.virgin[(cz*p.chunk_depth+cy)*p.chunk_width+cx]!=1 {return false}
     bz>=p.chunk_top[cy*p.chunk_width+cx]
 }
 
@@ -262,6 +303,7 @@ pub fn seeded_preview_cell_with_edge(p:SeededPreviewIndex,x:u64,y:u64,z:u64)->Op
         let .Some(m)=preview_cold_cell(p,i,x,y,z) else {return .None}
         return .Some(SeededPreviewCell{material:m,empty_edge:0})
     }
+    if p.virgin[i]==2 {return .Some(preview_authored_cell(p,i,x,y,z))}
     let m=terrain_column_material(p.heights[(y-p.y0)*p.width+x-p.x0],z)
     let edge=0u8
     if m==0 {
@@ -314,7 +356,7 @@ priv struct SeededPreviewCache {
 priv fn copy_preview(p:SeededPreviewIndex)->SeededPreviewIndex {
     SeededPreviewIndex{x0:p.x0,y0:p.y0,z0:p.z0,width:p.width,depth:p.depth,height:p.height,
         cx0:p.cx0,cy0:p.cy0,cz0:p.cz0,chunk_width:p.chunk_width,chunk_depth:p.chunk_depth,chunk_height:p.chunk_height,
-        heights:p.heights.clone(),virgin:p.virgin.clone(),brick_x0:p.brick_x0,brick_y0:p.brick_y0,brick_width:p.brick_width,brick_depth:p.brick_depth,brick_top:p.brick_top.clone(),chunk_top:p.chunk_top.clone(),largest_empty:p.largest_empty.clone(),cold_slots:p.cold_slots.clone(),cold_material:p.cold_material.clone(),cold_empty_bricks:p.cold_empty_bricks.clone()}
+        heights:p.heights.clone(),virgin:p.virgin.clone(),brick_x0:p.brick_x0,brick_y0:p.brick_y0,brick_width:p.brick_width,brick_depth:p.brick_depth,brick_top:p.brick_top.clone(),chunk_top:p.chunk_top.clone(),largest_empty:p.largest_empty.clone(),cold_slots:p.cold_slots.clone(),cold_material:p.cold_material.clone(),cold_empty_bricks:p.cold_empty_bricks.clone(),authored_slots:p.authored_slots.clone(),authored_material:p.authored_material.clone(),authored_empty:p.authored_empty.clone()}
 }
 priv fn preview_tile_center(x:i64)->i64 {
     (x.to_f64()/16.0).floor().to_i64()*16+8

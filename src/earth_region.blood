@@ -156,13 +156,24 @@ test "Earth measured chart interpolates exact signed samples and materializes re
 // contract. This is distinct from the fully resident peer fixture above.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-pub struct EarthChart {pub grid:EarthGrid,pub grid_hash:str,pub base_height_mm:i64}
+pub struct EarthChart {
+    pub grid:EarthGrid
+    pub grid_hash:str
+    pub base_height_mm:i64
+    // Absent means the original 64-cell lattice. Both fields are omitted
+    // then, so existing chart bytes and digests are unchanged.
+    @std.Json(omit_empty)
+    pub height:Option<u64>=.None
+    @std.Json(omit_empty)
+    pub district:Option<EarthDistrict>=.None
+}
+pub const EARTH_TALL_HEIGHT:u64=512
 priv fn earth_grid_copy(g:EarthGrid)->EarthGrid {
     EarthGrid{version:g.version,source:g.source.clone(),source_sha256:g.source_sha256.clone(),vertical_datum:g.vertical_datum.clone(),anchor:g.anchor,origin_east_mm:g.origin_east_mm,origin_north_mm:g.origin_north_mm,pitch_mm:g.pitch_mm,width:g.width,depth:g.depth,samples_mm:g.samples_mm.clone()}
 }
 priv fn earth_chart_copy(c:Option<EarthChart>)->Option<EarthChart> {
     let .Some(a)=c else {return .None}
-    .Some(EarthChart{grid:earth_grid_copy(a.grid),grid_hash:a.grid_hash.clone(),base_height_mm:a.base_height_mm})
+    .Some(EarthChart{grid:earth_grid_copy(a.grid),grid_hash:a.grid_hash.clone(),base_height_mm:a.base_height_mm,height:a.height,district:earth_district_copy(a.district)})
 }
 priv fn earth_chart_recipe(c:EarthChart)->Option<TerrainRecipe> {
     if c.base_height_mm%500!=0 || c.base_height_mm< -12000000 || c.base_height_mm>10000000 {return .None}
@@ -172,17 +183,22 @@ priv fn earth_chart_recipe(c:EarthChart)->Option<TerrainRecipe> {
     let d=(c.grid.depth-1)*c.grid.pitch_mm
     if w%500!=0 || d%500!=0 || w/500<16 || d/500<16 || c.grid.origin_east_mm%500!=0 || c.grid.origin_north_mm%500!=0 {return .None}
     for v in c.grid.samples_mm {if v-c.base_height_mm<1000 || v-c.base_height_mm>30000 {return .None}}
-    let r=TerrainRecipe{version:1,seed:0,width:w/500,depth:d/500,height:64}
+    // One spelling only: an explicit 64 is not a second legacy encoding.
+    if c.height is .Some(h) {if h!=EARTH_TALL_HEIGHT {return .None}}
+    let r=TerrainRecipe{version:1,seed:0,width:w/500,depth:d/500,height:c.height ?? EARTH_REGION_HEIGHT}
+    if c.district is .Some(q) {if c.height.is_none() || !earth_district_valid(q,r) {return .None}}
     if valid_terrain_recipe(r) {.Some(r)}else{.None}
 }
 priv fn earth_chart_column(c:EarthChart,x:u64,y:u64)->u64 {
     let east=c.grid.origin_east_mm+x.to_i64()*500+250
     let north=c.grid.origin_north_mm+y.to_i64()*500+250
     let h=earth_height_unchecked(c.grid,east,north) ?? {return 0}
-    ((h-c.base_height_mm+250)/500).to_u64()|(2u64<<21)
+    let natural=((h-c.base_height_mm+250)/500).to_u64()
+    let top=if c.district is .Some(q) {earth_district_grade(q,x,y,natural)}else{natural}
+    top|(2u64<<21)
 }
 priv fn earth_chart_chunk(c:EarthChart,r:TerrainRecipe,k:ChunkCoord)->Option<Vec<u8>> {
-    if k.x>=(r.width+15)/16 || k.y>=(r.depth+15)/16 || k.z>=4 {return .None}
+    if k.x>=(r.width+15)/16 || k.y>=(r.depth+15)/16 || k.z>=(r.height+15)/16 {return .None}
     let cells:Vec<u8>=Vec.filled(CHUNK_CELLS,0)
     for y in 0..16 {for x in 0..16 {
         let gx=k.x*16+x;let gy=k.y*16+y
@@ -191,6 +207,11 @@ priv fn earth_chart_chunk(c:EarthChart,r:TerrainRecipe,k:ChunkCoord)->Option<Vec
         if col==0 {return .None}
         for z in 0..16 {cells[(z*16+y)*16+x]=terrain_column_material(col,k.z*16+z)}
     }}
+    if c.district is .Some(q) {
+        if earth_district_codes(q,k) is .Some(codes) {
+            for i in 0..CHUNK_CELLS {if codes[i]!=0 {cells[i]=showcase_optic(codes[i]).material}}
+        }
+    }
     .Some(move cells)
 }
 // Stable authored natural IDs depend on global cell coordinates, not
@@ -200,12 +221,14 @@ priv fn earth_chart_id(r:TerrainRecipe,x:u64,y:u64,z:u64)->u64 {(z*r.depth+y)*r.
 priv fn earth_chart_put_virgin(mut w:World,r:TerrainRecipe,x:u64,y:u64,z:u64,m:u8)->bool {
     let id=earth_chart_id(r,x,y,z)
     let .Some(c)=get(w,x,y,z) else {return false}
-    if c.material!=0 || id>=w.next_id || (m!=1 && m!=8) {return false}
+    if c.material!=0 || id>=w.next_id || m<1 || m>12 || m==2 || m==3 {return false}
     write_cell(mut w,x,y,z,Cell{id,material:m,moved_tick:0})
 }
 pub fn earth_world_new(g:EarthGrid,base_height_mm:i64,b:RegionBounds)->Option<SeededSession> {
     let .Some(hash)=earth_grid_hash(g) else {return .None}
-    let chart=EarthChart{grid:earth_grid_copy(g),grid_hash:hash,base_height_mm}
+    earth_world_from_chart(EarthChart{grid:earth_grid_copy(g),grid_hash:hash,base_height_mm},b)
+}
+priv fn earth_world_from_chart(move chart:EarthChart,b:RegionBounds)->Option<SeededSession> {
     let .Some(r)=earth_chart_recipe(chart) else {return .None}
     let .Some(w)=terrain_window_begin(r,b,16) else {return .None}
     let visited:Map<u64,bool>=Map.new()
@@ -239,6 +262,10 @@ pub fn seeded_earth_region_offset(s:SeededSession,a:EarthRegionAddress)->Option<
     let x=((a.east_mm-c.grid.origin_east_mm)/500).to_u64()
     let y=((a.north_mm-c.grid.origin_north_mm)/500).to_u64()
     if x+32>s.recipe.width || y+32>s.recipe.depth {return .None}
+    // The signed regional contracts replay measured ground only. Until an
+    // owner-signed import manifest exists, a region holding imported matter
+    // is refused here. All other regions keep the same pack and offsets.
+    if c.district is .Some(q) {if earth_district_near(q,x,y,32) {return .None}}
     .Some((x,y))
 }
 pub fn seeded_earth_grid(s:SeededSession)->Option<EarthGrid> {

@@ -42,6 +42,10 @@ elif [ "${TIDEFALL_EARTH_DISPLAY_PLAZA:-0}" = 1 ]; then
   export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
   cp headless/display_plaza_replay.blood "$stage/desktop/src/main.blood"
   sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_IMPORT:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
+  cp headless/earth_district_import_replay.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
 elif [ "${TIDEFALL_EARTH_DISTRICT:-0}" = 1 ]; then
   export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
   cp headless/showcase_district_replay.blood "$stage/desktop/src/main.blood"
@@ -94,6 +98,13 @@ cd "$stage"
 export BLOOD_JOBS=${BLOOD_JOBS:-2}
 "$blood" check isles
 if [ "${TIDEFALL_EARTH_DISTRICT:-0}" = 1 ]; then "$blood" test vloodx --engine native -k "Showcase" --timeout 120; fi
+if [ "${TIDEFALL_EARTH_IMPORT:-0}" = 1 ]; then
+  "$blood" test vloodx --engine native -k "Earth tall" --timeout 240
+  "$blood" test vloodx --engine native -k "Earth chart" --timeout 240
+  "$blood" test vloodx --engine native -k "Earth natural" --timeout 240
+  "$blood" test vloodx --engine native -k "native genesis" --timeout 240
+  "$blood" test vloodx --engine native -k "Showcase" --timeout 240
+fi
 "$blood" test isles tidefall --engine native --timeout 120
 "$blood" build isles.main --release --opt 3 -o "$out/tidefall-replay"
 cd "$out"

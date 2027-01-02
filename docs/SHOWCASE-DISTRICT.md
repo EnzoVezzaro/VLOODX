@@ -3,6 +3,9 @@
 Status: **source scaffold only. Not compiled, tested, rendered or measured.**
 It was written on a machine without the pinned Blood 0.0.30 toolchain.
 
+The playable path is the [Earth chart import](EARTH-DISTRICT-IMPORT.md). This page covers
+only the standalone visual fixture that shares its authoring recipe.
+
 ## What it is
 
 A fictional, prebuilt night district of real 0.5 m cells: 768 x 320 x 352 cells
