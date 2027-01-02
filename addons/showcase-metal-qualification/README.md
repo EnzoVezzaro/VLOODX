@@ -26,8 +26,20 @@ f32 depth bits (miss and inside-solid conventions are matched). A failed
 fixed qualification blocks the full benchmark. The real 1920 × 1080
 district hero camera then compares every first-hit record: exact
 code/material/cell/axis and at most 0.001 ray-parameter units of depth
-difference. Report separately hit/miss, code, material, axis, cell and
-near-boundary tie diagnostic counts; near ties never waive the strict acceptance.
+difference. Metal marks candidate ambiguity at the slab and earliest
+crossing decisions and near relevant integer floors during brick skips.
+The error margins cover the f32 subtraction, division, multiply and add
+decision arithmetic, with exact zero and identical exit-plane expressions
+excluded. It retains the raw first-hit result and flags; the original native
+Blood DDA independently re-traces **only flagged rays** in parallel. Every
+hybrid record is checked against the independently traced full CPU frame.
+Any unflagged required mismatch or hybrid mismatch fails qualification;
+fixed rays must be bit-exact on the GPU alone. Report raw hit/miss, code,
+material, axis, cell, candidate ties, ambiguity classes, count and repair
+time. The combined dispatch + readback + flagged CPU scan is reported
+separately from GPU-only time; no comparison-time oracle work is included.
+This is empirical qualification of this bounded wire data, not a formal
+floating-point equivalence claim for other worlds. Near ties never waive the strict acceptance.
 Float-bit differences are reported separately; any geometry
 or depth-tolerance mismatch fails qualification. The geometry, pipeline,
 ray buffers and result buffer are reused for the measured dispatches.
