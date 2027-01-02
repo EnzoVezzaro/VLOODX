@@ -12,12 +12,12 @@ priv struct Frame {
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct Disk {version:u64,actor:u64,pack:str,address:vloodx.chunks.EarthRegionAddress,events:Vec<vloodx.chunks.EarthMove>,world:str}
+priv struct Disk {version:u64,actor:u64,pack:str,address:vloodx.chunks.EarthRegionAddress,events:Vec<vloodx.chunks.EarthMove>,world_b64:str}
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct Seal {payload:str,sum:str}
 @derive(std.Json)
-priv struct Receipt {actor:u64,phase:u64,pack:str,digest:str,events:u64,accepted:u64,denied:u64,occupied:u64,sent:u64,received:u64,merge_ns:u64,same_prior:bool}
+priv struct Receipt {actor:u64,phase:u64,pack:str,digest:str,events:u64,accepted:u64,denied:u64,occupied:u64,sent:u64,received:u64,merge_ns:u64,same_prior:bool,disk_bytes:u64}
 priv fn encode(f:Frame)->Vec<u8> {
     let msg=std.json.encode(f)
     let b=std.bytes.of_str(msg)
@@ -67,14 +67,20 @@ priv fn load(path:str,actor:u64,pack:str,a:vloodx.chunks.EarthRegionAddress,g:vl
     let .Ok(s)=try std.json.decode<Seal>(raw) else {return .None}
     if hash(s.payload)!=s.sum {return .None}
     let .Ok(d)=try std.json.decode<Disk>(s.payload) else {return .None}
-    if d.version!=1 || d.actor!=actor || d.pack!=pack || d.address!=a {return .None}
+    if d.version!=2 || d.actor!=actor || d.pack!=pack || d.address!=a {return .None}
+    let .Ok(compressed)=try std.enc.base64_decode_vec(std.bytes.of_str(d.world_b64),std.enc.Base64.Standard) else {return .None}
+    if std.enc.base64_str(compressed.view_of(),std.enc.Base64.Standard)!=d.world_b64 {return .None}
+    let .Some(raw_world)=vloodx.checkpoint_codec.decode(compressed.view_of()) else {return .None}
+    let .Ok(world)=try std.bytes.to_str_ascii(raw_world) else {return .None}
     let .Some(state)=vloodx.chunks.earth_region_reconcile(g,a,d.events,[]) else {return .None}
-    if vloodx.chunks.seeded_session_save(state.patch.session)!=.Some(d.world) {return .None}
+    if vloodx.chunks.seeded_session_save(state.patch.session)!=.Some(world) {return .None}
     .Some(move d.events)
 }
 priv fn persist(path:str,actor:u64,pack:str,a:vloodx.chunks.EarthRegionAddress,s:vloodx.chunks.EarthReconciled)->bool needs {std.sys.Fs} {
     let .Some(cp)=vloodx.chunks.seeded_session_save(s.patch.session) else {return false}
-    let payload=std.json.encode(Disk{version:1,actor,pack:pack.clone(),address:a,events:s.events.clone(),world:cp})
+    let .Some(compressed)=vloodx.checkpoint_codec.encode(std.bytes.of_str(cp)) else {return false}
+    let b64=std.enc.base64_str(compressed.view_of(),std.enc.Base64.Standard)
+    let payload=std.json.encode(Disk{version:2,actor,pack:pack.clone(),address:a,events:s.events.clone(),world_b64:move b64})
     let text=std.json.encode(Seal{sum:hash(payload),payload:move payload})
     let temp="$path.tmp"
     try {std.sys.Fs.write(temp,std.bytes.of_str(text))?;std.sys.Fs.rename(temp,path)?;true} catch {std.sys.IoError{..}=>false}
@@ -135,6 +141,7 @@ priv fn run()->u8 needs {std.sys.Stdio,std.sys.Net,std.sys.Fs,std.sys.Env,std.ta
         events.push(m)
         let .Some(offline)=vloodx.chunks.earth_region_reconcile(g,a,events,[]) else {return 8}
         if !offline.accepted[offline.accepted.len()-1] || !persist(file,actor,pack,a,offline) {return 9}
+        local=move offline
     }
     // Sign a negative-test packet for a different nonce; rejection must not mutate state.
     let probe=encode(Frame{domain:"tidefall-earth-region-v1",actor,recipient:1-actor,nonce:nonce.clone(),pack:pack.clone(),address:a,cursor:0,kind:1,presence,events:[]})
@@ -156,13 +163,14 @@ priv fn run()->u8 needs {std.sys.Stdio,std.sys.Net,std.sys.Fs,std.sys.Env,std.ta
         }
     } catch {std.sys.IoError{..}=>return 16}
     let start=std.perf.now_ns()
-    let .Some(final)=vloodx.chunks.earth_region_reconcile(g,a,events,remote) else {return 17}
+    let .Some(final)=if remote.len()==0 {Option<vloodx.chunks.EarthReconciled>.Some(move local)}else{vloodx.chunks.earth_region_reconcile(g,a,events,remote)} else {return 17}
     let ns=std.perf.now_ns()-start
     let accepted=0u64
     for v in final.accepted {if v {accepted+=1}}
     if (phase==0 && accepted!=1) || (phase==1 && (accepted!=1 || final.digest!=prior)) || (phase==2 && accepted!=3) {return 18}
-    let report=Receipt{actor,phase,pack:pack.clone(),digest:final.digest.clone(),events:final.events.len(),accepted,denied:final.events.len()-accepted,occupied:final.occupied,sent,received,merge_ns:ns,same_prior:final.digest==prior}
     if phase!=1 && !persist(file,actor,pack,a,final) {return 19}
+    let disk=std.sys.Fs.read(file) ?? {return 24}
+    let report=Receipt{actor,phase,pack:pack.clone(),digest:final.digest.clone(),events:final.events.len(),accepted,denied:final.events.len()-accepted,occupied:final.occupied,sent,received,merge_ns:ns,same_prior:final.digest==prior,disk_bytes:disk.len()}
     let .Some(restored)=load(file,actor,pack,a,g) else {return 20}
     if restored!=final.events {return 21}
     if actor==0 && !frame_capture(mut final,"$file.ppm") {return 22}

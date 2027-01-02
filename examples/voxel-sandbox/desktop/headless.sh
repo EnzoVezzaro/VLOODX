@@ -24,6 +24,7 @@ for f in agents companion companion_qa brand frontier hud interface island items
 done
 if [ "${TIDEFALL_EARTH_CAPTURE:-0}" = 1 ]; then
   export TIDEFALL_EARTH_GRID="$root/data/earth/manhattan/earth-grid.json"
+  export TIDEFALL_EARTH_OVERVIEW="$root/data/earth/global/etopo5-overview.json"
   cp headless/earth_replay.blood "$stage/desktop/src/main.blood"
   sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
 elif [ "${TIDEFALL_COMPANION_CASTLE:-0}" = 1 ]; then

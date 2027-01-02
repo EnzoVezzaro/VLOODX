@@ -1,0 +1,185 @@
+namespace vloodx.chunks
+
+// First immutable-region inventory ledger. A dry complete cell becomes
+// an exclusive held material token, then may be placed by its owner.
+// No fictitious grant or duplicate token. This is a native conservative
+// reference transaction, not yet the live fragment/mining game protocol.
+@derive(Copy,std.Json,std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct EarthTransfer {
+    pub actor:u64,pub seq:u64,pub kind:u8,
+    pub x:u64,pub y:u64,pub z:u64,
+    pub id:u64,pub material:u8
+}
+@derive(Copy,std.Json,std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct EarthHeld {pub id:u64,pub actor:u64,pub material:u8}
+pub struct EarthInventoryState {
+    pub patch:EarthRegion
+    pub events:Vec<EarthTransfer>
+    pub receipts:Vec<bool>
+    pub held:Vec<EarthHeld>
+    pub digest:str
+}
+priv fn transfer_valid(t:EarthTransfer)->bool {
+    t.actor<2 && t.seq>0 && t.seq<=EARTH_PEER_LIMIT && (t.kind==1 || t.kind==2) &&
+        t.x<32 && t.y<32 && t.z>0 && t.z<63 && t.id>0 && (t.material==1 || t.material==8)
+}
+priv fn earth_held_read(held:[EarthHeld],id:u64)->Option<u64> {
+    for i in 0..held.len(){if held[i].id==id {return .Some(i)}}
+    .None
+}
+priv fn earth_transfer_apply(mut p:EarthRegion,mut held:Vec<EarthHeld>,t:EarthTransfer)->bool {
+    let .Some(c)=get(p.session.world,t.x,t.y,t.z) else {return false}
+    if t.kind==1 {
+        let .Some(above)=get(p.session.world,t.x,t.y,t.z+1) else {return false}
+        if c.id!=t.id || c.material!=t.material || c.heat_mj!=0 || c.moisture_mg!=0 || above.material!=0 || earth_held_read(held,t.id).is_some() {return false}
+        let count=0u64;for h in held {if h.actor==t.actor && h.material==t.material {count+=1}}
+        if count>=99 {return false}
+        if !erase(mut p.session.world,t.x,t.y,t.z) {return false}
+        held.push(EarthHeld{id:t.id,actor:t.actor,material:t.material})
+    }else{
+        let .Some(i)=earth_held_read(held,t.id) else {return false}
+        let h=held[i]
+        let .Some(support)=get(p.session.world,t.x,t.y,t.z-1) else {return false}
+        if h.actor!=t.actor || h.material!=t.material || c.material!=0 || (support.material!=1 && support.material!=8) {return false}
+        // Restore the same real cell identity; next_id is untouched.
+        if !write_cell(mut p.session.world,t.x,t.y,t.z,Cell{id:h.id,material:h.material,moved_tick:p.session.world.tick}) {return false}
+        let _=held.swap_remove(i) ?? h
+    }
+    p.session.rgb_cache=.None;p.session.rgb_hint=.None
+    true
+}
+pub fn earth_collect_plan(p:EarthRegion,actor:u64,seq:u64,x:u64,y:u64)->Option<EarthTransfer> {
+    let .Some(z)=earth_region_top(p,x,y) else {return .None}
+    let .Some(c)=get(p.session.world,x,y,z) else {return .None}
+    let t=EarthTransfer{actor,seq,kind:1,x,y,z,id:c.id,material:c.material}
+    if transfer_valid(t) {.Some(t)}else{.None}
+}
+pub fn earth_place_plan(s:EarthInventoryState,actor:u64,seq:u64,id:u64,x:u64,y:u64)->Option<EarthTransfer> {
+    let .Some(i)=earth_held_read(s.held,id) else {return .None}
+    let h=s.held[i]
+    if h.actor!=actor {return .None}
+    let .Some(z)=earth_region_top(s.patch,x,y) else {return .None}
+    let t=EarthTransfer{actor,seq,kind:2,x,y,z:z+1,id,material:h.material}
+    if transfer_valid(t) {.Some(t)}else{.None}
+}
+pub fn earth_inventory_reconcile(g:EarthGrid,a:EarthRegionAddress,left:[EarthTransfer],right:[EarthTransfer])->Option<EarthInventoryState> {
+    if left.len()>2*EARTH_PEER_LIMIT || right.len()>2*EARTH_PEER_LIMIT {return .None}
+    let index:Map<u64,EarthTransfer>=Map.new()
+    for list in 0..2 {for t in if list==0 {left}else{right} {
+        if !transfer_valid(t) {return .None}
+        let key=t.seq*2+t.actor
+        if index.get_view(key) is .Some(prior) {if prior!=t {return .None}}
+        else {index.insert(key,t)}
+    }}
+    let keys=index.keys();keys.sort()
+    let next:[u64;2]=[1,1]
+    let events:Vec<EarthTransfer>=[]
+    for key in keys {
+        let .Some(t)=index.lookup(key) else {return .None}
+        if t.seq!=next[t.actor] {return .None}
+        next[t.actor]+=1;events.push(t)
+    }
+    let .Some(p)=earth_region_new(g,a) else {return .None}
+    let held:Vec<EarthHeld>=[]
+    let receipts:Vec<bool>=[]
+    let before=p.session.world.occupied
+    for t in events {receipts.push(earth_transfer_apply(mut p,mut held,t))}
+    if p.session.world.occupied+held.len()!=before {return .None}
+    let .Some(cp)=seeded_session_save(p.session) else {return .None}
+    let world_hash=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(cp)))
+    let digest=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$world_hash|${std.json.encode(held)}|${std.json.encode(receipts)}")))
+    .Some(EarthInventoryState{patch:move p,events:move events,receipts:move receipts,held:move held,digest})
+}
+test "Earth player inventory cannot double mine or spend a losing claim and preserves cell id" {
+    let g=earth_grid_fixture();let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let .Some(base)=earth_region_new(g,a) else {assert false;return}
+    let .Some(m0)=earth_collect_plan(base,0,1,2,2) else {assert false;return}
+    let .Some(m1)=earth_collect_plan(base,1,1,2,2) else {assert false;return}
+    let .Some(h)=earth_inventory_reconcile(g,a,[m0],[m1]) else {assert false;return}
+    assert h.receipts==[true,false] && h.held.len()==1 && h.held[0].actor==0
+    assert h.patch.session.world.occupied+1==base.session.world.occupied
+    let .Some(p0)=earth_place_plan(h,0,2,m0.id,3,2) else {assert false;return}
+    assert earth_place_plan(h,1,2,m1.id,4,2).is_none()
+    let p1=p0;p1.actor=1;p1.x=4
+    let .Some(s)=earth_inventory_reconcile(g,a,[m0,p0],[m1,p1]) else {assert false;return}
+    let .Some(t)=earth_inventory_reconcile(g,a,[m1,p1],[m0,p0]) else {assert false;return}
+    assert s.digest==t.digest && s.receipts==[true,false,true,false] && s.held.len()==0
+    assert s.patch.session.world.occupied==base.session.world.occupied
+    assert (get(s.patch.session.world,p0.x,p0.y,p0.z) ?? empty_cell()).id==m0.id
+    let .Some(replay)=earth_inventory_reconcile(g,a,s.events,t.events) else {assert false;return}
+    assert replay.digest==s.digest
+}
+
+// Admit a reconciled dry regional ledger into the actual streamed chart.
+// The old ledger is the caller's verified local history. Both histories
+// are replayed here, not trusted as a supplied snapshot. Any unjournaled
+// cell edit in the overlap refuses the entire admission; no last-writer
+// replacement of live matter. Dynamic/compacted cells are excluded for now.
+pub fn earth_inventory_chart_admit(mut s:SeededSession,a:EarthRegionAddress,prior:[EarthTransfer],incoming:[EarthTransfer],players:[SeededPlayerState])->bool {
+    let .Some(chart)=s.earth else {return false}
+    if a.base_height_mm!=chart.base_height_mm || players.len()>2 {return false}
+    let g=earth_grid_copy(chart.grid)
+    let .Some(before)=earth_inventory_reconcile(g,a,prior,[]) else {return false}
+    let .Some(after)=earth_inventory_reconcile(g,a,prior,incoming) else {return false}
+    let ox=((a.east_mm-g.origin_east_mm)/500).to_u64()
+    let oy=((a.north_mm-g.origin_north_mm)/500).to_u64()
+    let .Some(cp)=seeded_session_save(s) else {return false}
+    let .Some(candidate)=seeded_session_load(cp) else {return false}
+    // Compare the entire overlap before writing. Missing pages never
+    // masquerade as air. Local movement metadata may differ by tick.
+    for z in 0..64 {for y in 0..32 {for x in 0..32 {
+        let .Some(old)=get(before.patch.session.world,x,y,z) else {return false}
+        let .Some(live)=get(s.world,ox+x,oy+y,z) else {return false}
+        if live.id!=old.id || live.material!=old.material || live.heat_mj!=old.heat_mj || live.moisture_mg!=old.moisture_mg {return false}
+        let .Some(next)=get(after.patch.session.world,x,y,z) else {return false}
+        if old.id==next.id && old.material==next.material {continue}
+        let gx=ox+x;let gy=oy+y
+        if seeded_angular_guard(s,gx,gy,z) || fragment_cell_overlap(s,gx,gy,z) ||
+           seeded_liquid_overlap_cell(s,gx,gy,z) || vapor_marker_in_cell(s,gx,gy,z) ||
+           (live.id!=0 && (ecology_record(s.ecology,live.id).is_some() || seeded_metric_water_count(s,live.id)>0)) {return false}
+        let c=if next.id==0 {empty_cell()}else{Cell{id:next.id,material:next.material,moved_tick:s.world.tick}}
+        if !write_cell(mut candidate.world,gx,gy,z,c) {return false}
+    }}}
+    if candidate.world.occupied+after.held.len()!=s.world.occupied+before.held.len() {return false}
+    for p in players {
+        if p.unavailable || seeded_player_overlap(candidate,p.x,p.y,p.z)!=0 {return false}
+        if p.grounded && seeded_player_overlap(candidate,p.x,p.y,p.z-0.000001)!=1 {return false}
+    }
+    if seeded_session_save(candidate).is_none() {return false}
+    s.world=move candidate.world
+    s.rgb_cache=.None;s.rgb_hint=.None;s.preview_cache=.None;s.rock_idle=.None
+    s.surface_cache=Map.new()
+    true
+}
+
+test "Earth ledger admits reconciled inventory into real streamed chart without replacing unrelated local matter" {
+    let g=earth_grid_fixture();let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let b=RegionBounds{x0:0,y0:0,z0:0,x1:1,y1:1,z1:3}
+    let .Some(patch0)=earth_region_new(g,a) else {assert false;return}
+    let .Some(m0)=earth_collect_plan(patch0,0,1,2,2) else {assert false;return}
+    let .Some(m1)=earth_collect_plan(patch0,1,1,2,2) else {assert false;return}
+    let .Some(local)=earth_world_new(g,-8000,b) else {assert false;return}
+    let .Some(remote)=earth_world_new(g,-8000,b) else {assert false;return}
+    let .Some(p)=earth_presence_new(patch0,0,10,10) else {assert false;return}
+    let .Some(q)=earth_presence_new(patch0,1,12,12) else {assert false;return}
+    let players=[p.position,q.position]
+    assert earth_inventory_chart_admit(mut local,a,[],[m0],players)
+    assert earth_inventory_chart_admit(mut remote,a,[],[m1],players)
+    assert earth_inventory_chart_admit(mut local,a,[m0],[m1],players)
+    assert earth_inventory_chart_admit(mut remote,a,[m1],[m0],players)
+    assert (get(local.world,m0.x,m0.y,m0.z) ?? empty_cell()).material==0
+    assert local.world.occupied==remote.world.occupied
+    let .Some(ledger)=earth_inventory_reconcile(g,a,[m0],[m1]) else {assert false;return}
+    let .Some(place)=earth_place_plan(ledger,0,2,m0.id,3,2) else {assert false;return}
+    assert earth_inventory_chart_admit(mut local,a,[m0,m1],[place],players)
+    assert earth_inventory_chart_admit(mut remote,a,[m0,m1],[place],players)
+    assert (get(local.world,place.x,place.y,place.z) ?? empty_cell()).id==m0.id
+    assert (get(remote.world,place.x,place.y,place.z) ?? empty_cell()).id==m0.id
+    assert local.world.occupied==patch0.session.world.occupied
+    assert seeded_session_put(mut local,15,15,63,1)
+    let .Some(cp)=seeded_session_save(local) else {assert false;return}
+    assert !earth_inventory_chart_admit(mut local,a,[m0,m1,place],[],players)
+    assert seeded_session_save(local)==.Some(cp)
+}
