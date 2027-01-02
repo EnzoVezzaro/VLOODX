@@ -163,11 +163,66 @@ priv fn ring_proof_valid(p:RingProof,me:str,other:str,run:str,nonce:str)->bool {
     let b=p.body
     b.domain=="tidefall-game-ring-peer-v1" && b.run==run && b.sender==other && b.recipient==me && b.nonce==nonce && vloodx.chunks.actor_verify_signature(other,std.json.encode(b),p.signature)
 }
+// Opt-in original pedestrian plaza stress fixture: six ordinary
+// mined roots and placements per client in disjoint 7x7-cell work strips.
+// It uses the existing ledger and direct ring; no new engine/network path.
+priv fn plaza_walk_y(mut g:Game,target:f64)->bool {
+    let keys=Vec.filled(128,false);keys[13]=true
+    for _ in 0..240 {
+        let d=target-g.wild.body.y
+        if std.f64.abs(d)<0.06 {
+            let stop=Vec.filled(128,false)
+            if !tick(mut g,stop.view_of(),false) {return false}
+            return true
+        }
+        g.yaw=if d>0.0 {1.5707963267948966}else{-1.5707963267948966}
+        if !tick(mut g,keys.view_of(),false) {return false}
+    }
+    false
+}
+priv fn plaza_play(mut g:Game,patch:vloodx.chunks.EarthRegion,ox:u64,oy:u64,x:u64,y:u64)->bool {
+    // Original low seating/planter strips, separated by 1/2 metre gaps.
+    // Each target is ordinary native terrain; active-overlay stacking is
+    // intentionally not attempted because the current preview forbids it.
+    for row in y-2..y+4 {
+        let target=(oy+row).to_f64()*0.5+0.25
+        if !plaza_walk_y(mut g,target) || !mesh_play(mut g,patch,ox,oy,x,row) {return false}
+        for n in g.stock {if n!=0 {return false}}
+    }
+    true
+}
+// Optional actual render sequence; each numbered frame comes directly
+// from an ordinary native camera, with a real 120 Hz idle game tick loop.
+// The remote poses are the admitted signed snapshot, not interpolated
+// remote movement; this is a recorded local view of converged clients.
+priv fn plaza_capture(mut g:Game)->bool needs {std.tasks.Tasks,std.sys.Fs} {
+    let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+    let keys=Vec.filled(128,false)
+    for frame in 0..60 {
+        g.yaw= -0.2+frame.to_f64()*0.018
+        g.pitch= -0.22
+        for _ in 0..4 {if !tick(mut g,keys.view_of(),false) {return false}}
+        if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"plaza-native-$frame.ppm") {return false}
+    }
+    true
+}
+// Keep the temporary reloaded game scoped to verification. The live game
+// remains resident and connected, but the second physics state is not
+// retained until the final group barrier.
+priv fn ring_verify_reload(save:str,seed:[u8;32],count:u64,expected:u64,per:u64,overlay:str)->u8 needs {std.sys.Fs} {
+    let .Some(restored)=construction_load(save,seed,4000000000) else {return 86}
+    let .Some(rs)=restored.construction else {return 87}
+    if rs.members.len()!=count || rs.events.len()!=expected || rs.active.len()!=per || rs.origins.len()!=count || vloodx.chunks.construction_digest(rs.overlay)!=overlay ||
+       restored.remote_peer.is_some() || restored.discovered_peers.len()!=0 {return 88}
+    0
+}
 priv fn ring_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env,std.tasks.Tasks} {
     let index=fixture_num(std.sys.Env.var("TIDEFALL_MESH_INDEX") ?? "");let count=fixture_num(std.sys.Env.var("TIDEFALL_GOSSIP_COUNT") ?? "")
     let run=std.sys.Env.var("TIDEFALL_GOSSIP_RUN") ?? ""
+    let plaza=(std.sys.Env.var("TIDEFALL_PLAZA_MODE") ?? "0")=="1"
+    let per=if plaza {6u64}else{1u64};let expected=count*per
     let group=fixture_num(std.sys.Env.var("TIDEFALL_GOSSIP_GROUP") ?? "0");let groups=fixture_num(std.sys.Env.var("TIDEFALL_GOSSIP_GROUPS") ?? "1")
-    if groups==0 || groups>64 || group>=groups {return 94}
+    if groups==0 || groups>64 || group>=groups || (plaza && (groups!=1 || (count!=8 && count!=16))) {return 94}
     if count<3 || count>16 || index>=count || vloodx.chunks.actor_key(run).is_none() {return 40}
     let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
     let home=std.sys.Env.var("TIDEFALL_DIRECT_HOME") ?? "";if home=="" {return 41}
@@ -184,8 +239,8 @@ priv fn ring_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Std
     if !construction_begin(mut g,seed,a,100) {return 49}
     let before=g.wild.body.x;g.yaw=0.0;let keys=Vec.filled(128,false);keys[13]=true
     for _ in 0..8 {if !tick(mut g,keys.view_of(),false) {return 50}}
-    if g.wild.body.x<=before || !mesh_play(mut g,patch,ox,oy,x,y) {return 51}
-    let .Some(own)=construction_origin(g,run,"HELLO RING $index") else {return 52}
+    if g.wild.body.x<=before || !(if plaza {plaza_play(mut g,patch,ox,oy,x,y)}else{mesh_play(mut g,patch,ox,oy,x,y)}) {return 51}
+    let .Some(own)=construction_origin(g,run,if plaza {"PLAZA CONTRIBUTION $index"}else{"HELLO RING $index"}) else {return 52}
     let .Some(n)=peer_random_key() else {return 53}
     let me=MeshHello{key:std.enc.hex_32(std.crypto.ed25519_public(seed)),nonce:std.enc.hex_32(n)}
     let hello=std.json.encode(me)
@@ -233,9 +288,10 @@ priv fn ring_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Std
         if !construction_admit_origins(mut g,records.view_of(),run,200) {return 75}
         let merge_ns=std.perf.now_ns()-start
         let .Some(s)=g.construction else {return 76}
-        if s.members.len()!=count || s.events.len()!=count || s.claims.len()!=count || s.active.len()!=count || s.tokens.len()!=count || s.origins.len()!=count || s.remote_bodies.len()!=count-1 ||
+        if s.members.len()!=count || s.events.len()!=expected || s.claims.len()!=expected || s.active.len()!=expected || s.tokens.len()!=expected || s.origins.len()!=count || s.remote_bodies.len()!=count-1 ||
            g.remote_peer.is_none() || g.discovered_peers.len()!=count-2 || g.stock[8]!=0 {return 77}
-        for r in s.origins {if std.bytes.of_str(r.body.chat).len()<10 {return 78}}
+        for r in s.origins {if std.bytes.of_str(r.body.chat).len()<10 || (plaza && (r.body.events.len()!=per || r.body.claims.len()!=per)) {return 78}}
+        if plaza {for n in g.stock {if n!=0 {return 77}}}
         let overlay=vloodx.chunks.construction_digest(s.overlay)
         let .Some(trial)=vloodx.chunks.actor_trial(grid,s.world,s.pack,s.address,s.members.view_of(),s.events.view_of()) else {return 79}
         let .Some(cert)=vloodx.chunks.actor_certify(move trial) else {return 80}
@@ -250,13 +306,16 @@ priv fn ring_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Std
             if !draw(mut g,mut words,mut pixels) {return 83}
             for i in 0..pixels.len() {if pixels[i]!=with_peers[i] {avatar_pixels+=1}}
             if avatar_pixels<20 {return 84};g.remote_peer=.Some(remote);g.discovered_peers=move other
+            if plaza {
+                g.yaw=0.55;g.pitch= -0.24
+                if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"plaza-game-$index.ppm") {return 82}
+                if index==0 && (std.sys.Env.var("TIDEFALL_PLAZA_CAPTURE") ?? "0")=="1" && !plaza_capture(mut g) {return 82}
+            }
         }
         let save="$home/local.db";let start=std.perf.now_ns()
         if !construction_store(mut g,save) {return 85}
-        let .Some(restored)=construction_load(save,seed,4000000000) else {return 86}
-        let .Some(rs)=restored.construction else {return 87}
-        if rs.members.len()!=count || rs.events.len()!=count || rs.active.len()!=1 || rs.origins.len()!=count || vloodx.chunks.construction_digest(rs.overlay)!=overlay ||
-           restored.remote_peer.is_some() || restored.discovered_peers.len()!=0 {return 88}
+        let restored_status=ring_verify_reload(save,seed,count,expected,per,overlay)
+        if restored_status!=0 {return restored_status}
         let save_ns=std.perf.now_ns()-start
         let ab=RingAckBody{domain:"tidefall-game-ring-durable-v1",run:run.clone(),sender:me.key.clone(),recipient:next.key.clone(),nonce:nonce_out.clone(),overlay:overlay.clone(),physical:physical.clone()}
         let ack=RingAck{body:ab.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(ab))}
@@ -273,7 +332,7 @@ priv fn ring_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Std
             neighbor_links=links;neighbor_events=edits;neighbor_bytes=nbytes
         }
         if !city_barrier(home,"city-ready",std.sys.Env.var("TIDEFALL_CITY_FINISH") ?? "") {return 98}
-        std.sys.Stdio.write_out("${std.json.encode(RingGameReceipt{index,clients:count,group,groups,address:a,neighbor_links,neighbor_events,neighbor_bytes,members:count,events:count,claims:count,active:count,chat_lines:count,stock:0,overlay,physical,total,local_durable:true,durable_neighbor_ack:true,remote_bodies:count-1,restart_local_active:1,avatar_pixels,rendered,direct_links:2,rounds:count-1,bytes,round_ns:move times,merge_ns,save_ns,tick_count:g.tick,ordinary_movement:true})}\n")?
+        std.sys.Stdio.write_out("${std.json.encode(RingGameReceipt{index,clients:count,group,groups,address:a,neighbor_links,neighbor_events,neighbor_bytes,members:count,events:expected,claims:expected,active:expected,chat_lines:count,stock:0,overlay,physical,total,local_durable:true,durable_neighbor_ack:true,remote_bodies:count-1,restart_local_active:per,avatar_pixels,rendered,direct_links:2,rounds:count-1,bytes,round_ns:move times,merge_ns,save_ns,tick_count:g.tick,ordinary_movement:true})}\n")?
         0
     } catch {std.sys.IoError{..}=>93}
 }

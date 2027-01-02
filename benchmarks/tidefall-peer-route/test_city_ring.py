@@ -30,7 +30,7 @@ for count in counts:
     try:
         with tempfile.TemporaryDirectory() as d:
             base=Path(d);start=time.monotonic();peak=0;peak_pss=0;peak_private=0;peak_cgroup_delta=0;pss_samples=0;last_pss=0.;simultaneous=0;samples=0;run=secrets.token_hex(32)
-            cg_base=read_int('/sys/fs/cgroup/memory.current')
+            cg_base=read_int('/sys/fs/cgroup/memory.current');barriers=[]
             signals=[str(base/x) for x in ('go','bound-go','local-go','finish-go')]
             selected={(0,0),(groups//2,0),(groups-1,size[-1]-1)}
             for group,n in enumerate(size):
@@ -58,6 +58,7 @@ for count in counts:
                     if seen==running and running==count:peak_pss=max(peak_pss,pss);peak_private=max(peak_private,private);pss_samples+=1
                 cg=read_int('/sys/fs/cgroup/memory.current')
                 if cg is not None and cg_base is not None:peak_cgroup_delta=max(peak_cgroup_delta,max(0,(cg-cg_base)//1024))
+                return {"sampled_rss_kib":rss,"sampled_pss_kib":pss if seen==running and running==count else None,"sampled_private_kib":private if seen==running and running==count else None,"running":running}
             for stage,signal in zip(('ready','bound','local-ready','city-ready'),signals):
                 while not all((h/stage).exists() for h in homes):
                     sample()
@@ -65,7 +66,7 @@ for count in counts:
                         if p.poll() is not None:raise RuntimeError((str(h),p.returncode,(h/'stdout.json').read_text(),(h/'stderr.log').read_text()))
                     if time.monotonic()-start>600:raise TimeoutError(stage)
                     time.sleep(.05)
-                sample(full=True);assert all(p.poll() is None for p in ps),stage
+                memory=sample(full=True);barriers.append({"stage":stage,**memory});assert all(p.poll() is None for p in ps),stage
                 Path(signal).write_text('go')
             while any(p.poll() is None for p in ps):
                 sample();assert time.monotonic()-start<620,'city finish deadline';time.sleep(.05)
@@ -85,7 +86,7 @@ for count in counts:
             assert sum(r['neighbor_links'] for r in rows)==2*(groups-1)
             assert sum(r['rendered'] for r in rows)==len(selected) and all(r['avatar_pixels']>=20 for r in rows if r['rendered'])
             times=[t for r in rows for t in r['round_ns']];usage=resource.getrusage(resource.RUSAGE_CHILDREN)
-            result={'count':count,'max_simultaneous':simultaneous,'groups':groups,'peers_per_region':size,'peak_sampled_rss_kib':peak,'peak_sampled_pss_kib':peak_pss,'peak_sampled_private_kib':peak_private,'peak_cgroup_delta_kib':peak_cgroup_delta,'full_pss_samples':pss_samples,'samples':samples,'wall_seconds':time.monotonic()-start,'cpu_seconds':usage.ru_utime+usage.ru_stime-usage0.ru_utime-usage0.ru_stime,'round_p50_ns':statistics.median(times),'round_p95_ns':pctl(times,.95),'round_p99_ns':pctl(times,.99),'neighbor_links':sum(r['neighbor_links'] for r in rows),'neighbor_events':sum(r['neighbor_events'] for r in rows),'neighbor_bytes':sum(r['neighbor_bytes'] for r in rows),'disconnections':0,'actual_game_clients':rows,'resources':res,'scope':'adjacent measured chart native game groups with direct signed neighbor replay; no movement handoff or Internet claim'}
+            result={'count':count,'max_simultaneous':simultaneous,'groups':groups,'peers_per_region':size,'peak_sampled_rss_kib':peak,'peak_sampled_pss_kib':peak_pss,'peak_sampled_private_kib':peak_private,'peak_cgroup_delta_kib':peak_cgroup_delta,'full_pss_samples':pss_samples,'barrier_samples':barriers,'samples':samples,'wall_seconds':time.monotonic()-start,'cpu_seconds':usage.ru_utime+usage.ru_stime-usage0.ru_utime-usage0.ru_stime,'round_p50_ns':statistics.median(times),'round_p95_ns':pctl(times,.95),'round_p99_ns':pctl(times,.99),'neighbor_links':sum(r['neighbor_links'] for r in rows),'neighbor_events':sum(r['neighbor_events'] for r in rows),'neighbor_bytes':sum(r['neighbor_bytes'] for r in rows),'disconnections':0,'actual_game_clients':rows,'resources':res,'scope':'adjacent measured chart native game groups with direct signed neighbor replay; no movement handoff or Internet claim'}
             basis=max(peak_pss,peak_private,peak_cgroup_delta) if pss_samples else peak
             rss_budget=max(20*1024,int(basis/count*1.25))
             result["next_stage_budget_kib_per_client"]=rss_budget;result["measurement_basis"]="PSS/private/cgroup delta" if pss_samples else "RSS fallback"
