@@ -41,3 +41,8 @@ The dense tick still misses the 8.33 ms budget for 120 Hz.
 Rejected trial: packed cube poses plus a direct-mapped cache in front of the
 sparse row map changed p50 by -1.3% with 1.0% more instructions. Broadphase
 lookup is not the limiting cost in this workload.
+
+`Body` fields are public, so a caller can pass values the `sphere` constructor
+would reject. A radius above 100 m, a non-finite radius or any nonzero spin
+takes the generic path. Regression cases compare both paths for forged units.
+The guard adds 0.1% instructions to the dense trace, with identical hashes.
