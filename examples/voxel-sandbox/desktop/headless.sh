@@ -22,7 +22,11 @@ done
 for f in agents companion companion_qa brand frontier hud interface island items light navigation play play_tests peer_avatar peer_transport peer_game peer_live peer_ui peer_save_worker save spring_title viewport wordmark; do
   cp "src/$f.blood" "$stage/desktop/src/"
 done
-if [ "${TIDEFALL_EARTH_LIVE:-0}" = 1 ]; then
+if [ "${TIDEFALL_EARTH_MIDTOWN:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/midtown/earth-grid.json"
+  cp headless/earth_midtown_replay.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_LIVE:-0}" = 1 ]; then
   export TIDEFALL_EARTH_GRID="$root/data/earth/manhattan/earth-grid.json"
   cp headless/earth_live.blood "$stage/desktop/src/main.blood"
   sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
