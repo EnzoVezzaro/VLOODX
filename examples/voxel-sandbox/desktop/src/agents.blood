@@ -111,7 +111,7 @@ priv fn aim(g:Game)->Option<Aim> {
     .Some(Aim{id:h.id,x:h.x,y:h.y,z:h.z,nx:h.nx.to_i64(),ny:h.ny.to_i64(),nz:h.nz.to_i64(),slot:g.slot,
         count:g.stock[material(g.slot)],tick:g.tick,version:vloodx.chunks.seeded_session_stats(g.wild.session).dirty_version,surface:h.material})
 }
-// Provider IDs audited against Orca's public TUI registry (b48d9ab7).
+// Provider IDs audited against Orca's public TUI registry (f1f63584).
 // Catalog presence is not authentication or an adapter readiness claim.
 priv const AGENTS:u64=50
 priv fn provider_id(i:u64)->str {
@@ -125,8 +125,7 @@ priv fn provider_name(i:u64)->str {
     names[i].clone()
 }
 // Local, Claude, Codex, OpenCode (two explicit free models), Grok and Gemini use isolated
-// one-shot adapters. Other Orca entries fail closed rather than running a
-// guessed command or leaking the player's snapshot to an unknown transport.
+// one-shot adapters. Other profiles require a player-started MCP client.
 priv fn provider_driver(i:u64)->u64 {
     if i<4 {return i}
     if i==4 || i==49 {return 3}
@@ -140,6 +139,9 @@ priv fn provider_model(i:u64)->str {
     if i==49 {return "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"}
     ""
 }
+priv fn provider_selectable(i:u64,installed:bool)->bool {
+    i==0 || (provider_driver(i)!=255 && installed)
+}
 priv fn provider_step(i:u64,right:bool)->u64 {
     (i+if right {1}else{AGENTS-1})%AGENTS
 }
@@ -149,7 +151,12 @@ priv fn provider_page(i:u64,right:bool)->u64 {
 }
 
 priv struct Assistant {
+    external_peer:bool=false
+    pairing:str=""
+    pending:str=""
+    deadline:u64=0
     provider:u64=0
+    catalog_page:Option<u64>=.None
     connected:bool=false
     permit:bool=false
     typing:bool=false
@@ -160,12 +167,25 @@ priv struct Assistant {
     prompt:str=""
     message:str=""
 }
+priv fn agent_catalog_page(a:Assistant)->u64 {a.catalog_page ?? (a.provider/8)}
+priv fn agent_browse(mut a:Assistant,right:bool) {
+    let pages=(AGENTS+7)/8
+    a.catalog_page=.Some((agent_catalog_page(a)+if right {1}else{pages-1})%pages)
+}
+priv fn agent_select(mut a:Assistant,n:u64,installed:bool)->bool {
+    if n>=AGENTS || !provider_selectable(n,installed) {return false}
+    disconnect(mut a);a.provider=n;a.catalog_page=.Some(n/8);true
+}
+priv fn agent_cancel_check(mut a:Assistant,button:u64,busy:bool)->bool {
+    if !busy || button!=4 {return false}
+    disconnect(mut a);a.message="CHECK CANCELLED";true
+}
 priv fn clear_turn(mut a:Assistant) {
-    a.typing=false;a.preview=.None;a.actions=[];a.prompt="";a.message=""
+    a.pending="";a.typing=false;a.preview=.None;a.actions=[];a.prompt="";a.message=""
 }
 priv fn disconnect(mut a:Assistant) {
     clear_turn(mut a)
-    a.permit=false;a.connected=false
+    a.external_peer=false;a.pairing="";a.permit=false;a.connected=false
 }
 priv fn confirm_plan(mut a:Assistant,mut g:Game)->bool {
     if a.actions.len()>0 {
@@ -204,7 +224,7 @@ priv fn agent_button(a:Assistant,x:f64,y:f64)->u64 {
         if x>=578.0 && x<590.0 {return 0}
         if (y-114.0).to_u64()%36>=32 {return 0}
         let col=if x<584.0 {0u64}else{1u64}
-        let n=a.provider/8*8+row*2+col
+        let n=agent_catalog_page(a)*8+row*2+col
         if n<AGENTS {return 100+n}
     }
     if y>=260.0 && y<292.0 {
@@ -216,7 +236,7 @@ priv fn agent_button(a:Assistant,x:f64,y:f64)->u64 {
     0
 }
 priv fn agent_panel(mut p:[u32],a:Assistant,busy:bool) {
-    let first=a.provider/8*8
+    let first=agent_catalog_page(a)*8
     for i in 0..8 {
         let n=first+i
         if n>=AGENTS {break}
@@ -229,13 +249,18 @@ priv fn agent_panel(mut p:[u32],a:Assistant,busy:bool) {
     plate(mut p,742,260,150,32,false)
     text(mut p,292,269,"PREV",2,0xfff3dd)
     text(mut p,758,269,"NEXT",2,0xfff3dd)
-    text(mut p,478,269,"PAGE ${a.provider/8+1} / ${(AGENTS+7)/8}",2,0xb0c8d1)
+    text(mut p,478,269,"PAGE ${agent_catalog_page(a)+1} / ${(AGENTS+7)/8}",2,0xb0c8d1)
     plate(mut p,276,302,616,34,a.permit)
     text(mut p,292,312,if a.permit {"P  ALLOW ACTION PLANS / CONFIRM EACH"}else{"P  READ ONLY / ENABLE BUILD PLANS"},2,0xfff3dd)
-    plate(mut p,276,345,616,34,provider_driver(a.provider)!=255)
-    text(mut p,292,355,if busy {"ENTER  CANCEL CHECK"}else if a.connected {"ENTER  DISCONNECT"}else if provider_driver(a.provider)==255 {"NO SAFE MCP ADAPTER / NOT CONNECTED"}else if a.provider==0 {"ENTER  VERIFY LOCAL MCP"}else{"ENTER  ALLOW PROMPT / VERIFY CLIENT"},2,0xfff3dd)
-    text(mut p,278,390,if busy {"VERIFYING MCP"}else if a.connected {"CONNECTED / PRESS SLASH IN GAME"}else if a.provider==0 {"OFFLINE / INSPECT OR BUILD"}else if provider_driver(a.provider)==255 {"CATALOG ONLY / NOT IMPLEMENTED"}else if a.provider==49 {"NVIDIA FREE DEV ENDPOINT / EXISTING KEY"}else if a.provider==3 || a.provider==4 {"FREE MODEL / ISOLATED MCP CONFIG"}else{"USES YOUR SIGNED IN CLI / MODEL ALLOWANCE"},2,if a.connected {0x69e5b8}else{0xfec47b})
-    text(mut p,278,421,a.message,2,0xffe4b1)
+    plate(mut p,276,345,616,34,true)
+    text(mut p,292,355,if a.pairing!="" {"ENTER  CANCEL PAIRING"}else if busy {"ENTER  CANCEL CHECK"}else if a.connected {"ENTER  DISCONNECT"}else if provider_driver(a.provider)==255 {"UNAVAILABLE / CHOOSE INSTALLED CLI"}else if a.provider==0 {"ENTER  VERIFY LOCAL MCP"}else{"ENTER  VERIFY SIGNED IN CLI"},2,0xfff3dd)
+    text(mut p,278,390,if a.pairing!="" {"SESSION CODE / KEEP PRIVATE"}else if busy {"VERIFYING MCP RECEIPT"}else if a.connected {"VERIFIED MCP RECEIPT / PRESS SLASH"}else if a.provider==0 {"OFFLINE / INSPECT OR BUILD"}else if provider_driver(a.provider)==255 {"NO SUPPORTED LOCAL ADAPTER"}else if a.provider==49 {"NVIDIA / EXISTING OPENCODE KEY"}else if a.provider==3 || a.provider==4 {"OPENCODE FREE MODEL / ISOLATED CONFIG"}else{"INSTALLED CLI / ACCOUNT AUTH MAY BE REQUIRED"},2,if a.connected {0x69e5b8}else{0xfec47b})
+    // The shared bitmap alphabet omits hyphens. Preserve all four UUID
+    // separators so the visible session code can be entered verbatim.
+    if a.pairing!="" {
+        for i in [8i64,13,18,23] {ink(mut p,278+i*12,427,10,2,0xffe4b1)}
+    }
+    text(mut p,278,421,if a.pairing!="" {a.pairing.clone()}else{a.message.clone()},2,0xffe4b1)
 }
 priv fn agent_bar(mut p:[u32],a:Assistant,busy:bool) {
     if !a.connected {return}
@@ -257,9 +282,9 @@ priv fn agent_bar(mut p:[u32],a:Assistant,busy:bool) {
     }
     ink(mut p,96,328,768,112,0x0b1926)
     ink(mut p,96,328,4,112,0x44cdc5)
-    text(mut p,116,344,if busy {"WAITING FOR MCP"}else if a.preview.is_some() {"REVIEW BUILD"}else if a.provider==0 {"LOCAL MCP / INSPECT OR BUILD"}else{provider_name(a.provider)},2,0x83dedc)
+    text(mut p,116,344,if a.pending!="" {"WAITING FOR EXTERNAL MCP"}else if busy {"WAITING FOR MCP"}else if a.preview.is_some() {"REVIEW BUILD"}else if a.provider==0 {"LOCAL MCP / INSPECT OR BUILD"}else{provider_name(a.provider)},2,0x83dedc)
     text(mut p,116,376,if a.message!="" {a.message.clone()}else if a.prompt=="" {"TYPE A REQUEST"}else{a.prompt.clone()},2,0xfff3dd)
-    text(mut p,116,409,if busy {"ESC  CANCEL"}else if a.preview.is_some() {"Y  CONFIRM ONE BLOCK     ESC  REJECT"}else{"ENTER  SEND    ESC  CLOSE"},2,0xffc579)
+    text(mut p,116,409,if busy || a.pending!="" {"ESC  CANCEL"}else if a.preview.is_some() {"Y  CONFIRM ONE BLOCK     ESC  REJECT"}else{"ENTER  SEND    ESC  CLOSE"},2,0xffc579)
 }
 
 // OpenCode's JSON mode emits tool events and assistant-text events. A tool
