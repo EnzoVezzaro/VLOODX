@@ -10,11 +10,26 @@ priv struct Peer {command:str,env:ViewEnv}
 priv struct Servers {tidefall:Peer}
 @derive(std.Json)
 priv struct PeerConfig {mcpServers:Servers}
+@derive(std.Json)
+priv struct NvidiaAuth {@std.Json(rename:"type") kind:str,key:str}
+@derive(std.Json)
+priv struct NvidiaStore {nvidia:NvidiaAuth}
+priv fn nvidia_key(home:str)->Option<str> needs {std.sys.Fs} {
+    // Existing, CLI-owned provider credential. Never export the store or
+    // forward any other key. The key is passed only to the child environment.
+    let raw=std.sys.Fs.read_text("$home/.local/share/opencode/auth.json") ?? {return .None}
+    let store=try {std.json.decode<NvidiaStore>(raw)?} catch {std.json.Bad{..}=>return .None}
+    if store.nvidia.kind!="api" || store.nvidia.key=="" {return .None}
+    .Some(store.nvidia.key.clone())
+}
 priv struct Turn {
     task:Obj
     reader:Obj
     read:str
     plan:str
+    companion:str=""
+    action_tick:u64=0
+    action_version:u64=0
     checking:bool
     target:Option<Aim>
     until:u64
@@ -41,6 +56,10 @@ priv fn nonce()->str needs {Mac} {ascii(Mac.uuid_string(Mac.uuid(Mac.uuids())))}
 // string or user-controlled command line is interpreted by the game.
 priv fn client_path(home:str,driver:u64)->str needs {Mac} {
     let bin=if driver==1 {"claude"}else if driver==2 {"codex"}else if driver==3 {"opencode"}else if driver==4 {"grok"}else if driver==5 {"gemini"}else{return ""}
+    if driver==3 {
+        let latest="$home/.opencode/bin/opencode"
+        if Mac.executable_file(Mac.manager(Mac.managers()),ns(latest))!=0 {return latest}
+    }
     for root in ["$home/.local/bin","/opt/homebrew/bin","/usr/local/bin"] {
         let path="$root/$bin"
         if Mac.executable_file(Mac.manager(Mac.managers()),ns(path))!=0 {return path}
@@ -58,15 +77,35 @@ priv fn discard_scratch(path:str) needs {std.sys.Fs} {
     try {std.sys.Fs.remove_tree(path)?} catch {std.sys.IoError{..}=>{return}}
 }
 priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sys.Fs} {
-    let read=nonce();let plan=nonce()
-    if read=="" || plan=="" || read==plan {return .None}
+    let read=nonce();let plan=nonce();let peer=nonce()
+    if read=="" || plan=="" || read==plan || peer=="" || peer==read || peer==plan {return .None}
     let driver=provider_driver(a.provider)
     if driver==255 {return .None}
     let target:Option<Aim>=if a.connected {aim(g)}else{.None}
     let surface=if target is .Some(h) {block_name(h.surface.to_u64())}else{"NONE"}
+    let stock:Vec<u32>=[]
+    let peer_surface="NONE"
+    let peer_pose=""
+    let seen:Vec<str>=[]
+    let peer_selected="NONE"
+    if a.connected && companion_current(g) is .Some(c) {
+        for i in 0..14 {stock.push(c.stock[i])}
+        peer_selected=block_name(material(c.slot))
+        peer_pose="X ${(c.body.x*10.0).round()/10.0} Y ${(c.body.y*10.0).round()/10.0} Z ${(c.body.z*10.0).round()/10.0} YAW ${(c.yaw*57.2957795).round()} PITCH ${(c.pitch*57.2957795).round()}"
+        for y in [27u64,81,135,189,243] {for x in [48u64,144,240,336,432] {
+            let hit=vloodx.voxel.seeded_perspective_pick(g.wild.session,companion_view(c),x,y)
+            if hit is .Some(h) {
+                if h.kind==1 && h.distance_m<=6.0 {seen.push("${block_name(h.material.to_u64())} ${(h.distance_m*10.0).round().to_u64()}DM")}
+                else{seen.push("FAR")}
+            }else{seen.push("NONE")}
+        }}
+        if vloodx.voxel.seeded_perspective_pick(g.wild.session,companion_view(c),240,135) is .Some(h) {
+            if h.kind==1 && h.distance_m<=6.0 {peer_surface=block_name(h.material.to_u64())}
+        }
+    }
     let snapshot=std.json.encode(AgentView{selected:if a.connected {block_name(material(g.slot))}else{"NONE"},
         count:if a.connected {g.stock[material(g.slot)]}else{0u32},surface,allow_place:a.connected && a.permit,
-        read_receipt:read.clone(),plan_receipt:plan.clone()})
+        read_receipt:read.clone(),plan_receipt:plan.clone(),companion_receipt:peer.clone(),companion_surface:peer_surface,companion_selected:peer_selected,companion_stock:move stock,companion_view:move seen,companion_pose:peer_pose})
     let exe=Mac.executable(Mac.bundle(Mac.bundles()))
     let task=Mac.autorelease(Mac.init(Mac.alloc(Mac.tasks())))
     Mac.cwd(task,string(c"/"))
@@ -89,7 +128,7 @@ priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sy
         Mac.set_value(env,string(c"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),string(c"PATH"))
         let args=Mac.array(Mac.arrays())
         let query=if a.connected {a.prompt.clone()}else{"INSPECT"}
-        let instruction="Call only the Tidefall MCP tool exactly once. Use op place for a request to build one selected block, inspect for inventory or verification. Output only the receipt UUID from that tool. Do not access files, other tools, or services. Player request: $query"
+        let instruction="Call only Tidefall MCP. For gameplay first use companion_inspect to see the companion bag and near view, then companion with actions from the documented list, max 16. At most two tool calls. The companion has normal reach and no omniscient map. Build by mining, collecting, walking, looking and placing, never using coordinates. For connection verification use inspect. Output only the entire receipt string from that tool. Do not access files, other tools, or services. Player request: $query"
         if driver==1 {
             let config=std.json.encode(PeerConfig{mcpServers:Servers{tidefall:Peer{command:path,env:ViewEnv{TIDEFALL_AGENT_VIEW:snapshot.clone()}}}})
             for arg in ["-p","--restricted","--no-session-persistence","--disable-slash-commands","--strict-mcp-config","--permission-mode","dontAsk","--tools","","--allowedTools","mcp__tidefall__tidefall","--mcp-config"] {Mac.append(args,ns(arg))}
@@ -136,11 +175,21 @@ priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sy
         }else{
             // No global OpenCode agents, plugins, auth or configured paid
             // providers are imported. These two models are explicitly free.
-            let config="{\"mcp\":{\"tidefall\":{\"type\":\"local\",\"command\":[${std.json.encode(path)}],\"environment\":{\"TIDEFALL_AGENT_VIEW\":${std.json.encode(snapshot)}},\"enabled\":true}},\"permission\":{\"*\":\"deny\",\"tidefall_*\":\"allow\"}}"
+            let extra=if a.provider==49 {",\"provider\":{\"nvidia\":{\"options\":{\"baseURL\":\"https://integrate.api.nvidia.com/v1\"}}}"}else{""}
+            let config="{\"mcp\":{\"tidefall\":{\"type\":\"local\",\"command\":[${std.json.encode(path)}],\"environment\":{\"TIDEFALL_AGENT_VIEW\":${std.json.encode(snapshot)}},\"enabled\":true}},\"permission\":{\"*\":\"deny\",\"tidefall_*\":\"allow\"}$extra}"
+            if a.provider==49 {
+                let .Some(key)=nvidia_key(home) else {discard_scratch(scratch);return .None}
+                Mac.set_value(env,ns(key),ns("NVIDIA_API_KEY"))
+            }
+            Mac.set_value(env,ns(scratch),ns("HOME"))
             Mac.set_value(env,ns("$scratch/config"),ns("XDG_CONFIG_HOME"));Mac.set_value(env,ns("$scratch/data"),ns("XDG_DATA_HOME"));Mac.set_value(env,ns("$scratch/cache"),ns("XDG_CACHE_HOME"))
             Mac.set_value(env,ns(config),ns("OPENCODE_CONFIG_CONTENT"))
             for var in ["OPENCODE_DISABLE_PROJECT_CONFIG","OPENCODE_DISABLE_AUTOUPDATE","OPENCODE_DISABLE_CLAUDE_CODE","OPENCODE_DISABLE_EXTERNAL_SKILLS","OPENCODE_DISABLE_LSP_DOWNLOAD"] {Mac.set_value(env,ns("1"),ns(var))}
-            for arg in ["run","--pure","--model",provider_model(a.provider),"--format","json","--"] {Mac.append(args,ns(arg))}
+            Mac.append(args,ns("run"))
+            if cli=="$home/.opencode/bin/opencode" {
+                Mac.append(args,ns("--standalone"));Mac.append(args,ns("--archived"))
+            }else{Mac.append(args,ns("--pure"))}
+            for arg in ["--model",provider_model(a.provider),"--format","json","--"] {Mac.append(args,ns(arg))}
             Mac.append(args,ns(instruction))
         }
         Mac.args(task,args)
@@ -153,7 +202,7 @@ priv fn launch_turn(a:Assistant,g:Game,home:str)->Option<Turn> needs {Mac,std.sy
     if input!="" {Mac.write_data(Mac.writer(src),Mac.encoded(ns(input),4))}
     Mac.close_file(Mac.writer(src))
     if Mac.start_task(task,.None)==0 {discard_scratch(scratch);return .None}
-    .Some(Turn{task:Mac.retain(task),reader:Mac.retain(Mac.reader(dst)),read,plan,checking:!a.connected,target,until:std.perf.now_ns()+if driver!=0 {60000000000u64}else{5000000000u64},provider:a.provider,output:[],scratch})
+    .Some(Turn{task:Mac.retain(task),reader:Mac.retain(Mac.reader(dst)),read,plan,companion:peer,action_tick:g.tick,action_version:vloodx.chunks.seeded_session_stats(g.wild.session).dirty_version,checking:!a.connected,target,until:std.perf.now_ns()+if driver!=0 {60000000000u64}else{5000000000u64},provider:a.provider,output:[],scratch})
 }
 priv fn stop_turn(mut job:Option<Turn>) needs {Mac,std.sys.Fs} {
     if job is .Some(j) {
@@ -191,11 +240,20 @@ priv fn poll_turn(mut job:Option<Turn>,mut a:Assistant,g:Game)->bool needs {Mac,
     }
     if Mac.running(j.task)!=0 {job=.Some(move j);return false}
     a.message="NO VALID REPLY / CHECK CLIENT LOGIN"
+    let b=std.bytes.Bytes.with_capacity(j.output.len())
+    b.push_bytes(j.output)
+    let reply=try {std.bytes.Bytes.into_str(move b)?} catch {std.Malformed{..}=>{a.message="INVALID UTF8 REPLY";job=.Some(move j);stop_turn(mut job);return true}}
+    if j.provider!=49 && provider_driver(j.provider)==3 && (reply.contains("provider.free-limit") || reply.contains("Free usage limit reached")) {
+        a.message="OPENCODE FREE LIMIT / TRY AFTER RESET"
+        job=.Some(move j);stop_turn(mut job);return true
+    }
     if Mac.exit_code(j.task)==0 {
-        let b=std.bytes.Bytes.with_capacity(j.output.len())
-        b.push_bytes(j.output)
-        let reply=try {std.bytes.Bytes.into_str(move b)?} catch {std.Malformed{..}=>{a.message="INVALID UTF8 REPLY";job=.Some(move j);stop_turn(mut job);return true}}
         let kind=receipt_kind(j.provider,reply,j.read,j.plan)
+        let actions=companion_reply(j.provider,reply,j.companion)
+        if actions.len()>0 && !j.checking && a.connected && a.permit && g.tick==j.action_tick && vloodx.chunks.seeded_session_stats(g.wild.session).dirty_version==j.action_version {
+            a.actions=move actions;a.action_tick=j.action_tick;a.action_version=j.action_version
+            job=.Some(move j);stop_turn(mut job);return true
+        }
         if kind==1 {
             if j.checking {a.connected=true;a.message="VERIFIED"}else{
                 let m=material(g.slot)
@@ -231,9 +289,10 @@ priv fn agent_setting(mut a:Assistant,mut job:Option<Turn>,button:u64,g:Game,hom
 priv fn agent_key(mut a:Assistant,mut job:Option<Turn>,mut g:Game,key:u64,e:Obj,home:str) needs {Mac,std.sys.Fs} {
     if key==53 {stop_turn(mut job);clear_turn(mut a);return}
     if job.is_some() {return}
-    if a.preview.is_some() {
+    if a.preview.is_some() || a.actions.len()>0 {
         if key==16 {
-            if !confirm_plan(mut a,mut g) {notify(mut g,"BUILD REJECTED")}
+            let companion=a.actions.len()>0
+            if !confirm_plan(mut a,mut g) && !companion {notify(mut g,"BUILD REJECTED")}
         }
         return
     }

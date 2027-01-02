@@ -1,0 +1,120 @@
+namespace isles
+
+// QA-only inputs. Flat terrain and initial bag are explicitly seeded test
+// fixture state; no construction cell is inserted by the fixture helper.
+priv fn castle_fixture()->Option<Game> {
+    let r=vloodx.chunks.TerrainRecipe{version:2,seed:849,width:131072,depth:131072,height:512}
+    let .Some(top)=vloodx.chunks.terrain_height(r,65536,65536) else {return .None}
+    let b=window(4095,4095,std.num.min(28u64,std.num.max(2u64,(top+6)/16)-2))
+    let .Some(s)=vloodx.chunks.seeded_session_new(r,b,16) else {return .None}
+    for x in 65520..65552 {for y in 65520..65552 {
+        if !set_land(mut s,x,y,top,1) {return .None}
+        for z in top+1..top+12 {if !set_land(mut s,x,y,z,0) {return .None}}
+    }}
+    let z=(top+1).to_f64()*0.5
+    let p=vloodx.chunks.SeededPlayerState{x:32760.75,y:32763.0,z,vx:0.0,vy:0.0,vz:0.0,grounded:true,unavailable:false}
+    let g=new_game(Frontier{stamp:[0;8],session:move s,bounds:b,pages:[],body:p,pixels:Vec.filled(777600,0u64)})
+    let actor=vloodx.chunks.SeededPlayerState{x:32765.0,y:32765.0,z,vx:0.0,vy:0.0,vz:0.0,grounded:true,unavailable:false}
+    let stock:[u32;14]=[0;14]
+    for m in [1u64,4,10,12,9] {stock[m]=99}
+    g.companion=.Some(Companion{body:actor,yaw:0.0,pitch:0.0,stock,slot:0,target:0,progress:0,cost:0})
+    .Some(move g)
+}
+priv fn castle_step(mut g:Game,dx:f64,dy:f64,jump:bool)->bool {
+    let .Some(c)=g.companion else {return false}
+    let .Some(body)=vloodx.chunks.seeded_swim_step(g.wild.session,c.body,dx,dy,jump,false,false) else {return false}
+    if body.unavailable || companion_overlap(body,g.wild.body) {return false}
+    c.body=body;g.companion=.Some(c)
+    true
+}
+priv fn castle_walk(mut g:Game,x:f64,y:f64,jump:bool)->bool {
+    for _ in 0..800 {
+        let .Some(c)=g.companion else {return false}
+        let dx=x-c.body.x;let dy=y-c.body.y
+        let dist=(dx*dx+dy*dy).sqrt()
+        if dist<0.035 && c.body.grounded && std.f64.abs(c.body.vx)+std.f64.abs(c.body.vy)<0.15 {return true}
+        let scale=std.num.max(0.35,dist)
+        if !castle_step(mut g,dx/scale,dy/scale,jump && c.body.grounded && dist>0.12) {return false}
+    }
+    false
+}
+priv fn castle_settle(mut g:Game)->bool {
+    for _ in 0..160 {
+        if !castle_step(mut g,0.0,0.0,false) {return false}
+        if g.companion is .Some(c) {if c.body.grounded {return true}}
+    }
+    false
+}
+priv fn castle_place(mut g:Game,x:u64,y:u64,z:u64)->bool {
+    let .Some(c)=g.companion else {return false}
+    // If the top face is above eye level, jump with the ordinary controller;
+    // aim and place during the ascent. The actor is never repositioned.
+    let surface=z.to_f64()*0.5
+    if c.body.z+1.6<=surface+0.15 {
+        for i in 0..60 {
+            if !castle_step(mut g,0.0,0.0,i==0) {return false}
+            let .Some(next)=g.companion else {return false}
+            if next.body.z+1.6>surface+0.15 {break}
+        }
+    }
+    let .Some(actor)=g.companion else {return false}
+    let dx=(x.to_f64()+0.5)*0.5-actor.body.x
+    let dy=(y.to_f64()+0.5)*0.5-actor.body.y
+    let dz=surface-0.001-(actor.body.z+1.6)
+    actor.yaw=std.f64.atan2(dy,dx);actor.pitch=std.f64.atan2(dz,(dx*dx+dy*dy).sqrt())
+    g.companion=.Some(actor)
+    for slot in [0u64,3,10,1,4] {
+        if actor.stock[material(slot)]>0 {
+            let action=if slot==0 {"select_stone"}else if slot==3 {"select_brick"}else if slot==10 {"select_concrete"}else if slot==1 {"select_wood"}else{"select_tile"}
+            if !companion_apply(mut g,action) {return false}
+            break
+        }
+    }
+    let .Some(a)=g.companion else {return false}
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,companion_view(a),240,135) else {return false}
+    if h.kind!=1 || h.distance_m>6.0 || h.x!=x || h.y!=y || h.z+1!=z || h.nz<=0.0 {notify(mut g,"RAY ${h.x} ${h.y} ${h.z} N ${h.nz} D ${h.distance_m}");return false}
+    if !companion_apply(mut g,"place") {return false}
+    if terrain(g.wild.session,x,y,z)==0 {return false}
+    castle_settle(mut g)
+}
+priv fn castle_column(mut g:Game,x:u64,y:u64,z:u64,height:u64,sx:f64,sy:f64)->bool {
+    if !castle_walk(mut g,sx,sy,false) {notify(mut g,"WALK FAIL $x $y $sx $sy");return false}
+    for k in 0..height {if !castle_place(mut g,x,y,z+k) {notify(mut g,"PLACE FAIL $x $y ${z+k} / ${g.notice}");return false}}
+    true
+}
+priv fn castle_build(mut g:Game)->Option<u64> {
+    let .Some(c)=g.companion else {return .None}
+    let z=(c.body.z*2.0).round().to_u64()
+    let ox=65523u64;let oy=65523u64
+    let n=0u64
+    // Perimeter: 10 x 9 m, minimum 2 m walls, alternating 2.5 m
+    // crenellations. The west gate is two blocks wide (1 m).
+    for pass in 0..2 {for x in 0..20 {for y in 0..18 {
+        let corner=(x==0 || x==19) && (y==0 || y==17)
+        if (pass==0)!=corner {continue}
+        if x!=0 && x!=19 && y!=0 && y!=17 {continue}
+        if x==0 && (y==8 || y==9) {continue}
+        let height=4+(x+y)%2
+        let sx=(ox+std.num.max(3u64,std.num.min(16u64,x))).to_f64()*0.5+0.25
+        let sy=(oy+std.num.max(3u64,std.num.min(14u64,y))).to_f64()*0.5+0.25
+        if !castle_column(mut g,ox+x,oy+y,z,height,sx,sy) {return .None}
+        n+=height
+    }}}
+    // Supported solid terrace at the rear, with room for a human to stand
+    // and move. Build the farther column first to preserve sight lines.
+    for y in 3..15 {for k in 0..2 {
+        let x=18-k
+        let sx=(ox+15).to_f64()*0.5+0.25
+        let sy=(oy+y).to_f64()*0.5+0.25
+        if !castle_column(mut g,ox+x,oy+y,z,4,sx,sy) {return .None}
+        n+=4
+    }}
+    for x in 9..17 {for y in 3..5 {
+        let height=(x-9)/2+1
+        let sx=(ox+x).to_f64()*0.5+0.25
+        let sy=(oy+6).to_f64()*0.5+0.25
+        if !castle_column(mut g,ox+x,oy+y,z,height,sx,sy) {return .None}
+        n+=height
+    }}
+    .Some(n)
+}
