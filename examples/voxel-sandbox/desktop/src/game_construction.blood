@@ -303,12 +303,21 @@ priv fn construction_contact(g:Game,recipient:str,nonce:str,round:u64,chat:str)-
 priv fn construction_receive(mut g:Game,c:ConstructionContact,sender:str,nonce:str,round:u64,now:u64)->bool {
     let .Some(s)=move g.construction else {g.construction=.None;return false}
     g.construction=.None
-    let ok=construction_receive_inner(mut g,mut s,c,sender,nonce,round,now)
+    let ok=construction_receive_inner(mut g,mut s,c,sender,nonce,round,now,false)
     g.construction=.Some(move s);ok
 }
-priv fn construction_receive_inner(mut g:Game,mut s:GameConstruction,c:ConstructionContact,sender:str,nonce:str,round:u64,now:u64)->bool {
+// Separate explicitly requested parked-scope receive path. A fresh direct
+// owner-signed contact may provide old region history but NOT an avatar.
+// Normal existing contacts cannot enter this branch implicitly.
+priv fn construction_receive_parked(mut g:Game,c:ConstructionContact,sender:str,nonce:str,round:u64,now:u64)->bool {
+    let .Some(s)=move g.construction else {g.construction=.None;return false}
+    g.construction=.None
+    let ok=construction_receive_inner(mut g,mut s,c,sender,nonce,round,now,true)
+    g.construction=.Some(move s);ok
+}
+priv fn construction_receive_inner(mut g:Game,mut s:GameConstruction,c:ConstructionContact,sender:str,nonce:str,round:u64,now:u64,parked:bool)->bool {
     let b=c.body
-    if s.pending.is_some() || round==0 || vloodx.chunks.actor_key(nonce).is_none() || b.domain!="tidefall-construction-direct-v1" || b.world!=s.world || b.pack!=s.pack ||
+    if s.pending.is_some() || round==0 || vloodx.chunks.actor_key(nonce).is_none() || b.domain!=(if parked {"tidefall-construction-parked-v1"}else{"tidefall-construction-direct-v1"}) || b.world!=s.world || b.pack!=s.pack ||
        b.address!=s.address || b.sender!=sender || b.sender==s.key || b.recipient!=s.key || b.nonce!=nonce || b.round!=round ||
        b.events.len()>64 || b.claims.len()>64 || b.leases.len()>64 || b.portable.len()>64 || std.bytes.of_str(b.chat).len()>160 ||
        !vloodx.chunks.actor_verify_signature(sender,std.json.encode(b),c.signature) {return false}
@@ -357,12 +366,18 @@ priv fn construction_receive_inner(mut g:Game,mut s:GameConstruction,c:Construct
         }
     }
     let active=vloodx.chunks.construction_active(overlay,leases,now)
-    let remote=b.pose;remote.x+=s.ox.to_f64()*0.5;remote.y+=s.oy.to_f64()*0.5
-    if !std.f64.is_finite(remote.x) || !std.f64.is_finite(remote.y) || !std.f64.is_finite(remote.z) ||
-       b.pose.x<0.0 || b.pose.x>=16.0 || b.pose.y<0.0 || b.pose.y>=16.0 || b.pose.z<0.0 || b.pose.z>=32.0 {return false}
-    let peers=s.remote_bodies.clone();let replaced=false
-    for i in 0..peers.len() {if peers[i].key==sender {peers[i]=ConstructionPeerPose{key:sender.clone(),body:remote};replaced=true;break}}
-    if !replaced {if peers.len()>=CONSTRUCTION_MEMBERS-1 {return false};peers.push(ConstructionPeerPose{key:sender.clone(),body:remote})}
+    let peers=s.remote_bodies.clone()
+    if !parked {
+        let remote=b.pose;remote.x+=s.ox.to_f64()*0.5;remote.y+=s.oy.to_f64()*0.5
+        if !std.f64.is_finite(remote.x) || !std.f64.is_finite(remote.y) || !std.f64.is_finite(remote.z) ||
+           b.pose.x<0.0 || b.pose.x>=16.0 || b.pose.y<0.0 || b.pose.y>=16.0 || b.pose.z<0.0 || b.pose.z>=32.0 {return false}
+        let replaced=false
+        for i in 0..peers.len() {if peers[i].key==sender {peers[i]=ConstructionPeerPose{key:sender.clone(),body:remote};replaced=true;break}}
+        if !replaced {if peers.len()>=CONSTRUCTION_MEMBERS-1 {return false};peers.push(ConstructionPeerPose{key:sender.clone(),body:remote})}
+    }else{
+        if b.chat!="" || !vloodx.chunks.construction_actor_active(leases,sender,now) {return false}
+        let kept:Vec<ConstructionPeerPose>=[];for p in peers {if p.key!=sender {kept.push(p.clone())}};peers=move kept
+    }
     let players:Vec<vloodx.chunks.SeededPlayerState>=[g.wild.body]
     for p in peers {if vloodx.chunks.construction_actor_active(leases,p.key,now) {players.push(p.body)}}
     for i in 0..players.len() {
@@ -530,7 +545,7 @@ priv fn construction_load(path:str,seed:[u8;32],now:u64)->Option<Game> needs {st
     }
     for c in b.contacts {
         let m=c.body
-        if m.domain!="tidefall-construction-direct-v1" || m.world!=b.world || m.pack!=b.pack || m.address!=b.address || m.recipient!=key || m.sender==key ||
+        if (m.domain!="tidefall-construction-direct-v1" && m.domain!="tidefall-construction-parked-v1") || m.world!=b.world || m.pack!=b.pack || m.address!=b.address || m.recipient!=key || m.sender==key ||
            !vloodx.chunks.actor_verify_signature(m.sender,std.json.encode(m),c.signature) {return .None}
     }
     let .Some(g)=unpack_trail(b.trail) else {return .None}

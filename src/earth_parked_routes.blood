@@ -1,0 +1,116 @@
+namespace vloodx.chunks
+// Bounded, peer-owned address-only directory for one chart. An entire signed
+// batch is replaced on renewal; a parked scope survives current pose changes.
+// Route lease is NOT construction ownership or evidence of absence. The only
+// endpoint in this experimental directory is a loopback port. Public ICE
+// signaling must use a separately authenticated candidate offer, never this.
+pub const PARKED_ROUTE_MAX:u64=512
+pub const PARKED_ROUTE_REGIONS:u64=16
+pub const PARKED_ROUTE_REPLY:u64=8
+pub const PARKED_ROUTE_TTL:u64=3000000000
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ParkedRouteBody {pub domain:str,pub world:str,pub pack:str,pub actor:str,pub nonce:str,pub epoch:u64,pub seq:u64,pub current:EarthRegionAddress,pub parked:Vec<EarthRegionAddress>,pub loopback_port:u16,pub withdrawn:bool}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ParkedRouteAd {pub body:ParkedRouteBody,pub signature:str}
+priv struct ParkedRouteSeen {ad:ParkedRouteAd,seen:u64}
+priv struct ParkedRouteRank {ad:ParkedRouteAd,rank:str}
+pub struct ParkedRouteTable {world:str,pack:str,records:Vec<ParkedRouteSeen>=[]}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ParkedRouteReplyBody {pub domain:str,pub world:str,pub pack:str,pub address:EarthRegionAddress,pub router:str,pub recipient:str,pub nonce:str,pub candidates:Vec<ParkedRouteAd>,pub truncated:bool}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ParkedRouteReply {pub body:ParkedRouteReplyBody,pub signature:str}
+pub fn parked_route_new(world:str,pack:str)->ParkedRouteTable {ParkedRouteTable{world:world.clone(),pack:pack.clone()}}
+priv fn parked_route_region(a:EarthRegionAddress)->bool {
+    a.east_mm%16000==0 && a.north_mm%16000==0 && a.base_height_mm%500==0 && a.east_mm>= -1000000000 && a.east_mm<=1000000000 && a.north_mm>= -1000000000 && a.north_mm<=1000000000 && a.base_height_mm>= -12000000 && a.base_height_mm<=10000000
+}
+priv fn parked_route_shape(b:ParkedRouteBody)->bool {
+    if b.domain!="tidefall-parked-route-loopback-v1" || b.world=="" || b.world.len()>128 || actor_key(b.pack).is_none() || actor_key(b.actor).is_none() || actor_key(b.nonce).is_none() || b.epoch==0 || b.seq==0 || b.parked.len()>PARKED_ROUTE_REGIONS || !parked_route_region(b.current) || b.loopback_port<1024 {return false}
+    for i in 0..b.parked.len() {
+        let a=b.parked[i];if !parked_route_region(a) || a==b.current {return false}
+        for j in 0..i {if a==b.parked[j] {return false}}
+    }
+    if b.withdrawn && b.parked.len()!=0 {return false}
+    true
+}
+priv fn parked_route_valid(ad:ParkedRouteAd)->bool {parked_route_shape(ad.body) && actor_verify_signature(ad.body.actor,std.json.encode(ad.body),ad.signature)}
+pub fn parked_route_sign(seed:[u8;32],world:str,pack:str,nonce:str,epoch:u64,seq:u64,current:EarthRegionAddress,parked:Vec<EarthRegionAddress>,port:u16,withdrawn:bool)->Option<ParkedRouteAd> {
+    let b=ParkedRouteBody{domain:"tidefall-parked-route-loopback-v1",world:world.clone(),pack:pack.clone(),actor:std.enc.hex_32(std.crypto.ed25519_public(seed)),nonce:nonce.clone(),epoch,seq,current,parked:parked.clone(),loopback_port:port,withdrawn}
+    if !parked_route_shape(b) {return .None}
+    .Some(ParkedRouteAd{body:b.clone(),signature:actor_signature(seed,std.json.encode(b))})
+}
+// By contract, network caller generates a fresh unpredictable challenge,
+// consumes it once, and obtains signature on this exact ad. A forwarded old
+// advertisement cannot refresh presence. Expiry is local monotonic time.
+pub fn parked_route_admit(mut t:ParkedRouteTable,ad:ParkedRouteAd,nonce:str,now:u64)->bool {
+    let b=ad.body
+    if !parked_route_valid(ad) || b.world!=t.world || b.pack!=t.pack || b.nonce!=nonce {return false}
+    for i in 0..t.records.len() {
+        let prior=t.records[i];let p=prior.ad.body
+        if p.actor!=b.actor {continue}
+        if now<prior.seen || p.nonce==nonce || b.epoch<p.epoch || (b.epoch==p.epoch && (b.seq<=p.seq || p.withdrawn || now-prior.seen>=PARKED_ROUTE_TTL)) {return false}
+        if b.epoch>p.epoch && b.seq!=1 {return false}
+        t.records[i]=ParkedRouteSeen{ad:ad.clone(),seen:now};return true
+    }
+    if b.seq!=1 || b.withdrawn {return false}
+    if t.records.len()>=PARKED_ROUTE_MAX {
+        let drop:Option<u64>=.None
+        for i in 0..t.records.len() {let p=t.records[i];if now>=p.seen && now-p.seen>=PARKED_ROUTE_TTL {
+            if drop.is_none() {drop=.Some(i)}else if drop is .Some(j) {if p.seen<t.records[j].seen {drop=.Some(i)}}
+        }}
+        let .Some(i)=drop else {return false};t.records[i]=ParkedRouteSeen{ad:ad.clone(),seen:now};return true
+    }
+    t.records.push(ParkedRouteSeen{ad:ad.clone(),seen:now});true
+}
+pub fn parked_route_matches(ad:ParkedRouteAd,a:EarthRegionAddress)->bool {
+    if ad.body.withdrawn {return false};if ad.body.current==a {return true};for p in ad.body.parked {if p==a {return true}};false
+}
+pub fn parked_route_answer(t:ParkedRouteTable,seed:[u8;32],q:EarthRouteQuery,nonce:str,now:u64)->Option<ParkedRouteReply> {
+    let b=q.body
+    if b.domain!="tidefall-earth-route-query-v1" || b.world!=t.world || b.pack!=t.pack || !parked_route_region(b.address) || b.nonce!=nonce || actor_key(nonce).is_none() || !actor_verify_signature(b.actor,std.json.encode(b),q.signature) {return .None}
+    let matches:Vec<ParkedRouteRank>=[]
+    for r in t.records {if now>=r.seen && now-r.seen<PARKED_ROUTE_TTL && r.ad.body.actor!=b.actor && parked_route_matches(r.ad,b.address) {
+        let rank=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${b.actor}|${b.nonce}|${r.ad.body.actor}")));matches.push(ParkedRouteRank{ad:r.ad.clone(),rank})
+    }}
+    matches.sort_by(|x:ParkedRouteRank,y:ParkedRouteRank|->std.Ordering {std.bytes.cmp(std.bytes.of_str(x.rank),std.bytes.of_str(y.rank))})
+    let candidates:Vec<ParkedRouteAd>=[]
+    for i in 0..std.num.min(matches.len(),PARKED_ROUTE_REPLY) {candidates.push(matches[i].ad.clone())}
+    let p=ParkedRouteReplyBody{domain:"tidefall-parked-route-reply-loopback-v1",world:t.world.clone(),pack:t.pack.clone(),address:b.address,router:std.enc.hex_32(std.crypto.ed25519_public(seed)),recipient:b.actor.clone(),nonce:nonce.clone(),candidates:move candidates,truncated:matches.len()>PARKED_ROUTE_REPLY}
+    .Some(ParkedRouteReply{body:p.clone(),signature:actor_signature(seed,std.json.encode(p))})
+}
+// Returned paths are candidates for reciprocal direct contact, NOT evidence
+// of ownership or vacancy. Caller must obtain current owner lease & history.
+pub fn parked_route_accept(r:ParkedRouteReply,q:EarthRouteQuery,router:str)->Option<Vec<ParkedRouteAd>> {
+    let p=r.body;let b=q.body
+    if p.domain!="tidefall-parked-route-reply-loopback-v1" || p.world!=b.world || p.pack!=b.pack || p.address!=b.address || p.router!=router || p.recipient!=b.actor || p.nonce!=b.nonce || p.candidates.len()>PARKED_ROUTE_REPLY || !actor_verify_signature(router,std.json.encode(p),r.signature) {return .None}
+    let seen:Vec<str>=[]
+    for ad in p.candidates {
+        if !parked_route_valid(ad) || ad.body.world!=b.world || ad.body.pack!=b.pack || ad.body.actor==b.actor || !parked_route_matches(ad,b.address) {return .None}
+        for k in seen {if k==ad.body.actor {return .None}};seen.push(ad.body.actor.clone())
+    }
+    .Some(p.candidates.clone())
+}
+test "Parked region route batch remains visible when owner moves and witness cannot renew owner" {
+    let world="parked-route-qa";let pack=std.enc.hex_32([54u8;32]);let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500};let b=EarthRegionAddress{east_mm:16000,north_mm:0,base_height_mm:10500};let c=EarthRegionAddress{east_mm:32000,north_mm:0,base_height_mm:10500}
+    let owner=[1u8;32];let witness=[2u8;32];let router=[3u8;32];let visitor=[4u8;32];let router_key=std.enc.hex_32(std.crypto.ed25519_public(router))
+    let n1=std.enc.hex_32([10u8;32]);let n2=std.enc.hex_32([11u8;32]);let n3=std.enc.hex_32([12u8;32]);let qn=std.enc.hex_32([90u8;32]);let t=parked_route_new(world,pack)
+    let .Some(initial)=parked_route_sign(owner,world,pack,n1,1,1,a,[],38000,false) else {assert false;return}
+    assert parked_route_admit(mut t,initial,n1,100)
+    let .Some(moved)=parked_route_sign(owner,world,pack,n2,1,2,b,[a],38000,false) else {assert false;return}
+    assert parked_route_admit(mut t,moved,n2,200);assert !parked_route_admit(mut t,initial,n1,201)
+    let .Some(q)=earth_route_query(visitor,world,pack,a,qn) else {assert false;return}
+    let .Some(r)=parked_route_answer(t,router,q,qn,201) else {assert false;return}
+    let .Some(routes)=parked_route_accept(r,q,router_key) else {assert false;return}
+    assert routes.len()==1 && routes[0].body.current==b && routes[0].body.parked==[a]
+    let .Some(qc)=earth_route_query(visitor,world,pack,c,qn) else {assert false;return};let .Some(empty)=parked_route_answer(t,router,qc,qn,201) else {assert false;return};assert empty.body.candidates.len()==0
+    let fake=moved.clone();fake.body.nonce=n3.clone();fake.body.seq=3;fake.signature=actor_signature(witness,std.json.encode(fake.body));assert !parked_route_admit(mut t,fake,n3,202)
+    assert !parked_route_admit(mut t,moved,n3,202)
+    let .Some(expired)=parked_route_answer(t,router,q,qn,200+PARKED_ROUTE_TTL) else {assert false;return};assert expired.body.candidates.len()==0
+    let .Some(old)=parked_route_sign(owner,world,pack,n3,1,3,b,[a],38000,false) else {assert false;return};assert !parked_route_admit(mut t,old,n3,201+PARKED_ROUTE_TTL)
+    let .Some(fresh)=parked_route_sign(owner,world,pack,n3,2,1,b,[a],38000,false) else {assert false;return};assert parked_route_admit(mut t,fresh,n3,202+PARKED_ROUTE_TTL)
+    assert parked_route_sign(owner,world,pack,n3,2,2,b,[a,a],38000,false).is_none()
+    assert parked_route_sign(owner,world,pack,n3,2,2,b,[b],38000,false).is_none()
+}
