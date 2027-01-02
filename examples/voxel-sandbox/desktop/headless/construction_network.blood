@@ -9,14 +9,14 @@ priv struct ConstructionAckBody {domain:str,nonce:str,sender:str,recipient:str,d
 @std.Json(deny_unknown_fields)
 priv struct ConstructionAck {body:ConstructionAckBody,signature:str}
 @derive(std.Json)
-priv struct DirectGameReceipt {index:u64,events:u64,claims:u64,active:u64,remote_visible:bool,remote_avatar_pixels:u64,chat_received:bool,local_stock:u32,retired:u64,digest:str,durable:bool,restart_local_active:u64,restart_remote_dormant:bool,replay_denied:bool,remote_durable_ack:bool,bytes:u64,automatic_discovery:bool,bootstrap_bytes:u64,bootstrap_closed_before_direct:bool}
+priv struct DirectGameReceipt {index:u64,events:u64,claims:u64,active:u64,remote_visible:bool,remote_avatar_pixels:u64,chat_received:bool,local_stock:u32,retired:u64,unfunded:u64,digest:str,durable:bool,restart_local_active:u64,restart_remote_dormant:bool,replay_denied:bool,remote_durable_ack:bool,bytes:u64,automatic_discovery:bool,bootstrap_bytes:u64,bootstrap_closed_before_direct:bool}
 priv fn construction_text_exchange(fd:std.os.Fd,index:u64,s:str)->Option<str> needs {std.sys.Net} {
     let .Some(raw)=peer_exchange(fd,index,std.bytes.of_str(s)) else {return .None}
     let .Ok(text)=try std.bytes.to_str_ascii(raw) else {return .None}
     .Some(move text)
 }
-priv fn construction_net_play(mut g:Game,patch:vloodx.chunks.EarthRegion,ox:u64,oy:u64,y:u64)->bool {
-    let .Some(e)=vloodx.chunks.earth_collect_plan(patch,0,1,13,y) else {return false}
+priv fn construction_net_play(mut g:Game,patch:vloodx.chunks.EarthRegion,ox:u64,oy:u64,y:u64,conflict:bool)->bool {
+    let .Some(e)=vloodx.chunks.earth_collect_plan(patch,0,1,13,if conflict {12u64}else{y}) else {return false}
     let dx=(e.x+ox).to_f64()*0.5+0.25-g.wild.body.x;let dy=(e.y+oy).to_f64()*0.5+0.25-g.wild.body.y
     let dz=(e.z+1).to_f64()*0.5-0.001-(g.wild.body.z+1.6)
     g.yaw=std.f64.atan2(dy,dx);g.pitch=std.f64.atan2(dz,(dx*dx+dy*dy).sqrt())
@@ -30,7 +30,7 @@ priv fn construction_net_play(mut g:Game,patch:vloodx.chunks.EarthRegion,ox:u64,
     g.yaw=std.f64.atan2(ty,tx);g.pitch=std.f64.atan2(tz,(tx*tx+ty*ty).sqrt())
     edit(mut g,true) && g.stock[e.material.to_u64()]==0
 }
-priv fn construction_exchange_run(mut g:Game,fd:std.os.Fd,index:u64,key:[u8;32],save:str,expected:str,route:bool,bootstrap_bytes:u64,closed:bool)->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.tasks.Tasks} {
+priv fn construction_exchange_run(mut g:Game,fd:std.os.Fd,index:u64,key:[u8;32],save:str,expected:str,route:bool,bootstrap_bytes:u64,closed:bool,conflict:bool)->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.tasks.Tasks} {
     let .Some(rand)=peer_random_key() else {return 14}
     let me=std.enc.hex_32(std.crypto.ed25519_public(key));let nonce=std.enc.hex_32(rand)
     let hello=std.json.encode(ConstructionHello{key:me.clone(),rand:nonce.clone()})
@@ -46,10 +46,13 @@ priv fn construction_exchange_run(mut g:Game,fd:std.os.Fd,index:u64,key:[u8;32],
     if !construction_receive(mut g,packet,other.key,n,1,200) {return 21}
     let replay_denied= !construction_receive(mut g,packet,other.key,n,1,201)
     let .Some(s)=g.construction else {return 22}
-    if s.events.len()!=2 || s.claims.len()!=2 || s.active.len()!=2 || s.tokens.len()!=2 || s.contacts.len()!=1 || g.remote_peer.is_none() || !replay_denied || g.notice!="HELLO PLAYER ${1-index}" {return 23}
+    let expected_active=if conflict {1u64}else{2u64}
+    let unfunded=vloodx.chunks.construction_unfunded(s.overlay)
+    if s.events.len()!=2 || s.claims.len()!=2 || s.active.len()!=expected_active || s.tokens.len()!=expected_active || unfunded!=2-expected_active || s.contacts.len()!=1 || g.remote_peer.is_none() || !replay_denied || g.notice!="HELLO PLAYER ${1-index}" {return 23}
+    let local_active=0u64;for c in s.active {if c.owner==me {local_active+=1}}
     let digest=vloodx.chunks.construction_digest(s.overlay)
     let (w,retired,used)=vloodx.chunks.construction_account(s.overlay)
-    if (w,retired,used)!=(2u64,0u64,2u64) || g.stock[8]!=0 {return 24}
+    if (w,retired,used)!=(expected_active,0u64,expected_active) || g.stock[8]!=0 {return 24}
     let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
     // Frame actual other player's body, using ordinary camera/renderer.
     let .Some(remote)=g.remote_peer else {return 25}
@@ -64,15 +67,16 @@ priv fn construction_exchange_run(mut g:Game,fd:std.os.Fd,index:u64,key:[u8;32],
     if !construction_store(mut g,save) {return 27}
     let .Some(restored)=construction_load(save,key,4000000000) else {return 28}
     let .Some(rs)=restored.construction else {return 29}
-    if rs.key!=me || rs.events.len()!=2 || rs.claims.len()!=2 || rs.contacts.len()!=1 || rs.active.len()!=1 || rs.active[0].owner!=me ||
+    if rs.key!=me || rs.events.len()!=2 || rs.claims.len()!=2 || rs.contacts.len()!=1 || rs.active.len()!=local_active || vloodx.chunks.construction_unfunded(rs.overlay)!=unfunded ||
        restored.remote_peer.is_some() || restored.stock!=g.stock || vloodx.chunks.construction_digest(rs.overlay)!=digest {return 30}
+    for block in rs.active {if block.owner!=me {return 30}}
     let ack=ConstructionAckBody{domain:"tidefall-construction-durable-ack-v1",nonce:n.clone(),sender:me.clone(),recipient:other.key.clone(),digest:digest.clone()}
     let signed_ack=ConstructionAck{body:ack.clone(),signature:vloodx.chunks.actor_signature(key,std.json.encode(ack))}
     let .Some(other_ack)=construction_text_exchange(fd,index,std.json.encode(signed_ack)) else {return 33}
     let .Ok(receipt)=try std.json.decode<ConstructionAck>(other_ack) else {return 34}
     if receipt.body.domain!=ack.domain || receipt.body.nonce!=n || receipt.body.sender!=other.key || receipt.body.recipient!=me || receipt.body.digest!=digest ||
        !vloodx.chunks.actor_verify_signature(other.key,std.json.encode(receipt.body),receipt.signature) {return 35}
-    std.sys.Stdio.write_out("${std.json.encode(DirectGameReceipt{index,events:2,claims:2,active:2,remote_visible:true,remote_avatar_pixels:avatar_pixels,chat_received:true,local_stock:0,retired,digest,durable:true,restart_local_active:1,restart_remote_dormant:true,replay_denied,remote_durable_ack:true,automatic_discovery:route,bootstrap_bytes,bootstrap_closed_before_direct:closed,bytes:std.bytes.of_str(outgoing).len()+std.bytes.of_str(incoming).len()+16})}\n") ?? ()
+    std.sys.Stdio.write_out("${std.json.encode(DirectGameReceipt{index,events:2,claims:2,active:expected_active,remote_visible:true,remote_avatar_pixels:avatar_pixels,chat_received:true,local_stock:0,retired,unfunded,digest,durable:true,restart_local_active:local_active,restart_remote_dormant:true,replay_denied,remote_durable_ack:true,automatic_discovery:route,bootstrap_bytes,bootstrap_closed_before_direct:closed,bytes:std.bytes.of_str(outgoing).len()+std.bytes.of_str(incoming).len()+16})}\n") ?? ()
     0
 }
 @derive(std.Json)
@@ -121,7 +125,8 @@ priv fn construction_net_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random
     let .Some((ox,oy))=vloodx.chunks.seeded_earth_region_offset(g.wild.session,a) else {return 8}
     if !stream(mut g.wild,window(ox/16,oy/16,0)) {return 9}
     g.wild.body=p.position;g.wild.body.x+=ox.to_f64()*0.5;g.wild.body.y+=oy.to_f64()*0.5
-    if !construction_begin(mut g,seed,a,100) || !construction_net_play(mut g,patch,ox,oy,y) {return 10}
+    let conflict=(std.sys.Env.var("TIDEFALL_DIRECT_CONFLICT") ?? "0")=="1"
+    if !construction_begin(mut g,seed,a,100) || !construction_net_play(mut g,patch,ox,oy,y,conflict) {return 10}
     let route=(std.sys.Env.var("TIDEFALL_DIRECT_BOOTSTRAP") ?? "0")=="1"
     try {
         let addr=std.sys.SocketAddr.localhost(if route {39232u16}else{39181u16})
@@ -134,7 +139,7 @@ priv fn construction_net_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random
                 std.sys.Stdio.write_out("registered\n") ?? ()
             }
             let fd=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move fd)
-            construction_exchange_run(mut g,fd,index,seed,"$dir/local.db","",route,bytes,false)
+            construction_exchange_run(mut g,fd,index,seed,"$dir/local.db","",route,bytes,false,conflict)
         }else{
             let expected="";let direct_addr=addr;let bytes=0u64;let closed=false
             if route {
@@ -144,7 +149,7 @@ priv fn construction_net_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random
                 direct_addr=try {std.sys.SocketAddr.parse(ads[0].body.endpoint)?} catch {std.Malformed{..}=>return 41}
             }
             let fd=std.sys.Net.connect(direct_addr,.Some(std.os.Timespec{sec:1,nsec:0}))?;defer std.sys.Net.close_quiet(move fd)
-            construction_exchange_run(mut g,fd,index,seed,"$dir/local.db",expected,route,bytes,closed)
+            construction_exchange_run(mut g,fd,index,seed,"$dir/local.db",expected,route,bytes,closed,conflict)
         }
     } catch {std.sys.IoError{..}=>11}
 }

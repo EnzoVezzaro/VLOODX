@@ -21,7 +21,7 @@ priv struct ConstructionClaimBody {domain:str,scope_id:str,actor:str,epoch:u64,s
 pub struct ConstructionClaim {body:ConstructionClaimBody,signature:str}
 @derive(std.Json)
 priv struct ConstructionWinner {cell:ConstructionCell,claim:ConstructionClaim,id:str}
-pub struct ConstructionOverlay {winners:Vec<ConstructionWinner>,retired:Vec<u64>,used:Vec<u64>,digest:str}
+pub struct ConstructionOverlay {winners:Vec<ConstructionWinner>,retired:Vec<u64>,used:Vec<u64>,digest:str,unfunded:Vec<str>=[]}
 pub fn construction_lease_sign(seed:[u8;32],scope_id:str,epoch:u64,seq:u64,kind:u8)->ConstructionLeaseEvent {
     let body=ConstructionLeaseBody{domain:"tidefall-scope_id-presence-v1",scope_id:scope_id.clone(),actor:std.enc.hex_32(std.crypto.ed25519_public(seed)),epoch,seq,kind}
     let signature=vloodx.chunks.actor_signature(seed,std.json.encode(body))
@@ -80,11 +80,11 @@ pub fn construction_overlay_owner(o:ConstructionOverlay,leases:Vec<ConstructionL
     let .Some(l)=construction_lease_find(leases,w.claim.body.actor) else {return ""}
     if construction_lease_active(leases[l],now) {w.claim.body.actor.clone()}else{""}
 }
-priv fn construction_valid_claim(c:ConstructionClaim,tokens:[vloodx.chunks.ActorHeld],scope_id:str)->bool {
+priv fn construction_claim_authentic(c:ConstructionClaim,scope_id:str)->bool {
     let b=c.body
     if b.domain!="tidefall-construction-claim-v1" || b.scope_id!=scope_id || b.epoch==0 || b.seq==0 || b.depth==0 || b.depth>4096 ||
        b.cell.x>=32 || b.cell.y>=32 || b.cell.z==0 || b.cell.z>=64 ||
-       !construction_owner_token(tokens,b.actor,b.token,b.material) || !vloodx.chunks.actor_verify_signature(b.actor,std.json.encode(b),c.signature) {return false}
+       !vloodx.chunks.actor_verify_signature(b.actor,std.json.encode(b),c.signature) {return false}
     if b.prior=="" {return b.depth==1 && b.release_kind==0 && b.prior_epoch==0 && b.leave.is_none()}
     if std.bytes.of_str(b.prior).len()!=64 || b.depth<2 || b.prior_epoch==0 {return false}
     if b.release_kind==1 {
@@ -94,6 +94,9 @@ priv fn construction_valid_claim(c:ConstructionClaim,tokens:[vloodx.chunks.Actor
     // Authenticated claim records a client's local expiry observation; this
     // is not a proof that every other peer observed the same disconnect.
     b.release_kind==2 && b.leave.is_none()
+}
+priv fn construction_valid_claim(c:ConstructionClaim,tokens:[vloodx.chunks.ActorHeld],scope_id:str)->bool {
+    construction_claim_authentic(c,scope_id) && construction_owner_token(tokens,c.body.actor,c.body.token,c.body.material)
 }
 pub fn construction_replay_overlay(claims:[ConstructionClaim],tokens:[vloodx.chunks.ActorHeld],scope_id:str)->Option<ConstructionOverlay> {
     if claims.len()>8192 || tokens.len()>8192 {return .None}
@@ -179,3 +182,71 @@ pub fn construction_lease_actor(e:ConstructionLeaseEvent)->str {e.body.actor.clo
 pub fn construction_claim_actor(c:ConstructionClaim)->str {c.body.actor.clone()}
 pub fn construction_lease_epoch(e:ConstructionLeaseEvent)->u64 {e.body.epoch}
 pub fn construction_claim_seq(c:ConstructionClaim)->u64 {c.body.seq}
+
+// Reconcile offline construction claims after native signed root history
+// converges. A claim funded solely by a canonically denied root receipt stays
+// in the signed journal, but never occupies space, spends a token or credits
+// its former actor. Unknown/mismatched source and forks refuse admission.
+pub fn construction_replay_actor_overlay(claims:[ConstructionClaim],trial:ActorTrial,scope_id:str)->Option<ConstructionOverlay> {
+    if claims.len()>8192 || trial.events.len()!=trial.receipts.len() {return .None}
+    let checked:Vec<ConstructionClaim>=[];let funded:Vec<ConstructionClaim>=[];let unfunded:Vec<str>=[]
+    for claim in claims {
+        if !construction_claim_authentic(claim,scope_id) {return .None}
+        let b=claim.body;let dup=false
+        for prior in checked {
+            if prior.body.actor==b.actor && prior.body.epoch==b.epoch && prior.body.seq==b.seq {
+                if construction_claim_id(prior)!=construction_claim_id(claim) || prior.signature!=claim.signature {return .None}
+                dup=true;break
+            }
+        }
+        if dup {continue}
+        checked.push(claim.clone())
+        let source=false;let receipt=false
+        for i in 0..trial.events.len() {
+            let e=trial.events[i].body
+            if e.actor==b.actor && e.kind==1 && e.id==b.token && e.material==b.material {
+                source=true;if trial.receipts[i] {receipt=true}
+            }
+        }
+        if !source {return .None}
+        if receipt {
+            if !construction_owner_token(trial.held.view_of(),b.actor,b.token,b.material) {return .None}
+            funded.push(claim.clone())
+        }else{unfunded.push(construction_claim_id(claim))}
+    }
+    let .Some(o)=construction_replay_overlay(funded.view_of(),trial.held.view_of(),scope_id) else {return .None}
+    if unfunded.len()>0 {unfunded.sort();o.digest=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${o.digest}|unfunded|${std.json.encode(unfunded)}")));o.unfunded=move unfunded}
+    .Some(move o)
+}
+pub fn construction_unfunded(o:ConstructionOverlay)->u64 {o.unfunded.len()}
+test "Conflicting offline native root funds exactly one construction and unfunded signed claim cannot revive" {
+    let grid=actor_square_grid();let .Some(pack)=earth_grid_hash(grid) else {assert false;return}
+    let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000};let world="tidefall-root-conflict";let scope_id="$world|$pack|0|0|-8000"
+    let x=[7u8;32];let y=[8u8;32];let kx=std.enc.hex_32(std.crypto.ed25519_public(x));let ky=std.enc.hex_32(std.crypto.ed25519_public(y))
+    let .Some(p)=earth_region_new(grid,a) else {assert false;return}
+    let .Some(root)=earth_collect_plan(p,0,1,2,2) else {assert false;return}
+    let pose=EarthEventPose{x_mm:1250,y_mm:1750,feet_mm:(root.z.to_i64()+1)*500}
+    let .Some(e1)=actor_event_sign(x,world,pack,a,root,pose) else {assert false;return}
+    let .Some(e2)=actor_event_sign(y,world,pack,a,root,pose) else {assert false;return}
+    let .Some(t1)=actor_trial(grid,world,pack,a,[kx.clone()],[e1.clone()]) else {assert false;return}
+    let .Some(t2)=actor_trial(grid,world,pack,a,[ky.clone()],[e2.clone()]) else {assert false;return}
+    let .Some(empty)=construction_replay_overlay([],[],scope_id) else {assert false;return}
+    let leases:Vec<ConstructionLease>=[]
+    assert construction_lease_apply(mut leases,construction_lease_sign(x,scope_id,1,1,1),scope_id,100)
+    assert construction_lease_apply(mut leases,construction_lease_sign(y,scope_id,1,1,1),scope_id,100)
+    let .Some(c1)=construction_plan_overlay(empty,leases,t1.held.view_of(),x,scope_id,ConstructionCell{x:3,y:2,z:root.z+1},root.id,1,100) else {assert false;return}
+    let .Some(c2)=construction_plan_overlay(empty,leases,t2.held.view_of(),y,scope_id,ConstructionCell{x:4,y:2,z:root.z+1},root.id,1,100) else {assert false;return}
+    let .Some(merged)=actor_trial(grid,world,pack,a,[kx.clone(),ky.clone()],[e1.clone(),e2.clone()]) else {assert false;return}
+    assert merged.held.len()==1
+    let .Some(o)=construction_replay_actor_overlay([c1.clone(),c2.clone()],merged,scope_id) else {assert false;return}
+    let .Some(reversed)=construction_replay_actor_overlay([c2.clone(),c1.clone(),c2.clone()],merged,scope_id) else {assert false;return}
+    assert construction_digest(o)==construction_digest(reversed) && construction_unfunded(o)==1
+    assert construction_account(o)==(1u64,0u64,1u64)
+    let visible=construction_active(o,leases,100)
+    assert visible.len()==1 && visible[0].owner==merged.held[0].owner && visible[0].token==root.id
+    assert construction_lease_apply(mut leases,construction_lease_sign(x,scope_id,1,2,3),scope_id,101)
+    assert construction_lease_apply(mut leases,construction_lease_sign(x,scope_id,2,1,1),scope_id,102)
+    assert construction_active(o,leases,102).len()==1
+    let forged=c1.clone();forged.signature=c2.signature.clone()
+    assert construction_replay_actor_overlay([forged,c2],merged,scope_id).is_none()
+}
