@@ -22,7 +22,9 @@ sed '/toolchain:/d' ../controller/package.blood > "$stage/controller/package.blo
 for src in ../controller/src/*.blood; do
     sed '/^@export("tide_/d' "$src" > "$stage/controller/src/${src##*/}"
 done
-mkdir -p "$stage/Tidefall.app/Contents/MacOS"
+mkdir -p "$stage/Tidefall.app/Contents/"{MacOS,Resources}
+cp "$root/data/earth/manhattan/earth-grid.json" "$stage/Tidefall.app/Contents/Resources/"
+cp "$root/data/earth/cordillera/earth-grid.json" "$stage/Tidefall.app/Contents/Resources/earth-cordillera.json"
 cp Info.plist "$stage/Tidefall.app/Contents/"
 cd "$stage"
 export BLOOD_JOBS=${BLOOD_JOBS:-2}

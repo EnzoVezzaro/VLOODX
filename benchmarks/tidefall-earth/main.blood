@@ -1,0 +1,182 @@
+namespace tidefall_earth
+
+// Test identities only; explicit fresh encounter nonce provided by harness.
+// No production key provisioning, NAT traversal or WAN claims.
+priv fn seed(actor:u64)->[u8;32] {let k=[0u8;32];k[0]=(actor+111).to_u8();k}
+priv fn hash(text:str)->str {std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Frame {
+    domain:str,actor:u64,recipient:u64,nonce:str,pack:str,address:vloodx.chunks.EarthRegionAddress,
+    cursor:u64,kind:u64,presence:vloodx.chunks.EarthPresence,events:Vec<vloodx.chunks.EarthMove>
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Disk {version:u64,actor:u64,pack:str,address:vloodx.chunks.EarthRegionAddress,events:Vec<vloodx.chunks.EarthMove>,world_b64:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Seal {payload:str,sum:str}
+@derive(std.Json)
+priv struct Receipt {actor:u64,phase:u64,pack:str,digest:str,events:u64,accepted:u64,denied:u64,occupied:u64,sent:u64,received:u64,merge_ns:u64,same_prior:bool,disk_bytes:u64}
+priv fn encode(f:Frame)->Vec<u8> {
+    let msg=std.json.encode(f)
+    let b=std.bytes.of_str(msg)
+    let sig=std.crypto.ed25519_sign_bytes(seed(f.actor),b)
+    let out=std.bytes.Bytes.with_capacity(b.len()+64)
+    out.push_bytes(b);for byte in sig {out.push_byte(byte)}
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn decode(packet:[u8],sender:u64,nonce:str,pack:str,a:vloodx.chunks.EarthRegionAddress,kind:u64)->Option<Frame> {
+    if packet.len()<65 || packet.len()>1000000 || sender>1 {return .None}
+    let msg=std.bytes.Bytes.with_capacity(packet.len()-64)
+    let sig=std.bytes.Bytes.with_capacity(64)
+    for i in 0..packet.len()-64 {msg.push_byte(packet[i])}
+    for i in packet.len()-64..packet.len() {sig.push_byte(packet[i])}
+    let m=std.bytes.Bytes.into_vec(move msg);let s=std.bytes.Bytes.into_vec(move sig)
+    if std.crypto.ed25519_verify_bytes(std.crypto.ed25519_public(seed(sender)),m.view_of(),s.view_of())!=.Valid {return .None}
+    let .Ok(raw)=try std.bytes.to_str_ascii(m) else {return .None}
+    let .Ok(f)=try std.json.decode<Frame>(raw) else {return .None}
+    if f.domain!="tidefall-earth-region-v1" || f.actor!=sender || f.recipient!=1-sender || f.nonce!=nonce || f.pack!=pack ||
+        f.address!=a || f.presence.actor!=sender || f.kind!=kind || f.cursor>vloodx.chunks.EARTH_PEER_LIMIT ||
+        f.events.len()>vloodx.chunks.EARTH_PEER_LIMIT-f.cursor || (kind==1 && f.events.len()!=0) {return .None}
+    for i in 0..f.events.len() {if f.events[i].actor!=sender || f.events[i].seq!=f.cursor+i+1 {return .None}}
+    .Some(move f)
+}
+priv fn recv_exact(fd:std.os.Fd,n:u64)->Vec<u8> needs {std.sys.Net} fails {std.sys.IoError} {
+    let b=std.bytes.Bytes.with_capacity(n)
+    while b.len()<n {let got=std.sys.Net.recv_upto(fd,mut b,n-b.len())?;assert got>0}
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn send(fd:std.os.Fd,packet:[u8]) needs {std.sys.Net} fails {std.sys.IoError} {
+    let h=std.bytes.Bytes.with_capacity(8);h.push_u64_le(packet.len());let b=std.bytes.Bytes.into_vec(move h)
+    std.sys.Net.send(fd,b.view_of())?;std.sys.Net.send(fd,packet)?
+}
+priv fn recv(fd:std.os.Fd)->Vec<u8> needs {std.sys.Net} fails {std.sys.IoError} {
+    let h=recv_exact(fd,8)?;let n=0u64
+    for i in 0..8 {n|=h[i].to_u64()<<(8*i)}
+    assert n>=65 && n<=1000000
+    recv_exact(fd,n)?
+}
+priv fn actor_count(events:[vloodx.chunks.EarthMove],actor:u64)->u64 {
+    let n=0u64;for e in events {if e.actor==actor {n+=1}}
+    n
+}
+priv fn load(path:str,actor:u64,pack:str,a:vloodx.chunks.EarthRegionAddress,g:vloodx.chunks.EarthGrid)->Option<Vec<vloodx.chunks.EarthMove>> needs {std.sys.Fs} {
+    let raw=std.sys.Fs.read_text(path) ?? ""
+    if raw=="" {return .None}
+    let .Ok(s)=try std.json.decode<Seal>(raw) else {return .None}
+    if hash(s.payload)!=s.sum {return .None}
+    let .Ok(d)=try std.json.decode<Disk>(s.payload) else {return .None}
+    if d.version!=2 || d.actor!=actor || d.pack!=pack || d.address!=a {return .None}
+    let .Ok(compressed)=try std.enc.base64_decode_vec(std.bytes.of_str(d.world_b64),std.enc.Base64.Standard) else {return .None}
+    if std.enc.base64_str(compressed.view_of(),std.enc.Base64.Standard)!=d.world_b64 {return .None}
+    let .Some(raw_world)=vloodx.checkpoint_codec.decode(compressed.view_of()) else {return .None}
+    let .Ok(world)=try std.bytes.to_str_ascii(raw_world) else {return .None}
+    let .Some(state)=vloodx.chunks.earth_region_reconcile(g,a,d.events,[]) else {return .None}
+    if vloodx.chunks.seeded_session_save(state.patch.session)!=.Some(world) {return .None}
+    .Some(move d.events)
+}
+priv fn persist(path:str,actor:u64,pack:str,a:vloodx.chunks.EarthRegionAddress,s:vloodx.chunks.EarthReconciled)->bool needs {std.sys.Fs} {
+    let .Some(cp)=vloodx.chunks.seeded_session_save(s.patch.session) else {return false}
+    let .Some(compressed)=vloodx.checkpoint_codec.encode(std.bytes.of_str(cp)) else {return false}
+    let b64=std.enc.base64_str(compressed.view_of(),std.enc.Base64.Standard)
+    let payload=std.json.encode(Disk{version:2,actor,pack:pack.clone(),address:a,events:s.events.clone(),world_b64:move b64})
+    let text=std.json.encode(Seal{sum:hash(payload),payload:move payload})
+    let temp="$path.tmp"
+    try {std.sys.Fs.write(temp,std.bytes.of_str(text))?;std.sys.Fs.rename(temp,path)?;true} catch {std.sys.IoError{..}=>false}
+}
+priv fn request(fd:std.os.Fd,actor:u64,nonce:str,pack:str,a:vloodx.chunks.EarthRegionAddress,events:[vloodx.chunks.EarthMove],patch:vloodx.chunks.EarthRegion,presence:vloodx.chunks.EarthPresence)->Option<(Vec<vloodx.chunks.EarthMove>,u64,u64)> needs {std.sys.Net} {
+    let cursor=actor_count(events,1-actor)
+    let msg=encode(Frame{domain:"tidefall-earth-region-v1",actor,recipient:1-actor,nonce:nonce.clone(),pack:pack.clone(),address:a,cursor,kind:1,presence,events:[]})
+    try {
+        send(fd,msg.view_of())?
+        let response=recv(fd)?
+        let .Some(f)=decode(response.view_of(),1-actor,nonce,pack,a,2) else {return .None}
+        if f.cursor!=cursor || !vloodx.chunks.earth_presence_contact(patch,presence,f.presence,16.0) {return .None}
+        .Some((move f.events,msg.len()+8,response.len()+8))
+    } catch {std.sys.IoError{..}=>.None}
+}
+priv fn respond(fd:std.os.Fd,actor:u64,nonce:str,pack:str,a:vloodx.chunks.EarthRegionAddress,events:[vloodx.chunks.EarthMove],patch:vloodx.chunks.EarthRegion,presence:vloodx.chunks.EarthPresence)->Option<(u64,u64)> needs {std.sys.Net} {
+    try {
+        let raw=recv(fd)?
+        let .Some(f)=decode(raw.view_of(),1-actor,nonce,pack,a,1) else {return .None}
+        if f.cursor>actor_count(events,actor) || !vloodx.chunks.earth_presence_contact(patch,presence,f.presence,16.0) {return .None}
+        let suffix:Vec<vloodx.chunks.EarthMove>=[]
+        for e in events {if e.actor==actor && e.seq>f.cursor {suffix.push(e)}}
+        let msg=encode(Frame{domain:"tidefall-earth-region-v1",actor,recipient:1-actor,nonce:nonce.clone(),pack:pack.clone(),address:a,cursor:f.cursor,kind:2,presence,events:move suffix})
+        send(fd,msg.view_of())?
+        .Some((msg.len()+8,raw.len()+8))
+    } catch {std.sys.IoError{..}=>.None}
+}
+priv fn frame_capture(mut s:vloodx.chunks.EarthReconciled,path:str)->bool needs {std.tasks.Tasks,std.sys.Fs} {
+    let .Some(top)=vloodx.chunks.earth_region_top(s.patch,5,5) else {return false}
+    let z=(top+1).to_f64()*0.5+1.7
+    let view=vloodx.voxel.PerspectiveView{width:640,height:360,origin_m:vloodx.contact3d.v(2.75,2.75,z),forward:vloodx.contact3d.v(0.82,0.56,-0.3),up:vloodx.contact3d.v(0.0,0.0,1.0),vertical_fov_deg:60.0,near_m:0.01,far_m:12.0,surface_materials:true,shadows:false}
+    let pixels=Vec.filled(640*360*3,0u8)
+    let .Some(r)=vloodx.voxel.seeded_perspective_rgb(mut s.patch.session,view,false,mut pixels) else {return false}
+    if r.visible==0 {return false}
+    let bytes:Vec<u8>=[]
+    for c in std.bytes.of_str("P6\n640 360\n255\n") {bytes.push(c)}
+    for c in pixels {bytes.push(c)}
+    try {std.sys.Fs.write(path,bytes)?;true} catch {std.sys.IoError{..}=>false}
+}
+priv fn run()->u8 needs {std.sys.Stdio,std.sys.Net,std.sys.Fs,std.sys.Env,std.tasks.Tasks} {
+    let args=std.os.args();if args.len()!=5 {return 1}
+    let actor=if args[0]=="server" {0u64}else{1u64}
+    let file=args[1];let phase=if args[2]=="0" {0u64}else if args[2]=="1" {1u64}else{2u64}
+    let nonce=args[3];if nonce=="" {return 2}
+    let raw=std.sys.Fs.read_text(args[4]) ?? ""
+    let .Some(g)=vloodx.chunks.earth_grid_load(raw) else {return 3}
+    let .Some(pack)=vloodx.chunks.earth_grid_hash(g) else {return 4}
+    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let events:Vec<vloodx.chunks.EarthMove>=if phase==0 {[]}else{load(file,actor,pack,a,g) ?? {return 5}}
+    let .Some(local)=vloodx.chunks.earth_region_reconcile(g,a,events,[]) else {return 6}
+    let prior=local.digest.clone()
+    let .Some(presence)=vloodx.chunks.earth_presence_new(local.patch,actor,if actor==0 {10}else{20},10) else {return 23}
+    if phase==0 || phase==2 {
+        let seq=actor_count(events,actor)+1
+        let src=if phase==0 {2u64}else if actor==0 {6u64}else{12u64}
+        let dst=if phase==0 {3+actor}else{src+1}
+        let .Some(m)=vloodx.chunks.earth_move_plan(local.patch,actor,seq,src,src,dst,src) else {return 7}
+        events.push(m)
+        let .Some(offline)=vloodx.chunks.earth_region_reconcile(g,a,events,[]) else {return 8}
+        if !offline.accepted[offline.accepted.len()-1] || !persist(file,actor,pack,a,offline) {return 9}
+        local=move offline
+    }
+    // Sign a negative-test packet for a different nonce; rejection must not mutate state.
+    let probe=encode(Frame{domain:"tidefall-earth-region-v1",actor,recipient:1-actor,nonce:nonce.clone(),pack:pack.clone(),address:a,cursor:0,kind:1,presence,events:[]})
+    if decode(probe.view_of(),actor,"wrong-nonce",pack,a,1).is_some() {return 10}
+    let tamper=probe.clone();tamper[10]^=1
+    if decode(tamper.view_of(),actor,nonce,pack,a,1).is_some() {return 11}
+    let sent=0u64;let received=0u64;let remote:Vec<vloodx.chunks.EarthMove>=[]
+    try {
+        if actor==0 {
+            let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(43189),std.sys.ListenOptions{})?;defer std.sys.Net.close_quiet(move l)
+            std.sys.Stdio.write_out("ready\n")?
+            let fd=std.sys.Net.accept(l)?;defer std.sys.Net.close_quiet(move fd)
+            let .Some((s,r))=respond(fd,actor,nonce,pack,a,events,local.patch,presence) else {return 12};sent+=s;received+=r
+            let .Some((incoming,s2,r2))=request(fd,actor,nonce,pack,a,events,local.patch,presence) else {return 13};remote=move incoming;sent+=s2;received+=r2
+        }else{
+            let fd=std.sys.Net.connect(std.sys.SocketAddr.localhost(43189),.None)?;defer std.sys.Net.close_quiet(move fd)
+            let .Some((incoming,s,r))=request(fd,actor,nonce,pack,a,events,local.patch,presence) else {return 14};remote=move incoming;sent+=s;received+=r
+            let .Some((s2,r2))=respond(fd,actor,nonce,pack,a,events,local.patch,presence) else {return 15};sent+=s2;received+=r2
+        }
+    } catch {std.sys.IoError{..}=>return 16}
+    let start=std.perf.now_ns()
+    let .Some(final)=if remote.len()==0 {Option<vloodx.chunks.EarthReconciled>.Some(move local)}else{vloodx.chunks.earth_region_reconcile(g,a,events,remote)} else {return 17}
+    let ns=std.perf.now_ns()-start
+    let accepted=0u64
+    for v in final.accepted {if v {accepted+=1}}
+    if (phase==0 && accepted!=1) || (phase==1 && (accepted!=1 || final.digest!=prior)) || (phase==2 && accepted!=3) {return 18}
+    if phase!=1 && !persist(file,actor,pack,a,final) {return 19}
+    let disk=std.sys.Fs.read(file) ?? {return 24}
+    let report=Receipt{actor,phase,pack:pack.clone(),digest:final.digest.clone(),events:final.events.len(),accepted,denied:final.events.len()-accepted,occupied:final.occupied,sent,received,merge_ns:ns,same_prior:final.digest==prior,disk_bytes:disk.len()}
+    let .Some(restored)=load(file,actor,pack,a,g) else {return 20}
+    if restored!=final.events {return 21}
+    if actor==0 && !frame_capture(mut final,"$file.ppm") {return 22}
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? ()
+    0
+}
+pub fn main()->u8 needs {std.sys.Stdio,std.sys.Net,std.sys.Fs,std.sys.Env} {
+    provide {std.tasks.PoolTasks} {run()}
+}

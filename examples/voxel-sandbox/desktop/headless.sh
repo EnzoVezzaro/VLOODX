@@ -19,10 +19,23 @@ cp -R "$root/src" "$stage/engine/"
 for source in ../controller/src/*.blood; do
   sed '/^@export("tide_/d' "$source" > "$stage/controller/src/${source##*/}"
 done
-for f in agents companion companion_qa brand frontier hud interface island items light navigation play play_tests save spring_title viewport wordmark; do
+for f in agents companion companion_qa brand frontier hud interface island items light navigation play play_tests peer_avatar peer_transport peer_game peer_live peer_ui peer_save_worker save spring_title viewport wordmark; do
   cp "src/$f.blood" "$stage/desktop/src/"
 done
-if [ "${TIDEFALL_COMPANION_CASTLE:-0}" = 1 ]; then
+if [ "${TIDEFALL_EARTH_LIVE:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/manhattan/earth-grid.json"
+  cp headless/earth_live.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_COOP:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/manhattan/earth-grid.json"
+  cp headless/earth_coop.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_EARTH_CAPTURE:-0}" = 1 ]; then
+  export TIDEFALL_EARTH_GRID="$root/data/earth/manhattan/earth-grid.json"
+  export TIDEFALL_EARTH_OVERVIEW="$root/data/earth/global/etopo5-overview.json"
+  cp headless/earth_replay.blood "$stage/desktop/src/main.blood"
+  sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
+elif [ "${TIDEFALL_COMPANION_CASTLE:-0}" = 1 ]; then
   test "${TIDEFALL_CAPTURE:-0}" = 0 && test "${TIDEFALL_SHORE:-0}" = 0 && test "${TIDEFALL_AGENTS_CAPTURE:-0}" = 0 || { echo 'Choose one capture mode' >&2; exit 1; }
   cp headless/companion_castle.blood "$stage/desktop/src/main.blood"
   sed -n '/^priv fn save_frame(/,/^}/p' headless/replay.blood >> "$stage/desktop/src/main.blood"
@@ -49,4 +62,4 @@ export BLOOD_JOBS=${BLOOD_JOBS:-2}
 "$blood" test isles tidefall --engine native --timeout 120
 "$blood" build isles.main --release --opt 3 -o "$out/tidefall-replay"
 cd "$out"
-./tidefall-replay | tee replay.log
+if [ "${TIDEFALL_EARTH_COOP:-0}" != 1 ] && [ "${TIDEFALL_EARTH_LIVE:-0}" != 1 ]; then ./tidefall-replay | tee replay.log; fi
