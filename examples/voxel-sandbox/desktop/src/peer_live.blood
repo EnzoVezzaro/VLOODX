@@ -77,6 +77,7 @@ priv fn peer_live_tick(mut g:Game,mut live:PeerLive)->bool needs {std.sys.Net,st
 priv fn peer_live_tick_trial(mut g:Game,mut live:PeerLive,background:bool)->bool needs {std.sys.Net,std.sys.Fs} {
     let now=std.perf.now_ns()
     if live.wire.failed || now-live.last_received_ns>30000000000 {live.message="PEER DISCONNECTED";g.remote_peer=.None;return false}
+    if live.sent_round && live.received_round {live.round+=1;live.sent_round=false;live.received_round=false;live.next_send_ns=now+100000000}
     if peer_wire_tick(mut live.wire) is .Some(packet) {
         live.last_received_ns=now
         if live.nonce=="" {
@@ -85,10 +86,10 @@ priv fn peer_live_tick_trial(mut g:Game,mut live:PeerLive,background:bool)->bool
             live.nonce=if live.pair.actor==0 {peer_session_nonce(live.pair.nonce,live.challenge,h.challenge)}else{peer_session_nonce(live.pair.nonce,h.challenge,live.challenge)}
             live.message="PAIRED / CHECKING DISTANCE"
         }else{
-            if live.received_round {return false}
-            let .Some(delta)=peer_delta_decode(packet.view_of(),live.remote_key,1-live.pair.actor,live.nonce,live.pack,live.address,live.round) else {return false}
+            if live.received_round {live.message="DUPLICATE CONTACT ROUND";return false}
+            let .Some(delta)=peer_delta_decode(packet.view_of(),live.remote_key,1-live.pair.actor,live.nonce,live.pack,live.address,live.round) else {live.message="INVALID CONTACT ROUND";return false}
             let .Some(state)=g.peer_local else {return false}
-            if delta.cursor>state.stamps.len() {return false}
+            if delta.cursor>state.stamps.len() {live.message="INVALID PEER CURSOR";return false}
             live.remote_cursor=delta.cursor
             let .Some((ox,oy))=peer_origin(g,state) else {return false}
             let q=delta.presence.position;q.x+=ox.to_f64()*0.5;q.y+=oy.to_f64()*0.5
@@ -105,6 +106,13 @@ priv fn peer_live_tick_trial(mut g:Game,mut live:PeerLive,background:bool)->bool
             live.received_round=true
         }
     }
+    // Advance the receive epoch once both frames of the current round
+    // arrived, even if local durable staging delays the next *outgoing*
+    // frame. The other side may already send the next round while we
+    // wait for disk. Never confuse that valid frame for a duplicate.
+    if live.sent_round && live.received_round {
+        live.round+=1;live.sent_round=false;live.received_round=false;live.next_send_ns=now+100000000
+    }
     let .Some(durable)=g.peer_local else {return false}
     let local_count=durable.stamps.len();let remote_count=durable.remote_signatures.len()
     if local_count!=live.saved_local || remote_count!=live.saved_remote {
@@ -113,9 +121,6 @@ priv fn peer_live_tick_trial(mut g:Game,mut live:PeerLive,background:bool)->bool
         if !peer_disk_store(g,live.save_path) {live.message="SAVE FAILED / DISCONNECTED";return false}
         live.max_save_ns=std.num.max(live.max_save_ns,std.perf.now_ns()-begin)
         live.saved_local=local_count;live.saved_remote=remote_count
-    }
-    if live.sent_round && live.received_round {
-        live.round+=1;live.sent_round=false;live.received_round=false;live.next_send_ns=now+100000000
     }
     if live.nonce=="" || live.sent_round || now<live.next_send_ns || live.wire.tx_offset!=live.wire.tx.len() {return true}
     let .Some(state)=g.peer_local else {return false}
