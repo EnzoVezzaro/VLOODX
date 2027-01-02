@@ -1,0 +1,203 @@
+# One-shot authorized direct network qualification. Isolated experiment only.
+name: Tidefall direct Internet one-shot qualification
+on:
+  push:
+    branches: [experiment/wan-qualification-20270102]
+    paths: [".github/workflows/tidefall-direct-wan-one-shot.yml"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: tidefall-wan-direct-qualification
+  cancel-in-progress: false
+jobs:
+  build:
+    name: Build pinned native runtime and verify private loopback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      binary_sha: ${{ steps.hash.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
+        with:
+          version: "0.0.30"
+      - uses: actions/checkout@v4
+        with:
+          repository: anomalyco/blood
+          ref: c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
+          path: .wan-upstream
+          persist-credentials: false
+      - name: Ensure standard Ubuntu runtime ABI (ephemeral runner only)
+        run: |
+          set -euo pipefail
+          if ! python3 -c 'import ctypes; ctypes.CDLL("libnice.so.10"); ctypes.CDLL("libsodium.so.23")'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libnice10 libsodium23
+          fi
+      - name: Build checksum-pinned official sources
+        env:
+          TIDEFALL_RUNTIME_BUILD_APPROVED: BUILD_PINNED_PUBLIC_RELEASES
+        run: |
+          set -euo pipefail
+          export BLOOD_QUIC_SOURCE="$GITHUB_WORKSPACE/.wan-upstream"
+          bash benchmarks/tidefall-wan-optin/build-runtime.sh "$RUNNER_TEMP/runtime"
+      - name: Validate actual private native loopback before public network
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/runtime/lib
+        run: |
+          set -euo pipefail
+          python3 benchmarks/tidefall-signed-ice/test.py "$RUNNER_TEMP/runtime/tidefall-wan" data/earth/manhattan/earth-grid.json
+      - name: Record exact runtime checksum
+        id: hash
+        run: echo "sha=$(sha256sum "$RUNNER_TEMP/runtime/tidefall-wan" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tidefall-wan-runtime
+          path: ${{ runner.temp }}/runtime
+          retention-days: 1
+          if-no-files-found: error
+  peer:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [server, client]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TIDEFALL_PUBLIC_STUN_APPROVED: stun.cloudflare.com:3478
+      HOME_DIR: ${{ runner.temp }}/wan-peer
+      RUNTIME_DIR: ${{ runner.temp }}/wan-runtime
+      BRIDGE: benchmarks/tidefall-wan-optin/runner_exchange.py
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare isolated peer workspace
+        run: mkdir -m 700 "$HOME_DIR" "$RUNTIME_DIR"
+      - uses: actions/download-artifact@v4
+        with:
+          name: tidefall-wan-runtime
+          path: ${{ runner.temp }}/wan-runtime
+      - name: Ensure standard Ubuntu runtime ABI (ephemeral runner only)
+        run: |
+          set -euo pipefail
+          if ! python3 -c 'import ctypes; ctypes.CDLL("libnice.so.10"); ctypes.CDLL("libsodium.so.23")'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libnice10 libsodium23
+          fi
+      - name: Check approved native binary and runtime bundle
+        env:
+          EXPECTED_SHA: ${{ needs.build.outputs.binary_sha }}
+          LD_LIBRARY_PATH: ${{ runner.temp }}/wan-runtime/lib
+        run: |
+          set -euo pipefail
+          cd "$RUNTIME_DIR"
+          test "$(sha256sum tidefall-wan | cut -d' ' -f1)" = "$EXPECTED_SHA"
+          sha256sum -c manifest.sha256 >/dev/null
+          chmod 700 tidefall-wan
+          ! ldd ./tidefall-wan | grep -q 'not found'
+          python3 -c 'import ctypes; ctypes.CDLL("libnice.so.10"); ctypes.CDLL("libsodium.so.23")'
+      - name: Mark this peer ready (no network identity)
+        run: echo ready > "$HOME_DIR/ready.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wan-ready-${{ matrix.role }}
+          path: ${{ runner.temp }}/wan-peer/ready.txt
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait for both ephemeral runners to be ready
+        env:
+          ROLE: ${{ matrix.role }}
+        run: |
+          set -euo pipefail
+          if test "$ROLE" = server; then other=client; else other=server; fi
+          for i in $(seq 1 60); do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' | grep -Fxq "wan-ready-$other"; then exit 0; fi
+            sleep 2
+          done
+          echo "Other peer was not ready; no direct-path claim"
+          exit 1
+      - name: Create disposable self-signed certificate locally on server
+        if: matrix.role == 'server'
+        run: |
+          set -euo pipefail; umask 077
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj '/CN=localhost' -keyout "$HOME_DIR/private.key" -out "$HOME_DIR/certificate.pem" -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,digitalSignature' -addext 'extendedKeyUsage=serverAuth' -addext 'subjectAltName=DNS:localhost' >/dev/null 2>&1
+          openssl verify -CAfile "$HOME_DIR/certificate.pem" -verify_hostname localhost "$HOME_DIR/certificate.pem" >/dev/null
+      - uses: actions/upload-artifact@v4
+        if: matrix.role == 'server'
+        with:
+          name: wan-cert
+          path: ${{ runner.temp }}/wan-peer/certificate.pem
+          retention-days: 1
+          if-no-files-found: error
+      - name: Launch server on nominated socket (no public port forward)
+        if: matrix.role == 'server'
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/wan-runtime/lib
+        run: python3 "$BRIDGE" start server "$HOME_DIR" "$RUNTIME_DIR/tidefall-wan" data/earth/manhattan/earth-grid.json
+      - uses: actions/upload-artifact@v4
+        if: matrix.role == 'server'
+        with:
+          name: wan-hello-server
+          path: ${{ runner.temp }}/wan-peer/local.hello
+          retention-days: 1
+          if-no-files-found: error
+      - name: Fetch same-run server public certificate and signed Hello, launch client
+        if: matrix.role == 'client'
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/wan-runtime/lib
+        run: |
+          python3 "$BRIDGE" fetch wan-cert certificate.pem "$HOME_DIR/certificate.pem"
+          python3 "$BRIDGE" fetch wan-hello-server local.hello "$HOME_DIR/remote.hello"
+          python3 "$BRIDGE" start client "$HOME_DIR" "$RUNTIME_DIR/tidefall-wan" data/earth/manhattan/earth-grid.json
+      - uses: actions/upload-artifact@v4
+        if: matrix.role == 'client'
+        with:
+          name: wan-hello-client
+          path: ${{ runner.temp }}/wan-peer/local.hello
+          retention-days: 1
+          if-no-files-found: error
+      - name: Server accepts only expected same-run ephemeral actor
+        if: matrix.role == 'server'
+        run: |
+          python3 "$BRIDGE" fetch wan-hello-client local.hello "$HOME_DIR/remote.hello"
+          python3 "$BRIDGE" set-expected "$HOME_DIR/remote.hello" "$HOME_DIR/expected.peer"
+      - name: Check encrypted offer, never upload plaintext SDP
+        run: python3 "$BRIDGE" wait "$HOME_DIR/local.box"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wan-box-${{ matrix.role }}
+          path: ${{ runner.temp }}/wan-peer/local.box
+          retention-days: 1
+          if-no-files-found: error
+      - name: Fetch encrypted offer from the other role (same run only)
+        env:
+          ROLE: ${{ matrix.role }}
+        run: |
+          if test "$ROLE" = server; then other=client; else other=server; fi
+          python3 "$BRIDGE" fetch "wan-box-$other" local.box "$HOME_DIR/remote.box"
+      - name: Verify redacted direct network receipt (never print native logs)
+        env:
+          ROLE: ${{ matrix.role }}
+        run: python3 "$BRIDGE" result "$HOME_DIR" "$ROLE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wan-receipt-${{ matrix.role }}
+          path: ${{ runner.temp }}/wan-peer/receipt.json
+          retention-days: 1
+          if-no-files-found: error
+      - name: Compare both redacted receipts on existing server runner (no third runner)
+        if: matrix.role == 'server'
+        run: |
+          python3 "$BRIDGE" fetch wan-receipt-client receipt.json "$HOME_DIR/peer-receipt.json"
+          python3 "$BRIDGE" compare "$HOME_DIR/receipt.json" "$HOME_DIR/peer-receipt.json"
+      - name: Stop isolated native process and erase temporary identity/material
+        if: always()
+        run: |
+          if test -f "$HOME_DIR/pid"; then pid=$(cat "$HOME_DIR/pid"); if [[ "$pid" =~ ^[0-9]+$ ]]; then kill -- "-$pid" 2>/dev/null || true; fi; fi
+          rm -rf -- "$HOME_DIR"
