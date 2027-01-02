@@ -160,6 +160,13 @@ priv struct Assistant {
     adapters:Vec<AgentAdapter>=[]
     open_model:u64=3
     claude_opus:bool=false
+    claude_model:str=""
+    models:Vec<AgentModelCache>=[]
+    model_scroll:u64=0
+    discovery_requested:bool=false
+    discovery_busy:bool=false
+    agent_menu:u64=0
+    agent_menu_cursor:u64=0
     connected:bool=false
     permit:bool=false
     typing:bool=false
@@ -172,12 +179,13 @@ priv struct Assistant {
 }
 priv fn agent_group(provider:u64)->u64 {if provider_driver(provider)==3 {3}else{provider}}
 priv fn claude_model_args(a:Assistant)->Vec<str> {
+    if a.provider==1 && a.claude_model!="" {return ["--model",a.claude_model.clone()]}
     if a.provider==1 && a.claude_opus {return ["--model","claude-opus-5-6"]}
     []
 }
 priv fn agent_choose_claude(mut a:Assistant,opus:bool)->bool {
     if a.provider!=1 || !agent_available(a,1) {return false}
-    if a.claude_opus!=opus {disconnect(mut a);a.claude_opus=opus}
+    if a.claude_opus!=opus || a.claude_model!="" {disconnect(mut a);a.claude_opus=opus;a.claude_model=""}
     true
 }
 priv fn agent_count(a:Assistant)->u64 {1+a.adapters.len()}
@@ -279,52 +287,173 @@ priv fn edit_prompt(mut a:Assistant,c:u64) {
         }
     }
 }
+@derive(std.Json)
+priv struct OrcaModel {id:str,label:str}
+@derive(std.Json)
+priv struct OrcaModelResult {agent:str,models:Vec<OrcaModel>}
+@derive(std.Json)
+priv struct OrcaModelReply {ok:bool,result:OrcaModelResult}
+priv struct AgentModelCache {provider:u64,items:Vec<OrcaModel>}
+priv fn valid_model_id(id:str)->bool {
+    let b=std.bytes.of_str(id)
+    if b.len()==0 || b.len()>120 || b[0]==45 {return false}
+    for c in b {if !((c>=48 && c<=57)||(c>=65 && c<=90)||(c>=97 && c<=122)||c==45||c==46||c==95||c==47||c==58) {return false}}
+    true
+}
+priv fn model_probe_id(provider:u64)->str {
+    if provider==1 {return "claude"};if provider==2 {return "codex"}
+    if provider_driver(provider)==3 {return "opencode"}
+    if provider==5 {return "gemini"};if provider==6 {return "grok"}
+    ""
+}
+priv fn model_catalog_reply(raw:str,provider:u64)->Option<Vec<OrcaModel>> {
+    if std.bytes.of_str(raw).len()>65536 {return .None}
+    let data=try {std.json.decode<OrcaModelReply>(raw)?} catch {std.json.Bad{..}=>return .None}
+    if !data.ok || data.result.agent!=model_probe_id(provider) || data.result.models.len()>512 {return .None}
+    let rows:Vec<OrcaModel>=[]
+    for item in data.result.models {
+        if !valid_model_id(item.id) {continue}
+        let duplicate=false
+        for row in rows {if row.id==item.id {duplicate=true;break}}
+        if !duplicate {rows.push(item.clone())}
+    }
+    .Some(move rows)
+}
+priv fn model_cache(a:Assistant)->Vec<OrcaModel> {
+    for entry in a.models {if entry.provider==agent_group(a.provider) {return entry.items.clone()}}
+    []
+}
+priv fn model_cache_set(mut a:Assistant,provider:u64,move models:Vec<OrcaModel>) {
+    let cache:Vec<AgentModelCache>=[]
+    for entry in a.models {if entry.provider!=provider {cache.push(entry.clone())}}
+    cache.push(AgentModelCache{provider,items:move models})
+    a.models=move cache;a.model_scroll=0
+    if provider==1 && a.claude_model!="" {
+        let found=false
+        for entry in a.models {if entry.provider==1 {for item in entry.items {if item.id==a.claude_model {found=true;break}}}}
+        if !found {if a.provider==1 {disconnect(mut a)};a.claude_model=""}
+    }
+}
+// First options are fixed routes already implemented and account scoped.
+// Discovery lists additional IDs; only safe adapters may launch them.
+priv fn fixed_model_count(a:Assistant)->u64 {
+    if a.provider==1 {return 2}
+    if provider_driver(a.provider)==3 {return 3}
+    1
+}
+priv fn extra_models(a:Assistant)->Vec<OrcaModel> {
+    let result:Vec<OrcaModel>=[]
+    for item in model_cache(a) {
+        if a.provider==1 && item.id=="claude-opus-5-6" {continue}
+        if provider_driver(a.provider)==3 && (item.id==provider_model(3)||item.id==provider_model(4)||item.id==provider_model(49)) {continue}
+        result.push(item.clone())
+    }
+    result
+}
+priv fn agent_model_count(a:Assistant)->u64 {fixed_model_count(a)+extra_models(a).len()}
+priv fn agent_model_name(a:Assistant,i:u64)->str {
+    let fixed=fixed_model_count(a)
+    if i>=fixed {
+        let models=extra_models(a)
+        if i-fixed>=models.len() {return ""}
+        let label=models[i-fixed].id.clone()
+        // Non-Claude discovery is informational until its isolated adapter can
+        // support the exact provider, authentication and pricing route safely.
+        return if a.provider==1 {label}else{"UNSUPPORTED $label"}
+    }
+    if a.provider==1 {return if i==0 {"CLI DEFAULT"}else{"OPUS 5.6"}}
+    if provider_driver(a.provider)==3 {
+        if i==1 {return "DEEPSEEK FREE"};if i==2 {return "NEMOTRON NVIDIA"}
+        return "MIMO FREE"
+    }
+    if a.provider==0 {return "NATIVE MCP"}
+    "CLI DEFAULT"
+}
+priv fn agent_model_row(a:Assistant)->u64 {
+    if a.provider==1 {
+        if a.claude_model!="" {
+            let models=extra_models(a)
+            for i in 0..models.len() {if models[i].id==a.claude_model {return fixed_model_count(a)+i}}
+        }
+        return if a.claude_opus {1u64}else{0u64}
+    }
+    if a.provider==4 {return 1}
+    if a.provider==49 {return 2}
+    0
+}
+priv fn agent_model_button(a:Assistant,i:u64)->u64 {
+    if i>=agent_model_count(a) {return 0}
+    if i>=fixed_model_count(a) {return 1000+i}
+    if a.provider==1 {return 250+i}
+    if provider_driver(a.provider)==3 {return [203u64,204,249][i]}
+    0
+}
+priv fn agent_choose_extra(mut a:Assistant,i:u64)->bool {
+    let fixed=fixed_model_count(a)
+    if a.provider!=1 || i<fixed || !agent_available(a,1) {return false}
+    let models=extra_models(a)
+    if i-fixed>=models.len() {return false}
+    let model=models[i-fixed].id.clone()
+    if !valid_model_id(model) {return false}
+    if a.claude_model!=model {disconnect(mut a);a.claude_opus=false;a.claude_model=model}
+    true
+}
+priv fn model_rows(a:Assistant)->u64 {
+    let n=agent_model_count(a)
+    let left=if a.model_scroll<n {n-a.model_scroll}else{1u64}
+    if left>6 {6}else{left}
+}
+priv fn agent_menu_open(mut a:Assistant,menu:u64) {
+    if a.agent_menu==menu {a.agent_menu=0;return}
+    a.agent_menu=menu;a.agent_menu_cursor=0;a.model_scroll=0
+    if menu==1 {for i in 0..agent_count(a) {if agent_row(a,i)==agent_group(a.provider) {a.agent_menu_cursor=i;break}}}
+    else if menu==2 {
+        a.agent_menu_cursor=agent_model_row(a)
+        a.model_scroll=(a.agent_menu_cursor/6)*6
+    }
+}
+priv fn agent_menu_move(mut a:Assistant,right:bool) {
+    if a.agent_menu==0 {return}
+    let n=if a.agent_menu==1 {agent_count(a)}else{agent_model_count(a)}
+    a.agent_menu_cursor=(a.agent_menu_cursor+if right {1}else{n-1})%n
+    if a.agent_menu==2 {a.model_scroll=(a.agent_menu_cursor/6)*6}
+}
+priv fn agent_menu_commit(a:Assistant)->u64 {
+    if a.agent_menu==1 {return 100+agent_row(a,a.agent_menu_cursor)}
+    if a.agent_menu==2 {return agent_model_button(a,a.agent_menu_cursor)}
+    0
+}
 priv fn agent_button(a:Assistant,x:f64,y:f64)->u64 {
     if x<276.0 || x>=892.0 {return 0}
-    if y>=114.0 && y<218.0 {
-        let row=(y-114.0).to_u64()/36
-        if x>=578.0 && x<590.0 {return 0}
-        if (y-114.0).to_u64()%36>=32 {return 0}
-        let col=if x<584.0 {0u64}else{1u64}
-        let i=row*2+col
-        if i<agent_count(a) {return 100+agent_row(a,i)}
+    if a.agent_menu!=0 {
+        if y>=158.0 && y<158.0+32.0*(if a.agent_menu==1 {agent_count(a)}else{model_rows(a)}).to_f64() {
+            let i=(y-158.0).to_u64()/32
+            if a.agent_menu==1 && x<578.0 {return 100+agent_row(a,i)}
+            if a.agent_menu==2 && x>=590.0 {return agent_model_button(a,i+a.model_scroll)}
+        }
+        if a.agent_menu==2 && x>=590.0 && y>=350.0 && y<382.0 {return if x<740.0 {15}else{16}}
+        if y>=114.0 && y<150.0 {return if x<578.0 {10}else if x>=590.0 {11}else{12}}
+        return 12
     }
-    if a.provider==1 && y>=224.0 && y<254.0 {
-        if x<580.0 {return 250}
-        if x>=588.0 {return 251}
-    }
-    if provider_driver(a.provider)==3 && y>=224.0 && y<254.0 {
-        if x<478.0 {return 203}
-        if x>=482.0 && x<684.0 {return 204}
-        if x>=688.0 {return 249}
-    }
+    if y>=114.0 && y<150.0 {return if x<578.0 {10}else if x>=590.0 {11}else{0}}
     if y>=260.0 && y<292.0 && x>=742.0 {return 5}
     if y>=302.0 && y<336.0 {return 3}
     if y>=345.0 && y<379.0 {return 4}
     0
 }
 priv fn agent_panel(mut p:[u32],a:Assistant,busy:bool) {
-    for i in 0..agent_count(a) {
-        let n=agent_row(a,i)
-        let x=276+314*(i%2).to_i64()
-        let y=114+36*(i/2).to_i64()
-        plate(mut p,x,y,302,32,agent_group(a.provider)==n)
-        text(mut p,x+9,y+9,agent_row_name(n),2,0xfff3dd)
-    }
-    if agent_count(a)==1 {text(mut p,278,160,"NO EXTERNAL CLI INSTALLED / REFRESH",2,0xb0c8d1)}
-    if a.provider==1 {
-        plate(mut p,276,224,304,30,!a.claude_opus)
-        text(mut p,285,235,"CLI DEFAULT",1,0xfff3dd)
-        plate(mut p,588,224,304,30,a.claude_opus)
-        text(mut p,597,235,"OPUS 5.6 / REQUESTED",1,0xfff3dd)
-    }
-    if provider_driver(a.provider)==3 {
-        for i in 0..3 {
-            let providers=[3u64,4,49];let labels=["MIMO FREE","DEEPSEEK FREE","NEMOTRON NVIDIA"]
-            let x=276+206*i.to_i64()
-            plate(mut p,x,224,202,30,a.provider==providers[i])
-            text(mut p,x+9,235,labels[i],1,0xfff3dd)
-        }
+    text(mut p,278,101,"HARNESS",1,0xb0c8d1)
+    text(mut p,592,101,"MODEL",1,0xb0c8d1)
+    plate(mut p,276,114,302,36,a.agent_menu==1)
+    text(mut p,285,126,agent_row_name(agent_group(a.provider)),2,0xfff3dd)
+    text(mut p,548,126,"V",2,0x83dedc)
+    plate(mut p,590,114,302,36,a.agent_menu==2)
+    text(mut p,599,126,agent_model_name(a,agent_model_row(a)),2,0xfff3dd)
+    text(mut p,862,126,"V",2,0x83dedc)
+    if a.agent_menu==0 {
+        text(mut p,278,167,if a.discovery_busy {"DISCOVERING MODEL CATALOG"}else{"LEFT / RIGHT: HARNESS  UP / DOWN: MODEL  R: REFRESH CATALOG"},1,0xb0c8d1)
+        text(mut p,278,184,if a.provider==1 {if a.claude_opus || a.claude_model!="" {"EXPLICIT CLAUDE MODEL / REQUESTED"}else{"USES INSTALLED CLI DEFAULT"}}else if provider_driver(a.provider)==3 {"SUPPORTED ISOLATED PROVIDER MODELS"}else{"MODEL ENUMERATION UNAVAILABLE / CLI DEFAULT"},1,0xb0c8d1)
+        if agent_count(a)==1 {text(mut p,278,204,"NO EXTERNAL CLI INSTALLED / REFRESH",2,0xb0c8d1)}
     }
     text(mut p,278,263,"CLI PATH",1,0xb0c8d1)
     text(mut p,278,278,agent_path_label(agent_cached_path(a,a.provider)),1,0xfff3dd)
@@ -334,11 +463,28 @@ priv fn agent_panel(mut p:[u32],a:Assistant,busy:bool) {
     text(mut p,292,312,if a.permit {"P  ALLOW ACTION PLANS / CONFIRM EACH"}else{"P  READ ONLY / ENABLE BUILD PLANS"},2,0xfff3dd)
     plate(mut p,276,345,616,34,true)
     text(mut p,292,355,if a.pairing!="" {"ENTER  CANCEL PAIRING"}else if busy {"ENTER  CANCEL CHECK"}else if a.connected {"ENTER  DISCONNECT"}else if !agent_available(a,a.provider) {"UNAVAILABLE / REFRESH"}else if a.provider==0 {"ENTER  VERIFY LOCAL MCP"}else{"ENTER  VERIFY SIGNED IN CLI"},2,0xfff3dd)
-    text(mut p,278,390,if a.pairing!="" {"SESSION CODE / KEEP PRIVATE"}else if busy {"VERIFYING MCP RECEIPT"}else if a.connected && a.provider==1 && a.claude_opus {"MCP VERIFIED / MODEL REQUESTED"}else if a.connected {"VERIFIED MCP RECEIPT / PRESS SLASH"}else if a.provider==0 {"OFFLINE / INSPECT OR BUILD"}else if a.provider==49 {"NVIDIA / EXISTING OPENCODE KEY"}else if provider_driver(a.provider)==3 {"OPENCODE FREE MODEL / ISOLATED CONFIG"}else{"INSTALLED CLI / ACCOUNT AUTH MAY BE REQUIRED"},2,if a.connected {0x69e5b8}else{0xfec47b})
+    text(mut p,278,390,if a.pairing!="" {"SESSION CODE / KEEP PRIVATE"}else if busy {"VERIFYING MCP RECEIPT"}else if a.connected && a.provider==1 && (a.claude_opus || a.claude_model!="") {"MCP VERIFIED / MODEL REQUESTED"}else if a.connected {"VERIFIED MCP RECEIPT / PRESS SLASH"}else if a.provider==0 {"OFFLINE / INSPECT OR BUILD"}else if a.provider==49 {"NVIDIA / EXISTING OPENCODE KEY"}else if provider_driver(a.provider)==3 {"OPENCODE FREE MODEL / ISOLATED CONFIG"}else{"INSTALLED CLI / ACCOUNT AUTH MAY BE REQUIRED"},2,if a.connected {0x69e5b8}else{0xfec47b})
     if a.pairing!="" {
         for i in [8i64,13,18,23] {ink(mut p,278+i*12,427,10,2,0xffe4b1)}
     }
     text(mut p,278,421,if a.pairing!="" {a.pairing.clone()}else{a.message.clone()},2,0xffe4b1)
+    if a.agent_menu==1 {
+        for i in 0..agent_count(a) {
+            let n=agent_row(a,i);let y=158+32*i.to_i64()
+            plate(mut p,276,y,302,32,a.agent_menu_cursor==i)
+            text(mut p,285,y+9,agent_row_name(n),2,0xfff3dd)
+        }
+    }else if a.agent_menu==2 {
+        for row in 0..model_rows(a) {
+            let i=row+a.model_scroll;let y=158+32*row.to_i64()
+            plate(mut p,590,y,302,32,i==a.agent_menu_cursor)
+            text(mut p,599,y+9,agent_model_name(a,i),1,0xfff3dd)
+        }
+        if agent_model_count(a)>6 {
+            plate(mut p,590,350,146,32,false);text(mut p,599,358,"PREVIOUS",1,0xfff3dd)
+            plate(mut p,744,350,148,32,false);text(mut p,753,358,"NEXT",1,0xfff3dd)
+        }
+    }
 }
 priv fn agent_bar(mut p:[u32],a:Assistant,busy:bool) {
     if !a.connected {return}
@@ -396,4 +542,13 @@ priv fn receipt_kind(provider:u64,reply:str,read:str,plan:str)->u64 {
     }
     if driver==1 || driver==2 || driver==4 || driver==5 {return receipt_token(reply,read,plan)}
     0
+}
+
+priv fn agent_failure(code:i32,reply:str,err:str)->str {
+    if code==0 {return "NO VALID MCP RECEIPT"}
+    if reply.contains("Not logged in") || err.contains("Not logged in") || reply.contains("Please run /login") || err.contains("Please run /login") {return "CLI NOT LOGGED IN / LOGIN REQUIRED"}
+    if reply.contains("401") || err.contains("401") || reply.contains("Unauthorized") || err.contains("Unauthorized") {return "CLI AUTHORIZATION FAILED"}
+    if reply.contains("429") || err.contains("429") || reply.contains("quota") || err.contains("quota") || reply.contains("rate limit") || err.contains("rate limit") {return "CLI RATE OR QUOTA LIMIT"}
+    if reply.contains("model not found") || err.contains("model not found") || reply.contains("unknown model") || err.contains("unknown model") {return "CLI MODEL UNAVAILABLE"}
+    "CLI EXIT $code / NO MCP RECEIPT"
 }
