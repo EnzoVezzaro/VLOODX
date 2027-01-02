@@ -32,6 +32,7 @@ pub struct SeededViewFragment {
     pub resident:bool
     pub lo:vloodx.contact3d.Vec3
     pub hi:vloodx.contact3d.Vec3
+    priv finish:u8=0
 }
 @derive(Copy)
 pub struct SeededViewFragmentBounds {
@@ -44,6 +45,57 @@ pub fn seeded_view_fragment(s:SeededSession,i:u64)->Option<SeededViewFragment> {
     .Some(SeededViewFragment{piece:f,resident:seeded_fragment_visible(s,i).is_some(),
         lo:vloodx.contact3d.v(f.x,f.y,f.z),hi:vloodx.contact3d.v(f.x+edge,f.y+edge,f.z+edge)})
 }
+// Read-only optical lineage: the real fragment ledger's root must name
+// the exact original chart ID and the canonical authored material at that
+// source cell. Newly allocated/replaced cells have different IDs.
+priv fn seeded_view_root_finishes(s:SeededSession)->Map<u64,u8> {
+    let out:Map<u64,u8>=Map.new()
+    if s.fragments.roots.len()==0 {return move out}
+    let .Some(chart)=s.earth else {return move out}
+    let .Some(q)=chart.district else {return move out}
+    let identity=authored_optical_identity(s)
+    // Reuse cached immutable finish codes when available. On a miss rebuild
+    // a root's chunk at most once for the entire view index, never per ray.
+    let chunks:Map<u64,Vec<u8>>=Map.new()
+    for r in s.fragments.roots {
+        if !in_bounds(s.world,r.x,r.y,r.z) || r.id!=earth_chart_id(s.recipe,r.x,r.y,r.z) {continue}
+        let key=chunk_key(s.world,r.x,r.y,r.z)
+        if !s.visited.contains(key) {continue}
+        if get(s.world,r.x,r.y,r.z) is .Some(cell) {if cell.id==r.id {continue}}
+        if s.preview_cache is .Some(cache) {
+            if seeded_preview_finish(cache.index,r.x,r.y,r.z,1,r.id,r.id,r.material) is .Some(code) {
+                out.insert(r.id,code);continue
+            }
+        }
+        // Share the bounded immutable frustum cache; a material split
+        // must not rebuild a chunk once per visible frame if its codes
+        // are already available. The natural-root checks above still win.
+        if s.authored_optical is .Some(cache) {
+            if identity is .Some(expected) {
+                if cache.identity==expected {
+                    if cache.entries.get_view(key) is .Some(entry) {
+                        if entry.finish.len()==CHUNK_CELLS {
+                            let code=entry.finish[local_index(r.x,r.y,r.z)]
+                            if code!=0 && showcase_optic(code).material==r.material {out.insert(r.id,code)}
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        if !chunks.contains(key) {
+            let k=ChunkCoord{x:r.x/16,y:r.y/16,z:r.z/16}
+            let codes=earth_district_codes(q,k) ?? []
+            chunks.insert(key,move codes)
+        }
+        let .Some(codes)=chunks.get_view(key) else {continue}
+        if codes.len()!=CHUNK_CELLS {continue}
+        let code=codes[local_index(r.x,r.y,r.z)]
+        if code!=0 && showcase_optic(code).material==r.material {out.insert(r.id,code)}
+    }
+    move out
+}
+pub fn seeded_view_fragment_finish(f:SeededViewFragment)->u8 {f.finish}
 pub fn seeded_view_fragment_at(index:SeededViewIndex,i:u64)->Option<SeededViewFragment> {
     if i>=index.fragments.len() {return .None}
     .Some(index.fragments[i])
@@ -143,6 +195,7 @@ pub fn seeded_view_index_with_hierarchy(s:SeededSession,certify:bool,coarse:bool
     let fragment_pages:Vec<SeededViewFragmentBounds>=[]
     let fragment_surfaces:Map<u64,u8>=Map.new()
     let fragment_bounds:Option<SeededViewFragmentBounds>=.None
+    let root_finishes=seeded_view_root_finishes(s)
     for i in 0..seeded_fragment_count(s) {
         let .Some(f)=seeded_view_fragment(s,i) else {return .None}
         let bounds=SeededViewFragmentBounds{lo:f.lo,hi:f.hi}
@@ -152,6 +205,8 @@ pub fn seeded_view_index_with_hierarchy(s:SeededSession,certify:bool,coarse:bool
         }
         if fragment_bounds is .Some(b) {fragment_bounds=.Some(fragment_union(b,f))}else{fragment_bounds=.Some(bounds)}
         if f.piece.surface_units.is_some() {fragment_surfaces.insert(f.piece.id,seeded_clod_surface_visual(s,f.piece.id))}
+        let code=root_finishes.get(f.piece.root) ?? 0u8
+        if code!=0 && showcase_optic(code).material==f.piece.material {f.finish=code}
         fragments.push(f)
     }
     let liquids=seeded_water_optics(s)
@@ -394,4 +449,62 @@ pub fn seeded_view_vapor_at(index:SeededViewIndex,i:u64)->Option<SeededVaporView
 pub fn seeded_view_angular_at(index:SeededViewIndex,i:u64)->Option<SeededAngularView> {
     if i>=index.angular.len() {return .None}
     .Some(index.angular[i])
+}
+
+test "native district fragment finish stays on exact authored wood and pot roots after split and reload" {
+    let g=earth_tall_fixture()
+    let .Some(q)=earth_district_plan(g,-8000,7) else {assert false;return}
+    // Exact authored second bench seat and planter rim (not synthetic put()).
+    let x=q.cell_x+59;let y=q.cell_y+178;let z=q.street_z
+    let px=q.cell_x+50;let py=q.cell_y+182
+    let a=RegionBounds{x0:x/16,y0:y/16,z0:z/16,x1:x/16,y1:y/16,z1:z/16}
+    let .Some(s)=earth_world_district(g,-8000,a,q) else {assert false;return}
+    let .Some(wood)=get(s.world,x,y,z) else {assert false;return}
+    let .Some(pot)=get(s.world,px,py,z) else {assert false;return}
+    assert wood.material==12 && pot.material==10
+    assert wood.id==earth_chart_id(s.recipe,x,y,z) && pot.id==earth_chart_id(s.recipe,px,py,z)
+    assert seeded_fragment_break(mut s,x,y,z,wood.id,0.0,0.0,1.0)
+    assert seeded_fragment_break(mut s,px,py,z,pot.id,0.0,0.0,1.0)
+    let .Some(child)=seeded_fragment(s,0) else {assert false;return}
+    assert child.root==wood.id
+    assert seeded_fragment_break(mut s,x,y,z,child.id,0.0,0.0,1.0)
+    // A replaced authored cell of the identical physical material must use
+    // ordinary albedo when broken. Its new identity is not genesis.
+    let rx=x+1
+    let .Some(old)=get(s.world,rx,y,z) else {assert false;return}
+    assert old.material==wood.material
+    assert seeded_session_erase(mut s,rx,y,z) && seeded_session_put(mut s,rx,y,z,old.material)
+    let .Some(placed)=get(s.world,rx,y,z) else {assert false;return}
+    assert placed.id!=old.id
+    assert seeded_fragment_break(mut s,rx,y,z,placed.id,0.0,0.0,1.0)
+    let .Some(saved)=seeded_session_save(s) else {assert false;return}
+    let .Some(copy)=seeded_session_load(saved.clone()) else {assert false;return}
+    // Provenance is derived only, never written into the checkpoint.
+    for state in [s,copy] {
+        let .Some(idx)=seeded_view_index(state) else {assert false;return}
+        let wc=0u64;let pc=0u64;let rc=0u64
+        for i in 0..seeded_fragment_count(state) {
+            let .Some(f)=seeded_view_fragment_at(idx,i) else {assert false;return}
+            let code=seeded_view_fragment_finish(f)
+            if f.piece.root==wood.id {assert code==SC_SEAT;wc+=1}
+            else if f.piece.root==pot.id {assert code==SC_POT;pc+=1}
+            else if f.piece.root==placed.id {assert code==0;rc+=1}
+            else {assert false}
+            let .Some(raw)=seeded_view_fragment(state,i) else {assert false;return}
+            assert seeded_view_fragment_finish(raw)==0
+        }
+        assert wc==15 && pc==8 && rc==8
+        assert seeded_session_save(state)==.Some(saved.clone())
+    }
+    // Wrong coordinate, wrong material and a stale placed ID cannot
+    // acquire authored provenance even if a caller fabricates a root record.
+    let .Some(forged_state)=seeded_session_load(saved.clone()) else {assert false;return}
+    let believable=seeded_view_root_finishes(forged_state)
+    assert (believable.get(wood.id) ?? 0u8)==SC_SEAT
+    forged_state.fragments.roots=[FragmentRoot{id:placed.id,material:wood.material,x,y,z}]
+    assert !seeded_view_root_finishes(forged_state).contains(placed.id)
+    forged_state.fragments.roots=[FragmentRoot{id:wood.id,material:10,x,y,z}]
+    assert !seeded_view_root_finishes(forged_state).contains(wood.id)
+    forged_state.fragments.roots=[FragmentRoot{id:wood.id,material:wood.material,x:x+1,y,z}]
+    assert !seeded_view_root_finishes(forged_state).contains(wood.id)
 }

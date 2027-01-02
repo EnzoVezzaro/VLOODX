@@ -42,9 +42,15 @@ priv fn seeded_view_end(provisional:bool)->SeededViewHit {
     hit
 }
 priv fn seeded_view_trace(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stats,index:Option<vloodx.chunks.SeededViewIndex>,preview:Option<vloodx.chunks.SeededPreviewIndex>,skip_size:u64,view:PerspectiveView,ray:PerspectiveRay)->SeededViewHit {
-    let hit=seeded_view_trace_fragments(s,stats,index,preview,skip_size,view,ray)
+    let (hit,_,_)=seeded_view_trace_optical(s,stats,index,preview,skip_size,view,ray)
+    hit
+}
+// Internal optical lineage only. Public hits, picks, geometry ownership and
+// serialized receipts retain their exact original shape (cold IDs remain 0).
+priv fn seeded_view_trace_optical(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stats,index:Option<vloodx.chunks.SeededViewIndex>,preview:Option<vloodx.chunks.SeededPreviewIndex>,skip_size:u64,view:PerspectiveView,ray:PerspectiveRay)->(SeededViewHit,u8,bool) {
+    let (hit,finish,body)=seeded_view_trace_fragments(s,stats,index,preview,skip_size,view,ray)
     let count=vloodx.chunks.seeded_angular_count(s)
-    if count==0 {return hit}
+    if count==0 {return (hit,finish,body)}
     let limit=if hit.depth_m>=0.0 {hit.depth_m}else{view.far_m}
     for i in 0..count {
         let .Some(p)=if index is .Some(ix) {vloodx.chunks.seeded_view_angular_at(ix,i)}else{vloodx.chunks.seeded_angular_view(s,i)} else {continue}
@@ -59,20 +65,22 @@ priv fn seeded_view_trace(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stat
             limit=part.enter
             hit=SeededViewHit{kind:if p.resident {1u8}else{3u8},x:(p.center.x*2.0).floor().to_u64(),y:(p.center.y*2.0).floor().to_u64(),z:(p.center.z*2.0).floor().to_u64(),
                 id:if p.resident {p.id}else{0u64},material:p.material,depth_m:part.enter,distance_m:part.enter*ray.scale,nx:normal.x,ny:normal.y,nz:normal.z}
+            finish=0;body=true
         }
     }
-    hit
+    (hit,finish,body)
 }
-priv fn seeded_view_trace_fragments(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stats,index:Option<vloodx.chunks.SeededViewIndex>,preview:Option<vloodx.chunks.SeededPreviewIndex>,skip_size:u64,view:PerspectiveView,ray:PerspectiveRay)->SeededViewHit {
+priv fn seeded_view_trace_fragments(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stats,index:Option<vloodx.chunks.SeededViewIndex>,preview:Option<vloodx.chunks.SeededPreviewIndex>,skip_size:u64,view:PerspectiveView,ray:PerspectiveRay)->(SeededViewHit,u8,bool) {
     let hit=seeded_view_trace_from(s,stats,index,preview,skip_size,view,ray,view.near_m)
+    let finish=0u8;let body=false
     // True metric fragment AABBs participate in the same depth/owner
     // decision as coarse cells. An unavailable frontier still occludes.
     let count=vloodx.chunks.seeded_fragment_count(s)
-    if count==0 {return hit}
+    if count==0 {return (hit,finish,body)}
     let limit=if hit.depth_m>=0.0 {hit.depth_m}else{view.far_m}
     if index is .Some(ix) {
         if vloodx.chunks.seeded_view_fragment_bounds(ix) is .Some(b) {
-            if ray_box_interval(view.origin_m,ray.q,b.lo,b.hi,view.near_m,limit).is_none() {return hit}
+            if ray_box_interval(view.origin_m,ray.q,b.lo,b.hi,view.near_m,limit).is_none() {return (hit,finish,body)}
         }
     }
     let cursor=0u64
@@ -97,9 +105,10 @@ priv fn seeded_view_trace_fragments(s:vloodx.chunks.SeededSession,stats:vloodx.c
             limit=part.enter
             hit=SeededViewHit{kind:if box.resident {1u8}else{3u8},x:(f.x*2.0).floor().to_u64(),y:(f.y*2.0).floor().to_u64(),z:(f.z*2.0).floor().to_u64(),
                 id:if box.resident {f.id}else{0u64},material:f.material,depth_m:part.enter,distance_m:part.enter*ray.scale,nx:part.normal.x,ny:part.normal.y,nz:part.normal.z}
+            finish=vloodx.chunks.seeded_view_fragment_finish(box);body=true
         }
     }
-    hit
+    (hit,finish,body)
 }
 // Continue traversal from an independently certified actual-air exit,
 // keeping the original camera, near/far, depth and face-normal equations.
@@ -277,7 +286,7 @@ priv fn seeded_water_top_at(s:vloodx.chunks.SeededSession,index:Option<vloodx.ch
 }
 priv fn seeded_view_pixel(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stats,index:Option<vloodx.chunks.SeededViewIndex>,preview:Option<vloodx.chunks.SeededPreviewIndex>,skip_size:u64,view:PerspectiveView,b:PerspectiveBasis,x:u64,y:u64)->SeededViewPixel {
     let ray=perspective_ray(view,b,x,y)
-    let hit=seeded_view_trace(s,stats,index,preview,skip_size,view,ray)
+    let (hit,fragment_finish,dynamic_body)=seeded_view_trace_optical(s,stats,index,preview,skip_size,view,ray)
     let optical=hit
     if hit.material==3 && hit.id>=vloodx.chunks.SEEDED_WATER_BASE && hit.nz>0.0 && view.surface_materials {
         let point=vloodx.contact3d.add(view.origin_m,vloodx.contact3d.mul(ray.q,hit.depth_m))
@@ -294,20 +303,20 @@ priv fn seeded_view_pixel(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stat
             optical.nx= -dx*inv;optical.ny= -dy*inv;optical.nz=inv
         }
     }
-    let pixel=seeded_hit_pixel(view,ray,optical)
-    // The same authoritative ray, ownership, material and metric depth
-    // remain in the receipt. Only the imported chart's optical finish changes.
+    // Authored finish is an albedo input to the same material pipeline,
+    // not an RGB replacement. Dynamic bodies never borrow the finish of a
+    // lattice cell behind them (especially cold provisional ID 0 hits).
+    let finish=0u8
     if view.surface_materials && preview is .Some(p) {
-        if vloodx.chunks.seeded_preview_authored(p) && (hit.kind==1 || hit.kind==3) {
-            let natural_id=(hit.z*stats.depth+hit.y)*stats.width+hit.x+1
-            if vloodx.chunks.seeded_preview_finish(p,hit.x,hit.y,hit.z,hit.kind,hit.id,natural_id,hit.material) is .Some(code) {
-                let optic=vloodx.chunks.showcase_optic(code)
-                let directional=std.num.max(0.0,-0.58*hit.nx-0.36*hit.ny+0.730616178*hit.nz)
-                let gain=if optic.glow>0.0 {242u64}else{116+(96.0*directional).to_u64()}
-                pixel.rgb=tint(optic.rgb,gain)
-            }else{pixel.rgb=tint(pixel.rgb,158)}
+        if hit.kind==1 || hit.kind==3 {
+            if dynamic_body {finish=fragment_finish}
+            else if vloodx.chunks.seeded_preview_authored(p) {
+                let natural_id=(hit.z*stats.depth+hit.y)*stats.width+hit.x+1
+                finish=vloodx.chunks.seeded_preview_finish(p,hit.x,hit.y,hit.z,hit.kind,hit.id,natural_id,hit.material) ?? 0u8
+            }
         }
     }
+    let pixel=seeded_hit_pixel_finish(view,ray,optical,finish)
     if hit.kind==3 && hit.material==8 {
         let wet=vloodx.chunks.seeded_metric_water_at_visual(s,hit.x,hit.y,hit.z)
         if wet>0 {pixel.rgb=tint(pixel.rgb,256-std.num.min(76u64,wet.to_u64()/4))}
@@ -349,12 +358,19 @@ priv fn seeded_view_pixel(s:vloodx.chunks.SeededSession,stats:vloodx.chunks.Stat
 }
 
 priv fn seeded_hit_pixel(view:PerspectiveView,ray:PerspectiveRay,hit:SeededViewHit)->SeededViewPixel {
+    seeded_hit_pixel_finish(view,ray,hit,0)
+}
+priv fn seeded_hit_pixel_finish(view:PerspectiveView,ray:PerspectiveRay,hit:SeededViewHit,finish:u8)->SeededViewPixel {
     let rgb=if hit.kind==0 || hit.kind==4 {perspective_sky(vloodx.contact3d.mul(ray.q,1.0/ray.scale))} else if hit.kind==2 {
         // Explicit neutral frontier, never a fabricated physical cell.
         0x66717au64
     } else {
         let c=empty();c.material=hit.material
-        let rgb=pigment(c)
+        let optic:Option<vloodx.chunks.ShowcaseOptic>=if view.surface_materials && finish!=0 {
+            let o=vloodx.chunks.showcase_optic(finish)
+            if o.material==hit.material {.Some(o)}else{.None}
+        }else{.None}
+        let rgb=if optic is .Some(o) {o.rgb}else{pigment(c)}
         if view.surface_materials && (hit.nx!=0.0 || hit.ny!=0.0 || hit.nz!=0.0) {
             // Same SI-anchored native material atlas as the ordinary
             // perspective renderer. Select the exact hit's microtile;
@@ -372,7 +388,8 @@ priv fn seeded_hit_pixel(view:PerspectiveView,ray:PerspectiveRay,hit:SeededViewH
         let normal=vloodx.contact3d.v(hit.nx,hit.ny,hit.nz)
         let sunlight=vloodx.contact3d.v(-0.58,-0.36,0.730616178)
         let diffuse=std.num.max(0.0,vloodx.contact3d.dot(normal,sunlight))
-        let lit=tint(rgb,164+(92.0*diffuse).to_u64())
+        let gain=if optic is .Some(o) {if o.glow>0.0 {242u64}else{164+(92.0*diffuse).to_u64()}}else{164+(92.0*diffuse).to_u64()}
+        let lit=tint(rgb,gain)
         // For real liquid voxels, reflect the environment about the
         // actual native hit normal. No independent animated wave map.
         if hit.material==3 && hit.id>=vloodx.chunks.SEEDED_WATER_BASE && view.surface_materials {
@@ -493,19 +510,41 @@ pub fn seeded_perspective_preview_words_macro(mut s:vloodx.chunks.SeededSession,
 // continue to reject nonresident cells.
 pub fn seeded_perspective_preview_words_journal(mut s:vloodx.chunks.SeededSession,view:PerspectiveView,pages:[vloodx.chunks.RegionPage],mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
     if view.far_m>53.0 && vloodx.chunks.seeded_earth_district(s).is_some() {
-        return seeded_perspective_preview_words_frustum_trial(mut s,view,pages,mut output)
+        return seeded_perspective_preview_words_frustum_cached(mut s,view,pages,mut output)
     }
     seeded_perspective_preview_words_journal_trial(mut s,view,pages,false,mut output)
 }
 // Same native first-hit traversal, unchanged owner/material/depth receipt.
 // Only the optical candidate index is bounded by the full camera frustum.
+// Preserve the pre-optimization frustum and full six-word oracle.
 pub fn seeded_perspective_preview_words_frustum_trial(mut s:vloodx.chunks.SeededSession,view:PerspectiveView,pages:[vloodx.chunks.RegionPage],mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
-    if view.shadows || output.len()!=view.width*view.height*6 {return .None}
+    let timing:[u64;4]=[0;4]
+    seeded_perspective_frustum_profile(mut s,view,pages,false,false,mut output,mut timing)
+}
+pub fn seeded_perspective_preview_words_frustum_cached(mut s:vloodx.chunks.SeededSession,view:PerspectiveView,pages:[vloodx.chunks.RegionPage],mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    let timing:[u64;4]=[0;4]
+    seeded_perspective_frustum_profile(mut s,view,pages,true,false,mut output,mut timing)
+}
+// Timings [immutable preview/frustum, authenticated cold attachment,
+// resident geometry index, exact parallel rays]. No resolution or physics
+// change; this diagnostic uses the same functions as the ordinary display.
+pub fn seeded_perspective_preview_words_frustum_profiled(mut s:vloodx.chunks.SeededSession,view:PerspectiveView,pages:[vloodx.chunks.RegionPage],cached:bool,mut output:[u64],mut timing:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    seeded_perspective_frustum_profile(mut s,view,pages,cached,true,mut output,mut timing)
+}
+priv fn seeded_perspective_frustum_profile(mut s:vloodx.chunks.SeededSession,view:PerspectiveView,pages:[vloodx.chunks.RegionPage],cached:bool,profile:bool,mut output:[u64],mut timing:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    if timing.len()!=4 || view.shadows || output.len()!=view.width*view.height*6 {return .None}
+    let start=if profile {std.perf.now_ns()}else{0u64}
     let .Some(b)=perspective_basis(view) else {return .None}
     let f=vloodx.chunks.EarthOpticalFrustum{origin:view.origin_m,forward:b.forward,right:b.right,up:b.up,half_x:b.half_x,half_y:b.half_y,far_m:view.far_m}
-    let .Some(p)=vloodx.chunks.seeded_preview_frustum_index(s,f) else {return .None}
+    let .Some(p)=if cached {vloodx.chunks.seeded_preview_frustum_index_cached(mut s,f)}else{vloodx.chunks.seeded_preview_frustum_index(s,f)} else {return .None}
+    if profile {timing[0]=std.perf.now_ns()-start}
+    let start=if profile {std.perf.now_ns()}else{0u64}
     if !vloodx.chunks.seeded_preview_attach_pages(mut s,mut p,pages) {return .None}
-    seeded_perspective_words_impl(s,view,.Some(move p),64,mut output)
+    if profile {timing[1]=std.perf.now_ns()-start}
+    let inner:[u64;2]=[0;2]
+    let result=seeded_perspective_words_impl_profiled(s,view,.Some(move p),64,profile,mut output,mut inner)
+    if profile {timing[2]=inner[0];timing[3]=inner[1]}
+    result
 }
 pub fn seeded_perspective_preview_words_journal_trial(mut s:vloodx.chunks.SeededSession,view:PerspectiveView,pages:[vloodx.chunks.RegionPage],cold:bool,mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
     if view.shadows || output.len()!=view.width*view.height*6 {return .None}
@@ -526,11 +565,18 @@ priv fn seeded_perspective_preview_words_cached_impl(mut s:vloodx.chunks.SeededS
     seeded_perspective_words_impl(s,view,.Some(move p),skip_size,mut output)
 }
 priv fn seeded_perspective_words_impl(s:vloodx.chunks.SeededSession,view:PerspectiveView,preview:Option<vloodx.chunks.SeededPreviewIndex>,skip_size:u64,mut output:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
-    if view.shadows {return .None}
+    let timing:[u64;2]=[0;2]
+    seeded_perspective_words_impl_profiled(s,view,preview,skip_size,false,mut output,mut timing)
+}
+priv fn seeded_perspective_words_impl_profiled(s:vloodx.chunks.SeededSession,view:PerspectiveView,preview:Option<vloodx.chunks.SeededPreviewIndex>,skip_size:u64,profile:bool,mut output:[u64],mut timing:[u64])->Option<SeededViewReceipt> needs {std.tasks.Tasks} {
+    if timing.len()!=2 || view.shadows {return .None}
+    let start=if profile {std.perf.now_ns()}else{0u64}
     let .Some(b)=perspective_basis(view) else {return .None}
     if output.len()!=view.width*view.height*6 {return .None}
     let .Some(idx)=vloodx.chunks.seeded_view_index_with_hierarchy(s,skip_size!=0,skip_size>=16) else {return .None}
     let index:Option<vloodx.chunks.SeededViewIndex>=.Some(move idx)
+    if profile {timing[0]=std.perf.now_ns()-start}
+    let start=if profile {std.perf.now_ns()}else{0u64}
     let stats=vloodx.chunks.seeded_session_stats(s)
     let workers=std.num.min(view.height,std.tasks.Tasks.width())
     let target=std.num.max(1u64,std.num.min(view.height,workers*4))
@@ -555,6 +601,7 @@ priv fn seeded_perspective_words_impl(s:vloodx.chunks.SeededSession,view:Perspec
     })
     let vcount=0u64;let ucount=0u64;let pcount=0u64
     for i in 0..count {vcount+=visible[i].load(std.sync.Ordering.Relaxed);ucount+=unknown[i].load(std.sync.Ordering.Relaxed);pcount+=provisional[i].load(std.sync.Ordering.Relaxed)}
+    if profile {timing[1]=std.perf.now_ns()-start}
     .Some(SeededViewReceipt{width:view.width,height:view.height,tick:stats.tick,visible:vcount,unresolved:ucount,preview:pcount})
 }
 
@@ -1055,4 +1102,99 @@ test "reactive soil surface stamp uses identical physical top for native pick an
     assert after.id==before.id && after.material==8 && std.f64.abs(after.depth_m-2.02)<0.00000001
     assert vloodx.chunks.seeded_player_overlap(s,3.75,3.75,2.48)==0
     assert vloodx.chunks.seeded_player_overlap(s,3.75,3.75,2.479999)==1
+}
+
+test "native district authored wood and pot use shared textured perspective on intact and fractured pixels" {
+    let samples:Vec<i64>=[]
+    for y in 0..33 {for x in 0..33 {samples.push(8000+(x*125).to_i64()-(y*60).to_i64())}}
+    let g=vloodx.chunks.EarthGrid{version:1,source:"synthetic tall optical test",source_sha256:"0000000000000000000000000000000000000000000000000000000000000000",vertical_datum:"fixture",anchor:vloodx.earth.GeoPoint{lat_deg:40.758,lon_deg:-73.9855,height_m:0.0},origin_east_mm:-256000,origin_north_mm:-256000,pitch_mm:16000,width:33,depth:33,samples_mm:move samples}
+    let .Some(q)=vloodx.chunks.earth_district_plan(g,-8000,7) else {assert false;return}
+    let bx=q.cell_x+59;let by=q.cell_y+178;let z=q.street_z
+    let b=vloodx.chunks.RegionBounds{x0:bx/16,y0:by/16,z0:z/16,x1:bx/16,y1:by/16,z1:z/16}
+    let .Some(s)=vloodx.chunks.earth_world_district(g,-8000,b,q) else {assert false;return}
+    let .Some(preview)=vloodx.chunks.seeded_preview_index(s,bx.to_i64(),by.to_i64(),z.to_i64(),32) else {assert false;return}
+    let .Some(idx)=vloodx.chunks.seeded_view_index(s) else {assert false;return}
+    let index:Option<vloodx.chunks.SeededViewIndex>=.Some(move idx)
+    let distant:Option<vloodx.chunks.SeededPreviewIndex>=.Some(move preview)
+    let stats=vloodx.chunks.seeded_session_stats(s)
+    for pos in [[bx,by,43u64],[q.cell_x+50,q.cell_y+182,42u64]] {
+        let x=pos[0];let y=pos[1];let code=pos[2].to_u8()
+        let .Some(cell)=vloodx.chunks.seeded_session_get(s,x,y,z) else {assert false;return}
+        assert cell.material==vloodx.chunks.showcase_optic(code).material
+        let view=PerspectiveView{width:17,height:17,origin_m:vloodx.contact3d.v(x.to_f64()*0.5+0.25,y.to_f64()*0.5+0.25,(z+1).to_f64()*0.5+1.0),forward:vloodx.contact3d.v(0.0,0.0,-1.0),up:vloodx.contact3d.v(0.0,1.0,0.0),vertical_fov_deg:24.0,near_m:0.01,far_m:3.0,surface_materials:true,shadows:false}
+        let .Some(basis)=perspective_basis(view) else {assert false;return}
+        let colors:Vec<u64>=[]
+        let samples=0u64
+        for py in 0..17 {for px in 0..17 {
+            let ray=perspective_ray(view,basis,px,py)
+            let (hit,finish,dynamic)=seeded_view_trace_optical(s,stats,index,distant,0,view,ray)
+            if hit.id!=cell.id {continue}
+            assert hit.kind==1 && !dynamic && finish==0
+            let pixel=seeded_view_pixel(s,stats,index,distant,0,view,basis,px,py)
+            let native=seeded_hit_pixel(view,ray,hit)
+            let expected=seeded_hit_pixel_finish(view,ray,hit,code)
+            assert seeded_pixel_equal(pixel,expected)
+            assert pixel.kind==native.kind && pixel.owner_id==native.owner_id && pixel.material==native.material && pixel.depth_m==native.depth_m && pixel.distance_m==native.distance_m
+            colors.push(pixel.rgb);samples+=1
+        }}
+        colors.sort()
+        assert samples>20 && colors[0]!=colors[colors.len()-1]
+    }
+    // The same renderer must retain the seat finish on actual split
+    // descendants, without modifying any native ownership/depth receipt.
+    let .Some(wood)=vloodx.chunks.seeded_session_get(s,bx,by,z) else {assert false;return}
+    assert vloodx.chunks.seeded_fragment_break(mut s,bx,by,z,wood.id,0.0,0.0,1.0)
+    let .Some(child)=vloodx.chunks.seeded_fragment(s,0) else {assert false;return}
+    assert vloodx.chunks.seeded_fragment_break(mut s,bx,by,z,child.id,0.0,0.0,1.0)
+    let .Some(after)=vloodx.chunks.seeded_view_index(s) else {assert false;return}
+    let next_index:Option<vloodx.chunks.SeededViewIndex>=.Some(move after)
+    let current=vloodx.chunks.seeded_session_stats(s)
+    let view=PerspectiveView{width:17,height:17,origin_m:vloodx.contact3d.v(bx.to_f64()*0.5+0.25,by.to_f64()*0.5+0.25,(z+1).to_f64()*0.5+1.0),forward:vloodx.contact3d.v(0.0,0.0,-1.0),up:vloodx.contact3d.v(0.0,1.0,0.0),vertical_fov_deg:24.0,near_m:0.01,far_m:3.0,surface_materials:true,shadows:false}
+    let .Some(basis)=perspective_basis(view) else {assert false;return}
+    let hits=0u64
+    for y in 0..17 {for x in 0..17 {
+        let ray=perspective_ray(view,basis,x,y)
+        let (hit,finish,dynamic)=seeded_view_trace_optical(s,current,next_index,distant,0,view,ray)
+        if hit.id<vloodx.chunks.FRAGMENT_BASE || hit.material!=12 {continue}
+        assert dynamic && finish==43
+        let pixel=seeded_view_pixel(s,current,next_index,distant,0,view,basis,x,y)
+        let native=seeded_hit_pixel(view,ray,hit)
+        assert seeded_pixel_equal(pixel,seeded_hit_pixel_finish(view,ray,hit,43))
+        assert pixel.owner_id==native.owner_id && pixel.kind==native.kind && pixel.material==native.material && pixel.depth_m==native.depth_m && pixel.distance_m==native.distance_m
+        hits+=1
+    }}
+    assert hits>20
+}
+
+test "native authored albedo applies identical SI texture diffuse and fog factors" {
+    let view=PerspectiveView{width:1,height:1,origin_m:vloodx.contact3d.v(0.14,0.21,1.5),forward:vloodx.contact3d.v(0.0,0.0,-1.0),up:vloodx.contact3d.v(0.0,1.0,0.0),vertical_fov_deg:30.0,near_m:0.01,far_m:64.0,surface_materials:true,shadows:false}
+    let .Some(basis)=perspective_basis(view) else {assert false;return}
+    let ray=perspective_ray(view,basis,0,0)
+    for code in [43u8,42u8] {
+        let optic=vloodx.chunks.showcase_optic(code)
+        let h=SeededViewHit{kind:1,x:0,y:0,z:0,id:1,material:optic.material,depth_m:1.0,distance_m:1.0,nx:0.0,ny:0.0,nz:1.0}
+        let c=empty();c.material=optic.material
+        let directional:f64=0.730616178;let gain=164u64+(92.0*directional).to_u64()
+        let factor=surface_factor(optic.material,1,4,6,15,16,SEEDED_VIEW_PITCH_DMM)
+        let a=seeded_hit_pixel_finish(view,ray,h,code)
+        let b=seeded_hit_pixel(view,ray,h)
+        assert a.rgb==tint(tint(optic.rgb,factor),gain)
+        assert b.rgb==tint(tint(pigment(c),factor),gain)
+        assert a.owner_id==b.owner_id && a.kind==b.kind && a.material==b.material && a.depth_m==b.depth_m && a.distance_m==b.distance_m
+        assert seeded_pixel_equal(seeded_hit_pixel_finish(view,ray,h,if code==43 {42u8}else{43u8}),b)
+        let plain=view;plain.surface_materials=false
+        assert seeded_pixel_equal(seeded_hit_pixel_finish(plain,ray,h,code),seeded_hit_pixel(plain,ray,h))
+        let far=view;far.origin_m.z=40.5
+        let cold=h;cold.kind=3;cold.id=0;cold.depth_m=40.0;cold.distance_m=40.0
+        let p=seeded_hit_pixel_finish(far,ray,cold,code)
+        let amount=64u64;let haze=0xb7d3dfu64;let lit=a.rgb
+        let r=((lit>>16)*(256-amount)+(haze>>16)*amount)/256
+        let g=((lit>>8&255)*(256-amount)+(haze>>8&255)*amount)/256
+        let bl=((lit&255)*(256-amount)+(haze&255)*amount)/256
+        assert p.rgb==(r<<16)+(g<<8)+bl && p.kind==3 && p.owner_id==0
+    }
+    // Intentional lamps and sign emission retain their bounded gain; they
+    // do not bypass the shared texture/fog pipeline or alter hit ownership.
+    let signal=SeededViewHit{kind:1,x:0,y:0,z:0,id:1,material:6,depth_m:1.0,distance_m:1.0,nx:0.0,ny:0.0,nz:1.0}
+    assert seeded_hit_pixel_finish(view,ray,signal,64).rgb==tint(vloodx.chunks.showcase_optic(64).rgb,242)
 }
