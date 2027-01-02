@@ -122,11 +122,21 @@ Final integrated engine `d22199d`: actual independent C/MCP/CLI ordinary-world a
 
 These are different workloads, not a global engine speedup, delivered game FPS, or proof of the 120 FPS/100× research targets. The scoped native perspective historical qualification passed 531/531 native tests. Final engine measurements used the prior 0.7.5 version identifier before the 0.8.0 version/documentation change; release-package verification is separate.
 
-## Vloodx: Faultline — presentation film
+## Vloodx: Forged Matter — presentation film
+
+[![Vloodx Forged Matter — watch the Bloodshot film](docs/media/vloodx-forged-matter-poster.jpg)](docs/media/vloodx-forged-matter.mp4)
+
+A new, silent 5.3-second cinematic study rendered in native [Bloodshot](https://github.com/anomalyco/bloodshot), at 1920×1080 and 60 FPS. A beveled voxel specimen opens to reveal its crimson interior, then Vloodx's original logo resolves in 3D. This is a stylized presentation, not gameplay footage or an engine benchmark. [Download the MP4](docs/media/vloodx-forged-matter.mp4) · [Editable Bloodshot source and verification](docs/media/vloodx-forged-matter-source.tar.gz).
+
+<details>
+<summary>Previous presentation: Faultline</summary>
+
 
 [![Vloodx Faultline — watch the 22-second Bloodshot presentation](docs/media/vloodx-faultline-poster.png)](https://enzovezzaro.github.io/vloodx/media/vloodx-presentation.mp4)
 
 Original 22-second presentation, rendered in Bloodshot (commit `c6153d6`), 1920×1080 at 60 FPS. Real native engine captures from earlier source and clearly labeled conceptual sections illustrate the engine's direction; this film is not a v0.8.0 performance benchmark or a gameplay claim. [Film verification](docs/evidence/VLOODX-FAULTLINE-VERIFICATION.json). [Download the MP4 from the v0.8.0 release](https://github.com/EnzoVezzaro/vloodx/releases/download/v0.8.0/vloodx-presentation.mp4).
+
+</details>
 
 ## Physics
 
