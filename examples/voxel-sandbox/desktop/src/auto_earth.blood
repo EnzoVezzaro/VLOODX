@@ -11,6 +11,43 @@ priv struct AutoEarthResult {generation:u64,contact:Option<ConstructionContact>=
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct AutoEarthHello {key:str,nonce:str}
+// Common signed application-channel contract. A transport may provide
+// this binding only AFTER its own authenticated, direct-path qualification.
+// Pure nonce construction is not a transport or a trust decision.
+priv struct AutoEarthChannelBinding {local:str,peer:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,nonce:str}
+@derive(std.Json)
+priv struct AutoEarthDirectTranscript {domain:str,world:str,pack:str,address:vloodx.chunks.EarthRegionAddress,actor_low:str,actor_high:str,signal_digest:str}
+priv fn auto_earth_channel_binding(b:ConstructionContactBody,peer:str,nonce:str)->Option<AutoEarthChannelBinding> {
+    if b.world=="" || std.bytes.of_str(b.world).len()>128 || vloodx.chunks.actor_key(b.pack).is_none() ||
+       vloodx.chunks.actor_key(b.sender).is_none() || vloodx.chunks.actor_key(peer).is_none() || b.sender==peer ||
+       vloodx.chunks.actor_key(nonce).is_none() {return .None}
+    .Some(AutoEarthChannelBinding{local:b.sender.clone(),peer:peer.clone(),world:b.world.clone(),pack:b.pack.clone(),address:b.address,nonce:nonce.clone()})
+}
+// The future ICE/QUIC adapter must supply this digest from the already
+// verified signed Hello+encrypted offer transcript and exact nominated TLS
+// session, not from a remote assertion, user input or directory record.
+priv fn auto_earth_nonce_for_verified_direct(b:ConstructionContactBody,peer:str,signal_digest:str)->Option<str> {
+    if vloodx.chunks.actor_key(signal_digest).is_none() || auto_earth_channel_binding(b,peer,signal_digest).is_none() {return .None}
+    let ordered=std.bytes.cmp(std.bytes.of_str(b.sender),std.bytes.of_str(peer))==.Less
+    let t=AutoEarthDirectTranscript{domain:"tidefall-auto-earth-direct-channel-v1",world:b.world.clone(),pack:b.pack.clone(),address:b.address,
+        actor_low:if ordered {b.sender.clone()}else{peer.clone()},actor_high:if ordered {peer.clone()}else{b.sender.clone()},signal_digest:signal_digest.clone()}
+    .Some(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(t)))))
+}
+priv fn auto_earth_channel_send(b:ConstructionContactBody,binding:AutoEarthChannelBinding,seed:[u8;32],round:u64)->Option<ConstructionContact> {
+    if round==0 || b.sender!=binding.local || b.sender!=std.enc.hex_32(std.crypto.ed25519_public(seed)) ||
+       b.world!=binding.world || b.pack!=binding.pack || b.address!=binding.address {return .None}
+    let body=b.clone();body.recipient=binding.peer.clone();body.nonce=binding.nonce.clone();body.round=round
+    .Some(ConstructionContact{body:body.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(body))})
+}
+priv fn auto_earth_channel_receive(binding:AutoEarthChannelBinding,round:u64,text:str)->Option<ConstructionContact> {
+    if round==0 || std.bytes.of_str(text).len()<65 || std.bytes.of_str(text).len()>65536 {return .None}
+    let .Ok(remote)=try std.json.decode<ConstructionContact>(text) else {return .None}
+    let rb=remote.body
+    if rb.sender!=binding.peer || rb.recipient!=binding.local || rb.nonce!=binding.nonce || rb.round!=round ||
+       rb.world!=binding.world || rb.pack!=binding.pack || rb.address!=binding.address ||
+       !vloodx.chunks.actor_verify_signature(binding.peer,std.json.encode(rb),remote.signature) {return .None}
+    .Some(move remote)
+}
 priv fn auto_earth_config()->Option<AutoEarthConfig> needs {std.sys.Env} {
     if (std.sys.Env.var("TIDEFALL_WAN_QUALIFY") ?? "0")!="1" {return .None}
     let bootstrap=std.sys.Env.var("TIDEFALL_WAN_BOOTSTRAP") ?? "";let listen=std.sys.Env.var("TIDEFALL_WAN_LISTEN") ?? ""
@@ -110,20 +147,17 @@ priv fn auto_earth_session(move first:AutoEarthRequest,input:std.sync.Channel<Au
     let less=std.bytes.cmp(std.bytes.of_str(me.key),std.bytes.of_str(other.key))==.Less
     let combined=if less {"${me.nonce}|${other.nonce}"}else{"${other.nonce}|${me.nonce}"}
     let nonce=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(combined)))
+    let .Some(binding)=auto_earth_channel_binding(first.body,other.key,nonce) else {auto_earth_fail(output,generation,"CHANNEL SCOPE FAILED");return .None}
     let req=move first;let round=1u64
     loop {
         if req.generation!=generation {return .Some(move req)}
-        let b=req.body.clone();b.recipient=other.key.clone();b.nonce=nonce.clone();b.round=round
-        let packet=ConstructionContact{body:b.clone(),signature:vloodx.chunks.actor_signature(req.seed,std.json.encode(b))}
+        let .Some(packet)=auto_earth_channel_send(req.body,binding,req.seed,round) else {auto_earth_fail(output,generation,"CHANNEL SCOPE CHANGED");return .None}
         // Durable local snapshot precedes transmission of its cumulative
         // edits; later received edits are included in the next checkpoint.
         if !construction_store(mut req.snapshot,req.save_path) {auto_earth_fail(output,generation,"LOCAL DATABASE SAVE FAILED");return .None}
         if !auto_earth_send(fd,std.json.encode(packet)) {auto_earth_fail(output,generation,"DIRECT SEND FAILED");return .None}
         let .Some(text)=auto_earth_recv(fd) else {auto_earth_fail(output,generation,"DIRECT RECEIVE FAILED");return .None}
-        let .Ok(remote)=try std.json.decode<ConstructionContact>(text) else {auto_earth_fail(output,generation,"DIRECT FRAME INVALID");return .None}
-        let rb=remote.body
-        if rb.sender!=other.key || rb.recipient!=me.key || rb.nonce!=nonce || rb.round!=round || rb.world!=b.world || rb.pack!=b.pack || rb.address!=b.address ||
-           !vloodx.chunks.actor_verify_signature(other.key,std.json.encode(rb),remote.signature) {auto_earth_fail(output,generation,"DIRECT AUTH FAILED");return .None}
+        let .Some(remote)=auto_earth_channel_receive(binding,round,text) else {auto_earth_fail(output,generation,"DIRECT AUTH FAILED");return .None}
         let result=AutoEarthResult{generation,contact:.Some(remote.clone()),sender:other.key.clone(),nonce:nonce.clone(),round,durable:true}
         match output.try_send(move result) {.Ok(())=>(),.Err(_)=>return .None}
         if round==std.u64.MAX {return .None};round+=1
@@ -203,4 +237,33 @@ test "Desktop automatic Earth qualification refuses all non-loopback or unconfig
     assert auto_earth_config_values("127.0.0.1:39231","0.0.0.0:39232").is_none()
     assert auto_earth_config_values("127.0.0.1:39231","127.0.0.1:39232").is_some()
     assert !auto_earth_allowed("127.0.0.1:22") && !auto_earth_allowed("203.0.113.1:39232")
+}
+
+
+test "Desktop automatic channel binds ordinary signed Game contacts to peer region round and transport transcript" {
+    let seed=[61u8;32];let remote_seed=[62u8;32]
+    let local=std.enc.hex_32(std.crypto.ed25519_public(seed));let peer=std.enc.hex_32(std.crypto.ed25519_public(remote_seed))
+    let pack=std.enc.hex_32([9u8;32]);let sig=std.enc.hex_32([7u8;32])
+    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500}
+    let pose=vloodx.chunks.SeededPlayerState{x:1.0,y:2.0,z:10.0,vx:0.0,vy:0.0,vz:0.0,grounded:true,unavailable:false}
+    let b=ConstructionContactBody{domain:"tidefall-construction-direct-v1",world:"test",pack:pack.clone(),address:a,sender:local.clone(),recipient:local.clone(),nonce:sig.clone(),round:1,events:[],claims:[],leases:[],pose,chat:""}
+    let other=b.clone();other.sender=peer.clone()
+    let .Some(n)=auto_earth_nonce_for_verified_direct(b,peer,sig) else {assert false;return}
+    assert auto_earth_nonce_for_verified_direct(other,local,sig)==.Some(n.clone())
+    assert auto_earth_nonce_for_verified_direct(b,local,sig).is_none()
+    assert auto_earth_nonce_for_verified_direct(b,peer,"").is_none()
+    let changed=b.clone();changed.address.east_mm=16000
+    assert auto_earth_nonce_for_verified_direct(changed,peer,sig)!=.Some(n.clone())
+    assert auto_earth_nonce_for_verified_direct(b,peer,std.enc.hex_32([8u8;32]))!=.Some(n.clone())
+    let .Some(lb)=auto_earth_channel_binding(b,peer,n) else {assert false;return}
+    let .Some(rb)=auto_earth_channel_binding(other,local,n) else {assert false;return}
+    let .Some(c)=auto_earth_channel_send(other,rb,remote_seed,1) else {assert false;return}
+    assert auto_earth_channel_receive(lb,1,std.json.encode(c)).is_some()
+    assert auto_earth_channel_receive(lb,2,std.json.encode(c)).is_none()
+    let tampered=c.clone();tampered.body.chat="changed";assert auto_earth_channel_receive(lb,1,std.json.encode(tampered)).is_none()
+    assert auto_earth_channel_send(changed,lb,seed,1).is_none()
+    assert auto_earth_channel_send(b,lb,remote_seed,1).is_none()
+    assert auto_earth_channel_send(b,lb,seed,0).is_none()
+    let .Some(legacy)=auto_earth_channel_binding(b,peer,sig) else {assert false;return}
+    assert auto_earth_channel_receive(legacy,1,std.json.encode(c)).is_none()
 }
