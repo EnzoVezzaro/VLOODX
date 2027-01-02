@@ -1,0 +1,67 @@
+namespace vloodx.chunks
+
+// A durable signed event, domain-separated from connection handshakes.
+// Unlike a fixed test actor, the public key is supplied by the paired
+// session. The caller must pin both identities and map them to actors;
+// self-asserted poses alone do not prove an honest client.
+@derive(Copy,std.Json,std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct EarthEventPose {
+    pub x_mm:i64,pub y_mm:i64,pub feet_mm:i64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthEventBody {
+    pub domain:str,pub pack:str,pub address:EarthRegionAddress,
+    pub event:EarthTransfer,pub pose:EarthEventPose
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EarthSignedEvent {
+    pub body:EarthEventBody,pub signature_b64:str
+}
+priv fn earth_event_valid(b:EarthEventBody)->bool {
+    if b.domain!="tidefall-earth-inventory-event-v1" || std.bytes.of_str(b.pack).len()!=64 || !transfer_valid(b.event) {return false}
+    for c in std.bytes.of_str(b.pack) {if !(c>=48 && c<=57) && !(c>=97 && c<=102) {return false}}
+    let p=b.pose
+    if p.x_mm<280 || p.y_mm<280 || p.feet_mm<0 || p.x_mm>15720 || p.y_mm>15720 || p.feet_mm>30200 {return false}
+    // Same 6 m physical player eye reach; no floating point ambiguity
+    // in the signed data. Actual ray/material legality is a separate check.
+    let dx=p.x_mm-(b.event.x.to_i64()*500+250)
+    let dy=p.y_mm-(b.event.y.to_i64()*500+250)
+    let dz=p.feet_mm+1600-(b.event.z.to_i64()*500+250)
+    dx*dx+dy*dy+dz*dz<=36000000
+}
+pub fn earth_event_sign(key:[u8;32],pack:str,a:EarthRegionAddress,event:EarthTransfer,pose:EarthEventPose)->Option<EarthSignedEvent> {
+    let b=EarthEventBody{domain:"tidefall-earth-inventory-event-v1",pack:pack.clone(),address:a,event,pose}
+    if !earth_event_valid(b) {return .None}
+    let raw=std.json.encode(b)
+    let sig=std.crypto.ed25519_sign_bytes(key,std.bytes.of_str(raw))
+    let bytes=std.bytes.Bytes.with_capacity(64)
+    for c in sig {bytes.push_byte(c)}
+    let bb=std.bytes.Bytes.into_vec(move bytes)
+    .Some(EarthSignedEvent{body:move b,signature_b64:std.enc.base64_str(bb.view_of(),std.enc.Base64.Standard)})
+}
+pub fn earth_event_verify(s:EarthSignedEvent,key:[u8;32],actor:u64,pack:str,a:EarthRegionAddress)->bool {
+    if s.body.event.actor!=actor || s.body.pack!=pack || s.body.address!=a || !earth_event_valid(s.body) ||
+       std.bytes.of_str(s.signature_b64).len()!=88 {return false}
+    let .Ok(sig)=try std.enc.base64_decode_vec(std.bytes.of_str(s.signature_b64),std.enc.Base64.Standard) else {return false}
+    if sig.len()!=64 || std.enc.base64_str(sig.view_of(),std.enc.Base64.Standard)!=s.signature_b64 {return false}
+    std.crypto.ed25519_verify_bytes(key,std.bytes.of_str(std.json.encode(s.body)),sig.view_of())==.Valid
+}
+test "Earth durable event signatures bind identity region pack and plausible physical reach" {
+    let g=earth_grid_fixture();let a=EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:-8000}
+    let .Some(pack)=earth_grid_hash(g) else {assert false;return}
+    let .Some(patch0)=earth_region_new(g,a) else {assert false;return}
+    let .Some(t)=earth_collect_plan(patch0,0,1,2,2) else {assert false;return}
+    let key=[31u8;32];let public_key=std.crypto.ed25519_public(key)
+    let pose=EarthEventPose{x_mm:1250,y_mm:3250,feet_mm:(t.z.to_i64()+1)*500}
+    let .Some(s)=earth_event_sign(key,pack,a,t,pose) else {assert false;return}
+    assert earth_event_verify(s,public_key,0,pack,a)
+    assert !earth_event_verify(s,std.crypto.ed25519_public([33u8;32]),0,pack,a)
+    assert !earth_event_verify(s,public_key,1,pack,a)
+    assert !earth_event_verify(s,public_key,0,pack,EarthRegionAddress{east_mm:16000,north_mm:0,base_height_mm:-8000})
+    let tampered=EarthSignedEvent{body:EarthEventBody{domain:s.body.domain.clone(),pack:s.body.pack.clone(),address:a,event:t,pose:EarthEventPose{x_mm:1300,y_mm:3250,feet_mm:pose.feet_mm}},signature_b64:s.signature_b64.clone()}
+    assert !earth_event_verify(tampered,public_key,0,pack,a)
+    assert earth_event_sign(key,pack,a,t,EarthEventPose{x_mm:15000,y_mm:15000,feet_mm:pose.feet_mm}).is_none()
+}

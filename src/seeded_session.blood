@@ -23,6 +23,7 @@ pub struct SeededSession {
     priv liquid:Option<SeededLiquidPatch>
     priv ecology:EcologyState
     priv angular:Option<SeededAngularState>=.None
+    priv earth:Option<EarthChart>=.None
 }
 
 @derive(std.Json)
@@ -199,6 +200,9 @@ priv struct SeededSessionSaveV13 {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct SeededSessionSaveV14 {version:u64,payload_b64:str,angular:AngularSave}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SeededSessionSaveV15 {version:u64,payload_b64:str,earth:EarthChart}
 pub fn seeded_session_gravity(s:SeededSession)->f64 {s.gravity_m_s2}
 priv fn seeded_gravity_valid(g:f64)->bool {std.f64.is_finite(g) && g>=0.0 && g<=100.0}
 pub fn seeded_session_set_gravity(mut s:SeededSession,g:f64)->bool {
@@ -455,18 +459,21 @@ priv fn seeded_session_switch_impl(mut s:SeededSession,b:RegionBounds,expected_v
     let optical:Vec<ColdOpticalSeed>=[]
     let .Some(result)=switch_region_optical(mut candidate,b,expected_version,expected_tick,token,packets,preseed,mut optical) else {return .None}
     for c in virgin {
-        let .Some(cells)=terrain_chunk_trial(s.recipe,c,mode==4) else {return .None}
+        let .Some(cells)=if s.earth is .Some(chart) {earth_chart_chunk(chart,s.recipe,c)}else{terrain_chunk_trial(s.recipe,c,mode==4)} else {return .None}
         for i in 0..CHUNK_CELLS {
             let m=cells[i]
             if m==0 {continue}
-            if !put(mut candidate,c.x*16+i%16,c.y*16+i/16%16,c.z*16+i/256,m) {return .None}
+            let x=c.x*16+i%16;let y=c.y*16+i/16%16;let z=c.z*16+i/256
+            if s.earth.is_some() {
+                if !earth_chart_put_virgin(mut candidate,s.recipe,x,y,z,m) {return .None}
+            }else if !put(mut candidate,x,y,z,m) {return .None}
         }
     }
     // Respect the existing bounded checkpoint admission before commit.
     let visited:Map<u64,bool>=Map.new()
     for key in s.visited.keys() {visited.insert(key,true)}
     for c in virgin {visited.insert(chunk_key(candidate,c.x*16,c.y*16,c.z*16),true)}
-    let staged=SeededSession{recipe:s.recipe,gravity_m_s2:s.gravity_m_s2,world:move candidate,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_copy(s.fragments),fragment_heat:fragment_heat_copy(s.fragment_heat),fragment_contact_heat:fragment_contact_heat_copy(s.fragment_contact_heat),liquid:liquid_copy(s.liquid),ecology:ecology_copy(s.ecology),angular:angular_copy(s.angular)}
+    let staged=SeededSession{recipe:s.recipe,earth:earth_chart_copy(s.earth),gravity_m_s2:s.gravity_m_s2,world:move candidate,visited:move visited,surface_cache:Map.new(),preview_cache:.None,cold_optical:Map.new(),rgb_hint:.None,rgb_cache:.None,rock_idle:.None,fragments:fragment_copy(s.fragments),fragment_heat:fragment_heat_copy(s.fragment_heat),fragment_contact_heat:fragment_contact_heat_copy(s.fragment_contact_heat),liquid:liquid_copy(s.liquid),ecology:ecology_copy(s.ecology),angular:angular_copy(s.angular)}
     let reframed=false
     if live_mode!=0 {
         if staged.liquid is .Some(p) {
@@ -511,7 +518,7 @@ priv fn seeded_session_switch_impl(mut s:SeededSession,b:RegionBounds,expected_v
 // can expand each byte by at most two. Use the widest header via the same
 // encoder plus one conservative comma per visited integer.
 priv fn seeded_checkpoint_size_bound(s:SeededSession)->Option<u64> {
-    if seeded_extended(s) || s.visited.len()>MAX_PAGES {return .None}
+    if seeded_extended(s) || s.earth.is_some() || s.visited.len()>MAX_PAGES {return .None}
     let .Some(p)=checkpoint_snapshot(s.world) else {return .None}
     let .Some(world)=checkpoint_size_bound(p) else {return .None}
     if world>CHECKPOINT_BYTES {return .None}
@@ -575,6 +582,12 @@ pub fn seeded_session_save(s:SeededSession)->Option<str> {
         let b64=std.enc.base64_str(std.bytes.of_str(payload),std.enc.Base64.Standard)
         payload=std.json.encode(SeededSessionSaveV14{version:14,payload_b64:move b64,angular:move saved})
     }
+    if s.earth is .Some(chart) {
+        if earth_chart_recipe(chart)!=.Some(s.recipe) {return .None}
+        let b64=std.enc.base64_str(std.bytes.of_str(payload),std.enc.Base64.Standard)
+        let .Some(owned)=earth_chart_copy(s.earth) else {return .None}
+        payload=std.json.encode(SeededSessionSaveV15{version:15,payload_b64:move b64,earth:move owned})
+    }
     let result=std.json.encode(CheckpointEnvelope{sha256:checkpoint_digest(payload),payload:move payload})
     if std.bytes.of_str(result).len()>CHECKPOINT_BYTES*3 {return .None}
     .Some(move result)
@@ -584,7 +597,18 @@ pub fn seeded_session_load(text:str)->Option<SeededSession> {
     if std.bytes.of_str(text).len()>CHECKPOINT_BYTES*3 {return .None}
     let env=try {std.json.decode<CheckpointEnvelope>(text)?} catch {std.json.Bad{..}=>return .None}
     if env.sha256!=checkpoint_digest(env.payload) {return .None}
-    let v14=try {std.json.decode<SeededSessionSaveV14>(env.payload)?} catch {std.json.Bad{..}=>return seeded_session_load_v13_or_before(env.payload)}
+    let wrapped=try {std.json.decode<SeededSessionSaveV15>(env.payload)?} catch {std.json.Bad{..}=>return seeded_session_load_angular_or_before(env.payload)}
+    if wrapped.version!=15 {return .None}
+    let bytes=try {std.enc.base64_decode_vec(std.bytes.of_str(wrapped.payload_b64),std.enc.Base64.Standard)?} catch {std.Malformed{..}=>return .None}
+    if std.enc.base64_str(bytes,std.enc.Base64.Standard)!=wrapped.payload_b64 {return .None}
+    let payload=try {std.bytes.to_str_ascii(bytes)?} catch {std.Malformed{..}=>return .None}
+    let .Some(s)=seeded_session_load_angular_or_before(payload) else {return .None}
+    if earth_chart_recipe(wrapped.earth)!=.Some(s.recipe) {return .None}
+    s.earth=.Some(move wrapped.earth)
+    .Some(move s)
+}
+priv fn seeded_session_load_angular_or_before(raw:str)->Option<SeededSession> {
+    let v14=try {std.json.decode<SeededSessionSaveV14>(raw)?} catch {std.json.Bad{..}=>return seeded_session_load_v13_or_before(raw)}
     if v14.version!=14 {return .None}
     let bytes=try {std.enc.base64_decode_vec(std.bytes.of_str(v14.payload_b64),std.enc.Base64.Standard)?} catch {std.Malformed{..}=>return .None}
     if std.enc.base64_str(bytes,std.enc.Base64.Standard)!=v14.payload_b64 {return .None}

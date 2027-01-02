@@ -3,13 +3,35 @@ namespace isles
 priv fn load_expedition(home:str)->Option<Game> needs {std.sys.Fs} {
     if home=="" {return .None}
     let data=std.sys.Fs.read_text("$home/.tidefall-trail-v1.save") ?? ""
-    unpack_trail(data)
+    let .Some(g)=unpack_trail(data) else {return .None}
+    if vloodx.chunks.seeded_earth_world(g.wild.session) {return .None}
+    .Some(move g)
 }
 
+priv fn earth_save_slot(s:vloodx.chunks.SeededSession)->u64 {
+    let .Some(sha)=vloodx.chunks.seeded_earth_source_sha(s) else {return 0}
+    if sha=="1e8aa2adf9d17d44a13155fb8c14a55e61d69312356932b07490f984e628cd17" {return 1}
+    if sha=="bbda5a4aeb4429b5896383d69e66e4fab57873af80bdab668462c9e80f422cde" {return 2}
+    0
+}
+priv fn earth_save_path(home:str,slot:u64)->str {
+    if slot==1 {"$home/.tidefall-earth-v1.save"}else if slot==2 {"$home/.tidefall-earth-cordillera-v1.save"}else{""}
+}
+priv fn load_earth_expedition(home:str,slot:u64)->Option<Game> needs {std.sys.Fs} {
+    if home=="" {return .None}
+    let path=earth_save_path(home,slot);if path=="" {return .None}
+    let data=std.sys.Fs.read_text(path) ?? ""
+    let .Some(g)=unpack_trail(data) else {return .None}
+    if earth_save_slot(g.wild.session)!=slot || g.peer_local.is_some() {return .None}
+    .Some(move g)
+}
 priv fn store(g:Game,home:str)->bool needs {std.sys.Fs} {
     if home=="" {return false}
+    if g.peer_local is .Some(peer) {return peer_disk_store(g,"$home/.tidefall-earth-coop-${earth_save_slot(g.wild.session)}-${peer.actor}.save")}
     let .Some(s)=encode_game(g) else {return false}
-    try {std.sys.Fs.write("$home/.tidefall-trail-v1.save",std.bytes.of_str(s))?;true} catch {std.sys.IoError{..}=>false}
+    let path=if vloodx.chunks.seeded_earth_world(g.wild.session) {earth_save_path(home,earth_save_slot(g.wild.session))}else{"$home/.tidefall-trail-v1.save"}
+    if path=="" {return false}
+    try {std.sys.Fs.write("$path.tmp",std.bytes.of_str(s))?;std.sys.Fs.rename("$path.tmp",path)?;true} catch {std.sys.IoError{..}=>false}
 }
 
 @derive(std.Json)
@@ -25,6 +47,8 @@ priv struct Trail {
     slot:u64
     companion:Option<CompanionRecord>=.None
     shared_inventory:bool=false
+    @std.Json(omit_empty)
+    peer:Option<PeerLocal>=.None
 }
 @derive(std.Json)
 priv struct Voyage {trail:Trail,life:Life}
@@ -51,7 +75,7 @@ priv fn encode_game(g:Game)->Option<str> {
     for i in 0..14 {stock[i]=g.stock[i]}
     let pages:Vec<vloodx.chunks.RegionPage>=[]
     for page in g.wild.pages {pages.push(vloodx.chunks.RegionPage{coord:page.coord,packet:page.packet.clone()})}
-    let save=Trail{world,pages:move pages,bounds:g.wild.bounds,player:g.wild.body,yaw:g.yaw,pitch:g.pitch,tick:g.tick,stock:move stock,slot:g.slot,companion:companion_record(g),shared_inventory:true}
+    let save=Trail{world,pages:move pages,bounds:g.wild.bounds,player:g.wild.body,yaw:g.yaw,pitch:g.pitch,tick:g.tick,stock:move stock,slot:g.slot,companion:companion_record(g),shared_inventory:true,peer:peer_record(g)}
     let payload=std.json.encode(Voyage{trail:move save,life:g.life.clone()})
     if std.bytes.of_str(payload).len()>67108864 {return .None}
     let sum=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload)))
@@ -78,7 +102,9 @@ priv fn unpack_trail(text:str)->Option<Game> {
     if b.x0>8190 || b.y0>8190 || b.z0>28 || b.x1!=b.x0+1 || b.y1!=b.y0+1 || b.z1!=b.z0+3 {return .None}
     let .Some(session)=vloodx.chunks.seeded_session_load(t.world) else {return .None}
     let recipe=vloodx.chunks.seeded_session_recipe(session)
-    if recipe.version!=2 || recipe.width!=131072 || recipe.depth!=131072 || recipe.height!=512 || recipe.seed!=849 {return .None}
+    if vloodx.chunks.seeded_earth_world(session) {
+        if b.x1>=(recipe.width+15)/16 || b.y1>=(recipe.depth+15)/16 || b.z0!=0 || b.z1!=3 || life.level!=0 {return .None}
+    }else if recipe.version!=2 || recipe.width!=131072 || recipe.depth!=131072 || recipe.height!=512 || recipe.seed!=849 {return .None}
     let p=t.player
     if vloodx.chunks.seeded_session_stats(session).tick!=t.tick/4 || vloodx.chunks.swimming_overlap(session,p.x,p.y,p.z)!=0 {return .None}
     if vloodx.chunks.seeded_swim_step(session,p,0.0,0.0,false,false,false) is .None {return .None}
@@ -103,5 +129,68 @@ priv fn unpack_trail(text:str)->Option<Game> {
     }
     g.life=move life
     g.slot=t.slot;g.tick=t.tick;g.pitch=t.pitch;g.yaw=t.yaw
+    if t.peer is .Some(peer) {if !peer_restore(mut g,move peer) {return .None}}
     .Some(move g)
+}
+
+// Dedicated compressed game database for a paired Earth region. The raw
+// canonical save is hashed and validated with the same native loader;
+// compression is never an alternative authority.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PeerDisk {version:u64,sha:str,payload_b64:str}
+priv fn peer_disk_encode(g:Game)->Option<str> {
+    if g.peer_local.is_none() {return .None}
+    let .Some(raw)=encode_game(g) else {return .None}
+    let .Some(blob)=vloodx.checkpoint_codec.encode(std.bytes.of_str(raw)) else {return .None}
+    .Some(std.json.encode(PeerDisk{version:1,sha:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw))),payload_b64:std.enc.base64_str(blob.view_of(),std.enc.Base64.Standard)}))
+}
+priv fn peer_disk_decode(text:str)->Option<Game> {
+    if std.bytes.of_str(text).len()>134217728 {return .None}
+    let .Ok(d)=try std.json.decode<PeerDisk>(text) else {return .None}
+    if d.version!=1 {return .None}
+    let .Ok(blob)=try std.enc.base64_decode_vec(std.bytes.of_str(d.payload_b64),std.enc.Base64.Standard) else {return .None}
+    if std.enc.base64_str(blob.view_of(),std.enc.Base64.Standard)!=d.payload_b64 {return .None}
+    let .Some(raw)=vloodx.checkpoint_codec.decode(blob.view_of()) else {return .None}
+    if std.enc.hex_32(std.crypto.sha256(raw.view_of()))!=d.sha {return .None}
+    let .Ok(save)=try std.bytes.to_str_ascii(raw) else {return .None}
+    let .Some(g)=unpack_trail(save) else {return .None}
+    if g.peer_local.is_none() {return .None}
+    .Some(move g)
+}
+priv fn peer_disk_stage(g:Game,temp:str)->bool needs {std.sys.Fs} {
+    let .Some(text)=peer_disk_encode(g) else {return false}
+    let fd=try {std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp),.CreateNew,384)?} catch {std.sys.IoError{..}=>return false}
+    let wrote=try {
+        defer {std.sys.Fs.close(move fd) ?? ()}
+        std.sys.Fs.write_all(fd,std.bytes.of_str(text))?
+        std.sys.Fs.sync(fd,.Stable)?
+        true
+    } catch {std.sys.IoError{..}=>false}
+    if !wrote {std.sys.Fs.remove(temp) ?? ();return false}
+    true
+}
+priv fn peer_disk_commit(temp:str,path:str)->bool needs {std.sys.Fs} {
+    let parent=std.path.parent(path) ?? "."
+    try {std.sys.Fs.rename(temp,path)?;std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?;true}
+    catch {std.sys.IoError{..}=>{std.sys.Fs.remove(temp) ?? ();false}}
+}
+priv fn peer_disk_store(g:Game,path:str)->bool needs {std.sys.Fs} {
+    if path=="" {return false}
+    let temp="$path.tmp-${std.perf.now_ns()}"
+    peer_disk_stage(g,temp) && peer_disk_commit(temp,path)
+}
+priv fn peer_disk_load(path:str)->Option<Game> needs {std.sys.Fs} {
+    if path=="" {return .None}
+    let raw=std.sys.Fs.read_text(path) ?? ""
+    peer_disk_decode(raw)
+}
+
+priv fn peer_save_snapshot(g:Game)->Option<Game> {
+    if g.peer_local.is_none() || g.companion.is_some() {return .None}
+    let .Some(s)=vloodx.chunks.seeded_earth_checkpoint_copy(g.wild.session) else {return .None}
+    let pages:Vec<vloodx.chunks.RegionPage>=[]
+    for page in g.wild.pages {pages.push(vloodx.chunks.RegionPage{coord:page.coord,packet:page.packet.clone()})}
+    let wild=Frontier{session:move s,bounds:g.wild.bounds,pages:move pages,body:g.wild.body,stamp:[0;8],pixels:[]}
+    .Some(Game{life:g.life.clone(),peer_local:peer_record(g),wild:move wild,yaw:g.yaw,pitch:g.pitch,tick:g.tick,stock:g.stock,slot:g.slot,target:0,progress:0,cost:0,harvested:false,notice:"",notice_until:0})
 }

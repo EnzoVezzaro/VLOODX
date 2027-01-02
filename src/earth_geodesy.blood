@@ -1,0 +1,123 @@
+namespace vloodx.earth
+
+// WGS84 ellipsoid. Geodetic height is ellipsoidal, never implicitly a
+// height above sea level. The terrain pack keeps its orthometric datum
+// separately. ECEF and local tangent axes are measured in real metres.
+pub const EARTH_A_M:f64=6378137.0
+pub const EARTH_F:f64=1.0/298.257223563
+pub const EARTH_E2:f64=EARTH_F*(2.0-EARTH_F)
+priv const DEG:f64=0.017453292519943295
+@derive(Copy,std.Json,std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct GeoPoint {pub lat_deg:f64,pub lon_deg:f64,pub height_m:f64}
+@derive(Copy)
+pub struct EarthXYZ {pub x:f64,pub y:f64,pub z:f64}
+@derive(Copy)
+pub struct EarthENU {pub east:f64,pub north:f64,pub up:f64}
+@derive(Copy,std.Json,std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct EarthTile {pub face:u64,pub level:u64,pub u:u64,pub v:u64}
+
+pub fn geo_valid(p:GeoPoint)->bool {
+    std.f64.is_finite(p.lat_deg) && std.f64.is_finite(p.lon_deg) && std.f64.is_finite(p.height_m) &&
+    p.lat_deg>=-90.0 && p.lat_deg<=90.0 && p.lon_deg>=-180.0 && p.lon_deg<=180.0 &&
+    p.height_m>=-12000.0 && p.height_m<=10000000.0
+}
+priv fn xyz_valid(p:EarthXYZ)->bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z) &&
+    std.f64.abs(p.x)<20000000.0 && std.f64.abs(p.y)<20000000.0 && std.f64.abs(p.z)<20000000.0
+}
+pub fn geo_ecef(p:GeoPoint)->Option<EarthXYZ> {
+    if !geo_valid(p) {return .None}
+    let phi=p.lat_deg*DEG;let lam=p.lon_deg*DEG
+    let sp=std.f64.sin(phi);let cp=std.f64.cos(phi)
+    let n=EARTH_A_M/(1.0-EARTH_E2*sp*sp).sqrt()
+    if std.f64.abs(p.lat_deg)==90.0 {
+        return .Some(EarthXYZ{x:0.0,y:0.0,z:(if p.lat_deg<0.0 {-1.0}else{1.0})*(EARTH_A_M*(1.0-EARTH_F)+p.height_m)})
+    }
+    // +180 and -180 have the exact same canonical representation.
+    let l=if p.lon_deg==180.0 {-180.0*DEG}else{lam}
+    .Some(EarthXYZ{x:(n+p.height_m)*cp*std.f64.cos(l),y:(n+p.height_m)*cp*std.f64.sin(l),z:(n*(1.0-EARTH_E2)+p.height_m)*sp})
+}
+pub fn ecef_geo(p:EarthXYZ)->Option<GeoPoint> {
+    if !xyz_valid(p) {return .None}
+    let rho=(p.x*p.x+p.y*p.y).sqrt()
+    if rho<0.0000001 {
+        let h=std.f64.abs(p.z)-EARTH_A_M*(1.0-EARTH_F)
+        let g=GeoPoint{lat_deg:if p.z<0.0 {-90.0}else{90.0},lon_deg:0.0,height_m:h}
+        return if geo_valid(g) {.Some(g)}else{.None}
+    }
+    let phi=std.f64.atan2(p.z,rho*(1.0-EARTH_E2))
+    for _ in 0..12 {
+        let sp=std.f64.sin(phi)
+        let n=EARTH_A_M/(1.0-EARTH_E2*sp*sp).sqrt()
+        phi=std.f64.atan2(p.z+EARTH_E2*n*sp,rho)
+    }
+    let sp=std.f64.sin(phi);let cp=std.f64.cos(phi)
+    let n=EARTH_A_M/(1.0-EARTH_E2*sp*sp).sqrt()
+    let h=rho*cp+p.z*sp-n*(1.0-EARTH_E2*sp*sp)
+    let lon=std.f64.atan2(p.y,p.x)/DEG
+    let g=GeoPoint{lat_deg:phi/DEG,lon_deg:if lon>=180.0 {-180.0}else{lon},height_m:h}
+    if geo_valid(g) {.Some(g)}else{.None}
+}
+pub fn ecef_to_local(anchor:GeoPoint,p:EarthXYZ)->Option<EarthENU> {
+    let .Some(a)=geo_ecef(anchor) else {return .None}
+    if !xyz_valid(p) {return .None}
+    let phi=anchor.lat_deg*DEG;let lam=anchor.lon_deg*DEG
+    let sp=std.f64.sin(phi);let cp=std.f64.cos(phi);let sl=std.f64.sin(lam);let cl=std.f64.cos(lam)
+    let x=p.x-a.x;let y=p.y-a.y;let z=p.z-a.z
+    .Some(EarthENU{east:-sl*x+cl*y,north:-sp*cl*x-sp*sl*y+cp*z,up:cp*cl*x+cp*sl*y+sp*z})
+}
+pub fn local_to_ecef(anchor:GeoPoint,p:EarthENU)->Option<EarthXYZ> {
+    let .Some(a)=geo_ecef(anchor) else {return .None}
+    for q in [p.east,p.north,p.up] {if !std.f64.is_finite(q) || std.f64.abs(q)>10000000.0 {return .None}}
+    let phi=anchor.lat_deg*DEG;let lam=anchor.lon_deg*DEG
+    let sp=std.f64.sin(phi);let cp=std.f64.cos(phi);let sl=std.f64.sin(lam);let cl=std.f64.cos(lam)
+    let e=EarthXYZ{x:a.x-sl*p.east-sp*cl*p.north+cp*cl*p.up,y:a.y+cl*p.east-sp*sl*p.north+cp*sl*p.up,z:a.z+cp*p.north+sp*p.up}
+    if xyz_valid(e) {.Some(e)}else{.None}
+}
+// Six canonical cube faces of the geocentric direction; stable tie order
+// X, then Y, then Z. This is a regional identity, not a projection that
+// makes every tile have equal area. Physics always uses its metric chart.
+pub fn earth_tile(p:GeoPoint,level:u64)->Option<EarthTile> {
+    if level>24 {return .None}
+    // Tile address is independent from altitude.
+    let .Some(q)=geo_ecef(GeoPoint{lat_deg:p.lat_deg,lon_deg:p.lon_deg,height_m:0.0}) else {return .None}
+    if !geo_valid(p) {return .None}
+    let ax=std.f64.abs(q.x);let ay=std.f64.abs(q.y);let az=std.f64.abs(q.z)
+    let f=0u64;let u=0.0;let v=0.0
+    if ax>=ay && ax>=az {f=if q.x>=0.0 {0}else{1};u=q.y/ax;v=q.z/ax}
+    else if ay>=az {f=if q.y>=0.0 {2}else{3};u=q.x/ay;v=q.z/ay}
+    else {f=if q.z>=0.0 {4}else{5};u=q.x/az;v=q.y/az}
+    let n=1u64<<level
+    .Some(EarthTile{face:f,level,u:std.num.min(n-1,((u+1.0)*0.5*n.to_f64()).floor().to_u64()),v:std.num.min(n-1,((v+1.0)*0.5*n.to_f64()).floor().to_u64())})
+}
+
+test "Earth WGS84 ECEF matches independent EPSG4978 Manhattan reference and round trips" {
+    let g=GeoPoint{lat_deg:40.715,lon_deg:-74.005,height_m:0.0}
+    let .Some(p)=geo_ecef(g) else {assert false;return}
+    assert std.f64.abs(p.x-1334035.77304168)<0.00001 && std.f64.abs(p.y+4653868.37196908)<0.00001 && std.f64.abs(p.z-4138485.41714154)<0.00001
+    let .Some(back)=ecef_geo(p) else {assert false;return}
+    assert std.f64.abs(back.lat_deg-g.lat_deg)<0.000000001 && std.f64.abs(back.lon_deg-g.lon_deg)<0.000000001 && std.f64.abs(back.height_m)<0.00001
+    let .Some(eq)=geo_ecef(GeoPoint{lat_deg:0.0,lon_deg:0.0,height_m:0.0}) else {assert false;return}
+    assert eq.x==EARTH_A_M && eq.y==0.0 && eq.z==0.0
+    for h in [-10000.0f64,9000.0,1000000.0] {
+        let q=GeoPoint{lat_deg:-89.95,lon_deg:179.999,height_m:h}
+        let .Some(x)=geo_ecef(q) else {assert false;return}
+        let .Some(y)=ecef_geo(x) else {assert false;return}
+        assert std.f64.abs(y.height_m-h)<0.00001 && std.f64.abs(y.lat_deg-q.lat_deg)<0.000000001
+    }
+}
+test "Earth metric tangent basis preserves real distances and geodetic dateline identity" {
+    let a=GeoPoint{lat_deg:40.715,lon_deg:-74.005,height_m:0.0}
+    let .Some(p)=local_to_ecef(a,EarthENU{east:1000.0,north:2000.0,up:5.0}) else {assert false;return}
+    let .Some(q)=ecef_to_local(a,p) else {assert false;return}
+    assert std.f64.abs(q.east-1000.0)<0.00000001 && std.f64.abs(q.north-2000.0)<0.00000001 && std.f64.abs(q.up-5.0)<0.00000001
+    let w=GeoPoint{lat_deg:10.0,lon_deg:-180.0,height_m:10.0}
+    let e=GeoPoint{lat_deg:10.0,lon_deg:180.0,height_m:100.0}
+    assert earth_tile(w,24)==earth_tile(e,24)
+    let n=GeoPoint{lat_deg:90.0,lon_deg:23.0,height_m:0.0}
+    let o=GeoPoint{lat_deg:90.0,lon_deg:-127.0,height_m:100.0}
+    assert earth_tile(n,24)==earth_tile(o,24)
+    assert earth_tile(n,25).is_none() && geo_ecef(GeoPoint{lat_deg:90.1,lon_deg:0.0,height_m:0.0}).is_none()
+}

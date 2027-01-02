@@ -1,0 +1,139 @@
+namespace isles
+
+// A paired dry-region session. Connect/disconnect are explicit; while
+// disconnected the player keeps their own local journal and save.
+priv struct PeerLive {
+    pair:PeerPair
+    seed:[u8;32]
+    remote_key:[u8;32]
+    wire:PeerWire
+    pack:str
+    address:vloodx.chunks.EarthRegionAddress
+    challenge:str
+    nonce:str=""
+    round:u64=1
+    sent_round:bool=false
+    received_round:bool=false
+    remote_cursor:u64=0
+    nearby:bool=false
+    last_received_ns:u64
+    next_send_ns:u64=0
+    save_path:str
+    saved_local:u64
+    saved_remote:u64
+    max_merge_ns:u64=0
+    max_save_ns:u64=0
+    save_pending:bool=false
+    message:str
+}
+priv fn peer_live_begin(mut g:Game,move pair:PeerPair,path:str)->Option<PeerLive> needs {std.sys.Net,std.sys.Random,std.sys.Fs} {
+    if !peer_pair_valid(pair) || path=="" {return .None}
+    let existing=g.peer_local.is_some()
+    if !existing && (std.sys.Fs.exists(path) ?? true) {return .None}
+    let .Some(seed)=peer_key(pair.seed_b64) else {return .None}
+    let .Some(remote_key)=peer_key(pair.public_b64) else {return .None}
+    let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return .None}
+    let .Some(pack)=vloodx.chunks.earth_grid_hash(grid) else {return .None}
+    let a=if g.peer_local is .Some(s) {
+        if s.actor!=pair.actor || !peer_remote_key(g,remote_key) {return .None}
+        s.address
+    }else{
+        // First overlap is the current aligned 16 m metric region. A
+        // player near its edge must move inside before admitting contact.
+        let x=(g.wild.body.x/16.0).floor().to_u64()*2
+        let y=(g.wild.body.y/16.0).floor().to_u64()*2
+        let east=grid.origin_east_mm+x.to_i64()*8000;let north=grid.origin_north_mm+y.to_i64()*8000
+        let fx=g.wild.body.x-x.to_f64()*8.0;let fy=g.wild.body.y-y.to_f64()*8.0
+        if fx<0.5 || fx>15.5 || fy<0.5 || fy>15.5 {return .None}
+        let base=if earth_save_slot(g.wild.session)==2 {518500i64}else{-8000i64}
+        let address=vloodx.chunks.EarthRegionAddress{east_mm:east,north_mm:north,base_height_mm:base}
+        if !stream(mut g.wild,window(x,y,0)) || !peer_begin(mut g,pair.actor,address) {return .None}
+        address
+    }
+    let .Some(local)=move g.peer_local else {g.peer_local=.None;return .None}
+    local.pinned_remote=.Some(std.enc.hex_32(remote_key))
+    let local_count=local.stamps.len();let remote_count=local.remote_signatures.len()
+    g.peer_local=.Some(move local)
+    // Save before any event could be sent. A failed disk write refuses
+    // the contact; it cannot advance a receiver cursor.
+    if !peer_disk_store(g,path) {if !existing {g.peer_local=.None};return .None}
+    let .Some(random)=peer_random_key() else {if !existing {g.peer_local=.None};return .None}
+    let challenge=std.enc.hex_32(random)
+    let .Some(wire)=peer_wire_open(pair) else {if !existing {g.peer_local=.None};return .None}
+    let hello=peer_hello_encode(PeerHello{domain:"tidefall-earth-hello-v1",invite:pair.nonce.clone(),challenge:challenge.clone(),sender:pair.actor,recipient:1-pair.actor},seed)
+    if !peer_wire_queue(mut wire,hello.view_of()) {peer_wire_close(move wire);if !existing {g.peer_local=.None};return .None}
+    .Some(PeerLive{pair:move pair,seed,remote_key,wire:move wire,pack:move pack,address:a,challenge:move challenge,last_received_ns:std.perf.now_ns(),save_path:path.clone(),saved_local:local_count,saved_remote:remote_count,message:"WAITING FOR PAIRED PLAYER"})
+}
+priv fn peer_live_close(mut g:Game,move live:PeerLive) needs {std.sys.Net,std.sys.Fs} {
+    if g.peer_local is .Some(s) {
+        if s.stamps.len()!=live.saved_local || s.remote_signatures.len()!=live.saved_remote {
+            if !peer_disk_store(g,live.save_path) {notify(mut g,"SHARED SAVE FAILED / SAVE AGAIN")}
+        }
+    }
+    peer_wire_close(move live.wire)
+    g.remote_peer=.None
+}
+priv fn peer_live_tick(mut g:Game,mut live:PeerLive)->bool needs {std.sys.Net,std.sys.Fs} {peer_live_tick_trial(mut g,mut live,false)}
+priv fn peer_live_tick_trial(mut g:Game,mut live:PeerLive,background:bool)->bool needs {std.sys.Net,std.sys.Fs} {
+    let now=std.perf.now_ns()
+    if live.wire.failed || now-live.last_received_ns>30000000000 {live.message="PEER DISCONNECTED";g.remote_peer=.None;return false}
+    if live.sent_round && live.received_round {live.round+=1;live.sent_round=false;live.received_round=false;live.next_send_ns=now+100000000}
+    if peer_wire_tick(mut live.wire) is .Some(packet) {
+        live.last_received_ns=now
+        if live.nonce=="" {
+            let .Some(h)=peer_hello_decode(packet.view_of(),live.remote_key,1-live.pair.actor,live.pair.nonce) else {return false}
+            if h.challenge==live.challenge {return false}
+            live.nonce=if live.pair.actor==0 {peer_session_nonce(live.pair.nonce,live.challenge,h.challenge)}else{peer_session_nonce(live.pair.nonce,h.challenge,live.challenge)}
+            live.message="PAIRED / CHECKING DISTANCE"
+        }else{
+            if live.received_round {live.message="DUPLICATE CONTACT ROUND";return false}
+            let .Some(delta)=peer_delta_decode(packet.view_of(),live.remote_key,1-live.pair.actor,live.nonce,live.pack,live.address,live.round) else {live.message="INVALID CONTACT ROUND";return false}
+            let .Some(state)=g.peer_local else {return false}
+            if delta.cursor>state.stamps.len() {live.message="INVALID PEER CURSOR";return false}
+            live.remote_cursor=delta.cursor
+            let .Some((ox,oy))=peer_origin(g,state) else {return false}
+            let q=delta.presence.position;q.x+=ox.to_f64()*0.5;q.y+=oy.to_f64()*0.5
+            if admit_remote_peer(mut g,q) {
+                live.nearby=true;live.message="NEARBY / SHARED REGION"
+                if delta.proofs.len()>0 {
+                    // A root in flight keeps its local provisional state.
+                    // The remote sender retries until its cursor advances.
+                    let begin=std.perf.now_ns()
+                    if !peer_merge_verified(mut g,live.remote_key,delta.proofs,q) {live.message="LOCAL ROOT OR CONFLICT / RETRY"}
+                    live.max_merge_ns=std.num.max(live.max_merge_ns,std.perf.now_ns()-begin)
+                }
+            }else{live.nearby=false;g.remote_peer=.None;live.message="PAIRED / OUT OF CONTACT"}
+            live.received_round=true
+        }
+    }
+    // Advance the receive epoch once both frames of the current round
+    // arrived, even if local durable staging delays the next *outgoing*
+    // frame. The other side may already send the next round while we
+    // wait for disk. Never confuse that valid frame for a duplicate.
+    if live.sent_round && live.received_round {
+        live.round+=1;live.sent_round=false;live.received_round=false;live.next_send_ns=now+100000000
+    }
+    let .Some(durable)=g.peer_local else {return false}
+    let local_count=durable.stamps.len();let remote_count=durable.remote_signatures.len()
+    if local_count!=live.saved_local || remote_count!=live.saved_remote {
+        if background {return true}
+        let begin=std.perf.now_ns()
+        if !peer_disk_store(g,live.save_path) {live.message="SAVE FAILED / DISCONNECTED";return false}
+        live.max_save_ns=std.num.max(live.max_save_ns,std.perf.now_ns()-begin)
+        live.saved_local=local_count;live.saved_remote=remote_count
+    }
+    if live.nonce=="" || live.sent_round || now<live.next_send_ns || live.wire.tx_offset!=live.wire.tx.len() {return true}
+    let .Some(state)=g.peer_local else {return false}
+    let .Some((ox,oy))=peer_origin(g,state) else {return false}
+    let pos=g.wild.body;pos.x-=ox.to_f64()*0.5;pos.y-=oy.to_f64()*0.5
+    let cursor=state.remote_signatures.len()
+    let proofs:Vec<str>=[]
+    if live.nearby {
+        let .Some(suffix)=peer_signed_local(g,live.seed,live.remote_cursor) else {return false}
+        for i in 0..std.num.min(8u64,suffix.len()) {proofs.push(suffix[i].clone())}
+    }
+    let packet=peer_delta_encode(PeerDelta{domain:"tidefall-earth-delta-v1",nonce:live.nonce.clone(),pack:live.pack.clone(),address:live.address,sender:live.pair.actor,recipient:1-live.pair.actor,round:live.round,cursor,presence:vloodx.chunks.EarthPresence{actor:live.pair.actor,position:pos},proofs:move proofs},live.seed)
+    if !peer_wire_queue(mut live.wire,packet.view_of()) {return false}
+    live.sent_round=true
+    true
+}
