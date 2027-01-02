@@ -1,7 +1,11 @@
 # District import in the real Earth chart
 
-Status: **source only. Not compiled, tested, rendered or measured yet.** The
-authoring machine has no Blood 0.0.30 toolchain. CI evidence is still required.
+Status: native Blood 0.0.30 local preview verified through CI. At commit
+87a55b2, ordinary Game replay passed 95 gameplay tests, six Earth tall and
+nine native genesis tests. It walked 99.75 m from untouched measured ground,
+mined/collected/placed ordinary paving, evicted the changed page, saved and
+reloaded exactly, then found both edits. The local city is prebuilt, not
+player-built, not a shared-world claim, and not yet real-time 60 FPS.
 
 The fictional district now has a path into the ordinary Tidefall Earth game:
 same `EarthChart`, `SeededSession`, paging, collision, mining, collecting,
@@ -33,8 +37,12 @@ mined or placed it, and no stock is granted.
 TIDEFALL_EARTH_IMPORT=1 examples/voxel-sandbox/desktop/headless.sh /tmp/import
 ```
 
-In the desktop app, set `TIDEFALL_QA_DISTRICT=1` and choose EARTH MIDTOWN.
-The replay walks from measured ground into the district, mines and collects one
+In the desktop title menu select **MIDTOWN CITY** (LOCAL badge). No
+environment flag is required. **EARTH MIDTOWN** remains the untouched
+measured chart and opens its original independent save. The city has its own
+existing slot 4 and refuses automatic sharing or legacy pairing until the
+tall signed gameplay journal is ready. The replay uses the same title route
+and load-or-create function. It walks from measured ground into the district, mines and collects one
 paving cell, places it, walks until that page is evicted, saves, loads, walks
 back, and checks both edits. CI runs it as the `IMPORT` matrix mode.
 
@@ -64,10 +72,15 @@ The network worker can build on these parts:
 
 ## Also remaining
 
-- Ordinary rendering shows physical materials. Authored colours and lights are
-  available from `earth_district_codes`; use them only where the live cell ID is
-  still the natural ID. The night look belongs to the renderer work.
-- The game camera still ends at 40 m, so a full skyline is not visible in play.
+- Ordinary native rendering uses the authored finish only on exact natural
+  identities, verified virgin/cold cells, never material replacements. The
+  opt-in local city uses a night palette and a sparse 128 m display frustum.
+  Physical picks retain the prior 53 m query and ordinary 6 m reach.
+- At 87a55b2 the 53 m sparse and ordinary paths matched all 777,600 receipt
+  words. At 128 m all 92,031 old first hits stayed exact and 20,449 farther
+  hits appeared. Draws took 76–217 ms at native 480×270 rays / 960×540 HUD,
+  whole replay peak 97,588 KiB RSS. Full skyline, reflected lighting and
+  interactive frame-rate are still open; no 60 FPS claim.
 - Each new full page adds to the save. The existing 64 MiB game payload limit
   bounds long tours through solid buildings; compact genesis-plus-delta pages
   are the likely fix. Record `save_bytes` from CI before choosing.
