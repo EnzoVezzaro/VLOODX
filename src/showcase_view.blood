@@ -1,0 +1,138 @@
+namespace vloodx.voxel
+
+// Night presentation of the experimental prebuilt showcase district. Every
+// non-sky pixel is a hit on a real cell of the authoritative lattice. There
+// is no backdrop, sprite, imported image or separate distant-building model.
+@derive(Copy)
+pub struct ShowcaseReceipt {
+    pub visible:u64
+    pub glowing:u64
+    pub reflections:u64
+    pub farthest_m:f64
+    // Receipt resolution: 16 m bands, bit n covers n*16..(n+1)*16 metres.
+    pub depth_bands:u64
+}
+priv fn sv_sky(q:[f64;3],scale:f64)->[f64;3] {
+    let h=std.num.max(0.0,std.num.min(1.0,q[2]/scale*1.6+0.08))
+    // Linear-light dusk gradient, warmer near the horizon.
+    [0.030-0.022*h,0.062-0.040*h,0.115-0.045*h]
+}
+priv fn sv_linear(rgb:u64)->[f64;3] {
+    let r=((rgb>>16)&255).to_f64()/255.0;let g=((rgb>>8)&255).to_f64()/255.0;let b=(rgb&255).to_f64()/255.0
+    [r*r,g*g,b*b]
+}
+priv fn sv_open(d:vloodx.chunks.ShowcaseDistrict,c:[i64;3])->f64 {
+    if c[0]<0 || c[1]<0 || c[2]<0 {return 1.0}
+    if vloodx.chunks.showcase_code(d,c[0].to_u64(),c[1].to_u64(),c[2].to_u64())==0 {1.0}else{0.0}
+}
+// Four-corner voxel occlusion sampled from actual neighbours of the face.
+priv fn sv_ao(d:vloodx.chunks.ShowcaseDistrict,front:[i64;3],ua:u64,va:u64,fu:f64,fv:f64)->f64 {
+    let sum=0.0
+    for k in 0..4 {
+        let su=if k%2==0 { -1i64 }else{1i64};let sv=if k/2==0 { -1i64 }else{1i64}
+        let a:[i64;3]=[front[0],front[1],front[2]];let b:[i64;3]=[front[0],front[1],front[2]];let c:[i64;3]=[front[0],front[1],front[2]]
+        a[ua]+=su;b[va]+=sv;c[ua]+=su;c[va]+=sv
+        let oa=sv_open(d,a);let ob=sv_open(d,b)
+        let corner=if oa+ob==0.0 {0.0}else{(oa+ob+sv_open(d,c))/3.0}
+        let wu=if k%2==0 {1.0-fu}else{fu};let wv=if k/2==0 {1.0-fv}else{fv}
+        sum+=corner*wu*wv
+    }
+    0.42+0.58*sum
+}
+priv fn sv_shade(d:vloodx.chunks.ShowcaseDistrict,o:[f64;3],q:[f64;3],scale:f64,h:vloodx.chunks.ShowcaseHit,detail:bool)->[f64;3] {
+    let optic=vloodx.chunks.showcase_optic(h.code)
+    let base=sv_linear(optic.rgb)
+    let p:[f64;3]=[o[0]+q[0]*h.t,o[1]+q[1]*h.t,o[2]+q[2]*h.t]
+    let normal:[f64;3]=[0.0,0.0,0.0]
+    let cell:[i64;3]=[h.x.to_i64(),h.y.to_i64(),h.z.to_i64()]
+    let front:[i64;3]=[cell[0],cell[1],cell[2]]
+    let shape=1.0
+    let distance=h.t*scale
+    if h.axis<3 {
+        let side=if q[h.axis]>0.0 { -1.0 }else{1.0}
+        normal[h.axis]=side
+        front[h.axis]+=(if side<0.0 { -1i64 }else{1i64})
+        if detail && distance<180.0 {
+            let ua=(h.axis+1)%3;let va=(h.axis+2)%3
+            let fu=std.num.max(0.0,std.num.min(1.0,p[ua]*2.0-cell[ua].to_f64()))
+            let fv=std.num.max(0.0,std.num.min(1.0,p[va]*2.0-cell[va].to_f64()))
+            shape=sv_ao(d,front,ua,va,fu,fv)
+            // Narrow joints fade before they become smaller than a pixel.
+            let edge=std.num.min(std.num.min(fu,1.0-fu),std.num.min(fv,1.0-fv))
+            if edge<0.035 {shape*=1.0-0.22*std.num.max(0.0,1.0-distance/45.0)}
+        }
+    }
+    // Quiet per-cell variation exposes real pitch without imported texture.
+    let grain=0.94+((h.x*73856093+h.y*19349663+h.z*83492791)%17).to_f64()*0.0075
+    let spill=vloodx.chunks.showcase_light(d,p[0]+normal[0]*2.2,p[1]+normal[1]*2.2,p[2]+normal[2]*2.2)
+    // Dim directional sky light separates adjacent faces.
+    let sky=0.10+0.10*std.num.max(0.0,normal[2])+0.05*std.num.max(0.0,-normal[0])+0.035*std.num.max(0.0,normal[1])
+    let out:[f64;3]=[0.0,0.0,0.0]
+    let tint:[f64;3]=[0.72,0.90,1.25]
+    let haze:[f64;3]=[0.030,0.060,0.108]
+    let fog=std.num.min(0.50,distance/900.0)
+    for c in 0..3 {
+        let lit=base[c]*grain*shape*(sky*tint[c]+spill[c]*3.2)+base[c]*optic.glow*1.15
+        out[c]=lit*(1.0-fog)+haze[c]*fog
+    }
+    out
+}
+priv fn sv_display(v:f64)->u8 {
+    let x=std.num.max(0.0,v)
+    let y=x*(1.0+x/5.0)/(0.82+x)
+    (std.num.min(1.0,y).sqrt()*255.0+0.5).floor().to_u64().to_u8()
+}
+// Writes RGB24. The view is an ordinary validated engine pinhole camera.
+pub fn showcase_rgb(d:vloodx.chunks.ShowcaseDistrict,v:PerspectiveView,mut output:[u8])->Option<ShowcaseReceipt> needs {std.tasks.Tasks} {
+    if v.shadows || output.len()!=v.width*v.height*3 {return .None}
+    let .Some(b)=perspective_basis(v) else {return .None}
+    let o:[f64;3]=[v.origin_m.x,v.origin_m.y,v.origin_m.z]
+    let workers=std.num.min(v.height,std.tasks.Tasks.width())
+    let target=std.num.max(1u64,std.num.min(v.height,workers*4))
+    let rows=(v.height+target-1)/target
+    let count=(v.height+rows-1)/rows
+    let seen:Vec<std.sync.Atomic<u64>>=[];let glow:Vec<std.sync.Atomic<u64>>=[];let mirror:Vec<std.sync.Atomic<u64>>=[]
+    let deep:Vec<std.sync.Atomic<u64>>=[];let bands:Vec<std.sync.Atomic<u64>>=[]
+    for _ in 0..count {
+        seen.push(std.sync.Atomic.new(0u64));glow.push(std.sync.Atomic.new(0u64));mirror.push(std.sync.Atomic.new(0u64))
+        deep.push(std.sync.Atomic.new(0u64));bands.push(std.sync.Atomic.new(0u64))
+    }
+    std.tasks.par_for_chunks_mut(mut output,v.width*rows*3,|i,mut strip|{
+        let sc=0u64;let gc=0u64;let mc=0u64;let far=0u64;let bits=0u64
+        for k in 0..strip.len()/3 {
+            let ray=perspective_ray(v,b,k%v.width,i*rows+k/v.width)
+            let q:[f64;3]=[ray.q.x,ray.q.y,ray.q.z]
+            let h=vloodx.chunks.showcase_trace(d,o,q,v.near_m,v.far_m)
+            let color=if h.code==0 {sv_sky(q,ray.scale)}else{sv_shade(d,o,q,ray.scale,h,true)}
+            if h.code!=0 {
+                sc+=1
+                if vloodx.chunks.showcase_optic(h.code).glow>0.0 {gc+=1}
+                let distance=h.t*ray.scale
+                far=std.num.max(far,(distance*1000.0).floor().to_u64())
+                bits=bits|(1u64<<std.num.min(63u64,(distance/16.0).floor().to_u64()))
+                // Wet road: one real secondary ray, strongest at grazing view.
+                if h.code>=20 && h.code<=22 && h.axis==2 && q[2]<0.0 {
+                    mc+=1
+                    let p:[f64;3]=[o[0]+q[0]*h.t,o[1]+q[1]*h.t,(h.z+1).to_f64()*0.5+0.0005]
+                    let r:[f64;3]=[q[0],q[1],-q[2]]
+                    let rh=vloodx.chunks.showcase_trace(d,p,r,0.0,220.0)
+                    let bounce=if rh.code==0 {sv_sky(r,ray.scale)}else{sv_shade(d,p,r,ray.scale,rh,false)}
+                    let cosine=std.num.min(1.0,-q[2]/ray.scale);let g=1.0-cosine
+                    let patch=0.62+((h.x/3*92821+h.y/2*68917)%11).to_f64()*0.038
+                    let amount=(0.07+0.62*g*g*g*g)*patch
+                    for c in 0..3 {color[c]=color[c]*(1.0-amount)+bounce[c]*amount}
+                }
+            }
+            let j=k*3
+            for c in 0..3 {strip[j+c]=sv_display(color[c])}
+        }
+        seen[i].store(sc,std.sync.Ordering.Relaxed);glow[i].store(gc,std.sync.Ordering.Relaxed);mirror[i].store(mc,std.sync.Ordering.Relaxed)
+        deep[i].store(far,std.sync.Ordering.Relaxed);bands[i].store(bits,std.sync.Ordering.Relaxed)
+    })
+    let sc=0u64;let gc=0u64;let mc=0u64;let far=0u64;let bits=0u64
+    for i in 0..count {
+        sc+=seen[i].load(std.sync.Ordering.Relaxed);gc+=glow[i].load(std.sync.Ordering.Relaxed);mc+=mirror[i].load(std.sync.Ordering.Relaxed)
+        far=std.num.max(far,deep[i].load(std.sync.Ordering.Relaxed));bits=bits|bands[i].load(std.sync.Ordering.Relaxed)
+    }
+    .Some(ShowcaseReceipt{visible:sc,glowing:gc,reflections:mc,farthest_m:far.to_f64()/1000.0,depth_bands:bits})
+}
