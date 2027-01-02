@@ -37,23 +37,32 @@ static int candidate_line(char*out,size_t cap,size_t*used,const struct tf_candid
  if(!append(out,cap,used,"a=candidate:%s 1 UDP %u %s %u typ %s",c->foundation,c->priority,ip,c->port,c->type))return 0;
  if(strcmp(c->type,"host") && !append(out,cap,used," raddr 0.0.0.0 rport 9"))return 0;
  return append(out,cap,used,"\n");}
-int tf_sdp_public_local(const char*src,char*out,size_t cap,uint32_t*srflx){
- if(!src||!out||strlen(src)>8192||cap<64)return -1;
+/* Exact same admission policy; successful normalization remains identical. */
+#define REFUSE(code) do {if(reason)*reason=(code);return -1;}while(0)
+int tf_sdp_public_local_diag(const char*src,char*out,size_t cap,uint32_t*srflx,int*reason){
+ if(reason)*reason=TF_SDP_OK;
+ if(!src||!out||strlen(src)>8192||cap<64)REFUSE(TF_SDP_INPUT);
  char raw[8193];strcpy(raw,src);char*save=NULL;char uf[257]="",pw[257]="";struct tf_candidate candidates[8];unsigned n=0;uint32_t observed=0;
  for(char*line=strtok_r(raw,"\n",&save);line;line=strtok_r(NULL,"\n",&save)){size_t z=strlen(line);if(z&&line[z-1]=='\r')line[--z]=0;
-  if(!strncmp(line,"a=ice-ufrag:",12)){if(*uf||!cred(line+12,4))return -1;strcpy(uf,line+12);}
-  else if(!strncmp(line,"a=ice-pwd:",10)){if(*pw||!cred(line+10,22))return -1;strcpy(pw,line+10);}
-  else if(!strncmp(line,"a=candidate:",12)){struct tf_candidate c;if(!tf_candidate_parse(line,&c,0))return -1;if(!pub(c.ip)||c.port<1024)continue;if(n>=8)return -1;for(unsigned j=0;j<n;j++)if(c.ip==candidates[j].ip&&c.port==candidates[j].port)return -1;candidates[n++]=c;if(!strcmp(c.type,"srflx")){if(observed&&observed!=c.ip)return -1;observed=c.ip;}}
+  if(!strncmp(line,"a=ice-ufrag:",12)){if(*uf||!cred(line+12,4))REFUSE(TF_SDP_CREDENTIAL);strcpy(uf,line+12);}
+  else if(!strncmp(line,"a=ice-pwd:",10)){if(*pw||!cred(line+10,22))REFUSE(TF_SDP_CREDENTIAL);strcpy(pw,line+10);}
+  else if(!strncmp(line,"a=candidate:",12)){struct tf_candidate c;if(!tf_candidate_parse(line,&c,0))REFUSE(TF_SDP_CANDIDATE);if(!pub(c.ip)||c.port<1024)continue;if(n>=8)REFUSE(TF_SDP_COUNT);for(unsigned j=0;j<n;j++)if(c.ip==candidates[j].ip&&c.port==candidates[j].port)REFUSE(TF_SDP_DUPLICATE);candidates[n++]=c;if(!strcmp(c.type,"srflx")){if(observed&&observed!=c.ip)REFUSE(TF_SDP_REFLEXIVE_MISMATCH);observed=c.ip;}}
   else if(!strncmp(line,"m=application ",14)||!strncmp(line,"c=IN IP4 ",9)||!strncmp(line,"v=",2)||!strncmp(line,"o=",2)||!strncmp(line,"s=",2)||!strncmp(line,"t=",2))continue;
-  else return -1;
+  else REFUSE(TF_SDP_ATTRIBUTE);
  }
- // This WAN qualification requires a real server-reflexive observation;
- // a global host address alone isn't proof of independently observed routing.
- if(!*uf||!*pw||!n||!observed)return -1;
+ if(!*uf||!*pw)REFUSE(TF_SDP_MISSING_CREDENTIAL);
+ if(!n)REFUSE(TF_SDP_NO_PUBLIC);
+ // A public host-only candidate (including redundant srflx pruning) still
+ // lacks an independently observed reflexive address. Never qualify it.
+ if(!observed)REFUSE(TF_SDP_NO_SRFLX);
  size_t used=0;
- if(!append(out,cap,&used,"m=application 9 ICE/SDP\nc=IN IP4 0.0.0.0\na=ice-ufrag:%s\na=ice-pwd:%s\n",uf,pw))return -1;
- for(unsigned i=0;i<n;i++)if(!candidate_line(out,cap,&used,&candidates[i]))return -1;
+ if(!append(out,cap,&used,"m=application 9 ICE/SDP\nc=IN IP4 0.0.0.0\na=ice-ufrag:%s\na=ice-pwd:%s\n",uf,pw))REFUSE(TF_SDP_CAPACITY);
+ for(unsigned i=0;i<n;i++)if(!candidate_line(out,cap,&used,&candidates[i]))REFUSE(TF_SDP_CAPACITY);
  if(srflx)*srflx=observed;
  return (int)used;
+}
+#undef REFUSE
+int tf_sdp_public_local(const char*src,char*out,size_t cap,uint32_t*srflx){
+ return tf_sdp_public_local_diag(src,out,cap,srflx,NULL);
 }
 int tf_sdp_public_remote(const char*src,uint32_t*srflx){char normalized[8193];uint32_t seen=0;int n=tf_sdp_public_local(src,normalized,sizeof(normalized),&seen);if(n<0||strcmp(src,normalized))return 0;if(srflx)*srflx=seen;return 1;}

@@ -31,17 +31,65 @@ def get_artifact(name,member,dest,wait=55):
         except (subprocess.CalledProcessError,subprocess.TimeoutExpired):time.sleep(1)
     raise SystemExit('approved same-run mailbox deadline; no direct-path claim')
 
+# Report only enumerated numeric stages emitted by native code. Never
+# print raw native stderr, SDP, environment, paths, addresses or keys.
+PHASES={
+ 10:"ice_init_started",11:"local_udp_route_found",12:"gather_started",
+ 13:"gather_wait",14:"gather_done",15:"public_offer_accepted",
+ 20:"native_ice_open",21:"native_ice_opened",22:"cert_digest_ready",
+ 30:"signal_hello_start",31:"signal_hello_written",
+ 101:"invalid_stun_ipv4",102:"ice_alloc_failed",103:"ice_library_load_failed",
+ 104:"ice_abi_symbol_missing",105:"glib_context_failed",106:"ice_agent_failed",
+ 107:"consent_or_upnp_policy_failed",108:"local_udp_route_failed",
+ 109:"local_address_bind_failed",110:"ice_stream_setup_failed",
+ 111:"ice_gather_start_failed",112:"ice_offer_invalid_state",
+ 113:"monotonic_clock_failed",114:"stun_gather_deadline",
+ 115:"ice_sdp_generation_failed",116:"ice_offer_capacity",
+ 130:"signal_box_init_failed",131:"signal_box_key_failed",132:"signal_random_failed",
+ 133:"signal_hello_policy_failed",134:"signal_signature_parity_failed",135:"signal_hello_atomic_write_failed",
+ 201:"sdp_input_invalid",202:"sdp_credential_invalid",203:"sdp_candidate_policy_rejected",
+ 204:"sdp_candidate_count_rejected",205:"sdp_duplicate_public_tuple",
+ 206:"sdp_reflexive_address_mismatch",207:"sdp_unknown_attribute",
+ 208:"sdp_missing_credentials",209:"sdp_no_public_candidate",
+ 210:"sdp_no_independent_srflx",211:"sdp_output_capacity"
+}
+def native_diagnostics(home, requested):
+    # Bounded read; reject any nonexact marker rather than echoing it.
+    codes=[];status=None
+    try:
+        with (home/'native.err').open('rb') as f: raw=f.read(32768)
+        for line in raw.splitlines():
+            m=re.fullmatch(rb'TF_WAN_DIAG ([0-9]{1,3})',line)
+            if m:
+                code=int(m.group(1))
+                if code in PHASES and len(codes)<32:codes.append(code)
+    except OSError:pass
+    try:
+        raw=(home/'exit.status').read_bytes()
+        if re.fullmatch(rb'-?[0-9]{1,3}',raw):
+            candidate=int(raw)
+            if -128<=candidate<=255:status=candidate
+    except OSError:pass
+    print(json.dumps({'native_phase_failure':requested,'exit_code':status,'phase_codes':codes,
+                      'phases':[PHASES[c] for c in codes]},sort_keys=True),flush=True)
 def wait_file(path,seconds=20):
     end=time.monotonic()+seconds
     while time.monotonic()<end:
         if path.is_file() and path.stat().st_size>0:return
+        if path.name in ('local.hello','local.box','native.out') and (path.parent/'exit.status').is_file():
+            native_diagnostics(path.parent,path.name)
+            raise SystemExit('native fixture exited before requested phase')
         time.sleep(.1)
+    if path.name in ('local.hello','local.box','exit.status','native.out'):
+        native_diagnostics(path.parent,path.name)
     raise SystemExit('native fixture did not reach requested phase before deadline')
 
 def stun_ip():
     # Only this approved DNS name/UDP port; no arbitrary endpoint flag.
     assert os.environ.get('TIDEFALL_PUBLIC_STUN_APPROVED')=='stun.cloudflare.com:3478'
-    ips=sorted({r[4][0] for r in socket.getaddrinfo('stun.cloudflare.com',3478,socket.AF_INET,socket.SOCK_DGRAM)})
+    try:
+        ips=sorted({r[4][0] for r in socket.getaddrinfo('stun.cloudflare.com',3478,socket.AF_INET,socket.SOCK_DGRAM)})
+    except socket.gaierror:raise SystemExit('approved STUN DNS resolution failed') from None
     allowed=[a for a in ips if ipaddress.IPv4Address(a).is_global and not ipaddress.IPv4Address(a).is_multicast]
     if not allowed:raise SystemExit('approved STUN did not resolve to global IPv4')
     return allowed[0]
@@ -62,11 +110,16 @@ def worker(home,args):
     try:
         with (home/'native.out').open('wb') as out,(home/'native.err').open('wb') as err:
             code=subprocess.run(args,env=dict(os.environ),stdout=out,stderr=err,timeout=200).returncode
-    except (OSError,subprocess.TimeoutExpired):pass
+    except OSError:code=126
+    except subprocess.TimeoutExpired:code=124
     finally:atomic(home/'exit.status',str(code).encode())
 
 def result(home,role):
-    wait_file(home/'exit.status',25);assert (home/'exit.status').read_text()=='0','native direct path did not complete';wait_file(home/'native.out',10);end=time.monotonic()+2
+    wait_file(home/'exit.status',25)
+    if (home/'exit.status').read_text()!='0':
+        native_diagnostics(home,'direct-result')
+        raise SystemExit('native direct path did not complete')
+    wait_file(home/'native.out',10);end=time.monotonic()+2
     while time.monotonic()<end:
         lines=(home/'native.out').read_text().splitlines()
         if len(lines)>=2:

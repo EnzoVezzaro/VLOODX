@@ -44,6 +44,9 @@ void tf_ice_free(struct ice_port *p) {
  if(p->ctx&&p->ctx_unref)p->ctx_unref(p->ctx);
  if(p->nice)dlclose(p->nice);if(p->gio)dlclose(p->gio);if(p->gobject)dlclose(p->gobject);if(p->glib)dlclose(p->glib);free(p);
 }
+/* Diagnostics include only a fixed allowlisted phase code. No dlerror(),
+ * interface, STUN address, candidate, credentials or certificate text. */
+static void wan_diag(int code){fprintf(stderr,"TF_WAN_DIAG %d\n",code);fflush(stderr);}
 #define LOAD(field,lib,sym) do{*(void**)(&p->field)=dlsym(p->lib,sym);if(!p->field)goto fail;}while(0)
 static void gathered(void *agent,unsigned sid,void*opaque){struct ice_port*p=opaque;if(p&&p->agent==agent&&p->sid==sid)p->gather_done=1;}
 static int local_route(const char*stun,char*out,size_t cap){
@@ -52,27 +55,28 @@ static int local_route(const char*stun,char*out,size_t cap){
  int ok=connect(fd,(struct sockaddr*)&remote,sizeof(remote))==0&&getsockname(fd,(struct sockaddr*)&local,&n)==0&&local.sin_family==AF_INET&&inet_ntop(AF_INET,&local.sin_addr,out,cap)!=NULL;close(fd);return ok;
 }
 static struct ice_port *new_mode(unsigned controlling,const char*stun) {
- struct ice_port *p=calloc(1,sizeof(*p));if(!p)return NULL;p->pinned_fd=-1;p->wan=stun!=NULL;
+ int stage=102;struct ice_port *p=calloc(1,sizeof(*p));if(!p){if(stun)wan_diag(stage);return NULL;}p->pinned_fd=-1;p->wan=stun!=NULL;
+ if(p->wan)wan_diag(10);stage=103;
  p->nice=dlopen("libnice.so.10",RTLD_NOW|RTLD_LOCAL);p->glib=dlopen("libglib-2.0.so.0",RTLD_NOW|RTLD_LOCAL);p->gobject=dlopen("libgobject-2.0.so.0",RTLD_NOW|RTLD_LOCAL);p->gio=dlopen("libgio-2.0.so.0",RTLD_NOW|RTLD_LOCAL);
  if(!p->nice||!p->glib||!p->gobject||!p->gio)goto fail;
- LOAD(ctx_new,glib,"g_main_context_new");LOAD(ctx_unref,glib,"g_main_context_unref");LOAD(iterate,glib,"g_main_context_iteration");LOAD(gfree,glib,"g_free");LOAD(unref,gobject,"g_object_unref");LOAD(gset,gobject,"g_object_set");LOAD(gget,gobject,"g_object_get");LOAD(signal_connect,gobject,"g_signal_connect_data");
+ stage=104;LOAD(ctx_new,glib,"g_main_context_new");LOAD(ctx_unref,glib,"g_main_context_unref");LOAD(iterate,glib,"g_main_context_iteration");LOAD(gfree,glib,"g_free");LOAD(unref,gobject,"g_object_unref");LOAD(gset,gobject,"g_object_set");LOAD(gget,gobject,"g_object_get");LOAD(signal_connect,gobject,"g_signal_connect_data");
  LOAD(new_full,nice,"nice_agent_new_full");LOAD(addr_new,nice,"nice_address_new");LOAD(addr_set,nice,"nice_address_set_from_string");LOAD(addr_free,nice,"nice_address_free");LOAD(add_address,nice,"nice_agent_add_local_address");LOAD(add_stream,nice,"nice_agent_add_stream");LOAD(stream_name,nice,"nice_agent_set_stream_name");LOAD(attach,nice,"nice_agent_attach_recv");LOAD(gather,nice,"nice_agent_gather_candidates");LOAD(offer,nice,"nice_agent_generate_local_sdp");LOAD(accept,nice,"nice_agent_parse_remote_sdp");LOAD(state,nice,"nice_agent_get_component_state");LOAD(selected,nice,"nice_agent_get_selected_socket");LOAD(pair,nice,"nice_agent_get_selected_pair");LOAD(candidate,nice,"nice_agent_generate_local_candidate_sdp");LOAD(fd,gio,"g_socket_get_fd");LOAD(send,nice,"nice_agent_send");
- p->ctx=p->ctx_new();if(!p->ctx)goto fail;
- p->agent=p->new_full(p->ctx,0,(1u<<0)|(1u<<5));if(!p->agent)goto fail;
+ stage=105;p->ctx=p->ctx_new();if(!p->ctx)goto fail;
+ stage=106;p->agent=p->new_full(p->ctx,0,(1u<<0)|(1u<<5));if(!p->agent)goto fail;
  p->gset(p->agent,"controlling-mode",!!controlling,"ice-tcp",0,"ice-udp",1,"upnp",0,"max-connectivity-checks",8,NULL);
- int consent=0,upnp=1;p->gget(p->agent,"consent-freshness",&consent,"upnp",&upnp,NULL);if(!consent||upnp)goto fail;
+ stage=107;int consent=0,upnp=1;p->gget(p->agent,"consent-freshness",&consent,"upnp",&upnp,NULL);if(!consent||upnp)goto fail;
  char bind_addr[16]="127.0.0.1";
- if(p->wan){if(!local_route(stun,bind_addr,sizeof(bind_addr)))goto fail;p->gset(p->agent,"stun-server",stun,"stun-server-port",3478u,NULL);}
- void *ad=p->addr_new();if(!ad)goto fail;int ok=p->addr_set(ad,bind_addr)&&p->add_address(p->agent,ad);p->addr_free(ad);if(!ok)goto fail;
- p->sid=p->add_stream(p->agent,1);if(!p->sid||!p->stream_name(p->agent,p->sid,"application")||!p->attach(p->agent,p->sid,1,p->ctx,got,p))goto fail;
- if(!p->signal_connect(p->agent,"candidate-gathering-done",gathered,p,NULL,0)||!p->gather(p->agent,p->sid))goto fail;
- return p;
-fail:tf_ice_free(p);return NULL;
+ stage=108;if(p->wan){if(!local_route(stun,bind_addr,sizeof(bind_addr)))goto fail;wan_diag(11);p->gset(p->agent,"stun-server",stun,"stun-server-port",3478u,NULL);}
+ stage=109;void *ad=p->addr_new();if(!ad)goto fail;int ok=p->addr_set(ad,bind_addr)&&p->add_address(p->agent,ad);p->addr_free(ad);if(!ok)goto fail;
+ stage=110;p->sid=p->add_stream(p->agent,1);if(!p->sid||!p->stream_name(p->agent,p->sid,"application")||!p->attach(p->agent,p->sid,1,p->ctx,got,p))goto fail;
+ stage=111;if(!p->signal_connect(p->agent,"candidate-gathering-done",gathered,p,NULL,0)||!p->gather(p->agent,p->sid))goto fail;
+ if(p->wan)wan_diag(12);return p;
+fail:if(p->wan)wan_diag(stage);tf_ice_free(p);return NULL;
 }
 struct ice_port *tf_ice_new(unsigned controlling){return new_mode(controlling,NULL);}
 // Numeric address must come from explicitly authorized launcher resolving only
 // the approved STUN hostname. No peer may supply this address.
-struct ice_port *tf_ice_new_wan(unsigned controlling,const uint8_t*addr,size_t n){if(!addr||!n||n>15||memchr(addr,0,n))return NULL;char ip[16];memcpy(ip,addr,n);ip[n]=0;uint32_t x;if(!tf_ipv4_public(ip,&x))return NULL;return new_mode(controlling,ip);}
+struct ice_port *tf_ice_new_wan(unsigned controlling,const uint8_t*addr,size_t n){if(!addr||!n||n>15||memchr(addr,0,n)){wan_diag(101);return NULL;}char ip[16];memcpy(ip,addr,n);ip[n]=0;uint32_t x;if(!tf_ipv4_public(ip,&x)){wan_diag(101);return NULL;}return new_mode(controlling,ip);}
 static uint64_t monotonic_ms(void){struct timespec ts;if(clock_gettime(CLOCK_MONOTONIC,&ts))return 0;return (uint64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;}
 
 static int candidate_port(const char *s) {
@@ -91,11 +95,11 @@ static int safe_sdp(const char *s) {
  return count==1;
 }
 int tf_ice_offer(struct ice_port *p,uint8_t *out,size_t cap) {
- if(!p||!out||cap<1||p->fault)return -1;
- if(p->wan){uint64_t start=monotonic_ms();if(!start)return -1;uint64_t end=start+8000;while(!p->gather_done&&monotonic_ms()>0&&monotonic_ms()<end){for(int i=0;i<32&&p->iterate(p->ctx,0);i++);struct timespec ts={0,2000000};nanosleep(&ts,NULL);}if(!p->gather_done)return -1;}
+ if(!p||!out||cap<1||p->fault){if(p&&p->wan)wan_diag(112);return -1;}
+ if(p->wan){wan_diag(13);uint64_t start=monotonic_ms();if(!start){wan_diag(113);return -1;}uint64_t end=start+8000;while(!p->gather_done&&monotonic_ms()>0&&monotonic_ms()<end){for(int i=0;i<32&&p->iterate(p->ctx,0);i++);struct timespec ts={0,2000000};nanosleep(&ts,NULL);}if(!p->gather_done){wan_diag(114);return -1;}wan_diag(14);}
  else for(int i=0;i<8&&p->iterate(p->ctx,0);i++);
- char*s=p->offer(p->agent);if(!s)return -1;size_t n=strlen(s);int ret=-1;
- if(p->wan){char tmp[8193];ret=tf_sdp_public_local(s,tmp,sizeof(tmp),&p->local_observed);if(ret>0&&(size_t)ret<cap)memcpy(out,tmp,(size_t)ret);else ret=-1;}
+ char*s=p->offer(p->agent);if(!s){if(p->wan)wan_diag(115);return -1;}size_t n=strlen(s);int ret=-1;
+ if(p->wan){char tmp[8193];int reason=0;ret=tf_sdp_public_local_diag(s,tmp,sizeof(tmp),&p->local_observed,&reason);if(ret>0&&(size_t)ret<cap){memcpy(out,tmp,(size_t)ret);wan_diag(15);}else{wan_diag(reason?reason:116);ret=-1;}}
  else if(n<cap&&safe_sdp(s)){memcpy(out,s,n);ret=(int)n;}
  p->gfree(s);return ret;
 }
