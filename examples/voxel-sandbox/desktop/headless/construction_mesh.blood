@@ -1,0 +1,115 @@
+namespace isles
+// First actual 3-client gameplay proof. All direct pair edges in a triangle
+// (degree 2), no forwarding service. No public network or production UI.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MeshHello {key:str,nonce:str}
+@derive(std.Json)
+priv struct MeshGameReceipt {index:u64,clients:u64,members:u64,events:u64,claims:u64,active:u64,contacts:u64,chat_lines:u64,stock:u32,digest:str,local_durable:bool,remote_bodies:u64,restart_local_active:u64,expired_remote_bodies:u64,avatar_pixels:u64,direct_links:u64,bytes:u64,exchange_ns:Vec<u64>,tick_count:u64,ordinary_movement:bool}
+priv fn mesh_text(fd:std.os.Fd,role:u64,text:str)->Option<str> needs {std.sys.Net} {
+    let .Some(raw)=peer_exchange(fd,role,std.bytes.of_str(text)) else {return .None}
+    let .Ok(v)=try std.bytes.to_str_ascii(raw) else {return .None};.Some(move v)
+}
+priv fn mesh_contact(mut g:Game,fd:std.os.Fd,role:u64,index:u64,now:u64,seed:[u8;32])->Option<u64> needs {std.sys.Net,std.sys.Random} {
+    let .Some(n)=peer_random_key() else {return .None}
+    let me=MeshHello{key:std.enc.hex_32(std.crypto.ed25519_public(seed)),nonce:std.enc.hex_32(n)}
+    let hello=std.json.encode(me)
+    let .Some(other_text)=mesh_text(fd,role,hello) else {return .None}
+    let .Ok(other)=try std.json.decode<MeshHello>(other_text) else {return .None}
+    if other.key==me.key || vloodx.chunks.actor_key(other.key).is_none() || vloodx.chunks.actor_key(other.nonce).is_none() {return .None}
+    let combined=if role==0 {"${me.nonce}|${other.nonce}"}else{"${other.nonce}|${me.nonce}"}
+    let nonce=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(combined)))
+    let .Some(out)=construction_contact(g,other.key,nonce,1,"HELLO MESH $index") else {return .None}
+    let outgoing=std.json.encode(out)
+    let .Some(raw)=mesh_text(fd,role,outgoing) else {return .None}
+    let .Ok(incoming)=try std.json.decode<ConstructionContact>(raw) else {return .None}
+    if !construction_receive(mut g,incoming,other.key,nonce,1,now) || construction_receive(mut g,incoming,other.key,nonce,1,now+1) {return .None}
+    .Some(std.bytes.of_str(hello).len()+std.bytes.of_str(other_text).len()+std.bytes.of_str(outgoing).len()+std.bytes.of_str(raw).len()+32)
+}
+priv fn mesh_dial(port:u16)->Option<std.os.Fd> needs {std.sys.Net,std.tasks.Tasks} {
+    let end=std.perf.now_ns()+8000000000
+    while std.perf.now_ns()<end {
+        let fd=try {Option<std.os.Fd>.Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.Some(std.os.Timespec{sec:0,nsec:200000000}))?)} catch {std.sys.IoError{..}=>.None}
+        match move fd {.Some(c)=>return .Some(move c),.None=>()}
+        try {std.tasks.sleep(std.time.millis(10))?} catch {std.tasks.Cancelled{..}=>return .None}
+    }
+    .None
+}
+priv fn mesh_play(mut g:Game,patch:vloodx.chunks.EarthRegion,ox:u64,oy:u64,x:u64,y:u64)->bool {
+    let .Some(e)=vloodx.chunks.earth_collect_plan(patch,0,1,x+3,y) else {return false}
+    let dx=(e.x+ox).to_f64()*0.5+0.25-g.wild.body.x;let dy=(e.y+oy).to_f64()*0.5+0.25-g.wild.body.y
+    let dz=(e.z+1).to_f64()*0.5-0.001-(g.wild.body.z+1.6)
+    g.yaw=std.f64.atan2(dy,dx);g.pitch=std.f64.atan2(dz,(dx*dx+dy*dy).sqrt())
+    let .Some(h)=vloodx.voxel.seeded_perspective_pick(g.wild.session,camera(g),240,135) else {return false}
+    if h.id!=e.id {return false}
+    for _ in 0..tidefall.work(h.material.to_u32(),g.stock[0]).to_u64() {let _=edit(mut g,false)}
+    if !g.harvested || !collect_fragments(mut g) || g.stock[e.material.to_u64()]!=1 {return false}
+    let .Some(top)=vloodx.chunks.earth_region_top(patch,x+4,y) else {return false}
+    let tx=(x+4+ox).to_f64()*0.5+0.25-g.wild.body.x;let ty=(y+oy).to_f64()*0.5+0.25-g.wild.body.y
+    let tz=(top+1).to_f64()*0.5-0.001-(g.wild.body.z+1.6)
+    g.yaw=std.f64.atan2(ty,tx);g.pitch=std.f64.atan2(tz,(tx*tx+ty*ty).sqrt())
+    edit(mut g,true) && g.stock[e.material.to_u64()]==0
+}
+priv fn mesh_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env,std.tasks.Tasks} {
+    let i=std.sys.Env.var("TIDEFALL_MESH_INDEX") ?? "";let index=if i=="0" {0u64}else if i=="1" {1u64}else if i=="2" {2u64}else{return 1}
+    let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
+    let home=std.sys.Env.var("TIDEFALL_DIRECT_HOME") ?? "";if home=="" {return 2}
+    let .Some(seed)=construction_identity("$home/identity") else {return 3}
+    let .Some(grid)=vloodx.chunks.earth_grid_load(raw) else {return 4}
+    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500}
+    let .Some(patch)=vloodx.chunks.earth_region_new(grid,a) else {return 5}
+    let x=10u64;let y=7+index*7
+    // EarthPresence's legacy actor index is only spawn validation; stable
+    // game construction actor key is unique for every process.
+    let .Some(p)=vloodx.chunks.earth_presence_new(patch,0,x,y) else {return 6}
+    let .Some(g)=begin_earth_at(raw,a.base_height_mm) else {return 7}
+    let .Some((ox,oy))=vloodx.chunks.seeded_earth_region_offset(g.wild.session,a) else {return 8}
+    if !stream(mut g.wild,window(ox/16,oy/16,0)) {return 9}
+    g.wild.body=p.position;g.wild.body.x+=ox.to_f64()*0.5;g.wild.body.y+=oy.to_f64()*0.5
+    if !construction_begin(mut g,seed,a,100) {return 10}
+    let before=g.wild.body.x;g.yaw=0.0;let keys=Vec.filled(128,false);keys[13]=true
+    for _ in 0..8 {if !tick(mut g,keys.view_of(),false) {return 11}}
+    if g.wild.body.x<=before || !mesh_play(mut g,patch,ox,oy,x,y) {return 12}
+    let times:Vec<u64>=[];let bytes=0u64
+    try {
+        let l=std.sys.Net.listen(std.sys.SocketAddr.localhost((39300+index).to_u16()),std.sys.ListenOptions{backlog:2})?;defer std.sys.Net.close_quiet(move l)
+        // Deterministic three-pair schedule; no relay or coordinator data.
+        for j in 0..3 {
+            let pair=[(0u64,1u64),(1u64,2u64),(0u64,2u64)][j]
+            if pair.0==index {
+                let fd=std.sys.Net.accept(l)?;defer std.sys.Net.close_quiet(move fd)
+                let start=std.perf.now_ns();let .Some(n)=mesh_contact(mut g,fd,0,index,200+j,seed) else {return 13}
+                times.push(std.perf.now_ns()-start);bytes+=n
+            }else if pair.1==index {
+                let .Some(fd)=mesh_dial((39300+pair.0).to_u16()) else {return 14};defer std.sys.Net.close_quiet(move fd)
+                let start=std.perf.now_ns();let .Some(n)=mesh_contact(mut g,fd,1,index,200+j,seed) else {return 15}
+                times.push(std.perf.now_ns()-start);bytes+=n
+            }
+        }
+    } catch {std.sys.IoError{..}=>return 16}
+    let .Some(s)=g.construction else {return 17}
+    if s.members.len()!=3 || s.events.len()!=3 || s.claims.len()!=3 || s.active.len()!=3 || s.tokens.len()!=3 || s.contacts.len()!=2 || s.remote_bodies.len()!=2 ||
+       g.remote_peer.is_none() || g.discovered_peers.len()!=1 || g.stock[8]!=0 {return 18}
+    let digest=vloodx.chunks.construction_digest(s.overlay);let scope_id=s.scope_id.clone()
+    for c in s.contacts {if c.body.chat!="HELLO MESH 0" && c.body.chat!="HELLO MESH 1" && c.body.chat!="HELLO MESH 2" {return 19}}
+    let .Some(remote)=g.remote_peer else {return 20}
+    g.yaw=std.f64.atan2(remote.y-g.wild.body.y,remote.x-g.wild.body.x);g.pitch=-0.12
+    let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+    if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"mesh-game-$index.ppm") {return 21}
+    let with_peers=pixels.clone();let other=g.discovered_peers.clone();g.remote_peer=.None;g.discovered_peers=[]
+    if !draw(mut g,mut words,mut pixels) {return 22}
+    let count=0u64;for i in 0..pixels.len() {if pixels[i]!=with_peers[i] {count+=1}}
+    if count<20 {return 23};g.remote_peer=.Some(remote);g.discovered_peers=move other
+    let save="$home/local.db"
+    if !construction_store(mut g,save) {return 24}
+    let .Some(restored)=construction_load(save,seed,4000000000) else {return 25}
+    let .Some(rs)=restored.construction else {return 26}
+    if rs.members.len()!=3 || rs.events.len()!=3 || rs.active.len()!=1 || rs.contacts.len()!=2 || vloodx.chunks.construction_digest(rs.overlay)!=digest ||
+       restored.remote_peer.is_some() || restored.discovered_peers.len()!=0 {return 27}
+    if !construction_presence(mut g,vloodx.chunks.construction_lease_sign(seed,scope_id,1,2,2),2000000000) || !construction_expire(mut g,3000000300) {return 28}
+    let .Some(expired)=g.construction else {return 29}
+    if expired.active.len()!=1 || g.remote_peer.is_some() || g.discovered_peers.len()!=0 {return 30}
+    std.sys.Stdio.write_out("${std.json.encode(MeshGameReceipt{index,clients:3,members:3,events:3,claims:3,active:3,contacts:2,chat_lines:2,stock:0,digest,local_durable:true,remote_bodies:2,restart_local_active:1,expired_remote_bodies:0,avatar_pixels:count,direct_links:2,bytes,exchange_ns:move times,tick_count:g.tick,ordinary_movement:true})}\n") ?? ()
+    0
+}
+pub fn main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env} {provide {std.tasks.PoolTasks} {mesh_main()}}

@@ -2,6 +2,8 @@ namespace isles
 
 // Opt-in native construction occupancy preview. No normal save or multiplayer
 // pairing enters this mode; persistence/network admission remain gated.
+priv const CONSTRUCTION_MEMBERS:u64=16
+priv struct ConstructionPeerPose {key:str,body:vloodx.chunks.SeededPlayerState}
 priv struct GameConstruction {
     seed:[u8;32],key:str,world:str,pack:str,scope_id:str,address:vloodx.chunks.EarthRegionAddress,ox:u64,oy:u64,
     members:Vec<str>,lease_events:Vec<vloodx.chunks.ConstructionLeaseEvent>,
@@ -9,7 +11,7 @@ priv struct GameConstruction {
     pending:Option<vloodx.chunks.EarthTransfer>=.None,
     claims:Vec<vloodx.chunks.ConstructionClaim>=[],leases:Vec<vloodx.chunks.ConstructionLease>,
     overlay:vloodx.chunks.ConstructionOverlay,active:Vec<vloodx.chunks.ConstructionActive>=[],
-    now:u64,claim_seq:u64=0,contacts:Vec<ConstructionContact>=[],contact_round:u64=0
+    now:u64,claim_seq:u64=0,contacts:Vec<ConstructionContact>=[],remote_bodies:Vec<ConstructionPeerPose>=[]
 }
 priv fn construction_begin(mut g:Game,seed:[u8;32],a:vloodx.chunks.EarthRegionAddress,now:u64)->bool {
     if g.construction.is_some() || g.peer_local.is_some() || g.companion.is_some() || g.life.weather!=0 ||
@@ -30,18 +32,31 @@ priv fn construction_begin(mut g:Game,seed:[u8;32],a:vloodx.chunks.EarthRegionAd
 priv fn construction_refresh(mut s:GameConstruction,now:u64) {
     s.now=now;s.active=vloodx.chunks.construction_active(s.overlay,s.leases,now)
 }
+// Rebuild presentation from locally fresh verified leases, not from the
+// persistent roster. The normal peer renderer receives at most 15 bodies.
+priv fn construction_update_peers(mut g:Game,s:GameConstruction) {
+    g.remote_peer=.None;g.discovered_peers=[]
+    for peer in s.remote_bodies {
+        if !vloodx.chunks.construction_actor_active(s.leases,peer.key,s.now) {continue}
+        if g.remote_peer.is_none() {g.remote_peer=.Some(peer.body)}else{g.discovered_peers.push(peer.body)}
+    }
+}
 priv fn construction_presence(mut g:Game,e:vloodx.chunks.ConstructionLeaseEvent,now:u64)->bool {
     let .Some(s)=move g.construction else {g.construction=.None;return false}
+    g.construction=.None
     let candidate=s.leases.clone()
     let changed=vloodx.chunks.construction_lease_apply(mut candidate,e,s.scope_id,now)
     if changed {
         let active=vloodx.chunks.construction_active(s.overlay,candidate,now)
         let clear=true
         for block in active {
-            if body_cell_overlap(g.wild.body,(s.ox+block.cell.x).to_i64(),(s.oy+block.cell.y).to_i64(),block.cell.z.to_i64()) {clear=false;break}
+            let x=(s.ox+block.cell.x).to_i64();let y=(s.oy+block.cell.y).to_i64();let z=block.cell.z.to_i64()
+            if body_cell_overlap(g.wild.body,x,y,z) {clear=false;break}
+            for peer in s.remote_bodies {if vloodx.chunks.construction_actor_active(candidate,peer.key,now) && body_cell_overlap(peer.body,x,y,z) {clear=false;break}}
+            if !clear {break}
         }
         if !clear {g.construction=.Some(move s);return false}
-        s.leases=move candidate;s.lease_events.push(e.clone());construction_refresh(mut s,now)
+        s.leases=move candidate;s.lease_events.push(e.clone());construction_refresh(mut s,now);construction_update_peers(mut g,s)
     }
     g.construction=.Some(move s);changed
 }
@@ -75,6 +90,10 @@ priv fn construction_mine(mut g:Game,mut s:GameConstruction)->bool {
     if cell.id!=h.id || cell.heat_mj!=0 || cell.moisture_mg!=0 || above.material!=0 ||
        vloodx.chunks.seeded_session_depression(g.wild.session,h.x,h.y,h.z)!=0.0 ||
        vloodx.chunks.seeded_metric_water_count(g.wild.session,h.id)>0 {return false}
+    for peer in s.remote_bodies {
+        let p=peer.body;let x=h.x.to_f64()*0.5;let y=h.y.to_f64()*0.5;let top=(h.z+1).to_f64()*0.5
+        if vloodx.chunks.construction_actor_active(s.leases,peer.key,s.now) && p.x-0.28<x+0.5 && p.x+0.28>x && p.y-0.28<y+0.5 && p.y+0.28>y && p.z>=top-0.02 && p.z<=top+0.02 {return false}
+    }
     let seq=1u64;for e in s.events {if e.body.actor==s.key {seq+=1}}
     let event=vloodx.chunks.EarthTransfer{actor:0,seq,kind:1,x:h.x-s.ox,y:h.y-s.oy,z:h.z,id:h.id,material:h.material}
     if !physical_edit(mut g,false) || !g.harvested {return false}
@@ -117,7 +136,9 @@ priv fn construction_place(mut g:Game,mut s:GameConstruction)->bool {
     let z=h.z+1
     let .Some(target)=vloodx.chunks.seeded_session_get(g.wild.session,h.x,h.y,z) else {return false}
     if target.material!=0 || body_cell_overlap(g.wild.body,h.x.to_i64(),h.y.to_i64(),z.to_i64()) {return false}
-    if g.remote_peer is .Some(p) {if body_cell_overlap(p,h.x.to_i64(),h.y.to_i64(),z.to_i64()) {return false}}
+    for peer in s.remote_bodies {
+        if vloodx.chunks.construction_actor_active(s.leases,peer.key,s.now) && body_cell_overlap(peer.body,h.x.to_i64(),h.y.to_i64(),z.to_i64()) {return false}
+    }
     let m=material(g.slot).to_u8();let token=0u64
     for held in s.tokens {
         if held.owner==s.key && held.material==m && !vloodx.chunks.construction_spent(s.overlay,held.id) {token=held.id;break}
@@ -157,6 +178,11 @@ priv fn construction_walk(mut g:Game,dx:f64,dy:f64,jump:bool,sprint:bool,dive:bo
         if construction_cell_overlap(s,next) {
             g.wild.body.vx=0.0;g.wild.body.vy=0.0;g.wild.body.vz=0.0
             return true
+        }
+    }
+    for peer in s.remote_bodies {
+        if vloodx.chunks.construction_actor_active(s.leases,peer.key,s.now) && companion_overlap(next,peer.body) {
+            g.wild.body.vx=0.0;g.wild.body.vy=0.0;g.wild.body.vz=0.0;return true
         }
     }
     g.wild.body=next;true
@@ -237,13 +263,16 @@ priv fn construction_receive(mut g:Game,c:ConstructionContact,sender:str,nonce:s
 }
 priv fn construction_receive_inner(mut g:Game,mut s:GameConstruction,c:ConstructionContact,sender:str,nonce:str,round:u64,now:u64)->bool {
     let b=c.body
-    if s.pending.is_some() || round<=s.contact_round || s.contacts.len()>=256 || b.domain!="tidefall-construction-direct-v1" || b.world!=s.world || b.pack!=s.pack ||
+    if s.pending.is_some() || round==0 || s.contacts.len()>=256 || b.domain!="tidefall-construction-direct-v1" || b.world!=s.world || b.pack!=s.pack ||
        b.address!=s.address || b.sender!=sender || b.sender==s.key || b.recipient!=s.key || b.nonce!=nonce || b.round!=round ||
        b.events.len()>64 || b.claims.len()>64 || b.leases.len()>64 || std.bytes.of_str(b.chat).len()>160 ||
        !vloodx.chunks.actor_verify_signature(sender,std.json.encode(b),c.signature) {return false}
+    for old in s.contacts {
+        if old.body.sender==sender && old.body.nonce==nonce && old.body.round==round {return false}
+    }
     let members=s.members.clone();let found=false
     for k in members {if k==sender {found=true;break}}
-    if !found {if members.len()>=2 {return false};members.push(sender.clone())}
+    if !found {if members.len()>=CONSTRUCTION_MEMBERS {return false};members.push(sender.clone())}
     let events=s.events.clone()
     for e in b.events {if e.body.actor!=sender {return false};events.push(e.clone())}
     let .Some(grid)=vloodx.chunks.seeded_earth_grid(g.wild.session) else {return false}
@@ -268,17 +297,23 @@ priv fn construction_receive_inner(mut g:Game,mut s:GameConstruction,c:Construct
     let remote=b.pose;remote.x+=s.ox.to_f64()*0.5;remote.y+=s.oy.to_f64()*0.5
     if !std.f64.is_finite(remote.x) || !std.f64.is_finite(remote.y) || !std.f64.is_finite(remote.z) ||
        b.pose.x<0.0 || b.pose.x>=16.0 || b.pose.y<0.0 || b.pose.y>=16.0 || b.pose.z<0.0 || b.pose.z>=32.0 {return false}
-    for block in active {
-        let x=(s.ox+block.cell.x).to_i64();let y=(s.oy+block.cell.y).to_i64();let z=block.cell.z.to_i64()
-        if body_cell_overlap(g.wild.body,x,y,z) || body_cell_overlap(remote,x,y,z) {return false}
+    let peers=s.remote_bodies.clone();let replaced=false
+    for i in 0..peers.len() {if peers[i].key==sender {peers[i]=ConstructionPeerPose{key:sender.clone(),body:remote};replaced=true;break}}
+    if !replaced {if peers.len()>=CONSTRUCTION_MEMBERS-1 {return false};peers.push(ConstructionPeerPose{key:sender.clone(),body:remote})}
+    let players:Vec<vloodx.chunks.SeededPlayerState>=[g.wild.body]
+    for p in peers {if vloodx.chunks.construction_actor_active(leases,p.key,now) {players.push(p.body)}}
+    for i in 0..players.len() {
+        for j in 0..i {if companion_overlap(players[i],players[j]) {return false}}
+        for block in active {
+            if body_cell_overlap(players[i],(s.ox+block.cell.x).to_i64(),(s.oy+block.cell.y).to_i64(),block.cell.z.to_i64()) {return false}
+        }
     }
-    if companion_overlap(g.wild.body,remote) {return false}
     let next:[u32;14]=[0;14]
     for token in trial.held {if token.owner==s.key && !vloodx.chunks.construction_spent(overlay,token.id) {next[token.material.to_u64()]+=1}}
     if !valid_stock(next,MERGED_BAG_LIMIT) {return false}
-    if !vloodx.chunks.actor_trial_commit(mut g.wild.session,s.address,s.world,s.pack,members.view_of(),s.events.view_of(),trial.events.view_of(),[g.wild.body,remote]) {return false}
-    s.members=move members;s.events=trial.events.clone();s.tokens=trial.held.clone();s.claims=move claims;s.overlay=move overlay;s.leases=move leases;s.lease_events=move journal;s.active=move active;s.now=now;s.contacts.push(c.clone());s.contact_round=round
-    g.stock=next;g.remote_peer=.Some(remote)
+    if !vloodx.chunks.actor_trial_commit(mut g.wild.session,s.address,s.world,s.pack,members.view_of(),s.events.view_of(),trial.events.view_of(),players.view_of()) {return false}
+    s.members=move members;s.events=trial.events.clone();s.tokens=trial.held.clone();s.claims=move claims;s.overlay=move overlay;s.leases=move leases;s.lease_events=move journal;s.active=move active;s.now=now;s.contacts.push(c.clone());s.remote_bodies=move peers
+    g.stock=next;construction_update_peers(mut g,s)
     if b.chat!="" {notify(mut g,b.chat)}
     true
 }
@@ -331,7 +366,7 @@ priv fn construction_load(path:str,seed:[u8;32],now:u64)->Option<Game> needs {st
     if std.bytes.of_str(raw).len()>134217728 {return .None}
     let .Ok(d)=try std.json.decode<ConstructionDisk>(raw) else {return .None}
     let b=d.body;let key=std.enc.hex_32(std.crypto.ed25519_public(seed))
-    if b.version!=1 || b.key!=key || b.world!="tidefall-earth-construction-preview-v1" || b.members.len()==0 || b.members.len()>2 ||
+    if b.version!=1 || b.key!=key || b.world!="tidefall-earth-construction-preview-v1" || b.members.len()==0 || b.members.len()>CONSTRUCTION_MEMBERS ||
        b.events.len()>256 || b.claims.len()>256 || b.leases.len()>256 || b.contacts.len()>256 || now<3000000001 ||
        !vloodx.chunks.actor_verify_signature(key,std.json.encode(b),d.signature) {return .None}
     for c in b.contacts {
@@ -371,4 +406,12 @@ priv fn construction_load(path:str,seed:[u8;32],now:u64)->Option<Game> needs {st
     g.construction=.Some(GameConstruction{seed,key,world:b.world.clone(),pack:b.pack.clone(),scope_id,address:b.address,ox,oy,members:b.members.clone(),
         lease_events:move journal,events:trial.events.clone(),tokens:trial.held.clone(),claims:b.claims.clone(),leases:move leases,overlay:move o,active:move active,now,claim_seq,contacts:b.contacts.clone()})
     .Some(move g)
+}
+
+priv fn construction_expire(mut g:Game,now:u64)->bool {
+    let .Some(s)=move g.construction else {g.construction=.None;return false}
+    g.construction=.None
+    if now<s.now {g.construction=.Some(move s);return false}
+    construction_refresh(mut s,now);construction_update_peers(mut g,s)
+    g.construction=.Some(move s);true
 }
