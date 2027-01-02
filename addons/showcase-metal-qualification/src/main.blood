@@ -1,0 +1,296 @@
+namespace showcase_metal
+@derive(Copy)
+@repr(transparent)
+priv struct Handle {priv raw:u64}
+@derive(Copy)
+@repr(C)
+priv struct Size {width:u64,height:u64,depth:u64}
+priv extern service Metal {
+    fn device()->Option<Handle>="MTLCreateSystemDefaultDevice"
+    fn pool()->Handle="objc_autoreleasePoolPush"
+    fn drain(pool:Handle)="objc_autoreleasePoolPop"
+    @objc_class("NSString") fn strings()->Handle
+    @objc_class("MTLCompileOptions") fn options()->Handle
+    @objc("alloc") fn alloc(h:Handle)->Handle
+    @objc("init") fn init(h:Handle)->Option<Handle>
+    @objc("initWithBytes:length:encoding:") fn string(h:Handle,@ptr data:[u8],len:u64,encoding:u64)->Option<Handle>
+    @objc("setFastMathEnabled:") fn fast_math(h:Handle,value:u8)
+    @objc("newLibraryWithSource:options:error:") fn library(d:Handle,source:Handle,options:Handle,error:Option<Handle>)->Option<Handle>
+    @objc("newFunctionWithName:") fn function(l:Handle,name:Handle)->Option<Handle>
+    @objc("newComputePipelineStateWithFunction:error:") fn pipeline(d:Handle,f:Handle,error:Option<Handle>)->Option<Handle>
+    @objc("newCommandQueue") fn queue(d:Handle)->Option<Handle>
+    @objc("release") fn release(h:Handle)
+    @objc("maxBufferLength") fn max_length(d:Handle)->u64
+    @objc("newBufferWithBytes:length:options:") fn upload(d:Handle,@ptr bytes:[u8],len:u64,flags:u64)->Option<Handle>
+    @objc("newBufferWithLength:options:") fn buffer(d:Handle,len:u64,flags:u64)->Option<Handle>
+    @objc("length") fn length(b:Handle)->u64
+    @objc("contents") fn contents(b:Handle)->Option<Handle>
+    @objc("commandBuffer") fn command(q:Handle)->Option<Handle>
+    @objc("computeCommandEncoder") fn encoder(c:Handle)->Option<Handle>
+    @objc("setComputePipelineState:") fn bind_pipeline(e:Handle,p:Handle)
+    @objc("setBuffer:offset:atIndex:") fn bind(e:Handle,b:Handle,offset:u64,index:u64)
+    @objc("maxTotalThreadsPerThreadgroup") fn threads(p:Handle)->u64
+    @objc("dispatchThreadgroups:threadsPerThreadgroup:") fn dispatch(e:Handle,move groups:Size,move threads:Size)
+    @objc("endEncoding") fn finish(e:Handle)
+    @objc("commit") fn commit(c:Handle)
+    @objc("waitUntilCompleted") fn wait(c:Handle)
+    @objc("status") fn status(c:Handle)->u64
+    @objc("GPUStartTime") fn start(c:Handle)->f64
+    @objc("GPUEndTime") fn end(c:Handle)->f64
+    fn read(@ptr mut out:[u8],source:Handle,len:u64)->Handle="memcpy"
+    fn compare(@ptr source:[u8],destination:Handle,len:u64)->i32="memcmp"
+}
+priv const CELL_BYTES:u64=86507520
+priv const BRICK_BYTES:u64=675840
+priv const RAY_BYTES:u64=32
+priv const HIT_BYTES:u64=32
+priv const MAX_RAYS:u64=2073600
+
+priv struct Geometry {cells:Handle,bricks:Handle,materials:Handle}
+priv fn ns(s:str)->Option<Handle> needs {Metal} {
+    let b=std.bytes.of_str(s)
+    if b.len()==0 || b.len()>65536 {return .None}
+    Metal.string(Metal.alloc(Metal.strings()),b,b.len(),4)
+}
+priv fn upload_exact(device:Handle,data:[u8])->Option<Handle> needs {Metal} {
+    if data.len()==0 || data.len()>CELL_BYTES || data.len()>Metal.max_length(device) {return .None}
+    let .Some(b)=Metal.upload(device,data,data.len(),0) else {return .None}
+    if Metal.length(b)!=data.len() {Metal.release(b);return .None}
+    let .Some(contents)=Metal.contents(b) else {Metal.release(b);return .None}
+    if Metal.compare(data,contents,data.len())!=0 {Metal.release(b);return .None}
+    .Some(b)
+}
+priv fn geometry(device:Handle,d:vloodx.chunks.ShowcaseDistrict)->Option<Geometry> needs {Metal} {
+    let cells=Vec.filled(CELL_BYTES,0u8);let bricks=Vec.filled(BRICK_BYTES,0u8)
+    if !vloodx.chunks.showcase_qualification_export(d,mut cells,mut bricks) {return .None}
+    let lut=Vec.filled(256,0u8)
+    for i in 0..256 {lut[i]=vloodx.chunks.showcase_optic(i.to_u8()).material}
+    let .Some(cb)=upload_exact(device,cells) else {return .None}
+    let .Some(bb)=upload_exact(device,bricks) else {Metal.release(cb);return .None}
+    let .Some(mb)=upload_exact(device,lut) else {Metal.release(bb);Metal.release(cb);return .None}
+    .Some(Geometry{cells:cb,bricks:bb,materials:mb})
+}
+priv fn load32(b:[u8],i:u64)->u32 {
+    b[i].to_u32()|(b[i+1].to_u32()<<8)|(b[i+2].to_u32()<<16)|(b[i+3].to_u32()<<24)
+}
+priv fn put32(mut b:[u8],i:u64,n:u32) {for j in 0..4 {b[i+j]=((n>>(j*8).to_u32())&255).to_u8()}}
+priv fn ray_value(b:[u8],i:u64)->f64 {std.f32.from_bits(load32(b,i)).to_f64()}
+priv fn fixed_rays()->std.bytes.Bytes {
+    let b=std.bytes.Bytes.with_capacity(12*RAY_BYTES)
+    // Representable axis-aligned or rational rays: inside, street, outside,
+    // entry from both x faces, top, miss, diagonal and a bounded segment.
+    for ray in [
+        [0.25f64,0.25,0.25,1.0,0.0,0.0,0.0,480.0],
+        [10.25,69.25,10.0,0.0,0.0,-1.0,0.0,480.0],
+        [10.25,69.25,10.0,0.0,0.0,1.0,0.0,480.0],
+        [-1.0,69.25,0.25,1.0,0.0,0.0,0.0,480.0],
+        [385.0,69.25,0.25,-1.0,0.0,0.0,0.0,480.0],
+        [-1.0,69.25,10.0,0.0,0.0,-1.0,0.0,480.0],
+        [10.25,69.25,180.0,0.0,0.0,-1.0,0.0,480.0],
+        [10.25,161.0,0.25,0.0,-1.0,0.0,0.0,480.0],
+        [10.25,-1.0,0.25,0.0,1.0,0.0,0.0,480.0],
+        [10.25,69.25,10.0,1.0,0.0,-1.0,0.0,80.0],
+        [10.25,69.25,10.0,0.0,0.0,-1.0,0.0,1.0],
+        [10.25,69.25,10.0,0.0,0.0,-1.0,0.5,480.0]
+    ] {
+        for f in ray {b.push_u32_le(std.f32.to_bits(f.to_f32()))}
+    }
+    move b
+}
+// The same exact native DDA drives both the independent full oracle and
+// the flagged-ray repair. Ray index and output offsets come only from
+// bounded, fixed-stride buffers allocated below.
+priv fn cpu_hit_record(d:vloodx.chunks.ShowcaseDistrict,rays:[u8],i:u64,mut output:[u8],j:u64) {
+    let o=[ray_value(rays,i),ray_value(rays,i+4),ray_value(rays,i+8)]
+    let q=[ray_value(rays,i+12),ray_value(rays,i+16),ray_value(rays,i+20)]
+    let h=vloodx.chunks.showcase_trace(d,o,q,ray_value(rays,i+24),ray_value(rays,i+28))
+    let m=if h.code==0 {0u8}else{vloodx.chunks.showcase_optic(h.code).material}
+    let words=[h.code.to_u32(),m.to_u32(),h.axis.to_u32(),h.x.to_u32(),h.y.to_u32(),h.z.to_u32(),std.f32.to_bits(h.t.to_f32()),0u32]
+    for w in 0..8 {put32(mut output,j+w*4,words[w])}
+}
+priv fn cpu_hits(d:vloodx.chunks.ShowcaseDistrict,rays:[u8],mut output:[u8])->bool needs {std.tasks.Tasks} {
+    if rays.len()==0 || rays.len()%RAY_BYTES!=0 || rays.len()/RAY_BYTES>MAX_RAYS || output.len()!=rays.len() {return false}
+    std.tasks.par_for_chunks_mut(mut output,256*HIT_BYTES,|part,mut strip|{
+        for k in 0..strip.len()/HIT_BYTES {cpu_hit_record(d,rays,(part*256+k)*RAY_BYTES,mut strip,k*HIT_BYTES)}
+    })
+    true
+}
+priv fn repair_flags(d:vloodx.chunks.ShowcaseDistrict,rays:[u8],mut gpu:[u8])->bool needs {std.tasks.Tasks} {
+    if rays.len()==0 || rays.len()%RAY_BYTES!=0 || rays.len()/RAY_BYTES>MAX_RAYS || gpu.len()!=rays.len() {return false}
+    // Output from the completed GPU dispatch is read-only except here. Only
+    // the GPU's own independently generated ambiguity flag can trigger a
+    // repair, never a comparison against the full reference frame.
+    std.tasks.par_for_chunks_mut(mut gpu,256*HIT_BYTES,|part,mut strip|{
+        for k in 0..strip.len()/HIT_BYTES {
+            let at=k*HIT_BYTES
+            if load32(strip,at+28)!=0 {cpu_hit_record(d,rays,(part*256+k)*RAY_BYTES,mut strip,at)}
+        }
+    })
+    true
+}
+@derive(Copy)
+priv struct Timing {wall_ns:u64,gpu_ns:u64}
+priv fn run_gpu(queue:Handle,pipe:Handle,g:Geometry,rays:Handle,params:Handle,out:Handle,count:u64)->Option<Timing> needs {Metal} {
+    if count<1 || count>MAX_RAYS || Metal.length(rays)!=count*RAY_BYTES || Metal.length(out)!=count*HIT_BYTES || Metal.length(params)!=16 {return .None}
+    let pool=Metal.pool();defer Metal.drain(pool)
+    let start=std.perf.now_ns()
+    let .Some(command)=Metal.command(queue) else {return .None}
+    let .Some(enc)=Metal.encoder(command) else {return .None}
+    Metal.bind_pipeline(enc,pipe)
+    for i in 0..6 {Metal.bind(enc,[g.cells,g.bricks,rays,g.materials,params,out][i],0,i)}
+    let group=std.num.min(64u64,Metal.threads(pipe))
+    if group==0 {Metal.finish(enc);return .None}
+    Metal.dispatch(enc,Size{width:(count+group-1)/group,height:1,depth:1},Size{width:group,height:1,depth:1})
+    Metal.finish(enc);Metal.commit(command);Metal.wait(command)
+    let wall=std.perf.now_ns()-start
+    if Metal.status(command)!=4 {return .None}
+    let gpu=(Metal.end(command)-Metal.start(command))*1000000000.0
+    if !std.f64.is_finite(gpu) || gpu<=0.0 {return .None}
+    .Some(Timing{wall_ns:wall,gpu_ns:gpu.to_u64()})
+}
+priv fn measure(device:Handle,queue:Handle,pipe:Handle,g:Geometry,d:vloodx.chunks.ShowcaseDistrict,rays:[u8],name:str,exact:bool)->u8 needs {Metal,std.tasks.Tasks,std.sys.Stdio} {
+    let count=rays.len()/RAY_BYTES
+    if count==0 || count>MAX_RAYS || count*RAY_BYTES!=rays.len() {return 10}
+    let started=std.perf.now_ns()
+    let .Some(rb)=upload_exact(device,rays) else {return 11}
+    defer Metal.release(rb)
+    let sizes=std.bytes.Bytes.with_capacity(16)
+    for n in [d.width.to_u32(),d.depth.to_u32(),d.height.to_u32(),count.to_u32()] {sizes.push_u32_le(n)}
+    let .Some(pb)=upload_exact(device,sizes.view_of()) else {return 12}
+    defer Metal.release(pb)
+    if count*HIT_BYTES>Metal.max_length(device) {return 13}
+    let .Some(out)=Metal.buffer(device,count*HIT_BYTES,0) else {return 14}
+    defer Metal.release(out)
+    let upload_ns=std.perf.now_ns()-started
+    let rounds=if exact {2u64}else{4u64}
+    let last_wall=0u64;let last_gpu=0u64
+    for round in 0..rounds {
+        let .Some(t)=run_gpu(queue,pipe,g,rb,pb,out,count) else {return 15}
+        last_wall=t.wall_ns;last_gpu=t.gpu_ns
+        std.sys.Stdio.write_out("METAL name=$name round=$round rays=$count ray_upload_ns=$upload_ns wall_ns=${t.wall_ns} gpu_ns=${t.gpu_ns}\n") ?? ()
+    }
+    let gpu=Vec.filled(count*HIT_BYTES,0u8)
+    let .Some(contents)=Metal.contents(out) else {return 16}
+    let started=std.perf.now_ns()
+    let _=Metal.read(mut gpu,contents,count*HIT_BYTES)
+    let read_ns=std.perf.now_ns()-started
+    let cpu=Vec.filled(count*HIT_BYTES,0u8)
+    let started=std.perf.now_ns()
+    if !cpu_hits(d,rays,mut cpu) {return 17}
+    let cpu_ns=std.perf.now_ns()-started
+    let geom_mismatch=0u64;let depth_mismatch=0u64;let depth_bits_mismatch=0u64;let max_depth=0.0;let visible=0u64
+    let occupancy_mismatch=0u64;let code_mismatch=0u64;let material_mismatch=0u64;let axis_mismatch=0u64;let cell_mismatch=0u64;let near_boundary_ties=0u64
+    let flagged=0u64;let flag_planes=0u64;let flag_floor=0u64;let flag_clip=0u64;let flag_progress=0u64
+    let unflagged_geometry_mismatch=0u64;let unflagged_depth_mismatch=0u64;let flag_invalid=0u64
+    for i in 0..count {
+        let at=i*HIT_BYTES
+        let flags=load32(gpu,at+28)
+        if flags!=0 {flagged+=1}
+        if flags&1!=0 {flag_planes+=1};if flags&2!=0 {flag_floor+=1};if flags&4!=0 {flag_clip+=1};if flags&8!=0 {flag_progress+=1}
+        if flags>15 {flag_invalid+=1}
+        let ch=load32(cpu,at);let gh=load32(gpu,at)
+        let code_ok=ch==gh
+        let material_ok=load32(cpu,at+4)==load32(gpu,at+4)
+        let axis_ok=load32(cpu,at+8)==load32(gpu,at+8)
+        let cell_ok=load32(cpu,at+12)==load32(gpu,at+12) && load32(cpu,at+16)==load32(gpu,at+16) && load32(cpu,at+20)==load32(gpu,at+20)
+        let geometry_ok=code_ok && material_ok && axis_ok && cell_ok
+        if (ch==0)!=(gh==0) {occupancy_mismatch+=1}
+        if !code_ok {code_mismatch+=1}
+        if !material_ok {material_mismatch+=1}
+        if !axis_ok {axis_mismatch+=1}
+        if !cell_ok {cell_mismatch+=1}
+        if !geometry_ok {geom_mismatch+=1;if flags==0 {unflagged_geometry_mismatch+=1}}
+        let a=std.f32.from_bits(load32(cpu,at+24)).to_f64()
+        let b=std.f32.from_bits(load32(gpu,at+24)).to_f64()
+        // Diagnostic only (never relaxes acceptance): near-simultaneous
+        // crossing of two cell planes at the CPU hit. Since t is stored in
+        // f32, use 2e-4 cell units only to label a candidate tie.
+        if !geometry_ok && ch!=0 {
+            let planes=0u64;let ri=i*RAY_BYTES
+            for ax in 0..3 {
+                let p=2.0*(ray_value(rays,ri+ax*4)+ray_value(rays,ri+12+ax*4)*a)
+                if ray_value(rays,ri+12+ax*4)!=0.0 && std.f64.abs(p-p.round())<=0.0002 {planes+=1}
+            }
+            if planes>=2 {near_boundary_ties+=1}
+        }
+        let err=std.f64.abs(a-b)
+        if !std.f64.is_finite(b) || err>0.001 {depth_mismatch+=1;if flags==0 {unflagged_depth_mismatch+=1}}
+        if load32(cpu,at+24)!=load32(gpu,at+24) {depth_bits_mismatch+=1}
+        if std.f64.is_finite(err) {max_depth=std.num.max(max_depth,err)}
+        if load32(cpu,at)!=0 {visible+=1}
+    }
+    std.sys.Stdio.write_out("QUALIFY_RAW name=$name rays=$count visible=$visible flagged=$flagged flagged_fraction=${flagged.to_f64()/count.to_f64()} flag_planes=$flag_planes flag_floor=$flag_floor flag_clip=$flag_clip flag_progress=$flag_progress invalid_flags=$flag_invalid unflagged_geometry_mismatch=$unflagged_geometry_mismatch unflagged_depth_mismatch=$unflagged_depth_mismatch geometry_mismatch=$geom_mismatch occupancy_mismatch=$occupancy_mismatch code_mismatch=$code_mismatch material_mismatch=$material_mismatch axis_mismatch=$axis_mismatch cell_mismatch=$cell_mismatch near_boundary_ties=$near_boundary_ties depth_mismatch=$depth_mismatch depth_bits_mismatch=$depth_bits_mismatch max_t_error=$max_depth cpu_trace_pack_ns=$cpu_ns cpu_workers=${std.tasks.Tasks.width()} readback_ns=$read_ns\n") ?? ()
+    // The fixed fixture remains strictly GPU-only bit-exact. For FHD, the
+    // ambiguity mask must catch every required discrepancy. No waivers:
+    // all repaired and unmodified records must match the independent oracle.
+    if visible==0 || flag_invalid!=0 || (exact && (geom_mismatch!=0 || depth_mismatch!=0 || depth_bits_mismatch!=0)) {return 18}
+    let started=std.perf.now_ns()
+    if !repair_flags(d,rays,mut gpu) {return 21}
+    let fallback_ns=std.perf.now_ns()-started
+    let hybrid_geometry=0u64;let hybrid_depth=0u64;let hybrid_bits=0u64;let max_hybrid_t=0.0;let remaining_flags=0u64
+    for i in 0..count {
+        let at=i*HIT_BYTES
+        let equal=true
+        for w in 0..6 {if load32(cpu,at+w*4)!=load32(gpu,at+w*4) {equal=false}}
+        if !equal {hybrid_geometry+=1}
+        if load32(gpu,at+28)!=0 {remaining_flags+=1}
+        let a=std.f32.from_bits(load32(cpu,at+24)).to_f64()
+        let b=std.f32.from_bits(load32(gpu,at+24)).to_f64()
+        let err=std.f64.abs(a-b)
+        if !std.f64.is_finite(b) || err>0.001 {hybrid_depth+=1}
+        if load32(cpu,at+24)!=load32(gpu,at+24) {hybrid_bits+=1}
+        if std.f64.is_finite(err) {max_hybrid_t=std.num.max(max_hybrid_t,err)}
+    }
+    let hybrid_wall=last_wall+read_ns+fallback_ns
+    std.sys.Stdio.write_out("QUALIFY_HYBRID name=$name rays=$count repaired=$flagged remaining_flags=$remaining_flags geometry_mismatch=$hybrid_geometry depth_mismatch=$hybrid_depth depth_bits_mismatch=$hybrid_bits max_t_error=$max_hybrid_t gpu_ns=$last_gpu dispatch_wall_ns=$last_wall readback_ns=$read_ns cpu_fallback_scan_ns=$fallback_ns hybrid_trace_wall_ns=$hybrid_wall cpu_trace_pack_ns=$cpu_ns\n") ?? ()
+    if unflagged_geometry_mismatch!=0 || unflagged_depth_mismatch!=0 || hybrid_geometry!=0 || hybrid_depth!=0 || remaining_flags!=0 {return 22}
+    0
+}
+priv fn qualify(d:vloodx.chunks.ShowcaseDistrict,shader:str)->u8 needs {Metal,std.tasks.Tasks,std.sys.Stdio} {
+    let pool=Metal.pool();defer Metal.drain(pool)
+    let .Some(device)=Metal.device() else {return 3}
+    defer Metal.release(device)
+    let started=std.perf.now_ns()
+    let .Some(source)=ns(shader) else {return 4}
+    defer Metal.release(source)
+    let .Some(options)=Metal.init(Metal.alloc(Metal.options())) else {return 5}
+    defer Metal.release(options)
+    Metal.fast_math(options,0)
+    let .Some(lib)=Metal.library(device,source,options,.None) else {return 6}
+    defer Metal.release(lib)
+    let .Some(name)=ns("qualify_first_hit") else {return 7}
+    defer Metal.release(name)
+    let .Some(fn_handle)=Metal.function(lib,name) else {return 8}
+    defer Metal.release(fn_handle)
+    let .Some(pipe)=Metal.pipeline(device,fn_handle,.None) else {return 9}
+    defer Metal.release(pipe)
+    let .Some(queue)=Metal.queue(device) else {return 9}
+    defer Metal.release(queue)
+    let compile_ns=std.perf.now_ns()-started
+    let started=std.perf.now_ns()
+    let .Some(g)=geometry(device,d) else {return 19}
+    defer Metal.release(g.cells);defer Metal.release(g.bricks);defer Metal.release(g.materials)
+    let geometry_copy_upload_ns=std.perf.now_ns()-started
+    std.sys.Stdio.write_out("GEOMETRY cells=${d.width*d.depth*d.height} bricks=${BRICK_BYTES/4} prebuilt=${d.prebuilt_cells} cell_bytes=$CELL_BYTES brick_bytes=$BRICK_BYTES upload_verified=1 compile_ns=$compile_ns geometry_copy_upload_ns=$geometry_copy_upload_ns\n") ?? ()
+    let fixed=fixed_rays()
+    let result=measure(device,queue,pipe,g,d,fixed.view_of(),"fixed",true)
+    if result!=0 {return result}
+    let pitch=-0.03;let yaw=-0.015;let c=std.f64.cos(pitch)
+    let v=vloodx.voxel.PerspectiveView{width:1920,height:1080,origin_m:vloodx.contact3d.v(6.0,78.0,13.0),
+        forward:vloodx.contact3d.v(std.f64.cos(yaw)*c,std.f64.sin(yaw)*c,std.f64.sin(pitch)),up:vloodx.contact3d.v(0.0,0.0,1.0),
+        vertical_fov_deg:62.0,near_m:0.0,far_m:480.0,surface_materials:true,shadows:false}
+    let started=std.perf.now_ns()
+    let .Some(rays)=vloodx.voxel.showcase_qualification_camera(v) else {return 20}
+    std.sys.Stdio.write_out("CAMERA width=1920 height=1080 native_rays=1 fp32_wire=1 ray_prepare_ns=${std.perf.now_ns()-started}\n") ?? ()
+    measure(device,queue,pipe,g,d,rays.view_of(),"district_1080p",false)
+}
+pub fn main()->u8 needs {std.sys.Stdio,std.sys.Fs,std.sys.Env} {
+    let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
+    let shader=std.sys.Fs.read_text(std.sys.Env.var("VLOODX_METAL_SHADER") ?? "") ?? ""
+    if std.bytes.of_str(shader).len()==0 || std.bytes.of_str(shader).len()>65536 {return 1}
+    let .Some(grid)=vloodx.chunks.earth_grid_load(raw) else {return 1}
+    let started=std.perf.now_ns()
+    let .Some(d)=vloodx.chunks.showcase_new(grid,20270102) else {return 2}
+    std.sys.Stdio.write_out("DISTRICT native=1 prebuilt=1 build_ns=${std.perf.now_ns()-started} seed=20270102\n") ?? ()
+    provide {Metal,std.tasks.PoolTasks} {qualify(d,shader)}
+}
