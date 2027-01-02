@@ -191,3 +191,46 @@ frame rate or every input device.
 ![Native Tidefall title](../../../docs/screenshots/tidefall/native-menu-084.png)
 
 ![Native Tidefall inventory](../../../docs/screenshots/tidefall/native-inventory-084.png)
+
+### Companion controls and NVIDIA development model
+
+In Settings → Agents, select **NVIDIA NEMOTRON 3.5** on the last catalog page,
+then enable build plans and verify. This uses the existing NVIDIA credential
+from the OpenCode CLI's local credential store with the pinned NVIDIA
+development endpoint and model `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b`.
+The key is supplied only in the private child environment, not in the MCP
+snapshot, files shared with the model, or user-visible logs. No account is
+created and no paid fallback is used. The OpenCode 2.x standalone client is
+preferred; the older 1.x CLI adapter retains its isolated flags. Hosted
+OpenCode free-limit failures display an explicit quota message.
+
+During play, press / and ask the companion for something. A model can inspect
+its own selected material, bag and near 3×3 samples of its own camera; it does
+not receive arbitrary world coordinates, a save, a raw world handle, file or
+shell access. It can propose at most 16 ordinary control actions at a time.
+Review them and press Y to run them, or Escape to decline. Actions stop on a
+blocked operation; the player sees the completion count. The companion has
+its own pose, mining progress and bag, and ordinary game edits charge that bag.
+It uses the same native walking/swimming collision and picking, mining,
+collection, crafting and placement functions as the human. Its pose and stock
+are persisted. The visible depth-tested name marker is not a 3D humanoid mesh.
+Streaming remote regions, autonomous navigation across the whole world and
+continuous multi-turn castle construction are not part of this milestone.
+
+The original one-block player-assist path remains available for compatibility,
+but a companion action never takes a coordinate, teleports or writes raw
+terrain directly. A single approved sequence cannot silently become an
+unbounded build.
+
+Native castle QA (offline, no provider key or account required):
+
+```sh
+TIDEFALL_COMPANION_CASTLE=1 ./desktop/headless.sh /tmp/tidefall-castle-evidence
+```
+
+The fixture starts with a deliberately flat 32×32-cell site and 495 explicitly
+seeded stock blocks in the companion bag. Construction itself uses only
+ordinary controller movement/jumps, aimed native placements and inventory
+transactions. It is separate from the saved player world and does not imply
+the model built the entire castle. See [the evidence](../../../docs/evidence/tidefall-companion/README.md)
+for the real NVIDIA first-stage receipt and complete deterministic castle proof.

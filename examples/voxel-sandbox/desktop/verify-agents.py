@@ -43,3 +43,22 @@ for grant in (False, True):
     print(f"grant={grant}: init/list/inspect/place/coordinate denial/erase denial/budget PASS")
 assert run({"unexpected": "field"}, [hello]).returncode == 2
 print("malformed snapshot rejection PASS")
+
+# A companion is an actor, not a raw-world editing API.
+for grant in (False, True):
+    v = dict(selected="STONE", count=0, surface="SOIL", allow_place=grant,
+             read_receipt=str(uuid.uuid4()), plan_receipt=str(uuid.uuid4()),
+             companion_receipt=str(uuid.uuid4()), companion_selected="STONE",
+             companion_surface="SOIL", companion_stock=[0]*14,
+             companion_view=["SOIL 16DM"]*9)
+    req = [hello, ready, request(3, "companion_inspect"),
+           request(4, "companion", actions=["mine", "collect"]),
+           request(5, "companion", actions=["teleport"]),
+           request(6, "companion", actions=["mine"]*17)]
+    result = run(v, req)
+    assert result.returncode == 0
+    replies = {x.get("id"): x for x in map(json.loads, result.stdout.splitlines())}
+    assert v["read_receipt"] in json.dumps(replies[3])
+    assert (v["companion_receipt"] + "/mine/collect" in json.dumps(replies[4])) == grant
+    assert replies[5]["result"]["isError"] and replies[6]["result"]["isError"]
+    print(f"companion grant={grant}: visible sample / action approval / teleport denial / budget PASS")
