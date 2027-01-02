@@ -49,7 +49,8 @@ for grant in (False, True):
     v = dict(selected="STONE", count=0, surface="SOIL", allow_place=grant,
              read_receipt=str(uuid.uuid4()), plan_receipt=str(uuid.uuid4()),
              companion_receipt=str(uuid.uuid4()), companion_selected="STONE",
-             companion_surface="SOIL", companion_stock=[0]*14,
+             companion_surface="SOIL", companion_available=True,
+             shared_stock=[1,7]+[0]*12,
              companion_view=["SOIL 16DM"]*9)
     req = [hello, ready, request(3, "companion_inspect"),
            request(4, "companion", actions=["mine", "collect"]),
@@ -59,6 +60,24 @@ for grant in (False, True):
     assert result.returncode == 0
     replies = {x.get("id"): x for x in map(json.loads, result.stdout.splitlines())}
     assert v["read_receipt"] in json.dumps(replies[3])
+    # Both views report the same stock and selected count.
+    inspect = run(v, [hello, ready, request(8, "inspect")])
+    human = {x.get("id"): x for x in map(json.loads, inspect.stdout.splitlines())}[8]
+    def result_data(reply):
+        return reply["result"].get("structuredContent") or json.loads(reply["result"]["content"][0]["text"])
+    assert result_data(human)["stock"] == result_data(replies[3])["stock"] == v["shared_stock"]
+    assert result_data(human)["count"] == result_data(replies[3])["count"] == 7
+    assert result_data(human)["stock"][0] == result_data(replies[3])["stock"][0] == 1
     assert (v["companion_receipt"] + "/mine/collect" in json.dumps(replies[4])) == grant
     assert replies[5]["result"]["isError"] and replies[6]["result"]["isError"]
-    print(f"companion grant={grant}: visible sample / action approval / teleport denial / budget PASS")
+    print(f"companion grant={grant}: shared bag / visible sample / action approval / teleport denial / budget PASS")
+
+
+# There is no second inventory authority in the native snapshot.
+assert run(dict(v, companion_stock=[0]*14), [hello]).returncode == 2
+assert run(dict(v, shared_stock=[1,199]+[0]*12), [hello]).returncode == 2
+assert run(dict(v, shared_stock=[0]*13), [hello]).returncode == 2
+no_actor = run(dict(v, companion_available=False), [hello, ready, request(3, "companion", actions=["place"])])
+assert no_actor.returncode == 0
+assert json.loads(no_actor.stdout.splitlines()[-1])["result"]["isError"]
+print("single inventory authority / malformed shared stock / unavailable actor PASS")

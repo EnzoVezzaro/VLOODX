@@ -1491,7 +1491,7 @@ test "Agent three-block construction uses separate approved proposals and surviv
     for h in mined {assert terrain(copy.wild.session,h.x,h.y,h.z)==h.surface}
 }
 
-test "Companion controls preserve the human actor and own a separate mined bag across save reload" {
+test "Companion controls preserve human pose and update the shared bag across save reload" {
     let .Some(g)=begin() else {assert false;return}
     g.pitch= -1.51
     let p=g.wild.body
@@ -1503,26 +1503,25 @@ test "Companion controls preserve the human actor and own a separate mined bag a
     let before=vloodx.chunks.seeded_session_stats(g.wild.session).occupied
     assert companion_apply(mut g,"mine")
     assert companion_apply(mut g,"collect")
-    let .Some(mined)=g.companion else {assert false;return}
-    assert mined.stock[h.material.to_u64()]==1
-    assert g.stock==stock && g.wild.body.x==p.x && g.wild.body.y==p.y && g.wild.body.z==p.z
+    assert g.stock[h.material.to_u64()]==stock[h.material.to_u64()]+1
+    assert g.wild.body.x==p.x && g.wild.body.y==p.y && g.wild.body.z==p.z
     assert vloodx.chunks.seeded_session_stats(g.wild.session).occupied==before-1
     assert companion_apply(mut g,"place")
     let .Some(built)=g.companion else {assert false;return}
-    assert built.stock[h.material.to_u64()]==0 && g.stock==stock
+    assert g.stock==stock
     assert terrain(g.wild.session,h.x,h.y,h.z)==h.material
     assert vloodx.chunks.seeded_session_stats(g.wild.session).occupied==before
     let .Some(encoded)=encode_game(g) else {assert false;return}
     let .Some(saved)=unpack_trail(encoded) else {assert false;return}
     let .Some(actor)=saved.companion else {assert false;return}
-    assert actor.stock==built.stock && actor.body.x==built.body.x && actor.body.y==built.body.y
+    assert actor.body.x==built.body.x && actor.body.y==built.body.y
     assert saved.stock==stock && terrain(saved.wild.session,h.x,h.y,h.z)==h.material
 }
 
 test "Companion action receipts are bounded explicit player controls and require approval" {
     let .Some(g)=begin() else {assert false;return}
     let v=AgentView{selected:"STONE",count:0,surface:"SOIL",allow_place:false,read_receipt:"read",plan_receipt:"plan",
-        companion_receipt:"actions",companion_selected:"STONE",companion_surface:"SOIL",companion_stock:Vec.filled(14,0u32)}
+        companion_receipt:"actions",companion_selected:"STONE",companion_surface:"SOIL",companion_available:true,shared_stock:Vec.filled(14,0u32)}
     assert companion_tool_reply(v,"companion_inspect",[]).is_some()
     assert companion_tool_reply(v,"companion",["forward"]).is_none()
     v.allow_place=true
@@ -1551,7 +1550,7 @@ test "Companion constructs a 10 by 9 metre walkable castle using only native aim
     assert n==451 && vloodx.chunks.seeded_session_stats(g.wild.session).occupied==before+n
     let .Some(c)=g.companion else {assert false;return}
     let left=0u64
-    for m in [1u64,4,10,12,9] {left+=c.stock[m].to_u64()}
+    for m in [1u64,4,10,12,9] {left+=g.stock[m].to_u64()}
     assert 495-left==n
     let floor=g.wild.body.z
     assert castle_walk(mut g,32764.0,32766.0,false)
@@ -1568,7 +1567,7 @@ test "Companion constructs a 10 by 9 metre walkable castle using only native aim
     let .Some(saved)=encode_game(g) else {assert false;return}
     let .Some(restored)=unpack_trail(saved) else {assert false;return}
     let .Some(peer)=restored.companion else {assert false;return}
-    assert peer.stock==top.stock && peer.body.z==top.body.z
+    assert restored.stock==g.stock && peer.body.z==top.body.z
     assert vloodx.chunks.seeded_session_save(restored.wild.session)==vloodx.chunks.seeded_session_save(g.wild.session)
 }
 
@@ -1591,7 +1590,7 @@ test "Live companion movement and mining consume ordinary world ticks and approv
     assert g.companion_queue.is_none()
     let .Some(m)=castle_fixture() else {assert false;return}
     let .Some(actor)=m.companion else {assert false;return}
-    actor.pitch= -1.51;actor.stock[1]=0;m.companion=.Some(actor)
+    actor.pitch= -1.51;m.stock[1]=0;m.companion=.Some(actor)
     // Keep the human in the center of the fixture's resident window;
     // the test measures the selected material, not admission of terrain.
     m.wild.body.x=32764.0;m.wild.body.y=32767.5
@@ -1638,4 +1637,137 @@ test "Human and companion cannot pass through each other or place blocks over ei
     let .Some(cold)=encode_game(g) else {assert false;return}
     let .Some(restored)=unpack_trail(cold) else {assert false;return}
     assert restored.companion.is_some() && !companion_apply(mut restored,"forward")
+}
+
+// Exact v0.8.6 wire shape: no shared_inventory marker, a second stock
+// vector in the companion record. Used only for migration regressions.
+@derive(std.Json)
+priv struct LegacyCompanionRecord {
+    body:vloodx.chunks.SeededPlayerState
+    yaw:f64
+    pitch:f64
+    stock:Vec<u32>
+    slot:u64
+}
+@derive(std.Json)
+priv struct LegacyTrail {
+    world:str
+    pages:Vec<vloodx.chunks.RegionPage>
+    bounds:vloodx.chunks.RegionBounds
+    player:vloodx.chunks.SeededPlayerState
+    yaw:f64
+    pitch:f64
+    tick:u64
+    stock:Vec<u32>
+    slot:u64
+    companion:Option<LegacyCompanionRecord>=.None
+}
+@derive(std.Json)
+priv struct LegacyVoyage {trail:LegacyTrail,life:Life}
+priv fn test_seal(payload:str)->str {
+    std.json.encode(Seal{sum:std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload))),payload:payload.clone()})
+}
+test "Old v0.8.6 two-bag saves merge every material once and preserve over-cap stock without duplication" {
+    let .Some(g)=castle_fixture() else {assert false;return}
+    let .Some(c)=g.companion else {assert false;return}
+    let .Some(world)=vloodx.chunks.seeded_session_save(g.wild.session) else {assert false;return}
+    let human:Vec<u32>=[1,99,15,0,90,10,3,8,44,99,57,1,24,0]
+    let peer:Vec<u32>=[1,99,16,0,26,11,5,13,66,2,42,2,75,0]
+    let old=LegacyVoyage{trail:LegacyTrail{world:world.clone(),pages:[],bounds:g.wild.bounds,player:g.wild.body,
+        yaw:g.yaw,pitch:g.pitch,tick:g.tick,stock:human.clone(),slot:g.slot,
+        companion:.Some(LegacyCompanionRecord{body:c.body,yaw:c.yaw,pitch:c.pitch,stock:peer.clone(),slot:c.slot})},life:g.life.clone()}
+    let .Some(merged)=unpack_trail(test_seal(std.json.encode(old))) else {assert false;return}
+    assert merged.stock[0]==1 && merged.stock[3]==0 && merged.stock[13]==0
+    for i in 1..13 {assert merged.stock[i]==human[i]+peer[i]}
+    assert merged.stock[1]==198 && merged.stock[4]==116 && merged.stock[9]==101
+    assert vloodx.chunks.seeded_session_save(merged.wild.session)==.Some(world)
+    let .Some(new)=encode_game(merged) else {assert false;return}
+    let seal=try {std.json.decode<Seal>(new)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let wire=try {std.json.decode<Voyage>(seal.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let .Some(record)=wire.trail.companion else {assert false;return}
+    assert wire.trail.shared_inventory && record.stock.is_none()
+    let .Some(copy)=unpack_trail(new) else {assert false;return}
+    assert copy.stock==merged.stock && encode_game(copy)==.Some(new)
+    // Spending from an overflow stack works through the same game API,
+    // not a hidden reserve; other stocks remain available.
+    assert companion_apply(mut copy,"select_stone")
+    let .Some(actor)=copy.companion else {assert false;return}
+    actor.pitch= -0.85;copy.companion=.Some(actor)
+    assert companion_apply(mut copy,"place")
+    assert copy.stock[1]==197 && copy.stock[4]==116
+    // Older single-bag saves with no companion remain valid.
+    old.trail.companion=.None
+    let .Some(single)=unpack_trail(test_seal(std.json.encode(old))) else {assert false;return}
+    for i in 0..14 {assert single.stock[i]==human[i]}
+    assert single.companion.is_none()
+}
+
+test "Shared save migration rejects missing, malformed and duplicate bags without losing the original" {
+    let .Some(g)=castle_fixture() else {assert false;return}
+    let .Some(encoded)=encode_game(g) else {assert false;return}
+    let seal=try {std.json.decode<Seal>(encoded)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let wire=try {std.json.decode<Voyage>(seal.payload)?} catch {std.json.Bad{..}=>{assert false;return}}
+    let .Some(c)=wire.trail.companion else {assert false;return}
+    let record=c.clone()
+    wire.trail.shared_inventory=false
+    // A legacy companion without its bag would silently lose matter.
+    assert unpack_trail(test_seal(std.json.encode(wire))).is_none()
+    record.stock=.Some(Vec.filled(13,0u32));wire.trail.companion=.Some(record.clone())
+    assert unpack_trail(test_seal(std.json.encode(wire))).is_none()
+    let bad:Vec<u32>=Vec.filled(14,0u32);bad[1]=100
+    record.stock=.Some(bad.clone());wire.trail.companion=.Some(record.clone())
+    assert unpack_trail(test_seal(std.json.encode(wire))).is_none()
+    bad[1]=0;bad[3]=1
+    record.stock=.Some(bad.clone());wire.trail.companion=.Some(record.clone())
+    assert unpack_trail(test_seal(std.json.encode(wire))).is_none()
+    bad[3]=0;bad[0]=2
+    record.stock=.Some(bad.clone());wire.trail.companion=.Some(record.clone())
+    assert unpack_trail(test_seal(std.json.encode(wire))).is_none()
+    bad[0]=0;bad[13]=1
+    record.stock=.Some(bad.clone());wire.trail.companion=.Some(record.clone())
+    assert unpack_trail(test_seal(std.json.encode(wire))).is_none()
+    bad[13]=0;bad[1]=1
+    record.stock=.Some(bad);wire.trail.companion=.Some(record)
+    wire.trail.shared_inventory=true
+    assert unpack_trail(test_seal(std.json.encode(wire))).is_none()
+    // Excess cannot be injected directly into the new single bag.
+    wire.trail.companion=.None;wire.trail.stock[1]=199
+    assert unpack_trail(test_seal(std.json.encode(wire))).is_none()
+    assert unpack_trail(encoded).is_some()
+}
+
+test "Human and companion spend the same last block and share the quarry tool unlock" {
+    let .Some(g)=castle_fixture() else {assert false;return}
+    g.stock=[0;14];g.stock[1]=1;g.yaw=0.0;g.pitch= -0.85;g.slot=0
+    let before=vloodx.chunks.seeded_session_stats(g.wild.session).occupied
+    assert edit(mut g,true) && g.stock[1]==0
+    let .Some(c)=g.companion else {assert false;return}
+    c.pitch= -0.85;g.companion=.Some(c)
+    assert !companion_apply(mut g,"place") && g.stock[1]==0
+    assert vloodx.chunks.seeded_session_stats(g.wild.session).occupied==before+1
+    g.stock[1]=2;g.stock[12]=1
+    assert companion_apply(mut g,"craft")
+    assert g.stock[0]==1 && g.stock[1]==0 && g.stock[12]==0
+    assert !craft(mut g) && !companion_apply(mut g,"craft")
+    assert tidefall.work(1,g.stock[0])==42
+    let .Some(saved)=encode_game(g) else {assert false;return}
+    let .Some(copy)=unpack_trail(saved) else {assert false;return}
+    assert copy.stock==g.stock && copy.stock[0]==1
+}
+
+test "Shared human quarry pick shortens companion work on the actual native clock" {
+    let .Some(g)=castle_fixture() else {assert false;return}
+    g.stock=[0;14];g.stock[1]=2;g.stock[12]=1
+    assert craft(mut g) && g.stock[0]==1
+    let .Some(c)=g.companion else {assert false;return}
+    c.pitch= -0.85;g.companion=.Some(c)
+    g.wild.body.x=32764.0;g.wild.body.y=32767.5
+    let .Some(target)=vloodx.voxel.seeded_perspective_pick(g.wild.session,companion_view(c),240,135) else {assert false;return}
+    assert target.kind==1 && target.material==1
+    let keys:[bool;128]=[false;128]
+    assert companion_enqueue(mut g,["mine"])
+    for _ in 0..41 {assert tick(mut g,keys,false);assert terrain(g.wild.session,target.x,target.y,target.z)==1}
+    assert tick(mut g,keys,false)
+    assert g.tick==42 && g.companion_queue.is_none() && terrain(g.wild.session,target.x,target.y,target.z)==0
+    assert g.stock[0]==1
 }

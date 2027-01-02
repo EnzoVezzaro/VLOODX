@@ -205,14 +205,14 @@ preferred; the older 1.x CLI adapter retains its isolated flags. Hosted
 OpenCode free-limit failures display an explicit quota message.
 
 During play, press / and ask the companion for something. A model can inspect
-its own selected material, bag and near 5×5 samples plus its HUD pose/orientation of its own camera; it does
+its selected material, the **same inventory and quarry-tool unlock as the human player**, and near 5×5 samples plus the companion camera pose/orientation; it does
 not receive arbitrary world coordinates, a save, a raw world handle, file or
 shell access. It can propose at most 16 ordinary control actions at a time.
 Review them and press Y to run them, or Escape to decline. Actions are consumed one movement/work step per normal 120 Hz game tick; Escape cancels an active sequence. Actions stop on a
 blocked operation; the player sees the completion count. The companion has
-its own pose, mining progress and bag, and ordinary game edits charge that bag.
+its own pose, selected material and mining progress, but no independent bag or equipment. Mining, collection, crafting and placement update the same inventory shown in the human HUD. Crafting a quarry pick once equips both actors; selecting a material is not a grant of tools or stock.
 It uses the same native walking/swimming collision and picking, mining,
-collection, crafting and placement functions as the human. Its pose and stock
+collection, crafting and placement functions as the human. The companion pose and the one shared inventory
 are persisted; in-flight control plans are not. Human and companion body overlap and placement are guarded. Falling matter and angular-body coupling still take only the human body in the engine API, so full companion coupling to moving physics remains unverified. The visible depth-tested name marker is not a 3D humanoid mesh.
 Streaming remote regions, autonomous navigation across the whole world and
 continuous multi-turn castle construction are not part of this milestone.
@@ -229,8 +229,27 @@ TIDEFALL_COMPANION_CASTLE=1 ./desktop/headless.sh /tmp/tidefall-castle-evidence
 ```
 
 The fixture starts with a deliberately flat 32×32-cell site and 495 explicitly
-seeded stock blocks in the companion bag. Construction itself uses only
+seeded stock blocks in the single shared inventory. Construction itself uses only
 ordinary controller movement/jumps, aimed native placements and inventory
 transactions. It is separate from the saved player world and does not imply
 the model built the entire castle. See [the evidence](../../../docs/evidence/tidefall-companion/README.md)
 for the real NVIDIA first-stage receipt and complete deterministic castle proof.
+
+### Shared-inventory save migration
+
+Pre-shared Tidefall 0.8.6 saves stored one human bag and a separate companion
+bag. The loader validates both original 14-slot bags, merges each material
+exactly once, and preserves the permanent quarry-pick unlock if either
+original bag had already earned it. A new marked save contains only the
+shared bag; the companion record carries its pose and selected slot, not a
+second bag. Loading the new format repeatedly never adds materials or
+creates another pick.
+
+Normal harvesting retains the 99-block-per-material limit. A legitimate old
+save can temporarily contain up to 198 of a material because both old
+inventories could contain 99. Those merged excess counts stay visible and
+spendable in the shared HUD; harvesting into that material is refused until
+its count falls below 99. Spending or crafting from any unrelated material
+continues normally. Missing/invalid old bags, duplicate bags in new saves,
+reserved-slot violations and counts beyond the provable two-bag maximum are
+rejected without altering the saved file. Loading an old save only migrates in memory; the new marker is written when the player next saves. That new format is not intended to be loaded by the older two-bag executable.

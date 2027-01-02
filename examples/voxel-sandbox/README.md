@@ -54,7 +54,7 @@ Tap to work on one block. Holding continues to the next block. Changing
 targets cancels partial work. Stay within six metres. Water and the base
 layer cannot be harvested in Expedition. Gathered material is selected
 automatically. A failed edit never spends or awards an item. Each stack
-holds up to 99. You can craft the quarry tool early with two stone and one
+normally holds up to 99. Legacy desktop saves that merge the human and companion bags can retain up to 198 of a material until the excess is spent. You can craft the quarry tool early with two stone and one
 wood. It halves gathering time on standard blocks except leaves. F3 toggles
 diagnostics. The controller synthesizes short contact sounds in Blood.
 Menu and gamepad input use pygame-ce 2.5.9. No physical gamepad is required.
