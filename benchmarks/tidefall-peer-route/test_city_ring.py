@@ -30,13 +30,13 @@ for count in counts:
     try:
         with tempfile.TemporaryDirectory() as d:
             base=Path(d);start=time.monotonic();peak=0;simultaneous=0;samples=0;run=secrets.token_hex(32)
-            signals=[str(base/x) for x in ('go','local-go','finish-go')]
+            signals=[str(base/x) for x in ('go','bound-go','local-go','finish-go')]
             selected={(0,0),(groups//2,0),(groups-1,size[-1]-1)}
             for group,n in enumerate(size):
                 for i in range(n):
                     home=base/f'{group}-{i}';home.mkdir();homes.append(home);meta.append((group,i))
                     with (home/'stdout.json').open('w') as out,(home/'stderr.log').open('w') as err:
-                        p=subprocess.Popen([binary],cwd=home,stdout=out,stderr=err,env={**os.environ,'BLOOD_THREADS':'1','TIDEFALL_EARTH_GRID':chart,'TIDEFALL_DIRECT_HOME':str(home),'TIDEFALL_MESH_INDEX':str(i),'TIDEFALL_GOSSIP_COUNT':str(n),'TIDEFALL_GOSSIP_GROUP':str(group),'TIDEFALL_GOSSIP_GROUPS':str(groups),'TIDEFALL_GOSSIP_RUN':run,'TIDEFALL_CITY_START':signals[0],'TIDEFALL_CITY_LOCAL':signals[1],'TIDEFALL_CITY_FINISH':signals[2],'TIDEFALL_CITY_RENDER':'1' if (group,i) in selected else '0'});ps.append(p)
+                        p=subprocess.Popen([binary],cwd=home,stdout=out,stderr=err,env={**os.environ,'BLOOD_THREADS':'1','TIDEFALL_EARTH_GRID':chart,'TIDEFALL_DIRECT_HOME':str(home),'TIDEFALL_MESH_INDEX':str(i),'TIDEFALL_GOSSIP_COUNT':str(n),'TIDEFALL_GOSSIP_GROUP':str(group),'TIDEFALL_GOSSIP_GROUPS':str(groups),'TIDEFALL_GOSSIP_RUN':run,'TIDEFALL_CITY_START':signals[0],'TIDEFALL_CITY_BOUND':signals[1],'TIDEFALL_CITY_LOCAL':signals[2],'TIDEFALL_CITY_FINISH':signals[3],'TIDEFALL_CITY_RENDER':'1' if (group,i) in selected else '0'});ps.append(p)
             def sample():
                 global peak,simultaneous,samples
                 rss=0;running=0
@@ -46,7 +46,7 @@ for count in counts:
                         try:rss+=int(next(x.split()[1] for x in Path(f'/proc/{p.pid}/status').read_text().splitlines() if x.startswith('VmRSS:')))
                         except (OSError,StopIteration):pass
                 peak=max(peak,rss);simultaneous=max(simultaneous,running);samples+=1
-            for stage,signal in zip(('ready','local-ready','city-ready'),signals):
+            for stage,signal in zip(('ready','bound','local-ready','city-ready'),signals):
                 while not all((h/stage).exists() for h in homes):
                     sample()
                     for p,h in zip(ps,homes):
@@ -74,7 +74,7 @@ for count in counts:
             assert sum(r['rendered'] for r in rows)==len(selected) and all(r['avatar_pixels']>=20 for r in rows if r['rendered'])
             times=[t for r in rows for t in r['round_ns']];usage=resource.getrusage(resource.RUSAGE_CHILDREN)
             result={'count':count,'max_simultaneous':simultaneous,'groups':groups,'peers_per_region':size,'peak_sampled_rss_kib':peak,'samples':samples,'wall_seconds':time.monotonic()-start,'cpu_seconds':usage.ru_utime+usage.ru_stime-usage0.ru_utime-usage0.ru_stime,'round_p50_ns':statistics.median(times),'round_p95_ns':pctl(times,.95),'round_p99_ns':pctl(times,.99),'neighbor_links':sum(r['neighbor_links'] for r in rows),'neighbor_events':sum(r['neighbor_events'] for r in rows),'neighbor_bytes':sum(r['neighbor_bytes'] for r in rows),'disconnections':0,'actual_game_clients':rows,'resources':res,'scope':'adjacent measured chart native game groups with direct signed neighbor replay; no movement handoff or Internet claim'}
-            print(json.dumps(result),flush=True);rss_budget=max(32*1024,int(peak/count*1.35))
+            print(json.dumps(result),flush=True);rss_budget=max(24*1024,int(peak/count*1.25))
             if len(sys.argv)>4:
                 out=Path(sys.argv[4]);out.mkdir(parents=True,exist_ok=True)
                 for group,i in selected:(out/f'city-{count}-{group}-{i}.ppm').write_bytes((base/f'{group}-{i}'/f'ring-game-{i}.ppm').read_bytes())

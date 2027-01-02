@@ -120,7 +120,7 @@ priv fn mesh_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Std
     std.sys.Stdio.write_out("${std.json.encode(MeshGameReceipt{index,clients:3,members:3,events:3,claims:3,active:3,contacts:2,chat_lines:2,stock:0,digest,local_durable:true,remote_bodies:2,restart_local_active:1,expired_remote_bodies:0,avatar_pixels:count,direct_links:2,bytes,exchange_ns:move times,tick_count:g.tick,ordinary_movement:true})}\n") ?? ()
     0
 }
-pub fn main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env} {provide {std.tasks.PoolTasks} {if (std.sys.Env.var("TIDEFALL_GOSSIP_COUNT") ?? "")!="" {ring_main()}else{mesh_main()}}}
+pub fn main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env} {provide {std.tasks.PoolTasks} {if (std.sys.Env.var("TIDEFALL_HANDOFF_ROLE") ?? "")!="" {handoff_main()}else if (std.sys.Env.var("TIDEFALL_GOSSIP_COUNT") ?? "")!="" {ring_main()}else{mesh_main()}}}
 
 // 8/16 actual game batch via bounded directed ring (two direct neighbor
 // links each). The same ordinary controller and native regional transaction
@@ -190,9 +190,11 @@ priv fn ring_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Std
     let me=MeshHello{key:std.enc.hex_32(std.crypto.ed25519_public(seed)),nonce:std.enc.hex_32(n)}
     let hello=std.json.encode(me)
     if !city_barrier(home,"ready",std.sys.Env.var("TIDEFALL_CITY_START") ?? "") {return 95}
-    let port=39400+group*16
+    // Isolated loopback fixture port ranges are below Linux ephemeral ports.
+    let port=18000+group*16
     try {
         let l=std.sys.Net.listen(std.sys.SocketAddr.localhost((port+index).to_u16()),std.sys.ListenOptions{backlog:2})?;defer std.sys.Net.close_quiet(move l)
+        if !city_barrier(home,"bound",std.sys.Env.var("TIDEFALL_CITY_BOUND") ?? "") {return 99}
         let .Some(out)=mesh_dial((port+(index+1)%count).to_u16()) else {return 54};defer std.sys.Net.close_quiet(move out)
         let inbound=std.sys.Net.accept(l)?;defer std.sys.Net.close_quiet(move inbound)
         if !ring_write(out,hello) {return 55}
@@ -344,12 +346,12 @@ priv fn city_neighbor_contact(g:Game,records:[ConstructionContact],grid:vloodx.c
 priv fn city_neighbors(g:Game,records:[ConstructionContact],grid:vloodx.chunks.EarthGrid,seed:[u8;32],run:str,group:u64,groups:u64,home:str,overlay:str,physical:str)->Option<(u64,u64,u64)> needs {std.sys.Net,std.sys.Random,std.sys.Fs,std.tasks.Tasks} {
     let links=0u64;let events=0u64;let bytes=0u64
     try {
-        let l=std.sys.Net.listen(std.sys.SocketAddr.localhost((40200+group).to_u16()),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move l)
+        let l=std.sys.Net.listen(std.sys.SocketAddr.localhost((20000+group).to_u16()),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move l)
         // Neighbor leaders form a path, not a hub. Even/odd edge order
         // avoids circular blocking and degree exceeds two nowhere.
         for parity in 0..2 {
             if group%2==parity && group+1<groups {
-                let .Some(fd)=mesh_dial((40200+group+1).to_u16()) else {return .None};defer std.sys.Net.close_quiet(move fd)
+                let .Some(fd)=mesh_dial((20000+group+1).to_u16()) else {return .None};defer std.sys.Net.close_quiet(move fd)
                 let .Some((n,b))=city_neighbor_contact(g,records,grid,fd,1,seed,run,group,group+1,groups,home,overlay,physical) else {return .None}
                 links+=1;events+=n;bytes+=b
             }else if group>0 && (group-1)%2==parity {
@@ -360,4 +362,127 @@ priv fn city_neighbors(g:Game,records:[ConstructionContact],grid:vloodx.chunks.E
         }
         .Some((links,events,bytes))
     } catch {std.sys.IoError{..}=>.None}
+}
+
+// Actual player-driven handoff across two adjacent measured Earth regions.
+// A departure is not a disconnect: old owner remains online, its old
+// construction visible, but its old-region avatar disappears.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HandoffAckBody {domain:str,actor:str,recipient:str,nonce:str,phase:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HandoffAck {body:HandoffAckBody,signature:str}
+priv fn handoff_ack(seed:[u8;32],recipient:str,nonce:str,phase:str)->str {
+    let b=HandoffAckBody{domain:"tidefall-handoff-ack-v1",actor:std.enc.hex_32(std.crypto.ed25519_public(seed)),recipient:recipient.clone(),nonce:nonce.clone(),phase:phase.clone()}
+    std.json.encode(HandoffAck{body:b.clone(),signature:vloodx.chunks.actor_signature(seed,std.json.encode(b))})
+}
+priv fn handoff_ack_valid(raw:str,actor:str,me:str,nonce:str,phase:str)->bool {
+    let .Ok(a)=try std.json.decode<HandoffAck>(raw) else {return false}
+    let b=a.body
+    b.domain=="tidefall-handoff-ack-v1" && b.actor==actor && b.recipient==me && b.nonce==nonce && b.phase==phase && vloodx.chunks.actor_verify_signature(actor,std.json.encode(b),a.signature)
+}
+@derive(std.Json)
+priv struct HandoffReceipt {role:str,actor:str,traveler:str,from_east:i64,to_east:i64,world_x_before:f64,world_x_after:f64,movement_ticks:u64,old_construction_visible:bool,old_avatar_gone:bool,new_construction_visible:bool,new_avatar_visible:bool,old_db_durable:bool,new_db_durable:bool,parked_heartbeat:bool,stock:u32,rendered_pixels:u64}
+priv fn handoff_frame(mut g:Game,owner:str,file:str)->Option<u64> needs {std.sys.Fs,std.tasks.Tasks} {
+    let .Some(s)=g.construction else {return .None}
+    let target:Option<vloodx.chunks.ConstructionActive>=.None
+    for c in s.active {if c.owner==owner {target=.Some(c.clone());break}}
+    let .Some(block)=target else {return .None}
+    let x=(s.ox+block.cell.x).to_f64()*0.5+0.25;let y=(s.oy+block.cell.y).to_f64()*0.5+0.25;let z=block.cell.z.to_f64()*0.5+0.25
+    let dx=x-g.wild.body.x;let dy=y-g.wild.body.y;let dz=z-(g.wild.body.z+1.6)
+    g.yaw=std.f64.atan2(dy,dx);g.pitch=std.f64.atan2(dz,(dx*dx+dy*dy).sqrt())
+    let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+    if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,file) {return .None}
+    let count=0u64;for i in 0..129600 {if words[i*5+1]==CONSTRUCTION_PICK_BASE+block.token {count+=1}}
+    if count<10 {return .None};.Some(count)
+}
+priv fn handoff_main()->u8 needs {std.sys.Net,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.sys.Env,std.tasks.Tasks} {
+    let role=std.sys.Env.var("TIDEFALL_HANDOFF_ROLE") ?? "";if role!="traveler" && role!="observer" && role!="resident" {return 100}
+    let raw=std.sys.Fs.read_text(std.sys.Env.var("TIDEFALL_EARTH_GRID") ?? "") ?? ""
+    let home=std.sys.Env.var("TIDEFALL_DIRECT_HOME") ?? "";if home=="" {return 101}
+    let .Some(seed)=construction_identity("$home/identity") else {return 102};let me=std.enc.hex_32(std.crypto.ed25519_public(seed))
+    let .Some(grid)=vloodx.chunks.earth_grid_load(raw) else {return 103}
+    let a=vloodx.chunks.EarthRegionAddress{east_mm:0,north_mm:0,base_height_mm:10500};let b=vloodx.chunks.EarthRegionAddress{east_mm:16000,north_mm:0,base_height_mm:10500}
+    let place=if role=="resident" {b}else{a}
+    let .Some(patch)=vloodx.chunks.earth_region_new(grid,place) else {return 104}
+    let x=if role=="traveler" {22u64}else{8u64};let y=if role=="traveler" {8u64}else{20u64}
+    let .Some(p)=vloodx.chunks.earth_presence_new(patch,0,x,y) else {return 105}
+    let .Some(g)=begin_earth_at(raw,place.base_height_mm) else {return 106}
+    let .Some((ox,oy))=vloodx.chunks.seeded_earth_region_offset(g.wild.session,place) else {return 107}
+    if !stream(mut g.wild,window(ox/16,oy/16,0)) {return 108}
+    g.wild.body=p.position;g.wild.body.x+=ox.to_f64()*0.5;g.wild.body.y+=oy.to_f64()*0.5
+    if !construction_begin(mut g,seed,place,100) || !mesh_play(mut g,patch,ox,oy,x,y) {return 109}
+    try {
+        if role=="traveler" {
+            let .Some(old)=mesh_dial(40600) else {return 110};defer std.sys.Net.close_quiet(move old)
+            if mesh_contact(mut g,old,1,0,200,seed).is_none() {return 111}
+            let .Some(s)=g.construction else {return 112};if s.active.len()!=2 || s.contacts.len()!=1 {return 113}
+            let nonce=s.contacts[0].body.nonce.clone();let old_observer=s.contacts[0].body.sender.clone()
+            let before=g.wild.body.x;let old_path="$home/region-A.db"
+            let .Some(departure)=construction_prepare_handoff(mut g,b,old_path,nonce,300) else {return 114}
+            if !ring_write(old,std.json.encode(departure)) {return 115}
+            let .Some(reply)=ring_read(old) else {return 116};if !handoff_ack_valid(reply,old_observer,me,nonce,"departure") {return 117}
+            // Ordinary movement: go around the block we placed, then cross
+            // east through the streamed chunk boundary. No pose assignment.
+            let start_tick=g.tick;let y0=g.wild.body.y;let keys=Vec.filled(128,false);keys[13]=true;g.yaw=1.5707963267948966
+            for _ in 0..300 {if g.wild.body.y>=y0+1.5 {break};if !tick(mut g,keys.view_of(),false) {return 118}}
+            if g.wild.body.y<y0+1.5 {return 119}
+            g.yaw=0.0;let .Some((bx,_))=vloodx.chunks.seeded_earth_region_offset(g.wild.session,b) else {return 120}
+            let boundary=bx.to_f64()*0.5+0.60
+            for _ in 0..600 {if g.wild.body.x>=boundary {break};if !tick(mut g,keys.view_of(),false) {return 121}}
+            let after=g.wild.body.x;let ticks=g.tick-start_tick
+            if after<boundary || after<=before || ticks==0 || !construction_finish_handoff(mut g,400) {return 122}
+            let .Some(new)=mesh_dial(40601) else {return 123};defer std.sys.Net.close_quiet(move new)
+            if mesh_contact(mut g,new,1,0,500,seed).is_none() {return 124}
+            let .Some(ns)=g.construction else {return 125}
+            if ns.key!=me || ns.address!=b || ns.parked.len()!=1 || ns.parked[0].address!=a || ns.events.len()!=1 || ns.active.len()!=1 || g.remote_peer.is_none() || ns.contacts.len()!=1 {return 126}
+            let who=ns.active[0].owner.clone()
+            let .Some(pixels)=handoff_frame(mut g,who,"handoff-traveler-B.ppm") else {return 127}
+            let .Some(beat)=construction_parked_heartbeat(mut g,a) else {return 128}
+            if !ring_write(old,std.json.encode(beat)) {return 129}
+            let .Some(ack)=ring_read(old) else {return 130};if !handoff_ack_valid(ack,old_observer,me,nonce,"lease-active") {return 131}
+            let new_path="$home/region-B.db"
+            if !construction_store(mut g,new_path) {return 132}
+            let .Some(old_back)=construction_load(old_path,seed,4000000000) else {return 133}
+            let .Some(new_back)=construction_load(new_path,seed,4000000000) else {return 134}
+            let .Some(os)=old_back.construction else {return 135};let .Some(bs)=new_back.construction else {return 136}
+            if os.key!=me || bs.key!=me || os.address!=a || bs.address!=b || os.active.len()!=1 || bs.active.len()!=0 || bs.parked.len()!=1 || old_back.stock[8]!=0 || new_back.stock[8]!=0 {return 137}
+            std.sys.Stdio.write_out("${std.json.encode(HandoffReceipt{role:role.clone(),actor:me.clone(),traveler:me.clone(),from_east:0,to_east:16000,world_x_before:before,world_x_after:after,movement_ticks:ticks,old_construction_visible:true,old_avatar_gone:true,new_construction_visible:true,new_avatar_visible:true,old_db_durable:true,new_db_durable:true,parked_heartbeat:true,stock:0,rendered_pixels:pixels})}\n")?
+            return 0
+        }
+        let port=if role=="observer" {40600u16}else{40601u16}
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(port),std.sys.ListenOptions{backlog:1})?;defer std.sys.Net.close_quiet(move listener)
+        let fd=std.sys.Net.accept(listener)?;defer std.sys.Net.close_quiet(move fd)
+        if mesh_contact(mut g,fd,0,if role=="observer" {1u64}else{2u64},if role=="observer" {200u64}else{500u64},seed).is_none() {return 138}
+        let .Some(s)=g.construction else {return 139};if s.contacts.len()!=1 || g.remote_peer.is_none() {return 140}
+        let traveler=s.contacts[0].body.sender.clone();let nonce=s.contacts[0].body.nonce.clone()
+        if role=="observer" {
+            let .Some(raw)=ring_read(fd) else {return 141}
+            let .Ok(d)=try std.json.decode<ConstructionDeparture>(raw) else {return 142}
+            if !construction_observe_departure(mut g,d,traveler,nonce,300) || g.remote_peer.is_some() || g.discovered_peers.len()!=0 {return 143}
+            if !ring_write(fd,handoff_ack(seed,traveler,nonce,"departure")) {return 144}
+            let .Some(text)=ring_read(fd) else {return 145}
+            let .Ok(beat)=try std.json.decode<vloodx.chunks.ConstructionLeaseEvent>(text) else {return 146}
+            if vloodx.chunks.construction_lease_actor(beat)!=traveler || !construction_presence(mut g,beat,600) {return 147}
+            let .Some(o)=g.construction else {return 148}
+            if o.active.len()!=2 || o.departures.len()!=1 || g.remote_peer.is_some() {return 149}
+            let .Some(pixels)=handoff_frame(mut g,traveler,"handoff-observer-A.ppm") else {return 150}
+            if !construction_store(mut g,"$home/region-A.db") || !ring_write(fd,handoff_ack(seed,traveler,nonce,"lease-active")) {return 151}
+            std.sys.Stdio.write_out("${std.json.encode(HandoffReceipt{role:role.clone(),actor:me.clone(),traveler,from_east:0,to_east:16000,world_x_before:g.wild.body.x,world_x_after:g.wild.body.x,movement_ticks:0,old_construction_visible:true,old_avatar_gone:true,new_construction_visible:false,new_avatar_visible:false,old_db_durable:true,new_db_durable:false,parked_heartbeat:true,stock:0,rendered_pixels:pixels})}\n")?
+            return 0
+        }
+        if s.members.len()!=2 || s.active.len()!=1 || s.events.len()!=1 || g.remote_peer.is_none() {return 152}
+        let .Some(remote)=g.remote_peer else {return 153}
+        g.yaw=std.f64.atan2(remote.y-g.wild.body.y,remote.x-g.wild.body.x);g.pitch=-0.12
+        let words=Vec.filled(648000,0u64);let pixels=Vec.filled(518400,0u32)
+        if !draw(mut g,mut words,mut pixels) || !save_frame(pixels,"handoff-resident-B.ppm") {return 154}
+        let with=pixels.clone();g.remote_peer=.None
+        if !draw(mut g,mut words,mut pixels) {return 155}
+        let n=0u64;for i in 0..pixels.len() {if pixels[i]!=with[i] {n+=1}}
+        if n<20 {return 156};g.remote_peer=.Some(remote)
+        if !construction_store(mut g,"$home/region-B.db") {return 157}
+        std.sys.Stdio.write_out("${std.json.encode(HandoffReceipt{role:role.clone(),actor:me.clone(),traveler,from_east:0,to_east:16000,world_x_before:g.wild.body.x,world_x_after:g.wild.body.x,movement_ticks:0,old_construction_visible:false,old_avatar_gone:false,new_construction_visible:true,new_avatar_visible:true,old_db_durable:false,new_db_durable:true,parked_heartbeat:false,stock:0,rendered_pixels:n})}\n")?
+        0
+    } catch {std.sys.IoError{..}=>158}
 }
