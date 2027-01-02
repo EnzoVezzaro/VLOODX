@@ -205,15 +205,15 @@ preferred; the older 1.x CLI adapter retains its isolated flags. Hosted
 OpenCode free-limit failures display an explicit quota message.
 
 During play, press / and ask the companion for something. A model can inspect
-its own selected material, bag and near 3×3 samples of its own camera; it does
+its own selected material, bag and near 5×5 samples plus its HUD pose/orientation of its own camera; it does
 not receive arbitrary world coordinates, a save, a raw world handle, file or
 shell access. It can propose at most 16 ordinary control actions at a time.
-Review them and press Y to run them, or Escape to decline. Actions stop on a
+Review them and press Y to run them, or Escape to decline. Actions are consumed one movement/work step per normal 120 Hz game tick; Escape cancels an active sequence. Actions stop on a
 blocked operation; the player sees the completion count. The companion has
 its own pose, mining progress and bag, and ordinary game edits charge that bag.
 It uses the same native walking/swimming collision and picking, mining,
 collection, crafting and placement functions as the human. Its pose and stock
-are persisted. The visible depth-tested name marker is not a 3D humanoid mesh.
+are persisted; in-flight control plans are not. Human and companion body overlap and placement are guarded. Falling matter and angular-body coupling still take only the human body in the engine API, so full companion coupling to moving physics remains unverified. The visible depth-tested name marker is not a 3D humanoid mesh.
 Streaming remote regions, autonomous navigation across the whole world and
 continuous multi-turn castle construction are not part of this milestone.
 

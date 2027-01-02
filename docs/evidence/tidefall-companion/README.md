@@ -17,7 +17,7 @@ sequence through the real in-game bridge:
 forward, turn_right, look_down, mine, collect
 ```
 
-The game acknowledged the complete model receipt and required approval. In the
+The game acknowledged the complete model receipt and required approval. (This initial bridge proof preceded the paced control queue; later tests verify one movement/work step per world tick.) In the
 isolated proof, approval executed the actions, one block entered the
 companion's own bag, the human's bag was unchanged, replay was rejected, and
 native save/reload preserved the resulting companion inventory. No remote
@@ -60,5 +60,5 @@ Capture command is documented in the desktop README. No user save was opened
 or altered. The rehearsal demonstrates supported native construction and
 walkability, not the model's ability to plan and complete all 451 placements
 autonomously. The companion currently executes a bounded reviewed sequence
-per prompt; long-horizon planning, richer visual perception, pathfinding and
+per prompt, one movement/work step per normal game tick; long-horizon planning, richer visual perception, pathfinding and
 a rendered humanoid remain separate milestones.

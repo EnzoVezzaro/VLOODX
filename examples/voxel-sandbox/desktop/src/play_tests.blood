@@ -1537,8 +1537,11 @@ test "Companion action receipts are bounded explicit player controls and require
         action_version:vloodx.chunks.seeded_session_stats(g.wild.session).dirty_version}
     assert !confirm_plan(mut a,mut g) && g.companion.is_none()
     a.permit=true;a.actions=["turn_left"]
-    assert confirm_plan(mut a,mut g) && g.companion.is_some()
+    assert confirm_plan(mut a,mut g) && g.companion_queue.is_some() && g.companion.is_none()
     assert !confirm_plan(mut a,mut g)
+    let keys:[bool;128]=[false;128]
+    assert tick(mut g,keys,false)
+    assert g.companion.is_some() && g.companion_queue.is_none()
 }
 
 test "Companion constructs a 10 by 9 metre walkable castle using only native aimed placements and movement" {
@@ -1567,4 +1570,68 @@ test "Companion constructs a 10 by 9 metre walkable castle using only native aim
     let .Some(peer)=restored.companion else {assert false;return}
     assert peer.stock==top.stock && peer.body.z==top.body.z
     assert vloodx.chunks.seeded_session_save(restored.wild.session)==vloodx.chunks.seeded_session_save(g.wild.session)
+}
+
+test "Live companion movement and mining consume ordinary world ticks and approved plans cancel safely" {
+    let .Some(g)=castle_fixture() else {assert false;return}
+    let .Some(c)=g.companion else {assert false;return}
+    let keys:[bool;128]=[false;128]
+    let before=g.tick
+    assert companion_enqueue(mut g,["forward"])
+    assert g.tick==before && g.companion.is_some()
+    assert tick(mut g,keys,false)
+    let .Some(first)=g.companion else {assert false;return}
+    assert first.body.x>c.body.x && first.body.x-c.body.x<0.05 && g.tick==before+1
+    assert g.companion_queue.is_some()
+    for _ in 0..23 {assert tick(mut g,keys,false)}
+    let .Some(moved)=g.companion else {assert false;return}
+    assert g.tick==before+24 && moved.body.x-c.body.x>0.2 && moved.body.x-c.body.x<0.8 && g.companion_queue.is_none()
+    assert companion_enqueue(mut g,["forward","place"])
+    companion_cancel(mut g)
+    assert g.companion_queue.is_none()
+    let .Some(m)=castle_fixture() else {assert false;return}
+    let .Some(actor)=m.companion else {assert false;return}
+    actor.pitch= -1.51;actor.stock[1]=0;m.companion=.Some(actor)
+    let occupied=vloodx.chunks.seeded_session_stats(m.wild.session).occupied
+    assert companion_enqueue(mut m,["mine"])
+    for _ in 0..83 {
+        assert tick(mut m,keys,false)
+        assert vloodx.chunks.seeded_session_stats(m.wild.session).occupied==occupied
+        assert m.companion_queue.is_some()
+    }
+    assert tick(mut m,keys,false)
+    assert m.tick==84 && m.companion_queue.is_none()
+    assert vloodx.chunks.seeded_session_stats(m.wild.session).occupied==occupied-1
+}
+
+test "Human and companion cannot pass through each other or place blocks over either body" {
+    let .Some(g)=castle_fixture() else {assert false;return}
+    let .Some(c)=g.companion else {assert false;return}
+    c.body.x=g.wild.body.x+1.0;c.body.y=g.wild.body.y
+    g.companion=.Some(c);g.yaw=0.0
+    let keys:[bool;128]=[false;128];keys[13]=true
+    let start=g.wild.body.x
+    for _ in 0..90 {assert tick(mut g,keys,false)}
+    let .Some(peer)=g.companion else {assert false;return}
+    assert g.wild.body.x>start+0.1 && g.wild.body.x<peer.body.x-0.55 && !companion_overlap(g.wild.body,peer.body)
+    // A human tries to place on the real floor cell intersecting the peer.
+    g.stock[1]=1;g.slot=0
+    let tx=((peer.body.x*2.0).floor()+0.5)*0.5;let ty=((peer.body.y*2.0).floor()+0.5)*0.5
+    let dx=tx-g.wild.body.x;let dy=ty-g.wild.body.y
+    g.yaw=std.f64.atan2(dy,dx);g.pitch=std.f64.atan2(peer.body.z-0.001-(g.wild.body.z+1.6),(dx*dx+dy*dy).sqrt())
+    let .Some(h)=aim(g) else {assert false;return}
+    assert h.nz==1 && body_cell_overlap(peer.body,h.x.to_i64(),h.y.to_i64(),h.z.to_i64()+1)
+    assert !edit(mut g,true) && g.stock[1]==1
+    // Persisted overlap is invalid; a cold peer is preserved but cannot act.
+    let bad=peer;bad.body.x=g.wild.body.x;bad.body.y=g.wild.body.y
+    g.companion=.Some(bad)
+    let .Some(overlap)=encode_game(g) else {assert false;return}
+    assert unpack_trail(overlap).is_none()
+    bad=peer;bad.body.z-=0.5;g.companion=.Some(bad)
+    let .Some(solid)=encode_game(g) else {assert false;return}
+    assert unpack_trail(solid).is_none()
+    bad=peer;bad.body.x+=64.0;g.companion=.Some(bad)
+    let .Some(cold)=encode_game(g) else {assert false;return}
+    let .Some(restored)=unpack_trail(cold) else {assert false;return}
+    assert restored.companion.is_some() && !companion_apply(mut restored,"forward")
 }
