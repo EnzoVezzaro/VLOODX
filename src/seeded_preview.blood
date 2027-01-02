@@ -78,6 +78,76 @@ pub struct SeededPreviewIndex {
     priv finish_slots:Vec<u64>
     priv finish_codes:Vec<u8>
 }
+// Static authored codes and merged base-chart material are immutable within
+// this session. Only optical data is cached: no visited bit, live identity,
+// cold packet, physics, shading or camera/frustum state.
+priv struct SeededAuthoredOpticalChunk {
+    finish:Vec<u8>
+    material:Vec<u8>
+    empty:u64
+}
+priv struct SeededAuthoredOpticalCache {
+    identity:str
+    entries:Map<u64,SeededAuthoredOpticalChunk>
+    order:Vec<u64>
+    cursor:u64
+    hits:u64
+    misses:u64
+    evictions:u64
+    payload:u64
+}
+// 8192 entries x at most 8192 payload bytes = 64 MiB, plus bounded metadata.
+priv const AUTHORED_OPTICAL_LIMIT:u64=8192
+@derive(Copy)
+pub struct SeededAuthoredOpticalStats {
+    pub entries:u64
+    pub hits:u64
+    pub misses:u64
+    pub evictions:u64
+    pub payload_bytes:u64
+}
+pub fn seeded_authored_optical_stats(s:SeededSession)->SeededAuthoredOpticalStats {
+    if s.authored_optical is .Some(c) {
+        return SeededAuthoredOpticalStats{entries:c.entries.len(),hits:c.hits,misses:c.misses,evictions:c.evictions,payload_bytes:c.payload}
+    }
+    SeededAuthoredOpticalStats{entries:0,hits:0,misses:0,evictions:0,payload_bytes:0}
+}
+priv fn authored_optical_new(identity:str)->SeededAuthoredOpticalCache {
+    SeededAuthoredOpticalCache{identity:identity.clone(),entries:Map.new(),order:[],cursor:0,hits:0,misses:0,evictions:0,payload:0}
+}
+priv fn authored_optical_identity(s:SeededSession)->Option<str> {
+    let .Some(chart)=s.earth else {return .None}
+    let .Some(q)=chart.district else {return .None}
+    .Some("${chart.grid_hash}/${chart.base_height_mm}/${s.recipe.width}/${s.recipe.depth}/${s.recipe.height}/${q.version}/${q.seed}/${q.cell_x}/${q.cell_y}/${q.street_z}/${q.probe_sha256}")
+}
+priv fn authored_optical_build(chart:EarthChart,r:TerrainRecipe,q:EarthDistrict,at:ChunkCoord)->Option<SeededAuthoredOpticalChunk> {
+    let .Some(codes)=earth_district_codes(q,at) else {return .None}
+    let .Some(cells)=earth_chart_base_chunk(chart,r,at) else {return .None}
+    if cells.len()!=CHUNK_CELLS || codes.len()!=CHUNK_CELLS {return .None}
+    let has_finish=false;let empty=std.u64.MAX
+    for j in 0..CHUNK_CELLS {
+        if codes[j]!=0 {has_finish=true;cells[j]=showcase_optic(codes[j]).material}
+        if cells[j]!=0 {let k=(j%16)/4+4*((j/16)%16/4)+16*(j/256/4);empty=empty&(~(1u64<<k))}
+    }
+    let finish:Vec<u8>=if has_finish {move codes}else{[]}
+    let material:Vec<u8>=if empty==std.u64.MAX {[]}else{move cells}
+    .Some(SeededAuthoredOpticalChunk{finish:move finish,material:move material,empty})
+}
+priv fn authored_optical_install(mut cache:SeededAuthoredOpticalCache,key:u64,move entry:SeededAuthoredOpticalChunk)->bool {
+    if cache.entries.contains(key) {return false}
+    if cache.entries.len()>=AUTHORED_OPTICAL_LIMIT {
+        if cache.order.len()!=AUTHORED_OPTICAL_LIMIT || cache.cursor>=cache.order.len() {return false}
+        let old=cache.order[cache.cursor]
+        let .Some(prior)=cache.entries.remove(old) else {return false}
+        cache.payload-=prior.finish.len()+prior.material.len()
+        cache.order[cache.cursor]=key
+        cache.cursor=(cache.cursor+1)%AUTHORED_OPTICAL_LIMIT
+        cache.evictions+=1
+    }else {cache.order.push(key)}
+    cache.payload+=entry.finish.len()+entry.material.len()
+    cache.entries.insert(key,move entry)
+    true
+}
 pub fn seeded_preview_authored(p:SeededPreviewIndex)->bool {p.authored_slots.len()>0}
 priv fn preview_authored_cell(p:SeededPreviewIndex,i:u64,x:u64,y:u64,z:u64)->SeededPreviewCell {
     let slot=p.authored_slots[i]
@@ -122,7 +192,24 @@ priv fn preview_frustum_holds(f:EarthOpticalFrustum,k:ChunkCoord)->bool {
     }
     true
 }
+// Exact original fresh path remains the independent output oracle.
 pub fn seeded_preview_frustum_index(s:SeededSession,f:EarthOpticalFrustum)->Option<SeededPreviewIndex> {
+    let cache=authored_optical_new("")
+    seeded_preview_frustum_index_impl(s,f,mut cache,false)
+}
+pub fn seeded_preview_frustum_index_cached(mut s:SeededSession,f:EarthOpticalFrustum)->Option<SeededPreviewIndex> {
+    let .Some(identity)=authored_optical_identity(s) else {return .None}
+    let old=move s.authored_optical
+    s.authored_optical=.None
+    let cache=match move old {
+        .Some(c)=>if c.identity==identity {move c}else{authored_optical_new(identity)},
+        .None=>authored_optical_new(identity),
+    }
+    let result=seeded_preview_frustum_index_impl(s,f,mut cache,true)
+    s.authored_optical=.Some(move cache)
+    result
+}
+priv fn seeded_preview_frustum_index_impl(s:SeededSession,f:EarthOpticalFrustum,mut cache:SeededAuthoredOpticalCache,use_cache:bool)->Option<SeededPreviewIndex> {
     if seeded_earth_district(s).is_none() || !(f.far_m>0.0 && f.far_m<=128.0 && f.half_x>0.0 && f.half_x<=1.5 && f.half_y>0.0 && f.half_y<=1.0) {return .None}
     for v in [f.origin,f.forward,f.right,f.up] {if !std.f64.is_finite(v.x) || !std.f64.is_finite(v.y) || !std.f64.is_finite(v.z) || std.f64.abs(v.x)>1000000.0 || std.f64.abs(v.y)>1000000.0 || std.f64.abs(v.z)>1000000.0 {return .None}}
     for v in [f.forward,f.right,f.up] {if std.f64.abs(vloodx.contact3d.norm(v)-1.0)>0.000001 {return .None}}
@@ -144,7 +231,7 @@ pub fn seeded_preview_frustum_index(s:SeededSession,f:EarthOpticalFrustum)->Opti
     let width=x1-x0+1;let depth=y1-y0+1
     // Limit actual column memory independent of the world extent.
     if width*depth>1000000 {return .None}
-    seeded_preview_index_box(s,x0,y0,z0,x1,y1,z1,true,.Some(f))
+    seeded_preview_index_box(s,x0,y0,z0,x1,y1,z1,true,.Some(f),mut cache,use_cache)
 }
 pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,radius:u64,batch:bool)->Option<SeededPreviewIndex> {
     if radius<1 || radius>192 {return .None}
@@ -156,9 +243,10 @@ pub fn seeded_preview_index_batch_trial(s:SeededSession,cx:i64,cy:i64,cz:i64,rad
     let x1=std.num.min(s.recipe.width.to_i64()-1,cx+r).to_u64()
     let y1=std.num.min(s.recipe.depth.to_i64()-1,cy+r).to_u64()
     let z1=std.num.min(s.recipe.height.to_i64()-1,cz+r).to_u64()
-    seeded_preview_index_box(s,x0,y0,z0,x1,y1,z1,batch,.None)
+    let cache=authored_optical_new("")
+    seeded_preview_index_box(s,x0,y0,z0,x1,y1,z1,batch,.None,mut cache,false)
 }
-priv fn seeded_preview_index_box(s:SeededSession,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64,batch:bool,frustum:Option<EarthOpticalFrustum>)->Option<SeededPreviewIndex> {
+priv fn seeded_preview_index_box(s:SeededSession,x0:u64,y0:u64,z0:u64,x1:u64,y1:u64,z1:u64,batch:bool,frustum:Option<EarthOpticalFrustum>,mut cache:SeededAuthoredOpticalCache,use_cache:bool)->Option<SeededPreviewIndex> {
     let width=x1-x0+1;let depth=y1-y0+1;let height=z1-z0+1
     let heights:Vec<u64>=if s.earth is .Some(chart) {
         let result:Vec<u64>=Vec.with_capacity(width*depth)
@@ -192,6 +280,30 @@ priv fn seeded_preview_index_box(s:SeededSession,x0:u64,y0:u64,z0:u64,x1:u64,y1:
                 if virgin[i]!=0 {virgin[i]=3}
                 continue
             }}
+            if use_cache {
+                let key=(z*s.world.chunks_y+y)*s.world.chunks_x+x
+                if cache.entries.contains(key) {cache.hits+=1}else{
+                    cache.misses+=1
+                    let .Some(entry)=authored_optical_build(chart,s.recipe,q,at) else {return .None}
+                    if !authored_optical_install(mut cache,key,move entry) {return .None}
+                }
+                let .Some(entry)=cache.entries.get_view(key) else {return .None}
+                if entry.finish.len()>0 {
+                    finish_slots[i]=finish_codes.len()/CHUNK_CELLS+1
+                    finish_codes.append_copy(entry.finish)
+                }
+                // Current visited authority always wins, including erased,
+                // cold, resident and subsequently edited cells. The cache
+                // contributes naturally authored finishes only as before.
+                if virgin[i]==0 {continue}
+                virgin[i]=2
+                if entry.empty==std.u64.MAX {authored_slots[i]=1;continue}
+                if entry.material.len()!=CHUNK_CELLS {return .None}
+                authored_slots[i]=authored_empty.len()+2
+                authored_material.append_copy(entry.material)
+                authored_empty.push(entry.empty)
+                continue
+            }
             let .Some(codes)=earth_district_codes(q,at) else {return .None}
             let has_finish=false
             for code in codes {if code!=0 {has_finish=true;break}}
@@ -1111,4 +1223,19 @@ test "native genesis ordinary cold preview keeps no district identity arrays" {
     let .Some(fresh)=seeded_preview_index(loaded,16,8,24,32) else {assert false;return}
     assert seeded_preview_attach_pages(mut loaded,mut fresh,result.outgoing)
     assert fresh.cold_natural.len()==0 && seeded_preview_cell(fresh,4,4,20)==.Some(1u8)
+}
+
+test "authored optical cache evicts deterministically within its raw payload bound" {
+    let c=authored_optical_new("fixture")
+    for i in 0..AUTHORED_OPTICAL_LIMIT+2 {
+        let entry=SeededAuthoredOpticalChunk{finish:[],material:[],empty:std.u64.MAX}
+        assert authored_optical_install(mut c,i,move entry)
+    }
+    assert c.entries.len()==AUTHORED_OPTICAL_LIMIT && c.order.len()==AUTHORED_OPTICAL_LIMIT
+    assert c.evictions==2 && c.cursor==2 && c.payload==0
+    assert !c.entries.contains(0) && !c.entries.contains(1) && c.entries.contains(2)
+    assert c.entries.contains(AUTHORED_OPTICAL_LIMIT+1)
+    let entry=SeededAuthoredOpticalChunk{finish:[1u8],material:[1u8,2u8],empty:0}
+    assert authored_optical_install(mut c,AUTHORED_OPTICAL_LIMIT+2,move entry)
+    assert c.payload==3 && c.evictions==3 && !c.entries.contains(2)
 }
