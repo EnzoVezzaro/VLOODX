@@ -119,3 +119,5 @@ encounter without writing local saves. This receipt includes only loopback.
 [Native incremental ledger and durability measurements](LEDGER.md)
 
 [Direct native multi-actor gossip fixture](GOSSIP.md)
+
+[Session presence and dormant construction overlay](OVERLAY.md)
